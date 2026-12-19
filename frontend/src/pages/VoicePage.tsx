@@ -16,6 +16,8 @@ import { DUBBING_LINES, VOICE_PROFILES } from '../lib/mock';
 import type { PageProps } from '../lib/nav';
 import type { DubbingLine, VoiceProfile } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api } from '../lib/api';
+import { LiveVoicePage } from './live/LiveVoicePage';
 
 const VOICE_STATE_LABEL: Record<VoiceProfile['state'], string> = {
   active: '同意有效',
@@ -24,7 +26,11 @@ const VOICE_STATE_LABEL: Record<VoiceProfile['state'], string> = {
   revoked: '已撤銷',
 };
 
-export function VoicePage({ onNavigate }: PageProps) {
+export function VoicePage(props: PageProps) {
+  return api.mode === 'live' ? <LiveVoicePage {...props} /> : <MockVoicePage {...props} />;
+}
+
+function MockVoicePage({ onNavigate }: PageProps) {
   const [voices, setVoices] = useState<VoiceProfile[]>(VOICE_PROFILES.map((v) => ({ ...v })));
   const [lines, setLines] = useState<DubbingLine[]>(DUBBING_LINES.map((l) => ({ ...l })));
   const [playingVoice, setPlayingVoice] = useState<string | null>(null);
@@ -150,7 +156,7 @@ export function VoicePage({ onNavigate }: PageProps) {
       />
       <NoticeBar notice={notice} />
       <InfoNote tone="info">
-        後端待接：此頁保留 mock 展示（live 模式亦然）；後端尚未提供 /voices、/voices:design、/dubbing/jobs、/audio/lipsync 等端點。
+        mock 模式：此頁保留 mock.ts 展示（不發網路請求）；切換 VITE_API_MODE=live 後改走 /voices、/voices:design、/voices/{'{id}'}/clone|revoke、/approvals、/audio/dialogue-strategy、/dubbing/jobs、/episodes/{'{ep}'}/dub、/audio/delivery-gate（/audio/lipsync 為 501 planned，見 LiveVoicePage）。
       </InfoNote>
 
       <div className="stat-grid stat-grid-4">
