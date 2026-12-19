@@ -1,0 +1,94 @@
+# W2 Generation module (`app.generation`)
+
+Generation / Engine / Provider API wiring for Tela Studio (plan v4.7 §4, §6
+modules 1/6/7/13, §7, §10, §11).
+
+Nothing in `app.core`, `app.engine`, `app.jobs` or `app.providers` is modified.
+`app.main` only mounts `generation_router` (before the core router) and creates
+a `GenerationRuntime` on `app.state.generation` whose schema/worker lifecycle
+is hooked into the existing lifespan.
+
+## Endpoints (prefix `/api/v1`)
+
+| Method | Path | Scope | Notes |
+| --- | --- | --- | --- |
+| GET | `/engines` | read | `id/type/health/capability/probe_status/provisional`; default `mock` (enabled) + `tela` (disabled ⇒ provisional, all capabilities `unknown`, health never faked) |
+| POST | `/engines/{id}/probe` | produce or admin | Calls `adapter.probe()` → `CapabilityReport`; emits `engine.down` when health/probe fails; disabled engine ⇒ 409 `engine_disabled` |
+| POST | `/engines/{id}/free` | produce or admin | Calls `adapter.free()` |
+| POST | `/shots/{id}/render` | produce | 202 job + render record (first frame / video); `Idempotency-Key` supported |
+| POST | `/shots/{id}/retake` | produce | 202 new version + new seed (redo priority); old render/sidecar kept and marked `stale` |
+| POST | `/renders` | produce | 202 single free render (no shot/series) |
+| GET | `/renders/{id}` | read | Render record incl. `stale`, `superseded_by`, sidecar/output flags |
+| GET | `/shots/{id}/renders` | read | Render versions of a shot |
+| GET | `/jobs?status=` | read | Reads the core `job` table, enriched from `gen_job`/`gen_render` |
+| GET | `/jobs/{id}` | read | Job + render + event log entries for that job |
+| POST | `/jobs/{id}/cancel` | produce | Queued/parked → cancelled; running → `cancel_requested` (engine stopped cooperatively); 409 `job_not_cancellable` / `stale_version` |
+| PATCH | `/jobs/{id}` | produce | Priority with optional `expected_version` optimistic lock |
+| GET | `/providers` | read | Registry summary (no secret material) |
+| GET | `/providers/{id}/models` | read | Model allowlist; provider failures return `ok:false` with redacted error |
+| POST | `/providers/{id}/test` | models or admin | Injected/FakeProvider `test_connection()`; never raises 500, redacts secrets |
+| GET | `/model-routes` | read | All versioned routes |
+| GET | `/model-routes/{task}` | read | Single route |
+| POST | `/model-routes/{task}` | admin | Create (v1) or update with `expected_version` → 409 `stale_version` |
+| PATCH | `/model-routes` | admin | Update existing route (`task` in body, `expected_version` required) |
+| GET | `/usage` | read | Aggregated from provider ledger; filters `provider/task/episode/status` |
+
+`require_any(...)` in `router.py` accepts a token holding any listed scope while
+keeping core `require()` semantics (admin tokens remain loopback-only).
+
+## Wiring / bridge decisions
+
+* **Job queue ↔ core `job` table + events** — `store.CoreJobStore` implements
+  the `app.jobs.models.JobStore` protocol directly on the core `Database`
+  (`gen_job` holds the queue document). A single SQLite transaction updates
+  `gen_job`, mirrors the core `job` row, syncs `gen_render` + core `render`
+  status and appends `job.queued` / `job.started` / `job.done` / `job.failed`
+  to the core `event` table (SSE/cursor compatible). Because the job list route
+  is mounted before the core router, `GET /jobs` replaces the core handler with
+  an extended version that preserves the core response shape and series-scope
+  filtering.
+* **Render records & sidecars** — every version is a row in `gen_render` (also
+  mirrored into core `render` for review contracts) plus a generation sidecar
+  `<data_root>/renders/<render_id>.sidecar.json` written atomically after the
+  engine finishes (engine id/type/version, checkpoint, LoRA, sampling, seed,
+  provider/model if given, elapsed, output, engine sidecar, spec hash, prompt).
+  The engine's own sidecar `<render_id>.json` and output stay untouched.
+  Retakes / new versions never overwrite old files; old records are flagged
+  `stale` (`superseded`, or `first_frame_replaced` for videos when a new first
+  frame is submitted) with `superseded_by`.
+* **Seed lineage** — explicit seeds are honoured; retakes derive `base.seed + 1`
+  and skip any seed already used for the shot; omitted seeds are derived
+  deterministically from the render id.
+* **GPU lease** — `gpu_bridge.CoreGpuLeaseClient` adapts core `GpuLeaseManager`
+  to the scheduler's `GpuLeaseClient` protocol and mirrors each lease into the
+  core `gpu_lease` table (`active` → `released`/`expired`). Submissions declare
+  `{vram_mb, mode, preemptible}` (defaults 14336 MB video / 8192 MB first frame,
+  shared, non-preemptible) and report `gpu.admitted/reason` as the queue state;
+  `require_immediate: true` turns a denial into 409 `gpu_busy`. Denied jobs are
+  deferred by the scheduler until admitted.
+* **Providers / routes / usage** — providers come from an injectable registry
+  (`FakeProvider` by default; no network). Routes live in `gen_model_route`
+  with `version`/`expected_version`; `ProviderRuntime.routes_map()` converts them
+  to `providers.routing.TaskRoute` for `ProviderRouter`. Usage uses the
+  providers `SqliteLedger` (`provider_call_ledger`) as the authoritative ledger
+  and `sync_usage()` mirrors records idempotently into the core `provider_call`
+  table (`call_id` ⇄ `id`, microcredits → `cost` currency units; task/series
+  annotation in `gen_usage_meta`).
+* **Audio policy** — video renders map the series policy to the engine audio
+  mode (`native`/`native_music_off` → `generate`, `external_dub` requires
+  `audio_path` → `path`); first frames always use `none`.
+
+## Worker / environment variables
+
+The scheduler runner is **off by default** (no infinite loop in tests).
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `TELA_GENERATION_WORKER` | off | `1/true/yes/on` starts the background worker in the FastAPI lifespan (stopped on shutdown) |
+| `TELA_GENERATION_WORKER_INTERVAL` | `0.1` | Idle poll interval in seconds |
+| `TELA_ENGINE_URL` | `http://127.0.0.1:8080` | Base URL for the (lazy) `tela` adapter |
+| `TELA_TELA_ENABLED` | off | Enable the `tela` HTTP adapter; it stays `provisional` until a real probe verifies it |
+
+Tests drive jobs manually: `client.app.state.generation.run_once()` /
+`.drain()`; engines, GPU leases and providers can be injected through
+`runtime.register_engine(...)`, `runtime.gpu`, `runtime.providers.register(...)`.

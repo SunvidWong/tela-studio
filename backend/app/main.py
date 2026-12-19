@@ -7,6 +7,7 @@ from .core.config import Settings, load_settings
 from .core.db import Database
 from .core.errors import install
 from .core.guards import build_env
+from .generation import GenerationRuntime, generation_router
 
 
 def create_app(settings: Settings | None = None):
@@ -16,12 +17,25 @@ def create_app(settings: Settings | None = None):
     async def lifespan(app):
         build_env(settings.data_root, {})
         app.state.db.init()
-        yield
+        generation = app.state.generation
+        generation.init()
+        if generation.worker_enabled:
+            generation.start_worker()
+        try:
+            yield
+        finally:
+            generation.drain_and_stop()
 
     app = FastAPI(title="Tela Studio", lifespan=lifespan)
     app.state.settings = settings
     app.state.db = Database(settings.db_path)
+    app.state.generation = GenerationRuntime(settings, app.state.db)
     install(app)
+    # Generation router is mounted before the core router so that its extended
+    # /jobs (status filter, cancel, priority) and new /engines, /renders,
+    # /providers, /model-routes, /usage endpoints take precedence; core /jobs
+    # GET behaviour is preserved by the generation list handler.
+    app.include_router(generation_router)
     app.include_router(router)
     return app
 

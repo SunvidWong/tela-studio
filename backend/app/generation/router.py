@@ -1,0 +1,230 @@
+"""FastAPI router for W2 generation / engine / provider API (prefix ``/api/v1``)."""
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, Path, Query, Request
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPBearer
+
+from app.core.auth import Principal, require
+from app.core.errors import Error
+
+from .schemas import (
+    FreeRenderRequest,
+    JobCancelRequest,
+    JobPatchRequest,
+    JobStatus,
+    ModelRoutePatch,
+    RetakeRequest,
+    RouteBody,
+    ShotRenderRequest,
+)
+
+router = APIRouter(prefix="/api/v1")
+
+
+def require_any(*scopes: str):
+    """Accept a token holding any one of ``scopes`` (core ``require`` semantics)."""
+    checks = [require(scope) for scope in scopes]
+    bearer = HTTPBearer(auto_error=False)
+
+    def authenticate(request: Request, credentials=Depends(bearer)):
+        if credentials is None:
+            raise Error("unauthorized", 401)
+        denied: Error | None = None
+        for check in checks:
+            try:
+                return check(request, credentials)
+            except Error as exc:
+                if exc.code not in ("unauthorized", "forbidden"):
+                    raise
+                denied = denied or exc
+        raise denied or Error("forbidden", 403)
+
+    return authenticate
+
+
+Producer = Annotated[Principal, Depends(require("produce"))]
+Reader = Annotated[Principal, Depends(require("read"))]
+ProduceOrAdmin = Annotated[Principal, Depends(require_any("produce", "admin"))]
+ModelsOrAdmin = Annotated[Principal, Depends(require_any("models", "admin"))]
+AdminOnly = Annotated[Principal, Depends(require("admin"))]
+OptionalKey = Annotated[str | None, Header(alias="Idempotency-Key", max_length=256)]
+TaskName = Annotated[str, Path(pattern=r"^[a-z][a-z0-9_.-]{0,63}$")]
+
+
+def _rt(request: Request):
+    return request.app.state.generation
+
+
+# -- engines -------------------------------------------------------------
+@router.get("/engines")
+def list_engines(request: Request, user: Reader):
+    return _rt(request).service.list_engines()
+
+
+@router.post("/engines/{engine_id}/probe")
+def probe_engine(engine_id: str, request: Request, user: ProduceOrAdmin):
+    return _rt(request).service.probe_engine(engine_id)
+
+
+@router.post("/engines/{engine_id}/free")
+def free_engine(engine_id: str, request: Request, user: ProduceOrAdmin):
+    return _rt(request).service.free_engine(engine_id)
+
+
+# -- generation submissions ---------------------------------------------
+@router.post("/shots/{shot_id}/render", status_code=202)
+def render_shot(
+    shot_id: str,
+    body: ShotRenderRequest,
+    request: Request,
+    user: Producer,
+    key: OptionalKey = None,
+):
+    payload, status = _rt(request).service.submit_shot_render(
+        request, user, shot_id, body, key
+    )
+    return JSONResponse(payload, status)
+
+
+@router.post("/shots/{shot_id}/retake", status_code=202)
+def retake_shot(
+    shot_id: str,
+    body: RetakeRequest,
+    request: Request,
+    user: Producer,
+    key: OptionalKey = None,
+):
+    payload, status = _rt(request).service.submit_retake(
+        request, user, shot_id, body, key
+    )
+    return JSONResponse(payload, status)
+
+
+@router.post("/renders", status_code=202)
+def free_render(
+    body: FreeRenderRequest,
+    request: Request,
+    user: Producer,
+    key: OptionalKey = None,
+):
+    payload, status = _rt(request).service.submit_free_render(
+        request, user, body, key
+    )
+    return JSONResponse(payload, status)
+
+
+@router.get("/renders/{render_id}")
+def get_render(render_id: str, request: Request, user: Reader):
+    return _rt(request).service.get_render(user, render_id)
+
+
+@router.get("/shots/{shot_id}/renders")
+def list_shot_renders(shot_id: str, request: Request, user: Reader):
+    return _rt(request).service.list_shot_renders(user, shot_id)
+
+
+# -- jobs ----------------------------------------------------------------
+@router.get("/jobs")
+def list_jobs(
+    request: Request,
+    user: Reader,
+    status: JobStatus | None = Query(default=None),
+):
+    return _rt(request).service.list_jobs(user, status)
+
+
+@router.get("/jobs/{job_id}")
+def get_job(job_id: str, request: Request, user: Reader):
+    return _rt(request).service.get_job(user, job_id)
+
+
+@router.post("/jobs/{job_id}/cancel")
+def cancel_job(
+    job_id: str,
+    request: Request,
+    user: Producer,
+    body: JobCancelRequest | None = None,
+):
+    expected = body.expected_version if body is not None else None
+    return _rt(request).service.cancel_job(user, job_id, expected)
+
+
+@router.patch("/jobs/{job_id}")
+def patch_job(job_id: str, body: JobPatchRequest, request: Request, user: Producer):
+    return _rt(request).service.patch_job(user, job_id, body)
+
+
+# -- providers / routes / usage -----------------------------------------
+@router.get("/providers")
+def list_providers(request: Request, user: Reader):
+    runtime = _rt(request)
+    runtime.init()
+    return {"providers": runtime.providers.list_providers()}
+
+
+@router.get("/providers/{provider_id}/models")
+def provider_models(provider_id: str, request: Request, user: Reader):
+    runtime = _rt(request)
+    runtime.init()
+    return runtime.providers.list_models(provider_id)
+
+
+@router.post("/providers/{provider_id}/test")
+def test_provider(provider_id: str, request: Request, user: ModelsOrAdmin):
+    runtime = _rt(request)
+    runtime.init()
+    return runtime.providers.test_provider(provider_id)
+
+
+@router.get("/model-routes")
+def list_routes(request: Request, user: Reader):
+    runtime = _rt(request)
+    runtime.init()
+    routes = runtime.providers.list_routes()
+    return {"routes": routes, "count": len(routes)}
+
+
+@router.get("/model-routes/{task}")
+def get_route(task: TaskName, request: Request, user: Reader):
+    runtime = _rt(request)
+    runtime.init()
+    return runtime.providers.get_route(task)
+
+
+@router.post("/model-routes/{task}")
+def save_route(
+    task: TaskName, body: RouteBody, request: Request, user: AdminOnly
+):
+    runtime = _rt(request)
+    runtime.init()
+    return runtime.providers.save_route(
+        task, body, agent=user.agent, create=True, allow_create=True
+    )
+
+
+@router.patch("/model-routes")
+def patch_route(body: ModelRoutePatch, request: Request, user: AdminOnly):
+    runtime = _rt(request)
+    runtime.init()
+    return runtime.providers.save_route(
+        body.task, body, agent=user.agent, create=False, allow_create=False
+    )
+
+
+@router.get("/usage")
+def usage(
+    request: Request,
+    user: Reader,
+    provider: str | None = Query(default=None),
+    task: str | None = Query(default=None),
+    episode: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+):
+    runtime = _rt(request)
+    runtime.init()
+    return runtime.providers.usage(
+        provider=provider, task=task, episode=episode, status=status
+    )
