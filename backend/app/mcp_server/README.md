@@ -3,7 +3,8 @@
 `backend/app/mcp_server` 是 Tela Studio 的 MCP／Agent Control 層：透過 HTTP 呼叫後端 REST `/api/v1`
 （不直接寫 DB、不 import 後端 core、不發外部網路請求），提供第 1 週 MVP 的 7 個工具，以及 W3 擴充的
 83 個工具（series／劇本、production、生成／引擎／providers、審核、後期／交付、音訊／聲音／配音、訓練 Skill、
-審批），共 **90 個工具**，並支援 **stdio** 與 **Streamable HTTP** 兩種傳輸。
+審批），共 **90 個工具**（7 MVP＋83 REST，實際註冊數以 `tool_specs.TOOL_NAMES` 為準），並支援
+**stdio** 與 **Streamable HTTP** 兩種傳輸。
 
 - 傳輸：stdio（本機子行程；token 由環境變數讀取）＋ Streamable HTTP（每個 request 的
   `Authorization: Bearer <token>` 會傳入 client）。
@@ -18,7 +19,7 @@
 
 | 環境變數 | 預設值 | 說明 |
 | --- | --- | --- |
-| `TELA_STUDIO_API_URL`（或 `TELA_STUDIO_BASE_URL`） | `http://127.0.0.1:7860/api/v1` | Studio REST API 根路徑（含 `/api/v1`） |
+| `TELA_STUDIO_API_URL`（或 `TELA_STUDIO_BASE_URL`） | `http://127.0.0.1:8000/api/v1`（對齊後端 `Settings.port` 預設 8000；`TELA_PORT` 可改後端 port） | Studio REST API 根路徑（含 `/api/v1`） |
 | `TELA_STUDIO_TOKEN` | 無 | Agent 專用 Bearer token（不含 `Bearer ` 前綴）；只放在 env 或 MCP client 的秘密設定，不進 repo、不進 log、不當 CLI 參數 |
 | `TELA_STUDIO_TIMEOUT` | `10` | 單次 REST 請求逾時秒數（`wait_for_event` 另受 25 秒硬上限约束） |
 
@@ -41,7 +42,7 @@
 
   ```sh
   # TELA_ADMIN_TOKEN 只在本機 admin 操作時使用；不要設給 MCP server
-  curl -sS -X POST http://127.0.0.1:7860/api/v1/api-keys \
+  curl -sS -X POST http://127.0.0.1:8000/api/v1/api-keys \
     -H "Authorization: Bearer $TELA_ADMIN_TOKEN" \
     -H "Content-Type: application/json" \
     -d '{"agent":"agent-b-worker","scopes":["read","produce","models"],"series":["ollie"]}'
@@ -52,7 +53,7 @@
 - 把 token 設給目前的 shell（stdio 模式）：
 
   ```sh
-  export TELA_STUDIO_API_URL="http://127.0.0.1:7860/api/v1"
+  export TELA_STUDIO_API_URL="http://127.0.0.1:8000/api/v1"
   export TELA_STUDIO_TOKEN="<your-agent-token>"
   ```
 
@@ -74,7 +75,7 @@ python -m app.mcp_server --transport http --host 127.0.0.1 --port 7861
 # endpoint: http://127.0.0.1:7861/mcp
 
 # 自訂後端 base URL（不含 token；token 一律由 env 或 HTTP header 提供）
-python -m app.mcp_server --transport stdio --base-url http://127.0.0.1:7860/api/v1
+python -m app.mcp_server --transport stdio --base-url http://127.0.0.1:8000/api/v1
 ```
 
 `backend/pyproject.toml` 已提供 console script：
@@ -171,7 +172,7 @@ handler 時則 clamp 到 25 並在結果標 `timeout_clamped: true`。`event_typ
 cursor 仍會前進到本批所有事件的最大 cursor，避免重播。`wait_for_event` 逾時（無事件）不是錯誤：
 `ok: true, status: "timeout", data.events: [], data.timed_out: true`。
 
-### 4.2 W3 擴充 82 工具（`/api/v1`）
+### 4.2 W3 擴充 83 工具（`/api/v1`）
 
 所有擴充工具都經 `StudioApiClient.call_api()` 打後端（httpx transport 可注入；Bearer token 只放
 header），完整參數 schema 以 `tools/list` 回傳的 JSON schema 為準；下表列必填參數與對應 REST，
@@ -314,7 +315,7 @@ Header: Authorization: Bearer <TELA_STUDIO_TOKEN 的值>
 ```text
 Command: <backend venv>/bin/python -m app.mcp_server --transport stdio
 Env: PYTHONPATH=<repo>/backend
-     TELA_STUDIO_API_URL=http://127.0.0.1:7860/api/v1
+     TELA_STUDIO_API_URL=http://127.0.0.1:8000/api/v1
      TELA_STUDIO_TOKEN=<TELA_STUDIO_TOKEN 的值>
 ```
 
@@ -362,7 +363,7 @@ stdio：
       "args": ["-m", "app.mcp_server", "--transport", "stdio"],
       "env": {
         "PYTHONPATH": "<tela-root>\\backend",
-        "TELA_STUDIO_API_URL": "http://127.0.0.1:7860/api/v1",
+        "TELA_STUDIO_API_URL": "http://127.0.0.1:8000/api/v1",
         "TELA_STUDIO_TOKEN": "<由 client 秘密設定注入，勿提交>"
       }
     }
@@ -405,7 +406,7 @@ SQLite tmp_path，透過 MCP 工具跑 `list_series`／`validate_script`／`writ
   - 7 MVP 工具原有 53 測試（成功／empty／partial／unknown／上游失敗／409 stale／422 validation／
     idempotency header／wait timeout/since/cursor/event_types/cursor_expired／schema strict／
     header Bearer 覆寫 base token／stdio env token／fallback stdio JSON-RPC）。
-  - W3 擴充 41+1 測試：所有 82 工具 schema 嚴格性（`additionalProperties: false`、required／properties
+  - W3 擴充 42+1 測試：所有 83 工具 schema 嚴格性（`additionalProperties: false`、required／properties
     與 REST spec 一致、寫入必填 `idempotency_key`、GET 不帶冪等鍵）、所有工具路徑／方法對真
     `create_app()` 路由存在性驗證（含 `get_model_routes` 分支）、全工具參數→REST
     method/path/query/body/header 對映 smoke、每個寫入工具缺 idempotency_key 在本地被拒且不打後端、
@@ -414,8 +415,9 @@ SQLite tmp_path，透過 MCP 工具跑 `list_series`／`validate_script`／`writ
     （Bearer header 覆寫、額外參數拒絕、缺必填參數 SDK 拒絕）、fallback server 列出全部工具、
     in-process ASGI E2E。
 
-實際結果（本 worktree，`mcp 2.4.0`、Python 3.15.2 venv）：`tests/test_mcp_*.py` **95 passed**；
-完整 backend pytest（整合分支）**603 passed, 0 xfailed**；`python -m compileall app tests` 通過（見 PR 回報）。
+實際結果（W4 一致性 worktree，`mcp 2.4.0`、Python 3.12 venv）：`tests/test_mcp_*.py` **97 passed**（含新增
+`test_documented_tool_catalog_matches_registered_tools` 驗證文件 7＋83＝90 與全部工具名稱同步）；
+完整 backend pytest **743 passed, 0 xfailed**；`python -m compileall app tests` 通過；`ruff check .` 0 issues。
 
 ## 7. 已知限制與主線整合點
 

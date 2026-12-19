@@ -1,15 +1,18 @@
+import re
 import sys
 import time
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app.core import events, guards, idempotency, lease
-from app.core.config import load_settings
+from app.core.config import Settings, load_settings
 from app.core.errors import Error
 from app.core.gpu_lease import GpuLeaseManager
 from app.core.jobobject import process_tree
 from app.core.models import EpisodeCutTracks, GpuLeaseRequest
+from app.main import create_app
 
 
 def test_config(tmp_path, monkeypatch):
@@ -21,9 +24,12 @@ def test_config(tmp_path, monkeypatch):
     settings = load_settings(cfg)
     assert settings.port == 9002 and settings.audio_policy == "external_dub"
     env = guards.build_env(settings.data_root, {})
-    assert len(env) >= 13 and all(
-        Path(p).is_relative_to(root.resolve()) for p in env.values()
+    assert len(env) >= 19 and all(
+        Path(p).is_relative_to(root.resolve())
+        for key, p in env.items()
+        if key not in guards.NON_PATH_ENV
     )
+    assert env["COMFYUI_MODELS"] == "off"
     if sys.platform != "win32":
         assert guards.scan_c_recent()["skipped"]
     assert (
@@ -37,10 +43,118 @@ def test_config(tmp_path, monkeypatch):
     )
 
 
+def test_guards_layout_matches_windows_env_ps1(tmp_path):
+    root = (tmp_path / "P_workbench").resolve()
+    env = guards.build_env(root, {})
+    env_ps1 = Path(__file__).resolve().parents[2] / "scripts" / "windows" / "env.ps1"
+    text = env_ps1.read_text(encoding="utf-8-sig")
+    start = text.index("$map = [ordered]@{")
+    block = text[start : text.index("\n}", start)]
+    path_entries = dict(re.findall(r"'([^']+)'\s*=\s*\(Join-Root \$Root '([^']+)'\)", block))
+    scalar_entries = dict(re.findall(r"'([^']+)'\s*=\s*'([^']*)'", block))
+    # env.ps1 sets TELA_WORKBENCH_ROOT = $Root (not via Join-Root).
+    assert "'TELA_WORKBENCH_ROOT' = $Root" in block
+    assert path_entries and scalar_entries["COMFYUI_MODELS"] == "off"
+    assert guards.NON_PATH_ENV["COMFYUI_MODELS"] == "off"
+    assert env["TELA_WORKBENCH_ROOT"] == str(root)
+    for key, relative in path_entries.items():
+        normalized = relative.replace("\\", "/")
+        assert key in guards.PATHS, key
+        assert guards.PATHS[key] == normalized, key
+        assert env[key] == str((root / normalized).resolve()), key
+    # TMPDIR is a POSIX alias for the same temp directory; every env.ps1 var is covered.
+    assert guards.PATHS["TMPDIR"] == guards.PATHS["TMP"] == "temp"
+    assert set(env) >= set(path_entries) | {"TELA_WORKBENCH_ROOT"} | set(scalar_entries)
+    assert env["TMP"] == str((root / "temp").resolve())
+    assert env["TELA_OUTPUT_DIR"] == str((root / "projects" / "tela-output").resolve())
+    assert env["TELA_MODELS"] == env["H3_MODELS"] == str((root / "models" / "h3").resolve())
+    assert env["TELA_CACHE"] == str((root / "cache" / "tela").resolve())
+    assert env["TELA_SPILL_DIR"] == str((root / "cache" / "tela" / "spill").resolve())
+    assert env["NODE_COMPILE_CACHE"] == str((root / "cache" / "node-compile-cache").resolve())
+
+
 def test_tree():
     with process_tree([sys.executable, "-c", "import time;time.sleep(60)"]) as proc:
         assert proc.poll() is None
     assert proc.poll() is not None
+
+
+def test_events_cleanup_respects_retention_argument(client):
+    store = client.app.state.db
+    with store.write() as db:
+        old = events.append(db, "old", "1", {})
+        recent = events.append(db, "recent", "2", {})
+        db.execute(
+            "UPDATE event SET created_at=datetime('now','-10 days') WHERE cursor=?",
+            (old,),
+        )
+        assert events.cleanup(db, retention_days=7) == 1
+        rows = db.execute("SELECT cursor FROM event ORDER BY cursor").fetchall()
+        assert [row["cursor"] for row in rows] == [recent]
+        with pytest.raises(ValueError):
+            events.cleanup(db, retention_days=0)
+
+
+def test_lifespan_event_cleanup_runs_once_at_startup(tmp_path, monkeypatch):
+    monkeypatch.setenv("TELA_EVENT_RETENTION_DAYS", "7")
+    monkeypatch.setenv("TELA_EVENT_CLEANUP_INTERVAL_SEC", "0")
+    app = create_app(Settings(data_root=tmp_path / "cleanup-startup"))
+    app.state.db.init()
+    with app.state.db.write() as db:
+        old = events.append(db, "old.event", "1", {})
+        db.execute(
+            "UPDATE event SET created_at=datetime('now','-10 days') WHERE cursor=?",
+            (old,),
+        )
+        recent = events.append(db, "recent.event", "2", {})
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").status_code == 200
+        assert app.state.event_cleanup_retention_days == 7
+        assert app.state.event_cleanup_interval == 0
+        assert app.state.event_cleanup_task is None
+        with app.state.db.connect() as db:
+            rows = db.execute("SELECT cursor FROM event ORDER BY cursor").fetchall()
+        assert [row["cursor"] for row in rows] == [recent]
+
+
+def test_lifespan_event_cleanup_periodic_and_shutdown_cancels_task(tmp_path, monkeypatch):
+    monkeypatch.setenv("TELA_EVENT_RETENTION_DAYS", "7")
+    monkeypatch.setenv("TELA_EVENT_CLEANUP_INTERVAL_SEC", "0.05")
+    app = create_app(Settings(data_root=tmp_path / "cleanup-periodic"))
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").status_code == 200
+        task = app.state.event_cleanup_task
+        assert task is not None and not task.done()
+        with app.state.db.write() as db:
+            old = events.append(db, "old.event", "1", {})
+            db.execute(
+                "UPDATE event SET created_at=datetime('now','-10 days') WHERE cursor=?",
+                (old,),
+            )
+        deadline = time.time() + 2.0
+        remaining = 1
+        while time.time() < deadline:
+            with app.state.db.connect() as db:
+                remaining = db.execute(
+                    "SELECT COUNT(*) FROM event WHERE type='old.event'"
+                ).fetchone()[0]
+            if remaining == 0:
+                break
+            time.sleep(0.01)
+        assert remaining == 0
+    assert task.done()
+
+
+def test_lifespan_event_cleanup_failure_does_not_block_startup(tmp_path, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr("app.main.core_events.cleanup", boom)
+    app = create_app(Settings(data_root=tmp_path / "cleanup-failure"))
+    with TestClient(app) as client:
+        response = client.get("/api/v1/health")
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
 
 
 def test_database(client):

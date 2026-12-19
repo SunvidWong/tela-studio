@@ -4,6 +4,7 @@ import time
 from .errors import Error
 
 RETENTION_DAYS = 30
+MIN_RETENTION_DAYS = 1
 
 
 def append(db, kind, target, payload, series_id=None):
@@ -13,10 +14,13 @@ def append(db, kind, target, payload, series_id=None):
     ).lastrowid
 
 
-def cleanup(db):
+def cleanup(db, retention_days=None):
+    days = RETENTION_DAYS if retention_days is None else retention_days
+    if isinstance(days, bool) or not isinstance(days, int) or days < MIN_RETENTION_DAYS:
+        raise ValueError("retention_days must be an integer >= 1")
     return db.execute(
         "DELETE FROM event WHERE created_at<datetime('now',?)",
-        (f"-{RETENTION_DAYS} days",),
+        (f"-{days} days",),
     ).rowcount
 
 

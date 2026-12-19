@@ -26,10 +26,18 @@ def make_client(handler: Any, **kwargs: Any) -> StudioApiClient:
 
 def test_default_base_url_and_repr_hides_token():
     client = StudioApiClient(token="tok-super-secret")
-    assert client.base_url == DEFAULT_BASE_URL == "http://127.0.0.1:7860/api/v1"
+    assert client.base_url == DEFAULT_BASE_URL == "http://127.0.0.1:8000/api/v1"
     assert client.has_token is True
     assert "tok-super-secret" not in repr(client)
     assert "tok-super-secret" not in str(client)
+
+
+def test_default_base_url_matches_core_settings_port(monkeypatch):
+    from app.core.config import Settings
+
+    assert DEFAULT_BASE_URL == f"http://127.0.0.1:{Settings.model_fields['port'].default}/api/v1"
+    monkeypatch.setenv("TELA_STUDIO_API_URL", "http://127.0.0.1:9000/api/v1")
+    assert StudioApiClient.from_env().base_url == "http://127.0.0.1:9000/api/v1"
 
 
 def test_from_env_reads_url_and_token(monkeypatch):
