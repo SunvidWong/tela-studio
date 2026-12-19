@@ -1,4 +1,10 @@
-"""Application writes only: OS pagefile and crash dumps are outside this guard."""
+"""Application writes only: OS pagefile and crash dumps are outside this guard.
+
+The subprocess environment layout mirrors ``scripts/windows/env.ps1`` (the M0
+``<tela-root>`` layout) so Windows workbench paths and backend-injected
+subprocess paths stay identical: ``temp``, ``projects/tela-output``,
+``cache/tela[/spill]``, ``models/ollama``, ``models/h3`` and the shared caches.
+"""
 
 import os
 import time
@@ -7,9 +13,10 @@ from pathlib import Path
 from .config import Settings
 
 PATHS = {
-    "TMP": "tmp",
-    "TEMP": "tmp",
-    "TMPDIR": "tmp",
+    "TELA_WORKBENCH_ROOT": ".",
+    "TMP": "temp",
+    "TEMP": "temp",
+    "TMPDIR": "temp",
     "HF_HOME": "cache/hf",
     "TORCH_HOME": "cache/torch",
     "CUDA_CACHE_PATH": "cache/cuda",
@@ -17,10 +24,18 @@ PATHS = {
     "PYTHONPYCACHEPREFIX": "cache/pycache",
     "PIP_CACHE_DIR": "cache/pip",
     "npm_config_cache": "cache/npm",
+    "NODE_COMPILE_CACHE": "cache/node-compile-cache",
     "OLLAMA_MODELS": "models/ollama",
     "H3_MODELS": "models/h3",
     "H3_CACHE": "cache/h3",
-    "TELA_OUTPUT_DIR": "outputs",
+    "TELA_OUTPUT_DIR": "projects/tela-output",
+    "TELA_MODELS": "models/h3",
+    "TELA_CACHE": "cache/tela",
+    "TELA_SPILL_DIR": "cache/tela/spill",
+}
+
+NON_PATH_ENV = {
+    "COMFYUI_MODELS": "off",
 }
 
 
@@ -33,6 +48,7 @@ def build_env(data_root, base=None):
             raise ValueError(name)
         path.mkdir(parents=True, exist_ok=True)
         env[name] = str(path)
+    env.update(NON_PATH_ENV)
     return env
 
 

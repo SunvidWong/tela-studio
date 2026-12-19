@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
 from test_agent_e2e_support import ROLE_SPECS, rest_env
 
-from app.admin_api.keys import connection_views
+from app.admin_api.keys import connection_views, iso_utc_from_epoch, serialize_key
 from app.admin_api.migrations import apply as apply_admin_migrations
 from app.core.auth import key_hash
 from app.core.db import Database
@@ -14,6 +15,42 @@ from app.core.db import Database
 
 def _code(response):
     return response.json().get("code")
+
+
+def _assert_iso_utc(value):
+    assert isinstance(value, str)
+    parsed = datetime.fromisoformat(value)
+    assert parsed.tzinfo == UTC
+    assert value.endswith("+00:00")
+
+
+def test_last_used_at_serialization_is_iso_utc():
+    assert iso_utc_from_epoch(None) is None
+    assert iso_utc_from_epoch(1700000000.0) == "2023-11-14T22:13:20+00:00"
+    assert iso_utc_from_epoch("1700000000") == "2023-11-14T22:13:20+00:00"
+    assert iso_utc_from_epoch("2026-12-19T09:55:00+00:00") == "2026-12-19T09:55:00+00:00"
+    assert iso_utc_from_epoch("not-a-time") == "not-a-time"
+    view = serialize_key(
+        {
+            "id": "key_1",
+            "key_hash": "secret-hash",
+            "agent_name": "agent",
+            "scopes": "[\"read\"]",
+            "series_scope": None,
+            "rate_limit": 60,
+            "daily_write_limit": 1000,
+            "last_used_at": 1700000000.0,
+            "status": "active",
+            "key_prefix": "abcd1234",
+            "name": None,
+            "created_at": "2026-12-19T09:55:00+00:00",
+            "created_by": "admin",
+            "revoked_at": None,
+            "revoked_by": None,
+        }
+    )
+    assert view["last_used_at"] == "2023-11-14T22:13:20+00:00"
+    assert "secret-hash" not in json.dumps(view)
 
 
 def test_api_key_create_list_scopes_revoke_and_no_secret_leak(tmp_path):
@@ -122,6 +159,8 @@ def test_api_key_create_list_scopes_revoke_and_no_secret_leak(tmp_path):
         view = next(item for item in listed_after.json() if item["id"] == doc["id"])
         assert view["status"] == "active"
         assert view["last_used_at"] is not None
+        _assert_iso_utc(view["last_used_at"])
+        assert datetime.fromisoformat(view["last_used_at"]) <= datetime.now(UTC)
         assert view["key_prefix"] == plaintext[:8]
         assert plaintext not in listed_after.text
         assert key_hash(plaintext) not in listed_after.text
@@ -244,6 +283,7 @@ def test_admin_local_only_and_agents_connections(tmp_path):
             if item["agent"] == "writer"
         )
         assert writer_used["last_used_at"] is not None
+        _assert_iso_utc(writer_used["last_used_at"])
         for token in env.tokens.values():
             assert token not in reader_conn.text
         assert "key_hash" not in reader_conn.text

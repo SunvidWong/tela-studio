@@ -40,7 +40,7 @@ python -m pytest -q
   - `/api/v1/health` 免認證；其他端點要 `Authorization: Bearer`。本機開發可先用 `app.core.auth.provision(db, agent, scopes, deliver, series=None)` 發一把 key，或帶 admin token 打 `POST /api/v1/api-keys`（admin 僅限 `127.0.0.1`／`::1`）。
   - FastAPI 預設 `/docs`、`/openapi.json` 可直接看路由。
 
-- MCP 相關測試：`python -m pytest tests/test_mcp_*.py -q`；MCP server 本機啟動見 `backend/app/mcp_server/README.md`（注意 `TELA_STUDIO_API_URL` 預設 7860，連本機 8000 要明確設定）。
+- MCP 相關測試：`python -m pytest tests/test_mcp_*.py -q`；MCP server 本機啟動見 `backend/app/mcp_server/README.md`（`TELA_STUDIO_API_URL` 預設已對齊後端 `Settings.port` 8000，可用 env 或 `--base-url` 覆寫）。
 
 ### 2.2 前端（React + Vite + TypeScript）
 
@@ -60,7 +60,7 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 
 ### 2.3 lint／格式現況
 
-- CI **沒有** gating lint job，`ruff` 未列入 `pyproject.toml` 依賴；`scripts/ci/README.md` 記錄約 154 個既有 ruff／風格問題未清零。新增程式請維持既有風格（PEP 8、型別註記、模組 docstring、Pydantic `extra="forbid"`、明確錯誤碼），不要引入需 gating lint 的流程除非另開 PR 討論。
+- CI 已有 ruff gating lint job（PR #39）：`ruff==0.17.8` 列入 `backend/pyproject.toml` `test` extra，CI 與 `scripts/ci/run_backend_tests.sh` 執行 `cd backend && python -m ruff check .`，必須維持 0 issues（設定見 `pyproject.toml` `[tool.ruff]`／`[tool.ruff.lint]` 與 `scripts/ci/README.md`）。新增程式請維持既有風格（PEP 8、型別註記、模組 docstring、Pydantic `extra="forbid"`、明確錯誤碼）。
 - 前端只有 `tsc --noEmit`（型別檢查）與 Vite build，沒有 ESLint／Prettier 設定。
 
 ### 2.4 文件與連結檢查
@@ -138,7 +138,7 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 | `ModuleNotFoundError: fastapi`／`httpx` | 尚未安裝 backend 依賴：在 `backend` 執行 `pip install -e ".[test,mcp]"`（用 venv）。 |
 | 測試想打真 HTTP／真 GPU？ | 測試設計上全部 mock／fake；`httpx.MockTransport`、injected fake engines/providers、tmp SQLite；不要為了測試引入真網路或 GPU 依賴。 |
 | `Invalid value for data_root: Choose a non-system data drive` | `Settings.data_root` 不接受 `C:`；用 `TELA_DATA_ROOT=/tmp/...`（或 P: 路徑）。 |
-| MCP 工具回 `unauthorized`／`forbidden` | 確認 `TELA_STUDIO_API_URL`（預設 7860 vs 後端 8000）與 `TELA_STUDIO_TOKEN`；token scope 要含工具所需 scope；admin 工具需本機 admin token（不建議給 MCP）。 |
+| MCP 工具回 `unauthorized`／`forbidden` | 確認 `TELA_STUDIO_API_URL`（預設與後端同為 8000；若以 `TELA_PORT` 改 port 需同步）與 `TELA_STUDIO_TOKEN`；token scope 要含工具所需 scope；admin 工具需本機 admin token（不建議給 MCP）。 |
 | MCP 工具回 `vlm_not_configured` | 未配置 VLM：設 `review.vlm` route 或 `TELA_VLM_PROVIDER`／`TELA_VLM_MODEL`（本地 Ollama）；外部供應商需 `TELA_VLM_ALLOW_ONLINE=1`＋`TELA_VLM_ALLOWED_PROVIDERS`。 |
 | 交付回 `delivery_gate_failed` | 看 `gates`／`reasons`：需有 frozen cut、tracks 未過期、Q3 通過、音訊 license／同意有效、素材可 materialize；未通過就不會交付。 |
 | 字幕沒有燒錄 | 檢查 ffmpeg 是否有 libass／`ass` filter；沒有時屬已知限制（`subtitle_burn_in_unsupported`），交付以 SRT／ASS sidecar＋複製影片並在回應標明。 |

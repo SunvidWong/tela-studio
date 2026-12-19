@@ -445,6 +445,16 @@ def test_delivery_gate_endpoint_blocks_unverified_and_stale_tracks(ctx):
 
 
 def test_dialogue_strategy_helper(ctx):
+    tables = ("event", "audio_generation", "audio_asset", "episode_cut", "music_selection")
+    # Warm the audio router once so its idempotent migrations have created the
+    # audio tables; this GET does not write any rows.
+    warm = ctx.client.get(BASE + "/audio/tracks", headers=auth(ctx, "reader"))
+    assert warm.status_code == 200, warm.text
+    with ctx.app.state.db.connect() as db:
+        before = {
+            table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in tables
+        }
     native = ctx.client.post(
         BASE + "/audio/dialogue-strategy",
         json={"episode_id": "ep1", "whisper_issues": ["missing line"], "retries": 1},
@@ -502,3 +512,11 @@ def test_dialogue_strategy_helper(ctx):
     assert ctx.client.post(
         BASE + "/audio/dialogue-strategy", json={}, headers=auth(ctx, "voice_only")
     ).status_code == 403
+    # Scope stays `read` because the route is a pure planning helper: no DB
+    # writes, events, provider calls or generated artifacts.
+    with ctx.app.state.db.connect() as db:
+        after = {
+            table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in tables
+        }
+    assert after == before
