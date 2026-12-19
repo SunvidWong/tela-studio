@@ -6,6 +6,7 @@ from .api.routes import router
 from .audio_api import include_audio_router
 from .delivery import include_delivery_router
 from .reviews.routes import router as reviews_router
+from .training import include_training_router
 from .core.config import Settings, load_settings
 from .core.db import Database
 from .core.errors import install
@@ -47,6 +48,7 @@ def create_app(settings: Settings | None = None):
     # (include_delivery_router only adds the delivery audit route when free).
     include_delivery_router(app)
     include_audio_router(app)
+    include_training_router(app)
     return app
 
 

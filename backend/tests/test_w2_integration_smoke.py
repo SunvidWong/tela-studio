@@ -3,13 +3,14 @@
 The W1 smoke test already covers core/providers/audio/engine/jobs. This file
 adds the W2 integration surface:
 
-1. the single FastAPI app mounts generation, core, pipeline, reviews, delivery
-   and audio routers together
+1. the single FastAPI app mounts generation, core, pipeline, reviews, delivery,
+   audio and training routers together
    (no duplicate operation ids, no shadowed routes) and imports every module;
 2. the core ``0001_initial.sql`` migration, the pipeline ``ALTER``/new-table
    helper, the reviews ``ALTER``/index helper, the generation ``gen_*``
-   schema helper, the audio API schema helper and the delivery schema helper
-   compose in any order and stay idempotent when re-run;
+   schema helper, the audio API schema helper, the delivery schema helper and
+   the training schema helper compose in any order and stay idempotent when
+   re-run;
 3. a deterministic cross-module flow without any real LLM/VLM:
    series -> episode -> script -> validate -> prompt tasks -> core
    claim/submit -> generation mock render -> reviews Q0 gate -> reviews Q2
@@ -36,6 +37,7 @@ from app.pipeline import migrations as pipeline_migrations
 from app.reviews import migrations as review_migrations
 from app.reviews import repository
 from app.reviews.q0 import run_q0_gate
+from app.training import apply_training_migrations, include_training_router
 from test_pipeline_support import make_valid_storyboard
 
 BASE = "/api/v1"
@@ -130,7 +132,7 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
     assert response.status_code == 200
     paths = response.json()["paths"]
 
-    # Generation, core, pipeline, reviews, delivery and audio routes are on one app.
+    # Generation, core, pipeline, reviews, delivery, audio and training routes coexist.
     for path in (
         BASE + "/health",
         BASE + "/prompt-tasks/{id}/claim",
@@ -197,6 +199,24 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
         BASE + "/dubbing/jobs",
         BASE + "/dubbing/jobs/{job_id}",
         BASE + "/dubbing/jobs/{job_id}/cancel",
+        BASE + "/training/datasets",
+        BASE + "/training/datasets/{dataset_id}",
+        BASE + "/training/datasets/{dataset_id}/items",
+        BASE + "/training/datasets/{dataset_id}/snapshot",
+        BASE + "/training/datasets/{dataset_id}/manifest",
+        BASE + "/training/datasets/{dataset_id}/export-manifest",
+        BASE + "/training/jobs",
+        BASE + "/training/jobs/{job_id}",
+        BASE + "/training/jobs/{job_id}/checkpoints",
+        BASE + "/training/jobs/{job_id}/cancel",
+        BASE + "/training/jobs/{job_id}/retry",
+        BASE + "/training/jobs/{job_id}/eval",
+        BASE + "/training/skills",
+        BASE + "/training/skills/{skill_id}",
+        BASE + "/training/skills/{skill_id}/promote",
+        BASE + "/training/skills/{skill_id}/bake",
+        BASE + "/training/skills/{skill_id}/retire",
+        BASE + "/training/skills/{skill_id}/export",
     ):
         assert path in paths, path
 
@@ -215,6 +235,7 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
     route_count = len(client.app.routes)
     include_audio_router(client.app)
     include_delivery_router(client.app)
+    include_training_router(client.app)
     assert len(client.app.routes) == route_count
 
     # First use of each router applies its lazy schema extension; the
@@ -222,6 +243,7 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
     assert client.get(BASE + "/rule-sets").status_code == 200
     assert client.get(BASE + "/reviews/queue").status_code == 200
     assert client.get(BASE + "/voices").status_code == 200
+    assert client.get(BASE + "/training/datasets").status_code == 200
     delivery_ensure_schema(client.app.state.db)
     with client.app.state.db.connect() as db:
         tables = _tables(db)
@@ -238,6 +260,10 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
         "episode_tracks",
         "delivery_artifact",
         "delivery_receipt",
+        "training_schema",
+        "training_checkpoint",
+        "training_eval",
+        "skill_bake",
         "script_version",
         "reviews_schema",
     } <= tables
@@ -252,6 +278,7 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
     import app.pipeline.service  # noqa: F401
     import app.providers.fake  # noqa: F401
     import app.reviews.audit  # noqa: F401
+    import app.training.router  # noqa: F401
 
     # M0 Windows scripts were merged as plain assets and do not affect app setup.
     repo_root = Path(__file__).resolve().parents[2]
@@ -370,6 +397,51 @@ def test_w2_schema_extensions_compose_and_are_idempotent(tmp_path):
                 "author_agent",
                 "author_model",
             } <= _columns(conn, "episode_cut")
+
+    # Training schema helper is idempotent and composes with the audio API
+    # extensions on the shared core tables (approval_request etc.).
+    for db in (first, second):
+        with db.write() as conn:
+            apply_training_migrations(conn)
+            apply_training_migrations(conn)
+        with db.connect() as conn:
+            assert {
+                "training_schema",
+                "training_checkpoint",
+                "training_eval",
+                "skill_bake",
+            } <= _tables(conn)
+            assert {
+                "name",
+                "series_id",
+                "manifest_hash",
+                "frozen_at",
+                "created_by",
+            } <= _columns(conn, "dataset")
+            assert {
+                "source_type",
+                "source_id",
+                "sha256",
+                "split",
+                "negative",
+                "source_meta_json",
+            } <= _columns(conn, "dataset_item")
+            assert {
+                "series_id",
+                "trainer_adapter",
+                "manifest_hash",
+                "progress",
+                "latest_checkpoint",
+                "cancel_requested",
+            } <= _columns(conn, "training_job")
+            assert {
+                "dataset_id",
+                "kind",
+                "trigger_word",
+                "last_eval_id",
+                "baked_json",
+                "retired_at",
+            } <= _columns(conn, "skill")
 
 
 def test_w2_cross_module_series_script_prompt_reviews_flow(client):
