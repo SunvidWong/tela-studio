@@ -1484,6 +1484,7 @@ export interface VoiceOut {
   language: string;
   description: string | null;
   style: string | null;
+  tags: string[];
   ref_audio_path: string | null;
   provider: string | null;
   model: string | null;
@@ -1494,6 +1495,7 @@ export interface VoiceOut {
   consent_valid: { dubbing: VoiceConsentValidity; clone: VoiceConsentValidity };
   voice_design: Record<string, unknown>;
   metadata: Record<string, unknown>;
+  version: number;
   created_by: string | null;
   created_at: string | null;
   updated_at: string | null;
@@ -1556,6 +1558,60 @@ export interface VoiceRevokeOut {
     audio_assets: string[];
     rejected_approvals: string[];
   };
+  event: string;
+}
+
+/** PATCH /api/v1/voices/{id}（僅非同意欄位；同意只能走 POST /voices/{id}/consent）。 */
+export interface VoicePatchBody {
+  name?: string;
+  role?: string | null;
+  language?: string;
+  description?: string | null;
+  style?: string | null;
+  tags?: string[] | null;
+  expected_version?: number | null;
+}
+
+export interface VoiceConsentAttachment {
+  filename?: string | null;
+  path?: string | null;
+  sha256?: string | null;
+  content_type?: string | null;
+  size_bytes?: number | null;
+  signed_by?: string | null;
+  notes?: string | null;
+}
+
+/** POST /api/v1/voices/{id}/consent（只送 metadata；不可送文件內容）。 */
+export interface VoiceConsentUpdateBody {
+  consent_hash: string;
+  consent_scope: string[];
+  purpose?: string | null;
+  expires_at: string;
+  consent_signed_at?: string | null;
+  attachment?: VoiceConsentAttachment | null;
+  expected_version?: number | null;
+}
+
+export interface VoiceConsentRecordOut {
+  id: string;
+  voice_id: string;
+  consent_hash: string;
+  consent_scope: string[];
+  purpose: string | null;
+  signed_at: string | null;
+  expires_at: string | null;
+  document_path: string | null;
+  attachment: VoiceConsentAttachment | null;
+  granted_by: string | null;
+  created_by: string | null;
+  created_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface VoiceConsentUpdateOut {
+  voice: VoiceOut;
+  consent: VoiceConsentRecordOut;
   event: string;
 }
 
@@ -1921,6 +1977,7 @@ export interface TrainingSkillOut {
   compatible_engine_versions: string[];
   known_failures: string[];
   prohibited_uses: string[];
+  tags: string[];
   license: string | null;
   status: string;
   series_id: string | null;
@@ -1958,6 +2015,19 @@ export interface TrainingSkillCreateBody {
   status?: 'draft' | 'evaluated';
   eval_id?: string | null;
   notes?: string | null;
+}
+
+/** PATCH /api/v1/training/skills/{id}（只改 metadata；不可改 status／kind／base_model）。 */
+export interface TrainingSkillPatchBody {
+  trigger_word?: string;
+  recommended_strength?: number;
+  compatible_engine_versions?: string[] | string;
+  known_failures?: string[] | string;
+  prohibited_uses?: string[] | string;
+  notes?: string | null;
+  tags?: string[] | string | null;
+  license?: string;
+  expected_version?: number | null;
 }
 
 export interface TrainingPromoteBody {
@@ -2176,4 +2246,388 @@ export interface AssetListFilters {
 export interface AssetBlobResult {
   blob: Blob;
   contentType: string;
+}
+
+/* ── Library（W4 library API：角色卡／場景卡／模型註冊／上傳／授權） ── */
+
+export type LibraryLicenseStatus = 'unverified' | 'verified' | 'restricted' | 'rejected';
+export type LibraryRecordStatus = 'active' | 'archived';
+export type LibraryModelKind = 'checkpoint' | 'lora';
+export type LibraryAssetKind = 'image' | 'audio' | 'video' | 'text' | 'other';
+
+/** 角色卡／場景卡的參考圖 metadata（只有 data_root 相對路徑與描述，不讀外部檔案）。 */
+export interface LibraryReferenceImage {
+  path: string;
+  caption?: string;
+  kind?: string;
+  label?: string;
+  notes?: string;
+  source?: string;
+  [key: string]: unknown;
+}
+
+export interface LibraryCharacterOut {
+  id: string;
+  kind: 'character';
+  name: string;
+  role: string | null;
+  description: string | null;
+  appearance: string | null;
+  prompt_tokens: string[];
+  reference_images: LibraryReferenceImage[];
+  voice_id: string | null;
+  tags: string[];
+  status: string;
+  notes: string | null;
+  series_id: string | null;
+  version: number;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface LibraryCharacterCreateBody {
+  name: string;
+  role?: string | null;
+  description?: string | null;
+  appearance?: string | null;
+  prompt_tokens?: string[];
+  reference_images?: LibraryReferenceImage[];
+  voice_id?: string | null;
+  tags?: string[];
+  status?: LibraryRecordStatus;
+  notes?: string | null;
+  series_id?: string | null;
+}
+
+export interface LibraryCharacterUpdateBody {
+  name?: string;
+  role?: string | null;
+  description?: string | null;
+  appearance?: string | null;
+  prompt_tokens?: string[];
+  reference_images?: LibraryReferenceImage[];
+  voice_id?: string | null;
+  tags?: string[];
+  status?: LibraryRecordStatus;
+  notes?: string | null;
+  expected_version?: number | null;
+}
+
+export interface LibrarySceneOut {
+  id: string;
+  kind: 'scene';
+  name: string;
+  location: string | null;
+  time_of_day: string | null;
+  lighting: string | null;
+  description: string | null;
+  prompt_tokens: string[];
+  reference_images: LibraryReferenceImage[];
+  tags: string[];
+  status: string;
+  notes: string | null;
+  series_id: string | null;
+  version: number;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface LibrarySceneCreateBody {
+  name: string;
+  location?: string | null;
+  time_of_day?: string | null;
+  lighting?: string | null;
+  description?: string | null;
+  prompt_tokens?: string[];
+  reference_images?: LibraryReferenceImage[];
+  tags?: string[];
+  status?: LibraryRecordStatus;
+  notes?: string | null;
+  series_id?: string | null;
+}
+
+export interface LibrarySceneUpdateBody {
+  name?: string;
+  location?: string | null;
+  time_of_day?: string | null;
+  lighting?: string | null;
+  description?: string | null;
+  prompt_tokens?: string[];
+  reference_images?: LibraryReferenceImage[];
+  tags?: string[];
+  status?: LibraryRecordStatus;
+  notes?: string | null;
+  expected_version?: number | null;
+}
+
+export interface LibraryLicenseInfo {
+  status: string;
+  evidence: unknown;
+  notes: string | null;
+  verified_by: string | null;
+  verified_at: string | null;
+}
+
+export interface LibraryModelOut {
+  id: string;
+  kind: string;
+  name: string;
+  path: string;
+  base_model: string | null;
+  sha256: string | null;
+  size_bytes: number | null;
+  trigger_word: string | null;
+  recommended_strength: number | null;
+  license_status: LibraryLicenseStatus | string;
+  license: LibraryLicenseInfo;
+  status: string;
+  notes: string | null;
+  tags: string[];
+  metadata: Record<string, unknown>;
+  /** 後端實際檢查 data_root 下檔案是否存在；false 時 UI 明確標示「檔案不存在」。 */
+  availability: boolean;
+  version: number;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface LibraryModelCreateBody {
+  name: string;
+  kind?: LibraryModelKind;
+  path: string;
+  base_model?: string | null;
+  sha256?: string | null;
+  size_bytes?: number | null;
+  trigger_word?: string | null;
+  recommended_strength?: number | null;
+  license_status?: LibraryLicenseStatus;
+  status?: string;
+  notes?: string | null;
+  tags?: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface LibraryModelUpdateBody {
+  name?: string;
+  path?: string;
+  base_model?: string | null;
+  sha256?: string | null;
+  size_bytes?: number | null;
+  trigger_word?: string | null;
+  recommended_strength?: number | null;
+  status?: string;
+  notes?: string | null;
+  tags?: string[];
+  metadata?: Record<string, unknown>;
+  expected_version?: number | null;
+}
+
+export interface LibraryModelFilters {
+  kind?: LibraryModelKind | string;
+  status?: string;
+  license_status?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface LibraryCardFilters {
+  status?: string;
+  tag?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface LibraryUploadBody {
+  filename: string;
+  content_type?: string | null;
+  /** base64（可含 data:<mime>;base64, 前綴）；後端限制大小（預設 25 MiB，TELA_LIBRARY_UPLOAD_MAX_BYTES）。 */
+  data_base64: string;
+  source?: string | null;
+  episode_id?: string | null;
+  notes?: string | null;
+  tags?: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface LibraryAssetOut {
+  id: string;
+  kind: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  sha256: string;
+  path: string;
+  content_url: string;
+  thumb_url: string;
+  source: string | null;
+  license_status: LibraryLicenseStatus | string;
+  license: LibraryLicenseInfo;
+  episode_id: string | null;
+  series_id: string | null;
+  tags: string[];
+  metadata: Record<string, unknown>;
+  notes: string | null;
+  status: string;
+  version: number;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  deleted_at: string | null;
+  /** 上傳回應才有：同 sha256＋檔名已存在時回 reused=true（HTTP 200）。 */
+  reused?: boolean;
+}
+
+export interface LibraryAssetFilters {
+  kind?: string;
+  episode_id?: string;
+  license_status?: string;
+  status?: string;
+  source?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface LibraryAssetListPage {
+  items: LibraryAssetOut[];
+  total: number | null;
+  limit: number;
+  offset: number;
+  nextOffset: number | null;
+  headersAvailable: boolean;
+}
+
+export interface LibraryAssetDeleteResult {
+  id: string;
+  deleted: boolean;
+  already_deleted: boolean;
+  purged: boolean;
+  status: string;
+  deleted_at: string | null;
+  event: string;
+}
+
+/** 角色卡／場景卡／模型 DELETE 回應（軟刪除，無 purge）。 */
+export interface LibraryCardDeleteResult {
+  id: string;
+  deleted: boolean;
+  already_deleted: boolean;
+  deleted_at: string | null;
+  event: string;
+}
+
+export interface LibraryLicenseUpdateBody {
+  license_status: LibraryLicenseStatus;
+  evidence?: string | Record<string, unknown> | unknown[] | null;
+  notes?: string | null;
+  expected_version?: number | null;
+}
+
+export interface LibraryLicenseUpdateResult {
+  id: string;
+  license_status: string;
+  evidence: unknown;
+  notes: string | null;
+  verified_by: string | null;
+  verified_at: string | null;
+  synced: string[];
+  skipped: { table: string; reason: string }[];
+  asset: LibraryAssetOut | null;
+  model: LibraryModelOut | null;
+  event: string;
+}
+
+/* ── Operations（W4 read-only：磁碟／C: 掃描 baseline／備份／GPU 租約） ── */
+
+export interface SystemDiskOut {
+  path: string;
+  drive: string;
+  total_bytes: number;
+  used_bytes: number;
+  free_bytes: number;
+  percent_used: number;
+  min_free_bytes: number;
+  low_space: boolean;
+  read_only: boolean;
+  checked_at: string;
+}
+
+export interface CScanM0FinalFile {
+  name: string;
+  path: string;
+  size_bytes: number;
+  modified_at: string;
+}
+
+export interface CScanM0Final {
+  present: boolean;
+  path: string;
+  count: number;
+  files: CScanM0FinalFile[];
+}
+
+export interface CScanStatusOut {
+  /** unknown（沒有 baseline 檔案）／available／invalid */
+  status: string;
+  source: string | null;
+  allowlist: unknown[];
+  latest: Record<string, unknown> | null;
+  baseline: unknown;
+  m0_final: CScanM0Final;
+  /** 後端只讀 baseline 與 allowlist，永不主動執行掃描。 */
+  scan_executed: boolean;
+  checked_at: string;
+  error?: string;
+}
+
+export interface BackupEntryOut {
+  name: string;
+  path: string;
+  size_bytes: number;
+  modified_at: string;
+  manifest: unknown;
+}
+
+export interface BackupsStatusOut {
+  status: string;
+  backups: BackupEntryOut[];
+  count: number;
+  checked_at: string;
+}
+
+export interface GpuLeaseOut {
+  id: string | null;
+  job_type: string | null;
+  target: string | null;
+  vram_mb: number | null;
+  mode: string | null;
+  preemptible: boolean;
+  state: string | null;
+  expired: boolean;
+  lease_expires_at: number | string | null;
+  heartbeat_at: number | string | null;
+  created_at: number | string | null;
+  lease_token_present: boolean;
+}
+
+export interface GpuLeasesResponse {
+  leases: GpuLeaseOut[];
+  count: number;
+  total: number;
+  counts: { active: number; expired: number; released: number; other: number };
+  active_count: number;
+  checked_at: string;
+}
+
+export interface GpuLeaseFilters {
+  state?: string;
+  job_type?: string;
+  active?: boolean;
+  limit?: number;
 }

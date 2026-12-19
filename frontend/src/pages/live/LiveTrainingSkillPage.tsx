@@ -186,6 +186,18 @@ export function LiveTrainingSkillPage({ onNavigate }: PageProps) {
   const [skillProhibited, setSkillProhibited] = useState('');
   const [skillNotes, setSkillNotes] = useState('');
 
+  /* ── skill PATCH 表單（W4） ───────────────────────────── */
+  const [skillPatchOpen, setSkillPatchOpen] = useState(false);
+  const [patchTriggerWord, setPatchTriggerWord] = useState('');
+  const [patchStrength, setPatchStrength] = useState('');
+  const [patchCompatible, setPatchCompatible] = useState('');
+  const [patchFailures, setPatchFailures] = useState('');
+  const [patchProhibited, setPatchProhibited] = useState('');
+  const [patchNotes, setPatchNotes] = useState('');
+  const [patchTags, setPatchTags] = useState('');
+  const [patchLicense, setPatchLicense] = useState('');
+  const [patchExpectedVersion, setPatchExpectedVersion] = useState<number | null>(null);
+
   const [promoteApprovalId, setPromoteApprovalId] = useState('');
   const [promoteReason, setPromoteReason] = useState('');
   const [bakeQuant, setBakeQuant] = useState<'int4' | 'int8' | 'w4a4' | 'w4a8'>('int4');
@@ -509,6 +521,57 @@ export function LiveTrainingSkillPage({ onNavigate }: PageProps) {
       setExportResult(result);
       setLastOp(`GET /training/skills/${selectedSkillId}/export → ${result.export_id}（approved=${String(result.approved)}；secrets=${String(result.contains_secrets)}）`);
       pushNotice(`已產生外匯出包 ${result.export_id}（metadata only；approval ${String((result.approval as Record<string, unknown> | null)?.id ?? '—')}）`);
+    }
+  };
+
+  const beginSkillPatch = () => {
+    const detail = skillDetailRes.data;
+    if (!detail) return;
+    setPatchTriggerWord(detail.trigger_word);
+    setPatchStrength(detail.recommended_strength !== null ? String(detail.recommended_strength) : '');
+    setPatchCompatible(detail.compatible_engine_versions.join(', '));
+    setPatchFailures(detail.known_failures.join(', '));
+    setPatchProhibited(detail.prohibited_uses.join(', '));
+    setPatchNotes(detail.notes ?? '');
+    setPatchTags(detail.tags.join(', '));
+    setPatchLicense(detail.license ?? '');
+    setPatchExpectedVersion(detail.version);
+    setSkillPatchOpen(true);
+  };
+
+  const patchSkill = async () => {
+    const detail = skillDetailRes.data;
+    if (!selectedSkillId || !detail) return;
+    if (!patchTriggerWord.trim()) {
+      pushNotice('trigger_word 不可為空');
+      return;
+    }
+    const strength = patchStrength.trim() ? Number(patchStrength) : detail.recommended_strength ?? 0.8;
+    if (!Number.isFinite(strength) || strength < 0 || strength > 2) {
+      pushNotice('recommended_strength 需在 0..2 之間');
+      return;
+    }
+    const result = await action.run(() =>
+      api.patchTrainingSkill(selectedSkillId, {
+        trigger_word: patchTriggerWord.trim(),
+        recommended_strength: strength,
+        compatible_engine_versions: parseCommaList(patchCompatible),
+        known_failures: parseCommaList(patchFailures),
+        prohibited_uses: parseCommaList(patchProhibited),
+        notes: patchNotes.trim() || null,
+        tags: parseCommaList(patchTags),
+        ...(patchLicense.trim() ? { license: patchLicense.trim() } : {}),
+        expected_version: patchExpectedVersion ?? detail.version,
+      }),
+    );
+    if (result) {
+      setLastOp(`PATCH /training/skills/${result.id} → v${result.version}（trigger_word ${result.trigger_word}）`);
+      pushNotice(
+        `已更新 Skill metadata ${result.name} v${result.semver}（v${result.version}；status 仍為 ${result.status}，未繞過 promote／retire）`,
+      );
+      setSkillPatchOpen(false);
+      skillDetailRes.reload();
+      skillsRes.reload();
     }
   };
 
@@ -1556,6 +1619,86 @@ export function LiveTrainingSkillPage({ onNavigate }: PageProps) {
                   <Details summary="model_card 與 Skill JSON">
                     <JsonBlock value={skillDetail} maxHeight={320} />
                   </Details>
+                  <Panel
+                    title={`編輯 Skill metadata（PATCH /training/skills/${skillDetail.id}）`}
+                    subtitle="只改 metadata（trigger_word／recommended_strength／compatible_engine_versions／known_failures／prohibited_uses／notes／tags／license）；不可改 status／kind／base_model，也不會繞過 promote／retire。帶 expected_version（409 stale_version）；trigger_word 衝突回 409 trigger_word_conflict。"
+                    actions={
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => (skillPatchOpen ? setSkillPatchOpen(false) : beginSkillPatch())}
+                      >
+                        {skillPatchOpen ? '收合表單' : '編輯 metadata'}
+                      </button>
+                    }
+                  >
+                    {skillPatchOpen ? (
+                      <>
+                        <div className="live-form-grid">
+                          <label className="live-form-field">
+                            <span>trigger_word（衝突回 409 trigger_word_conflict）</span>
+                            <input
+                              className="input mono"
+                              value={patchTriggerWord}
+                              onChange={(event) => setPatchTriggerWord(event.target.value)}
+                            />
+                          </label>
+                          <label className="live-form-field">
+                            <span>recommended_strength（0..2）</span>
+                            <input
+                              className="input"
+                              type="number"
+                              step="0.05"
+                              value={patchStrength}
+                              onChange={(event) => setPatchStrength(event.target.value)}
+                            />
+                          </label>
+                          <label className="live-form-field">
+                            <span>compatible_engine_versions（逗號分隔）</span>
+                            <input className="input" value={patchCompatible} onChange={(event) => setPatchCompatible(event.target.value)} />
+                          </label>
+                          <label className="live-form-field">
+                            <span>known_failures（逗號分隔）</span>
+                            <input className="input" value={patchFailures} onChange={(event) => setPatchFailures(event.target.value)} />
+                          </label>
+                          <label className="live-form-field">
+                            <span>prohibited_uses（逗號分隔）</span>
+                            <input className="input" value={patchProhibited} onChange={(event) => setPatchProhibited(event.target.value)} />
+                          </label>
+                          <label className="live-form-field">
+                            <span>tags（逗號分隔，≤30 個、每個 ≤60 字元）</span>
+                            <input className="input" value={patchTags} onChange={(event) => setPatchTags(event.target.value)} />
+                          </label>
+                          <label className="live-form-field">
+                            <span>license（空 = 不送出此欄）</span>
+                            <input className="input" value={patchLicense} onChange={(event) => setPatchLicense(event.target.value)} />
+                          </label>
+                          <label className="live-form-field live-form-wide">
+                            <span>notes</span>
+                            <textarea className="editor-area" rows={2} value={patchNotes} onChange={(event) => setPatchNotes(event.target.value)} />
+                          </label>
+                        </div>
+                        <ActionRow>
+                          <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void patchSkill()}>
+                            {busy ? '送出中…' : `儲存 metadata（expected_version ${patchExpectedVersion ?? skillDetail.version}）`}
+                          </button>
+                          <button type="button" className="btn" onClick={() => setSkillPatchOpen(false)}>
+                            取消
+                          </button>
+                          <span className="cell-sub">
+                            PATCH 不會改 status；要上線仍需 promote（需通過評估與 approval），retire 仍是獨立端點。
+                          </span>
+                        </ActionRow>
+                      </>
+                    ) : (
+                      <div className="cell-sub">
+                        目前 metadata：trigger_word <span className="mono">{skillDetail.trigger_word}</span> · strength{' '}
+                        <span className="mono">{skillDetail.recommended_strength ?? '—'}</span> · license{' '}
+                        <span className="mono">{skillDetail.license ?? '—'}</span> · tags{' '}
+                        {skillDetail.tags.length > 0 ? skillDetail.tags.join('、') : '—'}
+                      </div>
+                    )}
+                  </Panel>
                   <div className="grid-2">
                     <Panel title="promote 與 retire" subtitle="promote 需通過留出集評估、trigger_word 無衝突與 approval（非 admin）／admin bypass；retire 後不可 promote。">
                       <div className="live-form-grid">

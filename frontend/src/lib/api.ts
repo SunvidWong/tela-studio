@@ -37,8 +37,10 @@ import type {
   AuditEventFilters,
   AuditEventOut,
   AuditEventsResponse,
+  BackupsStatusOut,
   ClaimResponse,
   ClipEditOut,
+  CScanStatusOut,
   CutApproveBody,
   CutCreateBody,
   CutListOut,
@@ -57,8 +59,32 @@ import type {
   DubbingJobBody,
   DubbingJobOut,
   EpisodeTracksOut,
+  GpuLeaseFilters,
+  GpuLeasesResponse,
   ImpactBody,
   ImpactOut,
+  LibraryAssetDeleteResult,
+  LibraryAssetFilters,
+  LibraryAssetListPage,
+  LibraryAssetOut,
+  LibraryCardFilters,
+  LibraryCardDeleteResult,
+  LibraryCharacterCreateBody,
+  LibraryCharacterOut,
+  LibraryCharacterUpdateBody,
+  LibraryLicenseUpdateBody,
+  LibraryLicenseUpdateResult,
+  LibraryLicenseInfo,
+  LibraryModelCreateBody,
+  LibraryModelFilters,
+  LibraryModelKind,
+  LibraryModelOut,
+  LibraryModelUpdateBody,
+  LibraryReferenceImage,
+  LibrarySceneCreateBody,
+  LibrarySceneOut,
+  LibrarySceneUpdateBody,
+  LibraryUploadBody,
   MusicGenerateBody,
   MusicSelectBody,
   MusicSelectOut,
@@ -67,6 +93,7 @@ import type {
   SubtitlesBody,
   SubtitlesOut,
   SubtitleArtifactOut,
+  SystemDiskOut,
   TracksPatchBody,
   TrainingBakeBody,
   TrainingBakeOut,
@@ -88,14 +115,19 @@ import type {
   TrainingSkillCreateBody,
   TrainingSkillFilters,
   TrainingSkillOut,
+  TrainingSkillPatchBody,
   TrainingSnapshotBody,
   TrackRefOut,
   VoiceCloneBody,
   VoiceCloneOut,
+  VoiceConsentUpdateBody,
+  VoiceConsentUpdateOut,
+  VoiceConsentRecordOut,
   VoiceCreateBody,
   VoiceDesignBody,
   VoiceDesignOut,
   VoiceOut,
+  VoicePatchBody,
   VoiceRevokeBody,
   VoiceRevokeOut,
   DiffResponseOut,
@@ -424,6 +456,18 @@ function problemsFromDetails(details: Record<string, unknown>): string[] {
     const label = typeof data.trigger_word === 'string' ? data.trigger_word : typeof data.skill_name === 'string' ? data.skill_name : typeof data.name === 'string' ? data.name : '';
     if (label) problems.push(`衝突對象：${label}${typeof data.message === 'string' ? `（${data.message}）` : ''}`);
   }
+  if (typeof details.current_version === 'number') {
+    problems.push(`目前版本：${details.current_version}（請重新整理後以最新 expected_version 重送）`);
+  }
+  if (typeof details.field === 'string' && details.field.trim()) {
+    const reason = typeof details.reason === 'string' ? `（${details.reason}）` : '';
+    problems.push(`欄位 ${details.field}${reason}`);
+  } else if (typeof details.reason === 'string' && details.reason.trim()) {
+    problems.push(`原因：${details.reason}`);
+  }
+  if (typeof details.limit_bytes === 'number') {
+    problems.push(`大小上限：${details.limit_bytes} bytes`);
+  }
   const detail = details.detail;
   if (typeof detail === 'string' && detail.trim()) problems.push(detail);
   return problems;
@@ -462,6 +506,12 @@ const CONFLICT_HINTS: Record<string, string> = {
   engine_disabled: '引擎目前停用（provisional／disabled）。',
   gpu_busy: 'GPU 租約忙碌中（exclusive 訓練或渲染中）；請稍後再試或降低 vram_mb。',
   exclusive_required: 'GPU 模式需為 exclusive（training job 獨佔）。',
+  name_conflict: '同名角色卡或場景卡已存在（409 name_conflict）；請改用其他名稱。',
+  model_conflict: '同名或同路徑的模型已註冊（409 model_conflict）；請確認 name／path 唯一。',
+  voice_consent_revoked: '聲音同意已撤銷（409 voice_consent_revoked）：不可再更新同意或使用此聲音克隆。',
+  voice_consent_expired: '聲音同意已到期（409 voice_consent_expired）：請更新同意後再使用。',
+  invalid_path: '路徑不合法（422 invalid_path）：必須是 data_root 內的相對路徑，且不可指向目錄。',
+  payload_too_large: '上傳內容超過後端大小上限（413 payload_too_large）；請縮小檔案或調整 TELA_LIBRARY_UPLOAD_MAX_BYTES。',
 };
 
 export function describeApiError(err: unknown): ApiErrorInfo {
@@ -599,6 +649,21 @@ export function describeApiError(err: unknown): ApiErrorInfo {
       auth: false,
       stale: true,
       validation: false,
+      offline: false,
+      requestId: err.requestId,
+      problems,
+    };
+  }
+  if (err.status === 413) {
+    return {
+      title: '413 內容過大（payload_too_large）',
+      message: err.message || '上傳內容超過後端允許的大小上限。',
+      hint: '請縮小檔案（預設上限 25 MiB，可用 TELA_LIBRARY_UPLOAD_MAX_BYTES 覆寫）；base64 會比原檔大約 33%。',
+      status: 413,
+      code: err.code,
+      auth: false,
+      stale: false,
+      validation: true,
       offline: false,
       requestId: err.requestId,
       problems,
@@ -902,6 +967,63 @@ export interface TelaApiClient {
   listAssets(filters?: AssetListFilters): Promise<AssetListPage>;
   getAsset(assetId: string): Promise<AssetOut>;
   fetchAssetBlob(assetId: string, variant: 'thumb' | 'content'): Promise<AssetBlobResult>;
+
+  /* Library（W4）：角色卡／場景卡／模型註冊／上傳／授權 */
+  listLibraryCharacters(filters?: LibraryCardFilters): Promise<LibraryCharacterOut[]>;
+  createLibraryCharacter(body: LibraryCharacterCreateBody, idempotencyKey?: string): Promise<LibraryCharacterOut>;
+  getLibraryCharacter(characterId: string): Promise<LibraryCharacterOut>;
+  patchLibraryCharacter(
+    characterId: string,
+    body: LibraryCharacterUpdateBody,
+    idempotencyKey?: string,
+  ): Promise<LibraryCharacterOut>;
+  deleteLibraryCharacter(characterId: string, idempotencyKey?: string): Promise<LibraryCardDeleteResult>;
+  listLibraryScenes(filters?: LibraryCardFilters): Promise<LibrarySceneOut[]>;
+  createLibraryScene(body: LibrarySceneCreateBody, idempotencyKey?: string): Promise<LibrarySceneOut>;
+  getLibraryScene(sceneId: string): Promise<LibrarySceneOut>;
+  patchLibraryScene(sceneId: string, body: LibrarySceneUpdateBody, idempotencyKey?: string): Promise<LibrarySceneOut>;
+  deleteLibraryScene(sceneId: string, idempotencyKey?: string): Promise<LibraryCardDeleteResult>;
+  listLibraryModels(filters?: LibraryModelFilters): Promise<LibraryModelOut[]>;
+  getLibraryModel(modelId: string): Promise<LibraryModelOut>;
+  listLibraryCheckpoints(filters?: LibraryModelFilters): Promise<LibraryModelOut[]>;
+  createLibraryCheckpoint(body: LibraryModelCreateBody, idempotencyKey?: string): Promise<LibraryModelOut>;
+  getLibraryCheckpoint(modelId: string): Promise<LibraryModelOut>;
+  patchLibraryCheckpoint(modelId: string, body: LibraryModelUpdateBody, idempotencyKey?: string): Promise<LibraryModelOut>;
+  deleteLibraryCheckpoint(modelId: string, idempotencyKey?: string): Promise<LibraryCardDeleteResult>;
+  listLibraryLoras(filters?: LibraryModelFilters): Promise<LibraryModelOut[]>;
+  createLibraryLora(body: LibraryModelCreateBody, idempotencyKey?: string): Promise<LibraryModelOut>;
+  getLibraryLora(modelId: string): Promise<LibraryModelOut>;
+  patchLibraryLora(modelId: string, body: LibraryModelUpdateBody, idempotencyKey?: string): Promise<LibraryModelOut>;
+  deleteLibraryLora(modelId: string, idempotencyKey?: string): Promise<LibraryCardDeleteResult>;
+  uploadLibraryAsset(body: LibraryUploadBody, idempotencyKey?: string): Promise<LibraryAssetOut>;
+  listLibraryAssets(filters?: LibraryAssetFilters): Promise<LibraryAssetListPage>;
+  getLibraryAsset(assetId: string): Promise<LibraryAssetOut>;
+  fetchLibraryAssetBlob(assetId: string, variant: 'thumb' | 'content'): Promise<AssetBlobResult>;
+  deleteLibraryAsset(
+    assetId: string,
+    options?: { purge?: boolean },
+    idempotencyKey?: string,
+  ): Promise<LibraryAssetDeleteResult>;
+  setLibraryAssetLicense(
+    assetId: string,
+    body: LibraryLicenseUpdateBody,
+    idempotencyKey?: string,
+  ): Promise<LibraryLicenseUpdateResult>;
+
+  /* 聲音卡 PATCH／同意 metadata／Skill PATCH（W4） */
+  patchVoice(voiceId: string, body: VoicePatchBody, idempotencyKey?: string): Promise<VoiceOut>;
+  updateVoiceConsent(
+    voiceId: string,
+    body: VoiceConsentUpdateBody,
+    idempotencyKey?: string,
+  ): Promise<VoiceConsentUpdateOut>;
+  patchTrainingSkill(skillId: string, body: TrainingSkillPatchBody, idempotencyKey?: string): Promise<TrainingSkillOut>;
+
+  /* Operations（W4 唯讀）：磁碟／C: 掃描 baseline／備份／GPU 租約 */
+  systemDisk(): Promise<SystemDiskOut>;
+  systemCScan(): Promise<CScanStatusOut>;
+  systemBackups(): Promise<BackupsStatusOut>;
+  listGpuLeases(filters?: GpuLeaseFilters): Promise<GpuLeasesResponse>;
 }
 
 /* ── HttpTelaApi ─────────────────────────────────────────── */
@@ -2012,6 +2134,367 @@ export class HttpTelaApi implements TelaApiClient {
       clearTimeout(timeout);
     }
   }
+
+  /* Library（W4）：角色卡／場景卡／模型註冊／上傳／授權 */
+
+  private query(params: Record<string, string | number | boolean | undefined | null>): string {
+    const search = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value === undefined || value === null || value === '') continue;
+      search.set(key, String(value));
+    }
+    const qs = search.toString();
+    return qs ? `?${qs}` : '';
+  }
+
+  private cardFilters(filters: LibraryCardFilters = {}): string {
+    return this.query({
+      status: filters.status,
+      tag: filters.tag,
+      limit: filters.limit,
+      offset: filters.offset,
+    });
+  }
+
+  private modelFilters(filters: LibraryModelFilters = {}): string {
+    return this.query({
+      kind: filters.kind,
+      status: filters.status,
+      license_status: filters.license_status,
+      limit: filters.limit,
+      offset: filters.offset,
+    });
+  }
+
+  listLibraryCharacters(filters: LibraryCardFilters = {}): Promise<LibraryCharacterOut[]> {
+    return this.get<LibraryCharacterOut[]>(`/library/characters${this.cardFilters(filters)}`);
+  }
+
+  createLibraryCharacter(
+    body: LibraryCharacterCreateBody,
+    idempotencyKey?: string,
+  ): Promise<LibraryCharacterOut> {
+    return this.post<LibraryCharacterOut>('/library/characters', body, this.idem({ idempotencyKey }));
+  }
+
+  getLibraryCharacter(characterId: string): Promise<LibraryCharacterOut> {
+    return this.get<LibraryCharacterOut>(`/library/characters/${encodeURIComponent(characterId)}`);
+  }
+
+  patchLibraryCharacter(
+    characterId: string,
+    body: LibraryCharacterUpdateBody,
+    idempotencyKey?: string,
+  ): Promise<LibraryCharacterOut> {
+    return this.patch<LibraryCharacterOut>(
+      `/library/characters/${encodeURIComponent(characterId)}`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  deleteLibraryCharacter(characterId: string, idempotencyKey?: string): Promise<LibraryCardDeleteResult> {
+    return this.delete<LibraryCardDeleteResult>(
+      `/library/characters/${encodeURIComponent(characterId)}`,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  listLibraryScenes(filters: LibraryCardFilters = {}): Promise<LibrarySceneOut[]> {
+    return this.get<LibrarySceneOut[]>(`/library/scenes${this.cardFilters(filters)}`);
+  }
+
+  createLibraryScene(body: LibrarySceneCreateBody, idempotencyKey?: string): Promise<LibrarySceneOut> {
+    return this.post<LibrarySceneOut>('/library/scenes', body, this.idem({ idempotencyKey }));
+  }
+
+  getLibraryScene(sceneId: string): Promise<LibrarySceneOut> {
+    return this.get<LibrarySceneOut>(`/library/scenes/${encodeURIComponent(sceneId)}`);
+  }
+
+  patchLibraryScene(
+    sceneId: string,
+    body: LibrarySceneUpdateBody,
+    idempotencyKey?: string,
+  ): Promise<LibrarySceneOut> {
+    return this.patch<LibrarySceneOut>(
+      `/library/scenes/${encodeURIComponent(sceneId)}`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  deleteLibraryScene(sceneId: string, idempotencyKey?: string): Promise<LibraryCardDeleteResult> {
+    return this.delete<LibraryCardDeleteResult>(
+      `/library/scenes/${encodeURIComponent(sceneId)}`,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  listLibraryModels(filters: LibraryModelFilters = {}): Promise<LibraryModelOut[]> {
+    return this.get<LibraryModelOut[]>(`/library/models${this.modelFilters(filters)}`);
+  }
+
+  getLibraryModel(modelId: string): Promise<LibraryModelOut> {
+    return this.get<LibraryModelOut>(`/library/models/${encodeURIComponent(modelId)}`);
+  }
+
+  listLibraryCheckpoints(filters: LibraryModelFilters = {}): Promise<LibraryModelOut[]> {
+    const { kind: _kind, ...rest } = filters;
+    void _kind;
+    return this.get<LibraryModelOut[]>(`/library/checkpoints${this.modelFilters(rest)}`);
+  }
+
+  createLibraryCheckpoint(body: LibraryModelCreateBody, idempotencyKey?: string): Promise<LibraryModelOut> {
+    return this.post<LibraryModelOut>(
+      '/library/checkpoints',
+      { ...body, kind: 'checkpoint' },
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  getLibraryCheckpoint(modelId: string): Promise<LibraryModelOut> {
+    return this.get<LibraryModelOut>(`/library/checkpoints/${encodeURIComponent(modelId)}`);
+  }
+
+  patchLibraryCheckpoint(
+    modelId: string,
+    body: LibraryModelUpdateBody,
+    idempotencyKey?: string,
+  ): Promise<LibraryModelOut> {
+    return this.patch<LibraryModelOut>(
+      `/library/checkpoints/${encodeURIComponent(modelId)}`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  deleteLibraryCheckpoint(modelId: string, idempotencyKey?: string): Promise<LibraryCardDeleteResult> {
+    return this.delete<LibraryCardDeleteResult>(
+      `/library/checkpoints/${encodeURIComponent(modelId)}`,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  listLibraryLoras(filters: LibraryModelFilters = {}): Promise<LibraryModelOut[]> {
+    const { kind: _kind, ...rest } = filters;
+    void _kind;
+    return this.get<LibraryModelOut[]>(`/library/loras${this.modelFilters(rest)}`);
+  }
+
+  createLibraryLora(body: LibraryModelCreateBody, idempotencyKey?: string): Promise<LibraryModelOut> {
+    return this.post<LibraryModelOut>(
+      '/library/loras',
+      { ...body, kind: 'lora' },
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  getLibraryLora(modelId: string): Promise<LibraryModelOut> {
+    return this.get<LibraryModelOut>(`/library/loras/${encodeURIComponent(modelId)}`);
+  }
+
+  patchLibraryLora(
+    modelId: string,
+    body: LibraryModelUpdateBody,
+    idempotencyKey?: string,
+  ): Promise<LibraryModelOut> {
+    return this.patch<LibraryModelOut>(
+      `/library/loras/${encodeURIComponent(modelId)}`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  deleteLibraryLora(modelId: string, idempotencyKey?: string): Promise<LibraryCardDeleteResult> {
+    return this.delete<LibraryCardDeleteResult>(
+      `/library/loras/${encodeURIComponent(modelId)}`,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  uploadLibraryAsset(body: LibraryUploadBody, idempotencyKey?: string): Promise<LibraryAssetOut> {
+    // base64 上傳可能較大：給較長的 timeout（預設 15s 容易不足）。
+    return this.post<LibraryAssetOut>('/library/uploads', body, {
+      ...this.idem({ idempotencyKey }),
+      timeoutMs: Math.max(this.timeoutMs, 60000),
+    });
+  }
+
+  async listLibraryAssets(filters: LibraryAssetFilters = {}): Promise<LibraryAssetListPage> {
+    const limit = filters.limit ?? 24;
+    const offset = filters.offset ?? 0;
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (filters.kind && filters.kind.trim()) params.set('kind', filters.kind.trim());
+    if (filters.episode_id && filters.episode_id.trim()) params.set('episode_id', filters.episode_id.trim());
+    if (filters.license_status && filters.license_status.trim()) {
+      params.set('license_status', filters.license_status.trim());
+    }
+    if (filters.status && filters.status.trim()) params.set('status', filters.status.trim());
+    if (filters.source && filters.source.trim()) params.set('source', filters.source.trim());
+    const { data, headers } = await this.requestWithHeaders<LibraryAssetOut[]>(
+      `/library/assets?${params.toString()}`,
+    );
+    const items = Array.isArray(data) ? data : [];
+    const parseNumber = (raw: string | null): number | null => {
+      if (raw === null || raw.trim() === '') return null;
+      const value = Number(raw);
+      return Number.isFinite(value) && value >= 0 ? value : null;
+    };
+    const total = parseNumber(headers.get('X-Total-Count'));
+    const nextHeader = parseNumber(headers.get('X-Next-Offset'));
+    const headersAvailable = total !== null || nextHeader !== null;
+    return {
+      items,
+      total,
+      limit: parseNumber(headers.get('X-Limit')) ?? limit,
+      offset: parseNumber(headers.get('X-Offset')) ?? offset,
+      nextOffset: nextHeader ?? (items.length === limit ? offset + items.length : null),
+      headersAvailable,
+    };
+  }
+
+  getLibraryAsset(assetId: string): Promise<LibraryAssetOut> {
+    return this.get<LibraryAssetOut>(`/library/assets/${encodeURIComponent(assetId)}`);
+  }
+
+  fetchLibraryAssetBlob(assetId: string, variant: 'thumb' | 'content'): Promise<AssetBlobResult> {
+    // 與 fetchAssetBlob 相同：只帶 Authorization header，token 不進 URL。
+    return this.fetchBlobPath(
+      `/library/assets/${encodeURIComponent(assetId)}/${variant}`,
+      '無法讀取 library asset 內容或請求被瀏覽器 CORS 封鎖',
+    );
+  }
+
+  private async fetchBlobPath(path: string, networkMessage: string): Promise<AssetBlobResult> {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
+    try {
+      const token = currentToken();
+      const res = await fetch(this.url(path), {
+        method: 'GET',
+        headers: {
+          Accept: '*/*',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        let parsed: unknown;
+        try {
+          parsed = text ? JSON.parse(text) : undefined;
+        } catch {
+          parsed = undefined;
+        }
+        const fields = extractErrorFields(res.status, parsed);
+        throw new ApiError(res.status, fields.code, fields.message, {
+          details: fields.details,
+          requestId: fields.requestId ?? res.headers.get('X-Request-ID') ?? undefined,
+        });
+      }
+      const blob = await res.blob();
+      return {
+        blob,
+        contentType: res.headers.get('Content-Type') || blob.type || 'application/octet-stream',
+      };
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      if (timedOut) {
+        throw new ApiError(0, 'timeout', `請求逾時（${this.timeoutMs / 1000}s）`, { kind: 'timeout' });
+      }
+      throw new ApiError(0, 'network_error', networkMessage, { kind: 'network' });
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  deleteLibraryAsset(
+    assetId: string,
+    options?: { purge?: boolean },
+    idempotencyKey?: string,
+  ): Promise<LibraryAssetDeleteResult> {
+    const qs = options?.purge ? '?purge=true' : '';
+    return this.delete<LibraryAssetDeleteResult>(
+      `/library/assets/${encodeURIComponent(assetId)}${qs}`,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  setLibraryAssetLicense(
+    assetId: string,
+    body: LibraryLicenseUpdateBody,
+    idempotencyKey?: string,
+  ): Promise<LibraryLicenseUpdateResult> {
+    return this.post<LibraryLicenseUpdateResult>(
+      `/library/assets/${encodeURIComponent(assetId)}/license`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  /* 聲音卡 PATCH／同意 metadata／Skill PATCH（W4） */
+
+  patchVoice(voiceId: string, body: VoicePatchBody, idempotencyKey?: string): Promise<VoiceOut> {
+    return this.patch<VoiceOut>(
+      `/voices/${encodeURIComponent(voiceId)}`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  updateVoiceConsent(
+    voiceId: string,
+    body: VoiceConsentUpdateBody,
+    idempotencyKey?: string,
+  ): Promise<VoiceConsentUpdateOut> {
+    return this.post<VoiceConsentUpdateOut>(
+      `/voices/${encodeURIComponent(voiceId)}/consent`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  patchTrainingSkill(
+    skillId: string,
+    body: TrainingSkillPatchBody,
+    idempotencyKey?: string,
+  ): Promise<TrainingSkillOut> {
+    return this.patch<TrainingSkillOut>(
+      `/training/skills/${encodeURIComponent(skillId)}`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  /* Operations（W4 唯讀） */
+
+  systemDisk(): Promise<SystemDiskOut> {
+    return this.get<SystemDiskOut>('/system/disk');
+  }
+
+  systemCScan(): Promise<CScanStatusOut> {
+    return this.get<CScanStatusOut>('/system/c-scan');
+  }
+
+  systemBackups(): Promise<BackupsStatusOut> {
+    return this.get<BackupsStatusOut>('/system/backups');
+  }
+
+  listGpuLeases(filters: GpuLeaseFilters = {}): Promise<GpuLeasesResponse> {
+    return this.get<GpuLeasesResponse>(
+      `/gpu/leases${this.query({
+        state: filters.state,
+        job_type: filters.job_type,
+        active: filters.active,
+        limit: filters.limit,
+      })}`,
+    );
+  }
 }
 
 /* ── MockTelaApi（預設；不發網路請求） ───────────────────── */
@@ -2480,6 +2963,7 @@ function mockVoice(id = 'voice_mock_1', overrides: Partial<VoiceOut> = {}): Voic
     language: 'en',
     description: '明亮、慢速、清楚咬字的兒童英語教學旁白',
     style: 'warm, clear, slow',
+    tags: ['ollie', 'narration'],
     ref_audio_path: '<tela-root>/library/voices/ollie_ref.wav',
     provider: 'fake-qwen3-tts',
     model: 'qwen3-tts-fake',
@@ -2499,6 +2983,7 @@ function mockVoice(id = 'voice_mock_1', overrides: Partial<VoiceOut> = {}): Voic
     },
     voice_design: {},
     metadata: {},
+    version: 1,
     created_by: 'mock',
     created_at: MOCK_TS,
     updated_at: MOCK_TS,
@@ -2746,6 +3231,7 @@ function mockSkill(id = 'skill_mock_1', overrides: Partial<TrainingSkillOut> = {
     compatible_engine_versions: ['tela 0.5.20'],
     known_failures: ['雨天場景偶爾多餘雨滴'],
     prohibited_uses: [],
+    tags: ['style', 'ollie'],
     license: 'internal-approved',
     status,
     series_id: 'ollie',
@@ -3105,6 +3591,313 @@ function parseMockTimeBound(name: string, value: string, end: boolean): number {
   return end && parsed % 1000 === 0 ? parsed + 999 : parsed;
 }
 
+/* ── Library / Operations mock helpers（不發 HTTP） ───────── */
+
+function mockHashHex(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b) >>> 0;
+  }
+  const part = (seed: number): string => {
+    let value = seed >>> 0;
+    let out = '';
+    for (let i = 0; i < 16; i += 1) {
+      value = (Math.imul(value, 1664525) + 1013904223) >>> 0;
+      out += (value & 0xf).toString(16);
+    }
+    return out;
+  };
+  return `${part(h1)}${part(h2)}${part(h1 ^ h2)}${part((h1 + h2) >>> 0)}`;
+}
+
+function mockBase64ByteLength(raw: string): number {
+  const compact = raw.replace(/\s+/g, '');
+  const body = compact.includes(',') ? (compact.split(',').pop() ?? '') : compact;
+  const padding = body.endsWith('==') ? 2 : body.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((body.length * 3) / 4) - padding);
+}
+
+function mockLicenseInfo(status = 'unverified'): LibraryLicenseInfo {
+  return { status, evidence: null, notes: null, verified_by: null, verified_at: null };
+}
+
+function mockReferenceImages(entries: string[]): LibraryReferenceImage[] {
+  return entries.map((path) => ({ path, caption: 'mock 參考圖 metadata（不讀外部檔案）' }));
+}
+
+function initialMockCharacters(): LibraryCharacterOut[] {
+  return [
+    {
+      id: 'char_mock_ollie',
+      kind: 'character',
+      name: 'Ollie',
+      role: 'ollie',
+      description: '黃色小鴨，頭頂一撮毛，青綠色圍巾；好奇心強、動作慢。',
+      appearance: 'yellow duckling, teal scarf, tuft of feathers on head',
+      prompt_tokens: ['3dsrx', 'ollie', 'teal scarf'],
+      reference_images: mockReferenceImages(['library/characters/ollie/ref_01.png', 'library/characters/ollie/ref_02.png']),
+      voice_id: 'voice_mock_1',
+      tags: ['主角', 'english-teaching'],
+      status: 'active',
+      notes: null,
+      series_id: 'ollie',
+      version: 1,
+      created_by: 'mock',
+      updated_by: 'mock',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+    },
+    {
+      id: 'char_mock_pinch',
+      kind: 'character',
+      name: 'Pinch',
+      role: 'pinch',
+      description: '藍白條紋螺殼；動作快、愛指東西。',
+      appearance: 'blue-white striped shell, quick movements',
+      prompt_tokens: ['3dsrx', 'pinch'],
+      reference_images: mockReferenceImages(['library/characters/pinch/ref_01.png']),
+      voice_id: 'voice_mock_2',
+      tags: ['配角'],
+      status: 'active',
+      notes: null,
+      series_id: 'ollie',
+      version: 1,
+      created_by: 'mock',
+      updated_by: 'mock',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+    },
+  ];
+}
+
+function initialMockScenes(): LibrarySceneOut[] {
+  return [
+    {
+      id: 'scene_mock_garden',
+      kind: 'scene',
+      name: '海邊花園',
+      location: 'seaside garden',
+      time_of_day: 'day',
+      lighting: 'bright sunny',
+      description: '晴天海邊花園，黃色小花與木柵欄。',
+      prompt_tokens: ['3dsrx', 'seaside garden'],
+      reference_images: mockReferenceImages(['library/scenes/garden/ref_01.png']),
+      tags: ['常設場景'],
+      status: 'active',
+      notes: null,
+      series_id: 'ollie',
+      version: 1,
+      created_by: 'mock',
+      updated_by: 'mock',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+    },
+    {
+      id: 'scene_mock_zoo',
+      kind: 'scene',
+      name: '動物園入口',
+      location: 'zoo entrance',
+      time_of_day: 'morning',
+      lighting: 'soft warm',
+      description: '動物園入口拱門與售票亭。',
+      prompt_tokens: ['3dsrx', 'zoo entrance'],
+      reference_images: [],
+      tags: ['外出場景'],
+      status: 'active',
+      notes: null,
+      series_id: 'ollie',
+      version: 1,
+      created_by: 'mock',
+      updated_by: 'mock',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+    },
+  ];
+}
+
+function initialMockModels(): LibraryModelOut[] {
+  return [
+    {
+      id: 'mdl_mock_ckpt_int4',
+      kind: 'checkpoint',
+      name: 'h3-int4-fast8',
+      path: 'models/checkpoints/h3-int4-fast8.safetensors',
+      base_model: 'MiniMax H3',
+      sha256: '1'.repeat(64),
+      size_bytes: 12_884_901_888,
+      trigger_word: null,
+      recommended_strength: null,
+      license_status: 'restricted',
+      license: mockLicenseInfo('restricted'),
+      status: 'registered',
+      notes: 'MiniMax H3 Community License（含地區限制）',
+      tags: ['h3', 'int4'],
+      metadata: {},
+      availability: true,
+      version: 1,
+      created_by: 'mock',
+      updated_by: 'mock',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+    },
+    {
+      id: 'mdl_mock_lora_3dsrx',
+      kind: 'lora',
+      name: '3dsrx-v2',
+      path: 'models/loras/missing/3dsrx-v2.safetensors',
+      base_model: 'qwen-image-2.1',
+      sha256: null,
+      size_bytes: null,
+      trigger_word: '3dsrx',
+      recommended_strength: 0.8,
+      license_status: 'verified',
+      license: {
+        status: 'verified',
+        evidence: 'mock license record',
+        notes: null,
+        verified_by: 'mock-admin',
+        verified_at: MOCK_TS,
+      },
+      status: 'registered',
+      notes: 'mock：檔案不存在，availability=false',
+      tags: ['3dsrx', 'style'],
+      metadata: {},
+      availability: false,
+      version: 1,
+      created_by: 'mock',
+      updated_by: 'mock',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+    },
+  ];
+}
+
+function initialMockLibraryAssets(): LibraryAssetOut[] {
+  const sha = 'a'.repeat(64);
+  return [
+    {
+      id: 'asset_mock_ref_ollie',
+      kind: 'image',
+      filename: 'ollie_ref.png',
+      content_type: 'image/png',
+      size_bytes: 20480,
+      sha256: sha,
+      path: `library/uploads/aa/${sha}/ollie_ref.png`,
+      content_url: '/api/v1/library/assets/asset_mock_ref_ollie/content',
+      thumb_url: '/api/v1/library/assets/asset_mock_ref_ollie/thumb',
+      source: 'upload',
+      license_status: 'unverified',
+      license: mockLicenseInfo('unverified'),
+      episode_id: 'EP07',
+      series_id: 'ollie',
+      tags: ['ollie', 'reference'],
+      metadata: {},
+      notes: null,
+      status: 'active',
+      version: 1,
+      created_by: 'mock',
+      updated_by: 'mock',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+      deleted_at: null,
+    },
+  ];
+}
+
+function mockLibraryAssetBlob(asset: LibraryAssetOut, variant: 'thumb' | 'content'): Blob {
+  if (variant === 'thumb' || asset.kind === 'image') {
+    return new Blob(
+      [
+        `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180"><rect width="320" height="180" fill="#111827"/><text x="160" y="96" font-family="sans-serif" font-size="12" fill="#9ca3af" text-anchor="middle">MOCK LIBRARY ${asset.id}</text></svg>`,
+      ],
+      { type: 'image/svg+xml' },
+    );
+  }
+  if (asset.kind === 'audio') return new Blob(['RIFFmockWAVE'], { type: 'audio/wav' });
+  if (asset.kind === 'video') return new Blob(['mock-mp4-bytes'], { type: 'video/mp4' });
+  if (asset.kind === 'text') return new Blob([`（mock）library asset ${asset.id} 文字內容\n`], { type: 'text/plain; charset=utf-8' });
+  return new Blob([`mock library binary ${asset.id}`], { type: 'application/octet-stream' });
+}
+
+function mockDiskUsage(): SystemDiskOut {
+  const total = 2_000_000_000_000;
+  const used = 1_480_000_000_000;
+  const free = total - used;
+  return {
+    path: '<tela-root>',
+    drive: 'D:\\',
+    total_bytes: total,
+    used_bytes: used,
+    free_bytes: free,
+    percent_used: 74,
+    min_free_bytes: 5 * 1024 ** 3,
+    low_space: false,
+    read_only: true,
+    checked_at: MOCK_TS,
+  };
+}
+
+function mockCScanStatus(): CScanStatusOut {
+  return {
+    status: 'unknown',
+    source: null,
+    allowlist: [],
+    latest: null,
+    baseline: null,
+    m0_final: { present: false, path: 'logs/m0-final', count: 0, files: [] },
+    scan_executed: false,
+    checked_at: MOCK_TS,
+  };
+}
+
+function mockBackupsStatus(): BackupsStatusOut {
+  return { status: 'none', backups: [], count: 0, checked_at: MOCK_TS };
+}
+
+function mockGpuLeases(): GpuLeasesResponse {
+  const now = 1790000000;
+  return {
+    leases: [
+      {
+        id: 'lease_mock_1',
+        job_type: 'render',
+        target: 'EP07-03',
+        vram_mb: 14336,
+        mode: 'shared',
+        preemptible: true,
+        state: 'active',
+        expired: false,
+        lease_expires_at: now + 600,
+        heartbeat_at: now,
+        created_at: now - 60,
+        lease_token_present: true,
+      },
+      {
+        id: 'lease_mock_2',
+        job_type: 'training',
+        target: 'trj_mock_1',
+        vram_mb: 80000,
+        mode: 'exclusive',
+        preemptible: false,
+        state: 'released',
+        expired: false,
+        lease_expires_at: now - 300,
+        heartbeat_at: now - 360,
+        created_at: now - 1200,
+        lease_token_present: false,
+      },
+    ],
+    count: 2,
+    total: 2,
+    counts: { active: 1, expired: 0, released: 1, other: 0 },
+    active_count: 1,
+    checked_at: MOCK_TS,
+  };
+}
+
 class MockTelaApi implements TelaApiClient {
   mode = 'mock' as const;
   baseUrl = '/api/v1（mock，不發網路請求）';
@@ -3112,6 +3905,13 @@ class MockTelaApi implements TelaApiClient {
   private auditEvents: AuditEventOut[] = initialMockAuditEvents();
   private auditCursor = this.auditEvents.reduce((max, event) => Math.max(max, event.cursor), 0);
   private assets: AssetOut[] = createMockAssets();
+  private libraryCharacters: LibraryCharacterOut[] = initialMockCharacters();
+  private libraryScenes: LibrarySceneOut[] = initialMockScenes();
+  private libraryModels: LibraryModelOut[] = initialMockModels();
+  private libraryAssets: LibraryAssetOut[] = initialMockLibraryAssets();
+  private libraryDeleted = new Map<string, string>();
+  private voiceOverrides = new Map<string, Partial<VoiceOut>>();
+  private skillOverrides = new Map<string, Partial<TrainingSkillOut>>();
 
   private appendMockAudit(
     type: string,
@@ -4165,7 +4965,7 @@ class MockTelaApi implements TelaApiClient {
           clone: { valid: false, reasons: ['voice_consent_missing', 'voice_consent_expiry_required'] },
         },
       }),
-    ];
+    ].map((voice) => ({ ...voice, ...(this.voiceOverrides.get(voice.id) ?? {}) }));
     return voices.filter((voice) => {
       if (filters.status && voice.status !== filters.status) return false;
       if (filters.language && voice.language !== filters.language) return false;
@@ -4177,7 +4977,7 @@ class MockTelaApi implements TelaApiClient {
   async getVoice(voiceId: string): Promise<VoiceOut> {
     await delay(20);
     if (voiceId === 'voice_missing') this.fail(404, 'not_found', `找不到聲音卡 ${voiceId}`);
-    return mockVoice(voiceId);
+    return mockVoice(voiceId, this.voiceOverrides.get(voiceId));
   }
 
   async createVoice(body: VoiceCreateBody): Promise<VoiceOut> {
@@ -4486,7 +5286,7 @@ class MockTelaApi implements TelaApiClient {
     const skills = [
       mockSkill('skill_mock_1'),
       mockSkill('skill_mock_2', { name: 'ollie-firstframe-qwen', semver: '1.0.0', trigger_word: '3dsrx', status: 'promoted', promoted_by: 'admin', promoted_at: MOCK_TS }),
-    ];
+    ].map((skill) => ({ ...skill, ...(this.skillOverrides.get(skill.id) ?? {}) }));
     return skills.filter((skill) => {
       if (filters.status && skill.status !== filters.status) return false;
       if (filters.kind && skill.kind !== filters.kind) return false;
@@ -4514,7 +5314,7 @@ class MockTelaApi implements TelaApiClient {
 
   async getTrainingSkill(skillId: string): Promise<TrainingSkillOut> {
     await delay(20);
-    return mockSkill(skillId);
+    return mockSkill(skillId, this.skillOverrides.get(skillId));
   }
 
   async promoteTrainingSkill(skillId: string, body?: TrainingPromoteBody): Promise<TrainingSkillOut> {
@@ -4826,6 +5626,872 @@ class MockTelaApi implements TelaApiClient {
     const blob = mockAssetBlob(asset, variant, assetId);
     return { blob, contentType: blob.type || 'application/octet-stream' };
   }
+
+  /* Library（W4）：角色卡／場景卡／模型註冊／上傳／授權（mock；不發 HTTP） */
+
+  private mockLibraryId(prefix: string): string {
+    return `${prefix}_mock_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  private mockLibraryFail(status: number, code: string, details: Record<string, unknown> = {}): never {
+    throw new ApiError(status, code, code, { details });
+  }
+
+  private filterCards<T extends { name: string; status: string; tags: string[] }>(
+    rows: T[],
+    filters: LibraryCardFilters,
+  ): T[] {
+    return rows.filter((row) => {
+      if (filters.status && row.status !== filters.status) return false;
+      if (filters.tag) {
+        const wanted = filters.tag.trim().toLowerCase();
+        if (!row.tags.some((tag) => tag.toLowerCase() === wanted)) return false;
+      }
+      return true;
+    });
+  }
+
+  async listLibraryCharacters(filters: LibraryCardFilters = {}): Promise<LibraryCharacterOut[]> {
+    await delay(20);
+    const rows = this.filterCards(this.libraryCharacters, filters);
+    return rows.slice(filters.offset ?? 0, (filters.offset ?? 0) + (filters.limit ?? 100));
+  }
+
+  async createLibraryCharacter(body: LibraryCharacterCreateBody): Promise<LibraryCharacterOut> {
+    await delay(120);
+    const name = body.name?.trim() ?? '';
+    if (!name) this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'name']] });
+    if (this.libraryCharacters.some((row) => row.name.toLowerCase() === name.toLowerCase())) {
+      const existing = this.libraryCharacters.find((row) => row.name.toLowerCase() === name.toLowerCase());
+      this.mockLibraryFail(409, 'name_conflict', { resource: 'character', name, existing_id: existing?.id });
+    }
+    const now = new Date().toISOString();
+    const created: LibraryCharacterOut = {
+      id: this.mockLibraryId('char'),
+      kind: 'character',
+      name,
+      role: body.role ?? null,
+      description: body.description ?? null,
+      appearance: body.appearance ?? null,
+      prompt_tokens: body.prompt_tokens ?? [],
+      reference_images: body.reference_images ?? [],
+      voice_id: body.voice_id ?? null,
+      tags: body.tags ?? [],
+      status: body.status ?? 'active',
+      notes: body.notes ?? null,
+      series_id: body.series_id ?? null,
+      version: 1,
+      created_by: 'mock',
+      updated_by: 'mock',
+      created_at: now,
+      updated_at: now,
+    };
+    this.libraryCharacters = [created, ...this.libraryCharacters];
+    return created;
+  }
+
+  async getLibraryCharacter(characterId: string): Promise<LibraryCharacterOut> {
+    await delay(20);
+    const row = this.libraryCharacters.find((item) => item.id === characterId);
+    if (!row) this.mockLibraryFail(404, 'not_found', { resource: 'character', id: characterId });
+    return row;
+  }
+
+  async patchLibraryCharacter(
+    characterId: string,
+    body: LibraryCharacterUpdateBody,
+  ): Promise<LibraryCharacterOut> {
+    await delay(100);
+    const row = this.libraryCharacters.find((item) => item.id === characterId);
+    if (!row) this.mockLibraryFail(404, 'not_found', { resource: 'character', id: characterId });
+    const current = row as LibraryCharacterOut;
+    if (body.expected_version !== undefined && body.expected_version !== null && body.expected_version !== current.version) {
+      this.mockLibraryFail(409, 'stale_version', { current_version: current.version });
+    }
+    const fields = Object.keys(body).filter((key) => key !== 'expected_version');
+    if (fields.length === 0) this.mockLibraryFail(422, 'invalid_input', { fields: ['no fields to update'] });
+    if (body.name !== undefined) {
+      const name = body.name.trim();
+      if (!name) this.mockLibraryFail(422, 'invalid_input', { fields: ['name'] });
+      if (this.libraryCharacters.some((item) => item.id !== characterId && item.name.toLowerCase() === name.toLowerCase())) {
+        this.mockLibraryFail(409, 'name_conflict', { resource: 'character', name });
+      }
+    }
+    const updated: LibraryCharacterOut = {
+      ...current,
+      ...(body.name !== undefined ? { name: body.name.trim() } : {}),
+      ...(body.role !== undefined ? { role: body.role } : {}),
+      ...(body.description !== undefined ? { description: body.description } : {}),
+      ...(body.appearance !== undefined ? { appearance: body.appearance } : {}),
+      ...(body.prompt_tokens !== undefined ? { prompt_tokens: body.prompt_tokens } : {}),
+      ...(body.reference_images !== undefined ? { reference_images: body.reference_images } : {}),
+      ...(body.voice_id !== undefined ? { voice_id: body.voice_id } : {}),
+      ...(body.tags !== undefined ? { tags: body.tags } : {}),
+      ...(body.status !== undefined && body.status !== null ? { status: body.status } : {}),
+      ...(body.notes !== undefined ? { notes: body.notes } : {}),
+      version: current.version + 1,
+      updated_by: 'mock',
+      updated_at: new Date().toISOString(),
+    };
+    this.libraryCharacters = this.libraryCharacters.map((item) => (item.id === characterId ? updated : item));
+    return updated;
+  }
+
+  async deleteLibraryCharacter(characterId: string): Promise<LibraryCardDeleteResult> {
+    await delay(80);
+    const key = `character:${characterId}`;
+    if (this.libraryDeleted.has(key)) {
+      return {
+        id: characterId,
+        deleted: true,
+        already_deleted: true,
+        deleted_at: this.libraryDeleted.get(key) ?? null,
+        event: 'library.character.deleted',
+      };
+    }
+    if (!this.libraryCharacters.some((item) => item.id === characterId)) {
+      this.mockLibraryFail(404, 'not_found', { resource: 'character', id: characterId });
+    }
+    const now = new Date().toISOString();
+    this.libraryDeleted.set(key, now);
+    this.libraryCharacters = this.libraryCharacters.filter((item) => item.id !== characterId);
+    return { id: characterId, deleted: true, already_deleted: false, deleted_at: now, event: 'library.character.deleted' };
+  }
+
+  async listLibraryScenes(filters: LibraryCardFilters = {}): Promise<LibrarySceneOut[]> {
+    await delay(20);
+    const rows = this.filterCards(this.libraryScenes, filters);
+    return rows.slice(filters.offset ?? 0, (filters.offset ?? 0) + (filters.limit ?? 100));
+  }
+
+  async createLibraryScene(body: LibrarySceneCreateBody): Promise<LibrarySceneOut> {
+    await delay(120);
+    const name = body.name?.trim() ?? '';
+    if (!name) this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'name']] });
+    if (this.libraryScenes.some((row) => row.name.toLowerCase() === name.toLowerCase())) {
+      this.mockLibraryFail(409, 'name_conflict', { resource: 'scene', name });
+    }
+    const now = new Date().toISOString();
+    const created: LibrarySceneOut = {
+      id: this.mockLibraryId('scene'),
+      kind: 'scene',
+      name,
+      location: body.location ?? null,
+      time_of_day: body.time_of_day ?? null,
+      lighting: body.lighting ?? null,
+      description: body.description ?? null,
+      prompt_tokens: body.prompt_tokens ?? [],
+      reference_images: body.reference_images ?? [],
+      tags: body.tags ?? [],
+      status: body.status ?? 'active',
+      notes: body.notes ?? null,
+      series_id: body.series_id ?? null,
+      version: 1,
+      created_by: 'mock',
+      updated_by: 'mock',
+      created_at: now,
+      updated_at: now,
+    };
+    this.libraryScenes = [created, ...this.libraryScenes];
+    return created;
+  }
+
+  async getLibraryScene(sceneId: string): Promise<LibrarySceneOut> {
+    await delay(20);
+    const row = this.libraryScenes.find((item) => item.id === sceneId);
+    if (!row) this.mockLibraryFail(404, 'not_found', { resource: 'scene', id: sceneId });
+    return row;
+  }
+
+  async patchLibraryScene(sceneId: string, body: LibrarySceneUpdateBody): Promise<LibrarySceneOut> {
+    await delay(100);
+    const row = this.libraryScenes.find((item) => item.id === sceneId);
+    if (!row) this.mockLibraryFail(404, 'not_found', { resource: 'scene', id: sceneId });
+    const current = row as LibrarySceneOut;
+    if (body.expected_version !== undefined && body.expected_version !== null && body.expected_version !== current.version) {
+      this.mockLibraryFail(409, 'stale_version', { current_version: current.version });
+    }
+    const fields = Object.keys(body).filter((key) => key !== 'expected_version');
+    if (fields.length === 0) this.mockLibraryFail(422, 'invalid_input', { fields: ['no fields to update'] });
+    if (body.name !== undefined) {
+      const name = body.name.trim();
+      if (!name) this.mockLibraryFail(422, 'invalid_input', { fields: ['name'] });
+      if (this.libraryScenes.some((item) => item.id !== sceneId && item.name.toLowerCase() === name.toLowerCase())) {
+        this.mockLibraryFail(409, 'name_conflict', { resource: 'scene', name });
+      }
+    }
+    const updated: LibrarySceneOut = {
+      ...current,
+      ...(body.name !== undefined ? { name: body.name.trim() } : {}),
+      ...(body.location !== undefined ? { location: body.location } : {}),
+      ...(body.time_of_day !== undefined ? { time_of_day: body.time_of_day } : {}),
+      ...(body.lighting !== undefined ? { lighting: body.lighting } : {}),
+      ...(body.description !== undefined ? { description: body.description } : {}),
+      ...(body.prompt_tokens !== undefined ? { prompt_tokens: body.prompt_tokens } : {}),
+      ...(body.reference_images !== undefined ? { reference_images: body.reference_images } : {}),
+      ...(body.tags !== undefined ? { tags: body.tags } : {}),
+      ...(body.status !== undefined && body.status !== null ? { status: body.status } : {}),
+      ...(body.notes !== undefined ? { notes: body.notes } : {}),
+      version: current.version + 1,
+      updated_by: 'mock',
+      updated_at: new Date().toISOString(),
+    };
+    this.libraryScenes = this.libraryScenes.map((item) => (item.id === sceneId ? updated : item));
+    return updated;
+  }
+
+  async deleteLibraryScene(sceneId: string): Promise<LibraryCardDeleteResult> {
+    await delay(80);
+    const key = `scene:${sceneId}`;
+    if (this.libraryDeleted.has(key)) {
+      return {
+        id: sceneId,
+        deleted: true,
+        already_deleted: true,
+        deleted_at: this.libraryDeleted.get(key) ?? null,
+        event: 'library.scene.deleted',
+      };
+    }
+    if (!this.libraryScenes.some((item) => item.id === sceneId)) {
+      this.mockLibraryFail(404, 'not_found', { resource: 'scene', id: sceneId });
+    }
+    const now = new Date().toISOString();
+    this.libraryDeleted.set(key, now);
+    this.libraryScenes = this.libraryScenes.filter((item) => item.id !== sceneId);
+    return { id: sceneId, deleted: true, already_deleted: false, deleted_at: now, event: 'library.scene.deleted' };
+  }
+
+  private mockModelAvailability(path: string): boolean {
+    return !path.toLowerCase().includes('missing');
+  }
+
+  private validateMockModelPath(path: string): string {
+    const text = (path ?? '').trim();
+    if (!text) this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'path']] });
+    if (text.startsWith('/') || text.startsWith('\\') || /^[A-Za-z]:/.test(text) || text.split(/[\\/]/).includes('..')) {
+      this.mockLibraryFail(422, 'invalid_path', { field: 'path', reason: 'must_be_relative_inside_data_root' });
+    }
+    return text;
+  }
+
+  private filterModels(rows: LibraryModelOut[], filters: LibraryModelFilters): LibraryModelOut[] {
+    return rows.filter((row) => {
+      if (filters.kind && row.kind !== filters.kind) return false;
+      if (filters.status && row.status !== filters.status) return false;
+      if (filters.license_status && row.license_status !== filters.license_status) return false;
+      return true;
+    });
+  }
+
+  async listLibraryModels(filters: LibraryModelFilters = {}): Promise<LibraryModelOut[]> {
+    await delay(20);
+    const rows = this.filterModels(this.libraryModels, filters);
+    return rows.slice(filters.offset ?? 0, (filters.offset ?? 0) + (filters.limit ?? 100));
+  }
+
+  async getLibraryModel(modelId: string): Promise<LibraryModelOut> {
+    await delay(20);
+    const row = this.libraryModels.find((item) => item.id === modelId);
+    if (!row) this.mockLibraryFail(404, 'not_found', { resource: 'model', id: modelId });
+    return row;
+  }
+
+  private async registerMockModel(body: LibraryModelCreateBody, kind: LibraryModelKind): Promise<LibraryModelOut> {
+    await delay(120);
+    const name = body.name?.trim() ?? '';
+    if (!name) this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'name']] });
+    if (body.kind && body.kind !== kind) {
+      this.mockLibraryFail(422, 'invalid_input', { fields: ['kind'], detail: `this endpoint registers ${kind} models only` });
+    }
+    const path = this.validateMockModelPath(body.path);
+    const conflict = this.libraryModels.find(
+      (row) => row.kind === kind && (row.name.toLowerCase() === name.toLowerCase() || row.path.toLowerCase() === path.toLowerCase()),
+    );
+    if (conflict) {
+      this.mockLibraryFail(409, 'model_conflict', {
+        field: conflict.name.toLowerCase() === name.toLowerCase() ? 'name' : 'path',
+        kind,
+        existing_id: conflict.id,
+        name,
+      });
+    }
+    const now = new Date().toISOString();
+    const created: LibraryModelOut = {
+      id: this.mockLibraryId('mdl'),
+      kind,
+      name,
+      path,
+      base_model: body.base_model ?? null,
+      sha256: body.sha256 ?? null,
+      size_bytes: body.size_bytes ?? null,
+      trigger_word: body.trigger_word ?? null,
+      recommended_strength: body.recommended_strength ?? null,
+      license_status: body.license_status ?? 'unverified',
+      license: mockLicenseInfo(body.license_status ?? 'unverified'),
+      status: body.status ?? 'registered',
+      notes: body.notes ?? null,
+      tags: body.tags ?? [],
+      metadata: body.metadata ?? {},
+      availability: this.mockModelAvailability(path),
+      version: 1,
+      created_by: 'mock',
+      updated_by: 'mock',
+      created_at: now,
+      updated_at: now,
+    };
+    this.libraryModels = [created, ...this.libraryModels];
+    return created;
+  }
+
+  async createLibraryCheckpoint(body: LibraryModelCreateBody): Promise<LibraryModelOut> {
+    return this.registerMockModel({ ...body, kind: 'checkpoint' }, 'checkpoint');
+  }
+
+  async createLibraryLora(body: LibraryModelCreateBody): Promise<LibraryModelOut> {
+    return this.registerMockModel({ ...body, kind: 'lora' }, 'lora');
+  }
+
+  async listLibraryCheckpoints(filters: LibraryModelFilters = {}): Promise<LibraryModelOut[]> {
+    const { kind: _kind, ...rest } = filters;
+    void _kind;
+    return this.listLibraryModels({ ...rest, kind: 'checkpoint' });
+  }
+
+  async listLibraryLoras(filters: LibraryModelFilters = {}): Promise<LibraryModelOut[]> {
+    const { kind: _kind, ...rest } = filters;
+    void _kind;
+    return this.listLibraryModels({ ...rest, kind: 'lora' });
+  }
+
+  async getLibraryCheckpoint(modelId: string): Promise<LibraryModelOut> {
+    const row = await this.getLibraryModel(modelId);
+    if (row.kind !== 'checkpoint') this.mockLibraryFail(404, 'not_found', { resource: 'model', id: modelId });
+    return row;
+  }
+
+  async getLibraryLora(modelId: string): Promise<LibraryModelOut> {
+    const row = await this.getLibraryModel(modelId);
+    if (row.kind !== 'lora') this.mockLibraryFail(404, 'not_found', { resource: 'model', id: modelId });
+    return row;
+  }
+
+  private async patchMockModel(
+    modelId: string,
+    expectedKind: LibraryModelKind,
+    body: LibraryModelUpdateBody,
+  ): Promise<LibraryModelOut> {
+    await delay(100);
+    const row = this.libraryModels.find((item) => item.id === modelId);
+    if (!row || row.kind !== expectedKind) this.mockLibraryFail(404, 'not_found', { resource: 'model', id: modelId });
+    const current = row as LibraryModelOut;
+    if (body.expected_version !== undefined && body.expected_version !== null && body.expected_version !== current.version) {
+      this.mockLibraryFail(409, 'stale_version', { current_version: current.version });
+    }
+    const fields = Object.keys(body).filter((key) => key !== 'expected_version');
+    if (fields.length === 0) this.mockLibraryFail(422, 'invalid_input', { fields: ['no fields to update'] });
+    const nextPath = body.path !== undefined ? this.validateMockModelPath(body.path) : current.path;
+    const nextName = body.name !== undefined ? body.name.trim() : current.name;
+    if (!nextName) this.mockLibraryFail(422, 'invalid_input', { fields: ['name'] });
+    const conflict = this.libraryModels.find(
+      (item) =>
+        item.id !== modelId &&
+        item.kind === expectedKind &&
+        (item.name.toLowerCase() === nextName.toLowerCase() || item.path.toLowerCase() === nextPath.toLowerCase()),
+    );
+    if (conflict) {
+      this.mockLibraryFail(409, 'model_conflict', {
+        field: conflict.name.toLowerCase() === nextName.toLowerCase() ? 'name' : 'path',
+        kind: expectedKind,
+        existing_id: conflict.id,
+        name: nextName,
+      });
+    }
+    const updated: LibraryModelOut = {
+      ...current,
+      ...(body.name !== undefined ? { name: nextName } : {}),
+      ...(body.path !== undefined ? { path: nextPath, availability: this.mockModelAvailability(nextPath) } : {}),
+      ...(body.base_model !== undefined ? { base_model: body.base_model } : {}),
+      ...(body.sha256 !== undefined ? { sha256: body.sha256 } : {}),
+      ...(body.size_bytes !== undefined ? { size_bytes: body.size_bytes } : {}),
+      ...(body.trigger_word !== undefined ? { trigger_word: body.trigger_word } : {}),
+      ...(body.recommended_strength !== undefined ? { recommended_strength: body.recommended_strength } : {}),
+      ...(body.status !== undefined && body.status !== null ? { status: body.status } : {}),
+      ...(body.notes !== undefined ? { notes: body.notes } : {}),
+      ...(body.tags !== undefined ? { tags: body.tags } : {}),
+      ...(body.metadata !== undefined ? { metadata: body.metadata ?? {} } : {}),
+      version: current.version + 1,
+      updated_by: 'mock',
+      updated_at: new Date().toISOString(),
+    };
+    this.libraryModels = this.libraryModels.map((item) => (item.id === modelId ? updated : item));
+    return updated;
+  }
+
+  async patchLibraryCheckpoint(modelId: string, body: LibraryModelUpdateBody): Promise<LibraryModelOut> {
+    return this.patchMockModel(modelId, 'checkpoint', body);
+  }
+
+  async patchLibraryLora(modelId: string, body: LibraryModelUpdateBody): Promise<LibraryModelOut> {
+    return this.patchMockModel(modelId, 'lora', body);
+  }
+
+  private async deleteMockModel(
+    modelId: string,
+    expectedKind: LibraryModelKind,
+  ): Promise<LibraryCardDeleteResult> {
+    await delay(80);
+    const key = `model:${modelId}`;
+    if (this.libraryDeleted.has(key)) {
+      return {
+        id: modelId,
+        deleted: true,
+        already_deleted: true,
+        deleted_at: this.libraryDeleted.get(key) ?? null,
+        event: 'library.model.deleted',
+      };
+    }
+    const row = this.libraryModels.find((item) => item.id === modelId);
+    if (!row || row.kind !== expectedKind) this.mockLibraryFail(404, 'not_found', { resource: 'model', id: modelId });
+    const now = new Date().toISOString();
+    this.libraryDeleted.set(key, now);
+    this.libraryModels = this.libraryModels.filter((item) => item.id !== modelId);
+    return { id: modelId, deleted: true, already_deleted: false, deleted_at: now, event: 'library.model.deleted' };
+  }
+
+  async deleteLibraryCheckpoint(modelId: string): Promise<LibraryCardDeleteResult> {
+    return this.deleteMockModel(modelId, 'checkpoint');
+  }
+
+  async deleteLibraryLora(modelId: string): Promise<LibraryCardDeleteResult> {
+    return this.deleteMockModel(modelId, 'lora');
+  }
+
+  private mockDeriveLibraryKind(filename: string, contentType: string): string {
+    const media = contentType.split(';')[0].trim().toLowerCase();
+    if (media.startsWith('image/')) return 'image';
+    if (media.startsWith('audio/')) return 'audio';
+    if (media.startsWith('video/')) return 'video';
+    if (media.startsWith('text/') || media === 'application/json' || media === 'application/xml') return 'text';
+    const ext = filename.includes('.') ? filename.slice(filename.lastIndexOf('.') + 1).toLowerCase() : '';
+    if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tif', 'tiff'].includes(ext)) return 'image';
+    if (['wav', 'mp3', 'm4a', 'flac', 'ogg', 'aac', 'opus'].includes(ext)) return 'audio';
+    if (['mp4', 'mov', 'webm', 'mkv', 'avi'].includes(ext)) return 'video';
+    if (['txt', 'md', 'json', 'srt', 'ass', 'vtt', 'csv', 'edl', 'fcpxml', 'xml', 'yaml', 'yml'].includes(ext)) return 'text';
+    return 'other';
+  }
+
+  async uploadLibraryAsset(body: LibraryUploadBody): Promise<LibraryAssetOut> {
+    await delay(140);
+    const raw = (body.data_base64 ?? '').trim();
+    if (!raw) this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'data_base64']] });
+    const filename = (body.filename ?? '').trim();
+    if (!filename) this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'filename']] });
+    const maxBytes = 25 * 1024 * 1024;
+    const mediaHint = raw.startsWith('data:') ? raw.slice(5).split(';')[0] : '';
+    const size = mockBase64ByteLength(raw);
+    if (size > maxBytes) {
+      this.mockLibraryFail(413, 'payload_too_large', { limit_bytes: maxBytes, size_bytes: size });
+    }
+    const contentType = (body.content_type ?? '').trim() || mediaHint || 'application/octet-stream';
+    const kind = this.mockDeriveLibraryKind(filename, contentType);
+    const sha256 = mockHashHex(`${filename}:${raw.length}:${raw.slice(0, 64)}:${raw.slice(-64)}`);
+    const existing = this.libraryAssets.find(
+      (item) => item.deleted_at === null && item.sha256 === sha256 && item.filename.toLowerCase() === filename.toLowerCase(),
+    );
+    if (existing) {
+      return { ...existing, reused: true };
+    }
+    const now = new Date().toISOString();
+    const id = this.mockLibraryId('asset');
+    const created: LibraryAssetOut = {
+      id,
+      kind,
+      filename,
+      content_type: contentType,
+      size_bytes: size,
+      sha256,
+      path: `library/uploads/${sha256.slice(0, 2)}/${sha256}/${filename}`,
+      content_url: `/api/v1/library/assets/${encodeURIComponent(id)}/content`,
+      thumb_url: `/api/v1/library/assets/${encodeURIComponent(id)}/thumb`,
+      source: body.source ?? 'upload',
+      license_status: 'unverified',
+      license: mockLicenseInfo('unverified'),
+      episode_id: body.episode_id ?? null,
+      series_id: body.episode_id ? 'ollie' : null,
+      tags: body.tags ?? [],
+      metadata: body.metadata ?? {},
+      notes: body.notes ?? null,
+      status: 'active',
+      version: 1,
+      created_by: 'mock',
+      updated_by: 'mock',
+      created_at: now,
+      updated_at: now,
+      deleted_at: null,
+      reused: false,
+    };
+    this.libraryAssets = [created, ...this.libraryAssets];
+    return created;
+  }
+
+  async listLibraryAssets(filters: LibraryAssetFilters = {}): Promise<LibraryAssetListPage> {
+    await delay(20);
+    const limit = filters.limit ?? 24;
+    const offset = filters.offset ?? 0;
+    const rows = this.libraryAssets.filter((row) => {
+      if (row.deleted_at !== null) return false;
+      if (filters.kind && row.kind !== filters.kind) return false;
+      if (filters.license_status && row.license_status !== filters.license_status) return false;
+      if (filters.status && row.status !== filters.status) return false;
+      if (filters.source && row.source !== filters.source) return false;
+      if (filters.episode_id && row.episode_id !== filters.episode_id) return false;
+      return true;
+    });
+    const total = rows.length;
+    const items = rows.slice(offset, offset + limit);
+    const nextOffset = offset + items.length < total ? offset + items.length : null;
+    return { items, total, limit, offset, nextOffset, headersAvailable: true };
+  }
+
+  async getLibraryAsset(assetId: string): Promise<LibraryAssetOut> {
+    await delay(20);
+    const row = this.libraryAssets.find((item) => item.id === assetId && item.deleted_at === null);
+    if (!row) this.mockLibraryFail(404, 'not_found', { resource: 'asset', id: assetId });
+    return row;
+  }
+
+  async fetchLibraryAssetBlob(assetId: string, variant: 'thumb' | 'content'): Promise<AssetBlobResult> {
+    await delay(20);
+    const row = this.libraryAssets.find((item) => item.id === assetId && item.deleted_at === null);
+    if (!row) {
+      this.mockLibraryFail(404, variant === 'thumb' ? 'not_found' : 'asset_content_missing', {
+        resource: variant === 'thumb' ? 'asset' : 'asset_content',
+        id: assetId,
+      });
+    }
+    const asset = row as LibraryAssetOut;
+    const blob = mockLibraryAssetBlob(asset, variant);
+    return { blob, contentType: blob.type || 'application/octet-stream' };
+  }
+
+  async deleteLibraryAsset(assetId: string, options?: { purge?: boolean }): Promise<LibraryAssetDeleteResult> {
+    await delay(100);
+    const row = this.libraryAssets.find(
+      (item) => item.id === assetId,
+    );
+    if (!row) this.mockLibraryFail(404, 'not_found', { resource: 'asset', id: assetId });
+    const asset = row as LibraryAssetOut;
+    const purge = Boolean(options?.purge);
+    if (asset.deleted_at !== null) {
+      return {
+        id: assetId,
+        deleted: true,
+        already_deleted: true,
+        purged: purge,
+        status: asset.status,
+        deleted_at: asset.deleted_at,
+        event: 'library.asset.deleted',
+      };
+    }
+    const now = new Date().toISOString();
+    const updated: LibraryAssetOut = { ...asset, status: 'deleted', deleted_at: now, updated_at: now, version: asset.version + 1 };
+    this.libraryAssets = this.libraryAssets.map((item) => (item.id === assetId ? updated : item));
+    return {
+      id: assetId,
+      deleted: true,
+      already_deleted: false,
+      purged: purge,
+      status: 'deleted',
+      deleted_at: now,
+      event: 'library.asset.deleted',
+    };
+  }
+
+  async setLibraryAssetLicense(
+    assetId: string,
+    body: LibraryLicenseUpdateBody,
+  ): Promise<LibraryLicenseUpdateResult> {
+    await delay(100);
+    const allowed = ['unverified', 'verified', 'restricted', 'rejected'];
+    if (!allowed.includes(body.license_status)) {
+      this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'license_status']] });
+    }
+    const assetRow = this.libraryAssets.find((item) => item.id === assetId);
+    const modelRow = this.libraryModels.find((item) => item.id === assetId);
+    if (!assetRow && !modelRow) this.mockLibraryFail(404, 'not_found', { resource: 'asset', id: assetId });
+    if (body.expected_version !== undefined && body.expected_version !== null) {
+      const version = assetRow ? assetRow.version : modelRow?.version ?? 1;
+      if (body.expected_version !== version) {
+        this.mockLibraryFail(409, 'stale_version', { current_version: version });
+      }
+    }
+    const now = new Date().toISOString();
+    const synced: string[] = [];
+    let updatedAsset: LibraryAssetOut | null = null;
+    let updatedModel: LibraryModelOut | null = null;
+    if (assetRow) {
+      const license: LibraryLicenseInfo = {
+        status: body.license_status,
+        evidence: body.evidence ?? null,
+        notes: body.notes ?? null,
+        verified_by: 'mock-admin',
+        verified_at: now,
+      };
+      updatedAsset = {
+        ...assetRow,
+        license_status: body.license_status,
+        license,
+        version: assetRow.version + 1,
+        updated_by: 'mock-admin',
+        updated_at: now,
+      };
+      this.libraryAssets = this.libraryAssets.map((item) => (item.id === assetId ? (updatedAsset as LibraryAssetOut) : item));
+      synced.push('library_asset');
+    }
+    if (modelRow) {
+      const license: LibraryLicenseInfo = {
+        status: body.license_status,
+        evidence: body.evidence ?? null,
+        notes: body.notes ?? null,
+        verified_by: 'mock-admin',
+        verified_at: now,
+      };
+      updatedModel = {
+        ...modelRow,
+        license_status: body.license_status,
+        license,
+        version: modelRow.version + 1,
+        updated_by: 'mock-admin',
+        updated_at: now,
+      };
+      this.libraryModels = this.libraryModels.map((item) => (item.id === assetId ? (updatedModel as LibraryModelOut) : item));
+      synced.push('library_model');
+    }
+    return {
+      id: assetId,
+      license_status: body.license_status,
+      evidence: body.evidence ?? null,
+      notes: body.notes ?? null,
+      verified_by: 'mock-admin',
+      verified_at: now,
+      synced,
+      skipped: [],
+      asset: updatedAsset,
+      model: updatedModel,
+      event: 'library.license.updated',
+    };
+  }
+
+  /* 聲音卡 PATCH／同意 metadata／Skill PATCH（W4）；mock 不發 HTTP、不記任何同意文件內容 */
+
+  async patchVoice(voiceId: string, body: VoicePatchBody): Promise<VoiceOut> {
+    await delay(100);
+    if (voiceId === 'voice_missing') this.mockLibraryFail(404, 'not_found', { resource: 'voice', id: voiceId });
+    const overrides = this.voiceOverrides.get(voiceId) ?? {};
+    const current = mockVoice(voiceId, overrides);
+    if (body.expected_version !== undefined && body.expected_version !== null && body.expected_version !== current.version) {
+      this.mockLibraryFail(409, 'stale_version', { current_version: current.version });
+    }
+    const fields = Object.keys(body).filter((key) => key !== 'expected_version');
+    if (fields.length === 0) this.mockLibraryFail(422, 'invalid_input', { fields: ['no fields to update'] });
+    if (body.name !== undefined && !body.name.trim()) {
+      this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'name']] });
+    }
+    if (body.language !== undefined && body.language.trim().length < 2) {
+      this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'language']] });
+    }
+    const updated: VoiceOut = {
+      ...current,
+      ...(body.name !== undefined ? { name: body.name.trim() } : {}),
+      ...(body.role !== undefined ? { role: body.role } : {}),
+      ...(body.language !== undefined ? { language: body.language } : {}),
+      ...(body.description !== undefined ? { description: body.description } : {}),
+      ...(body.style !== undefined ? { style: body.style } : {}),
+      ...(body.tags !== undefined && body.tags !== null ? { tags: body.tags } : {}),
+      version: current.version + 1,
+      updated_at: new Date().toISOString(),
+    };
+    this.voiceOverrides.set(voiceId, {
+      ...overrides,
+      name: updated.name,
+      role: updated.role,
+      language: updated.language,
+      description: updated.description,
+      style: updated.style,
+      tags: updated.tags,
+      version: updated.version,
+      updated_at: updated.updated_at,
+    });
+    return updated;
+  }
+
+  async updateVoiceConsent(voiceId: string, body: VoiceConsentUpdateBody): Promise<VoiceConsentUpdateOut> {
+    await delay(120);
+    if (voiceId === 'voice_revoked' || voiceId === 'voice_mock_revoked') {
+      this.mockLibraryFail(409, 'voice_consent_revoked', { voice_id: voiceId });
+    }
+    const overrides = this.voiceOverrides.get(voiceId) ?? {};
+    const current = mockVoice(voiceId, voiceId === 'voice_mock_2' ? { status: 'draft', ...overrides } : overrides);
+    if (body.expected_version !== undefined && body.expected_version !== null && body.expected_version !== current.version) {
+      this.mockLibraryFail(409, 'stale_version', { current_version: current.version });
+    }
+    if (!/^[A-Za-z0-9+/=_-]{8,256}$/.test(body.consent_hash ?? '')) {
+      this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'consent_hash']] });
+    }
+    const allowedScopes = ['dubbing', 'clone', 'training', 'marketing', 'all'];
+    const scopes = Array.from(new Set((body.consent_scope ?? []).map((scope) => String(scope).trim().toLowerCase())));
+    if (scopes.length === 0 || scopes.some((scope) => !allowedScopes.includes(scope))) {
+      this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'consent_scope']] });
+    }
+    if (!body.expires_at || Number.isNaN(Date.parse(body.expires_at))) {
+      this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'expires_at']] });
+    }
+    const attachment = body.attachment ?? null;
+    if (attachment?.sha256 && !/^[0-9a-fA-F]{64}$/.test(attachment.sha256)) {
+      this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'attachment', 'sha256']] });
+    }
+    const now = new Date().toISOString();
+    const signedAt = body.consent_signed_at || now;
+    const consentRecord: VoiceConsentRecordOut = {
+      id: this.mockLibraryId('vc'),
+      voice_id: voiceId,
+      consent_hash: body.consent_hash,
+      consent_scope: scopes,
+      purpose: body.purpose ?? null,
+      signed_at: signedAt,
+      expires_at: body.expires_at,
+      document_path: attachment?.path ?? null,
+      attachment,
+      granted_by: attachment?.signed_by ?? 'mock-agent',
+      created_by: 'mock-agent',
+      created_at: now,
+      revoked_at: null,
+    };
+    const updatedVoice: VoiceOut = {
+      ...current,
+      status: ['draft', 'designed'].includes(current.status ?? '') ? 'active' : current.status,
+      consent: {
+        hash: body.consent_hash,
+        scope: scopes,
+        signed_at: signedAt,
+        expires_at: body.expires_at,
+        revoked_at: current.consent.revoked_at,
+      },
+      consent_valid: {
+        dubbing: { valid: scopes.includes('dubbing') || scopes.includes('all'), reasons: scopes.includes('dubbing') || scopes.includes('all') ? [] : ['voice_consent_scope_denied'] },
+        clone: { valid: scopes.includes('clone') || scopes.includes('all'), reasons: scopes.includes('clone') || scopes.includes('all') ? [] : ['voice_consent_scope_denied'] },
+      },
+      version: current.version + 1,
+      updated_at: now,
+    };
+    this.voiceOverrides.set(voiceId, {
+      ...overrides,
+      status: updatedVoice.status,
+      consent: updatedVoice.consent,
+      consent_valid: updatedVoice.consent_valid,
+      version: updatedVoice.version,
+      updated_at: updatedVoice.updated_at,
+    });
+    return { voice: updatedVoice, consent: consentRecord, event: 'voice.consent_updated' };
+  }
+
+  async patchTrainingSkill(skillId: string, body: TrainingSkillPatchBody): Promise<TrainingSkillOut> {
+    await delay(100);
+    const base =
+      skillId === 'skill_mock_2'
+        ? mockSkill('skill_mock_2', { name: 'ollie-firstframe-qwen', semver: '1.0.0', trigger_word: '3dsrx', status: 'promoted' })
+        : skillId === 'skill_mock_1'
+          ? mockSkill('skill_mock_1')
+          : null;
+    if (!base) this.mockLibraryFail(404, 'not_found', { resource: 'skill', id: skillId });
+    const overrides = this.skillOverrides.get(skillId) ?? {};
+    const current = { ...(base as TrainingSkillOut), ...overrides } as TrainingSkillOut;
+    if (body.expected_version !== undefined && body.expected_version !== null && body.expected_version !== current.version) {
+      this.mockLibraryFail(409, 'stale_version', { current_version: current.version });
+    }
+    const fields = Object.keys(body).filter((key) => key !== 'expected_version');
+    if (fields.length === 0) this.mockLibraryFail(422, 'invalid_input', { fields: ['no fields to update'] });
+    if (body.trigger_word !== undefined) {
+      const other = skillId === 'skill_mock_1' ? '3dsrx' : '3dsrx_ollie';
+      if (body.trigger_word.toLowerCase() === other) {
+        this.mockLibraryFail(409, 'trigger_word_conflict', {
+          skill_id: skillId,
+          trigger_word: body.trigger_word,
+          conflict: { trigger_word: body.trigger_word, message: 'trigger_word already used by another active skill' },
+        });
+      }
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(body.trigger_word)) {
+        this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'trigger_word']] });
+      }
+    }
+    if (body.recommended_strength !== undefined && (body.recommended_strength < 0 || body.recommended_strength > 2)) {
+      this.mockLibraryFail(422, 'invalid_input', { fields: [['body', 'recommended_strength']] });
+    }
+    const toList = (value: string[] | string | null | undefined, fallback: string[]): string[] => {
+      if (value === undefined || value === null) return fallback;
+      if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean);
+      return value.split(',').map((item) => item.trim()).filter(Boolean);
+    };
+    const updated = mockSkill(skillId, {
+      ...current,
+      ...(body.trigger_word !== undefined ? { trigger_word: body.trigger_word } : {}),
+      ...(body.recommended_strength !== undefined ? { recommended_strength: body.recommended_strength } : {}),
+      ...(body.compatible_engine_versions !== undefined
+        ? { compatible_engine_versions: toList(body.compatible_engine_versions, current.compatible_engine_versions) }
+        : {}),
+      ...(body.known_failures !== undefined ? { known_failures: toList(body.known_failures, current.known_failures) } : {}),
+      ...(body.prohibited_uses !== undefined ? { prohibited_uses: toList(body.prohibited_uses, current.prohibited_uses) } : {}),
+      ...(body.notes !== undefined ? { notes: body.notes } : {}),
+      ...(body.tags !== undefined ? { tags: toList(body.tags, current.tags) } : {}),
+      ...(body.license !== undefined ? { license: body.license } : {}),
+      version: current.version + 1,
+      updated_at: new Date().toISOString(),
+    });
+    this.skillOverrides.set(skillId, {
+      ...overrides,
+      trigger_word: updated.trigger_word,
+      recommended_strength: updated.recommended_strength,
+      compatible_engine_versions: updated.compatible_engine_versions,
+      known_failures: updated.known_failures,
+      prohibited_uses: updated.prohibited_uses,
+      notes: updated.notes,
+      tags: updated.tags,
+      license: updated.license,
+      version: updated.version,
+      updated_at: updated.updated_at,
+    });
+    return updated;
+  }
+
+  /* Operations（W4 唯讀；mock 回示意資料，C: 掃描刻意回 unknown／scan_executed=false） */
+
+  async systemDisk(): Promise<SystemDiskOut> {
+    await delay(20);
+    return mockDiskUsage();
+  }
+
+  async systemCScan(): Promise<CScanStatusOut> {
+    await delay(20);
+    return mockCScanStatus();
+  }
+
+  async systemBackups(): Promise<BackupsStatusOut> {
+    await delay(20);
+    return mockBackupsStatus();
+  }
+
+  async listGpuLeases(filters: GpuLeaseFilters = {}): Promise<GpuLeasesResponse> {
+    await delay(20);
+    const response = mockGpuLeases();
+    const leases = response.leases.filter((lease) => {
+      if (filters.state && lease.state !== filters.state) return false;
+      if (filters.job_type && lease.job_type !== filters.job_type) return false;
+      if (filters.active !== undefined && (lease.state === 'active' && !lease.expired) !== filters.active) return false;
+      return true;
+    });
+    const page = leases.slice(0, filters.limit ?? 200);
+    return { ...response, leases: page, count: page.length };
+  }
 }
 
 /* ── SSE helper（fetch stream；帶 Bearer，避免 EventSource 不能帶 Authorization 的限制） ── */
@@ -5035,6 +6701,18 @@ export function assetBlobPath(
   baseUrl: string = getApiBaseUrl(),
 ): string {
   return `${normalizeBaseUrl(baseUrl)}/assets/${encodeURIComponent(assetId)}/${variant}`;
+}
+
+/**
+ * Library asset 縮圖／內容端點路徑（GET /library/assets/{id}/thumb|content）。
+ * 同樣需要 Authorization: Bearer；token 不可放 URL，實際讀取一律走 api.fetchLibraryAssetBlob()。
+ */
+export function libraryAssetBlobPath(
+  assetId: string,
+  variant: 'thumb' | 'content' = 'thumb',
+  baseUrl: string = getApiBaseUrl(),
+): string {
+  return `${normalizeBaseUrl(baseUrl)}/library/assets/${encodeURIComponent(assetId)}/${variant}`;
 }
 
 /* ── 工廠與全域單例 ─────────────────────────────────────── */
