@@ -68,9 +68,18 @@ def test_produce_validation_scopes_events_and_idempotency(tmp_path):
             "prompt_tasks": "succeeded",
             "renders": "awaiting_prompt",
             "reviews": "awaiting_prompt",
+            "cut_draft": "skipped",
+            "assemble": "skipped",
+            "subtitles": "skipped",
+            "dialogue_check": "skipped",
         }
         assert "not implemented" in doc["message"].lower()
         assert "deliver" in doc["result"]["not_implemented"]
+        assert doc["handoff"]["pending_review_ids"] == []
+        assert doc["cut_id"] is None
+        assert doc["links"]["delivery_audit"] == (
+            f"/api/v1/episodes/{episode_id}/delivery-audit"
+        )
 
         fetched = env.get("reader", f"/productions/{production_id}")
         assert fetched.status_code == 200, fetched.text
@@ -82,6 +91,10 @@ def test_produce_validation_scopes_events_and_idempotency(tmp_path):
             "prompt_tasks",
             "renders",
             "reviews",
+            "cut_draft",
+            "assemble",
+            "subtitles",
+            "dialogue_check",
         ]
         assert env.get("reader", "/productions/prod_missing").status_code == 404
         assert env.get("other", f"/productions/{production_id}").status_code == 403
@@ -102,7 +115,16 @@ def test_produce_validation_scopes_events_and_idempotency(tmp_path):
         assert payload["actor"] == "writer"
         assert payload["status"] == "queued"
         assert payload["dry_run"] is False
-        assert payload["stages"] == ["validate", "prompt_tasks", "renders", "reviews"]
+        assert payload["stages"] == [
+            "validate",
+            "prompt_tasks",
+            "renders",
+            "reviews",
+            "cut_draft",
+            "assemble",
+            "subtitles",
+            "dialogue_check",
+        ]
 
         replay = env.post(
             "writer",
