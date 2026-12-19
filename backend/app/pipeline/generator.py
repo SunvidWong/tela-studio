@@ -161,7 +161,6 @@ def generate_with_retries(
     max_retries: int = 2,
 ) -> GenerationResult:
     """Call the generator, feeding validation errors back, up to 1+max_retries times."""
-    generator_name = getattr(generator, "name", type(generator).__name__)
     feedback: list[Problem] = []
     attempts: list[GenerateAttempt] = []
     for attempt in range(1, max_retries + 2):
@@ -218,7 +217,7 @@ def generate_with_retries(
                 script=script,
                 problems=problems,
                 attempts=attempts,
-                generator=generator_name,
+                generator=getattr(generator, "name", type(generator).__name__),
             )
         feedback = problems
     return GenerationResult(
@@ -226,5 +225,5 @@ def generate_with_retries(
         script=None,
         problems=feedback,
         attempts=attempts,
-        generator=generator_name,
+        generator=getattr(generator, "name", type(generator).__name__),
     )

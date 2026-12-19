@@ -14,6 +14,7 @@ from ..core.models import ApiError, Conflict
 from . import service
 from .generator import DeterministicStoryboardGenerator, StoryboardGenerator
 from .migrations import ensure_schema
+from .provider_generator import build_provider_generator
 from .models import (
     AudioPolicyUpdate,
     DiffResponse,
@@ -49,7 +50,46 @@ def ensure_ready(request: Request) -> None:
 
 def get_generator(request: Request) -> StoryboardGenerator:
     generator = getattr(request.app.state, "storyboard_generator", None)
-    return generator or DeterministicStoryboardGenerator()
+    if generator is not None:
+        return generator
+    provider_generator = build_provider_generator(request)
+    if provider_generator is not None:
+        return provider_generator
+    return DeterministicStoryboardGenerator()
+
+
+def flush_provider_usage(request: Request, generator: StoryboardGenerator) -> None:
+    """Persist provider usage recorded during a transaction-bound generation."""
+
+    pop_usage = getattr(generator, "pop_usage", None)
+    if not callable(pop_usage):
+        return
+    records = pop_usage()
+    if not records:
+        return
+    generation = getattr(request.app.state, "generation", None)
+    providers = getattr(generation, "providers", None)
+    if providers is None:
+        return
+    for record in records:
+        try:
+            providers.record_call(
+                task=record["task"],
+                provider=record["provider"],
+                model=record["model"],
+                episode=record["episode"],
+                usage=record.get("usage"),
+                cost_microcredits=int(record.get("cost_microcredits") or 0),
+                data_types=("text",),
+                content_hash="",
+                request_id=record.get("request_id"),
+                model_snapshot=record.get("model_snapshot"),
+                latency_ms=int(record.get("latency_ms") or 0),
+                status=record.get("status", "ok"),
+                series_id=record.get("series_id"),
+            )
+        except Exception:  # noqa: BLE001 - usage mirroring must not fail the request
+            continue
 
 
 router = APIRouter(
@@ -275,16 +315,19 @@ def generate_script(
     generator: Generator,
     key: OptionalKey = None,
 ):
-    return _mutate(
-        request,
-        user,
-        key,
-        body,
-        lambda db: (
-            service.generate_script(db, user, episode_id, body, generator),
-            200,
-        ),
-    )
+    try:
+        return _mutate(
+            request,
+            user,
+            key,
+            body,
+            lambda db: (
+                service.generate_script(db, user, episode_id, body, generator),
+                200,
+            ),
+        )
+    finally:
+        flush_provider_usage(request, generator)
 
 
 @router.get(

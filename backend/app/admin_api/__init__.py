@@ -8,7 +8,8 @@ Provides the W3 backend gaps:
 * ``GET /api/v1/assets``, ``GET /api/v1/assets/{id}``,
   ``GET /api/v1/assets/{id}/thumb`` and ``GET /api/v1/assets/{id}/content``.
 * ``GET /api/v1/audit/events`` (read or admin; scrubbed core event log).
-* ``POST /api/v1/episodes/{ep}/produce`` (validated 202 planning stub).
+* ``POST /api/v1/episodes/{ep}/produce`` moved to ``app.production.router``
+  (``admin_api.produce`` remains as a compatibility shim).
 
 Mount with ``include_admin_router(app)`` from ``app.main.create_app``.
 """
@@ -38,4 +39,3 @@ __all__ = [
     "include_admin_router",
     "router",
 ]
-
