@@ -15,6 +15,7 @@ from test_generation_support import (  # noqa: F401 (fixtures)
     parse_sse,
 )
 
+from app.engine.base import RenderResult
 from app.engine.mock import MockEngine
 from app.engine.tela import TelaAdapter
 from app.jobs.models import JobState
@@ -397,36 +398,99 @@ def test_cancel_running_job_stops_engine(env):
     env.fast_scheduler()
     slow = MockEngine(name="slow", render_seconds=1.0)
     env.runtime.register_engine("slow", slow, type="mock")
-    submitted = submit(env, body={**VIDEO, "engine": "slow"}, key="slow-1").json()
+    for index in range(5):
+        submitted = submit(env, body={**VIDEO, "engine": "slow"}, key=f"slow-{index}").json()
+        job_id = submitted["job_id"]
+        outcome_box: dict = {}
+
+        def run(box=outcome_box):
+            box["outcome"] = env.run_job()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if env.runtime.store.get(job_id).state is JobState.RUNNING:
+                break
+            time.sleep(0.01)
+        assert env.runtime.store.get(job_id).state is JobState.RUNNING
+        response = env.post("writer", f"/jobs/{job_id}/cancel")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        # Cooperative cancellation settles within cancel_grace, so the cancel
+        # response deterministically reports the final cancelled state (no
+        # race between response construction and the scheduler transition).
+        assert body["status"] == "cancelled"
+        assert body["cancel_requested"] is True
+        assert body["render"]["status"] == "cancelled"
+        thread.join(5)
+        assert not thread.is_alive()
+        outcome = outcome_box["outcome"]
+        assert outcome is not None and outcome.state == "cancelled"
+        detail = env.get("reader", f"/jobs/{job_id}").json()
+        assert detail["status"] == "cancelled"
+        assert detail["render"]["status"] == "cancelled"
+        assert detail["events"][-1]["payload"]["state"] == "cancelled"
+        assert env.runtime.gpu.manager.active == {}
+        assert env.db_rows("SELECT state FROM gpu_lease WHERE target=?", (job_id,))[0][
+            "state"
+        ] == "released"
+
+
+class _StubbornEngine(MockEngine):
+    """Ignores the cancel token until the test releases it."""
+
+    def __init__(self):
+        super().__init__(name="stubborn", render_seconds=0.0)
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def render(self, spec, *, cancel=None, on_progress=None):
+        self.started.set()
+        self.release.wait(5)
+        return RenderResult(
+            success=False,
+            error="cancelled",
+            error_code="cancelled",
+            retryable=False,
+            elapsed=0.0,
+            cancelled=True,
+        )
+
+
+def test_cancel_running_job_bounded_wait_reports_running_then_cancelled(env):
+    from dataclasses import replace
+
+    env.fast_scheduler()
+    env.runtime.scheduler.config = replace(env.runtime.scheduler.config, cancel_grace=0.15)
+    stubborn = _StubbornEngine()
+    env.runtime.register_engine("stubborn", stubborn, type="mock")
+    submitted = submit(env, body={**VIDEO, "engine": "stubborn"}, key="stubborn-1").json()
+    job_id = submitted["job_id"]
     outcome_box: dict = {}
-
-    def run():
-        outcome_box["outcome"] = env.run_job()
-
-    thread = threading.Thread(target=run, daemon=True)
+    thread = threading.Thread(target=lambda: outcome_box.setdefault("outcome", env.run_job()), daemon=True)
     thread.start()
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        if env.runtime.store.get(submitted["job_id"]).state is JobState.RUNNING:
-            break
-        time.sleep(0.01)
-    assert env.runtime.store.get(submitted["job_id"]).state is JobState.RUNNING
-    response = env.post("writer", f"/jobs/{submitted['job_id']}/cancel")
+    assert stubborn.started.wait(5)
+    started = time.monotonic()
+    response = env.post("writer", f"/jobs/{job_id}/cancel")
+    elapsed = time.monotonic() - started
     assert response.status_code == 200, response.text
-    assert response.json()["status"] == "running"
-    assert response.json()["cancel_requested"] is True
+    body = response.json()
+    # Engine has not acknowledged the cancel token yet: the endpoint waits the
+    # bounded cancel_grace then reports running + cancel_requested=True.
+    assert body["status"] == "running"
+    assert body["cancel_requested"] is True
+    assert 0.1 <= elapsed < 2.0
+    assert thread.is_alive()
+    stubborn.release.set()
     thread.join(5)
     assert not thread.is_alive()
     outcome = outcome_box["outcome"]
     assert outcome is not None and outcome.state == "cancelled"
-    detail = env.get("reader", f"/jobs/{submitted['job_id']}").json()
+    detail = env.get("reader", f"/jobs/{job_id}").json()
     assert detail["status"] == "cancelled"
-    assert detail["render"]["status"] == "cancelled"
-    assert detail["events"][-1]["payload"]["state"] == "cancelled"
+    assert detail["cancel_requested"] is True
     assert env.runtime.gpu.manager.active == {}
-    assert env.db_rows("SELECT state FROM gpu_lease WHERE target=?", (submitted["job_id"],))[0][
-        "state"
-    ] == "released"
 
 
 def test_retake_new_version_old_kept_and_seed_lineage(env):
