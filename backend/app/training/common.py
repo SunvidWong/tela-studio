@@ -155,7 +155,7 @@ def atomic_write_text(root: Path, relative: str, text: str) -> Path:
         raise Error("invalid_path", 422, path=relative)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(text, encoding="utf8")
+    tmp.write_text(text, encoding="utf8", newline="\n")
     os.replace(tmp, target)
     return target
 

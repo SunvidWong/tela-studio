@@ -68,7 +68,8 @@ def atomic_write_text(path: Path | str, text: str) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
-    tmp.write_text(text, encoding="utf8")
+    # newline="\n" keeps artifact bytes (and checksums) identical on Windows.
+    tmp.write_text(text, encoding="utf8", newline="\n")
     os.replace(tmp, target)
     return target
 
@@ -110,6 +111,7 @@ def file_info(path: Path | str) -> dict:
 
 def relative_name(root: Path | str, path: Path | str) -> str:
     try:
-        return str(Path(path).resolve().relative_to(Path(root).resolve()))
+        # POSIX separators keep checksum keys stable across Windows and POSIX.
+        return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
     except ValueError:
         return str(path)
