@@ -1,3 +1,4 @@
+import json
 import threading
 import time
 from pathlib import Path
@@ -10,7 +11,13 @@ from app.jobs.gpu import FakeGpuLeaseClient
 from app.jobs.memory_store import InMemoryJobStore
 from app.jobs.models import JobState
 from app.jobs.queue import JobQueue, QueuePolicy
-from app.jobs.scheduler import ReconcileReport, Scheduler, SchedulerConfig, reconcile_orphans
+from app.jobs.scheduler import (
+    OUTPUT_SUFFIXES,
+    ReconcileReport,
+    Scheduler,
+    SchedulerConfig,
+    reconcile_orphans,
+)
 
 GB = 1024
 
@@ -232,3 +239,107 @@ def test_reconcile_parks_after_repeated_orphaning(tmp_path):
         q.claim_next("w")
         reconcile_orphans(q.store, tmp_path / "out", clock=clock, stale_all=True)
     assert q.store.get(j.id).state is JobState.PARKED
+
+
+def first_frame_payload():
+    return {
+        "spec": RenderSpec(
+            prompt="fox face closeup",
+            frames=1,
+            extra={"render_type": "first_frame"},
+        ).to_dict()
+    }
+
+
+def test_output_suffixes_cover_png_and_orphan_scan_recognizes_png(tmp_path):
+    assert ".png" in OUTPUT_SUFFIXES and ".mp4" in OUTPUT_SUFFIXES
+    assert ".png.part" in OUTPUT_SUFFIXES
+    out = tmp_path / "out"
+    out.mkdir()
+    q, sched, eng, clock = build(tmp_path)
+    j, _ = q.submit(first_frame_payload())
+    q.claim_next("w")
+    (out / f"{j.id}.png").write_bytes(b"png")
+    (out / f"{j.id}.sidecar.json").write_text(
+        json.dumps(
+            {
+                "schema": "tela.render.sidecar/1",
+                "render_id": j.id,
+                "job_id": j.id,
+                "status": "succeeded",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (out / "stranger.png").write_bytes(b"orphan-png")
+    report = reconcile_orphans(q.store, out, clock=clock, stale_all=True)
+    assert [Path(p).name for p in report.orphan_files] == ["stranger.png"]
+    # Known job .sidecar.json maps back to the render stem, not an orphan.
+    assert not any(p.endswith(".sidecar.json") for p in report.orphan_files)
+
+
+def test_reconcile_adopts_first_frame_png_with_engine_sidecar(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    q, sched, eng, clock = build(tmp_path)
+    j, _ = q.submit(first_frame_payload())
+    q.claim_next("w")
+    (out / f"{j.id}.png").write_bytes(b"\x89PNG\r\n")
+    (out / f"{j.id}.json").write_text(
+        json.dumps({"complete": True, "frames": 1, "output": f"{j.id}.png"}),
+        encoding="utf-8",
+    )
+    report = reconcile_orphans(q.store, out, clock=clock, stale_all=True)
+    assert report.adopted == [j.id] and report.requeued == []
+    stored = q.store.get(j.id)
+    assert stored.state is JobState.SUCCEEDED
+    assert stored.result["adopted"] is True
+    assert stored.result["output_path"].endswith(f"{j.id}.png")
+    assert stored.result["sidecar_path"].endswith(f"{j.id}.json")
+
+
+def test_reconcile_adopts_first_frame_png_with_generation_sidecar(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    q, sched, eng, clock = build(tmp_path)
+    j, _ = q.submit(first_frame_payload())
+    q.claim_next("w")
+    (out / f"{j.id}.png").write_bytes(b"\x89PNG\r\n")
+    (out / f"{j.id}.sidecar.json").write_text(
+        json.dumps(
+            {
+                "schema": "tela.render.sidecar/1",
+                "render_id": j.id,
+                "job_id": j.id,
+                "status": "succeeded",
+                "output": str(out / f"{j.id}.png"),
+                "frames": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = reconcile_orphans(q.store, out, clock=clock, stale_all=True)
+    assert report.adopted == [j.id] and report.requeued == []
+    stored = q.store.get(j.id)
+    assert stored.state is JobState.SUCCEEDED
+    assert stored.result["output_path"].endswith(f"{j.id}.png")
+    assert stored.result["sidecar_path"].endswith(f"{j.id}.sidecar.json")
+    assert report.orphan_files == []
+
+
+def test_reconcile_requeues_and_cleans_first_frame_png_without_sidecar(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    q, sched, eng, clock = build(tmp_path)
+    j, _ = q.submit(first_frame_payload())
+    q.claim_next("w")
+    (out / f"{j.id}.png.part").write_bytes(b"half")
+    (out / f"{j.id}.png").write_bytes(b"png-without-sidecar")
+    report = reconcile_orphans(q.store, out, clock=clock, stale_all=True)
+    assert report.requeued == [j.id] and report.adopted == []
+    assert sorted(Path(p).name for p in report.partials_removed) == [
+        f"{j.id}.png",
+        f"{j.id}.png.part",
+    ]
+    assert list(out.glob(f"{j.id}.*")) == []
+    assert q.store.get(j.id).state is JobState.QUEUED

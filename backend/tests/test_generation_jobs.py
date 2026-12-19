@@ -1,13 +1,16 @@
 """Render / retake / free-render job API, scheduler execution, sidecars, events."""
 from __future__ import annotations
 
+import base64
 import json
 import threading
 import time
 
+import httpx
 import pytest
 
 from app.engine.mock import MockEngine
+from app.engine.tela import TelaAdapter
 from app.jobs.models import JobState
 from test_generation_support import (  # noqa: F401 (fixtures)
     BASE,
@@ -541,6 +544,83 @@ def test_first_frame_retake_invalidates_video(env):
     assert env.runtime.output_dir.joinpath(f"{video['render_id']}.sidecar.json").is_file()
     assert env.run_job().state == "succeeded"
     assert env.get("reader", f"/renders/{new_ff}").json()["status"] == "succeeded"
+
+
+def test_first_frame_tela_render_writes_png_sidecar_without_leaking_key(env):
+    secret = "sk-tela-frame-secret-123456"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == "/v1/images/generations":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "b64_json": base64.b64encode(b"\x89PNG\r\n").decode(),
+                        }
+                    ],
+                    "debug": f"key={secret}",
+                },
+            )
+        return httpx.Response(
+            404,
+            json={
+                "error": {
+                    "code": "not_found",
+                    "message": f"no route {secret}",
+                    "param": None,
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+
+    adapter = TelaAdapter(
+        "http://tela.test",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        api_key=secret,
+    )
+    entry = env.runtime.engines.entries["tela"]
+    entry._adapter = adapter
+    env.runtime.engines.enable("tela", True)
+    env.runtime.engines._tela_api_key = secret
+    env.fast_scheduler()
+
+    submitted = env.post(
+        "writer",
+        "/shots/s/render",
+        key="tela-ff-1",
+        json={
+            "type": "first_frame",
+            "prompt": "a fox face",
+            "engine": "tela",
+            "seed": 5,
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    body = submitted.json()
+    render_id = body["render_id"]
+    outcome = env.run_job()
+    assert outcome is not None and outcome.state == "succeeded"
+
+    detail = env.get("reader", f"/jobs/{body['job_id']}")
+    assert detail.status_code == 200
+    render = detail.json()["render"]
+    assert render["status"] == "succeeded"
+    assert render["output_path"].endswith(f"{render_id}.png")
+    assert render["output_exists"] is True
+    assert render["sidecar_exists"] is True
+    assert secret not in detail.text
+
+    png = env.runtime.output_dir / f"{render_id}.png"
+    sidecar_path = env.runtime.output_dir / f"{render_id}.sidecar.json"
+    assert png.read_bytes() == b"\x89PNG\r\n"
+    sidecar_text = sidecar_path.read_text(encoding="utf-8")
+    assert secret not in sidecar_text
+    sidecar = json.loads(sidecar_text)
+    assert sidecar["status"] == "succeeded"
+    assert sidecar["output"] == str(png)
+    assert sidecar["frames"] == 1 and sidecar["audio_present"] is False
+    assert secret not in repr(adapter)
 
 
 def test_free_render_without_shot(env):
