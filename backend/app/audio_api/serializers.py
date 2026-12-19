@@ -13,6 +13,7 @@ def serialize_voice(row: Any) -> dict[str, Any]:
     data = dict(row)
     design = load_json(data.get("voice_design_json"), {})
     metadata = load_json(data.get("metadata_json"), {})
+    tags = load_json(data.get("tags_json"), [])
     return {
         "id": data.get("id"),
         "name": data.get("name"),
@@ -20,6 +21,7 @@ def serialize_voice(row: Any) -> dict[str, Any]:
         "language": data.get("language") or "en",
         "description": data.get("description"),
         "style": data.get("style"),
+        "tags": tags if isinstance(tags, list) else [],
         "ref_audio_path": data.get("ref_audio_path"),
         "provider": data.get("provider"),
         "model": data.get("model"),
@@ -36,9 +38,33 @@ def serialize_voice(row: Any) -> dict[str, Any]:
         "consent_valid": consent_summary(data),
         "voice_design": design if isinstance(design, dict) else {},
         "metadata": metadata if isinstance(metadata, dict) else {},
+        "version": int(data.get("version") or 1),
         "created_by": data.get("created_by"),
         "created_at": data.get("created_at"),
         "updated_at": data.get("updated_at"),
+    }
+
+
+def serialize_voice_consent(row: Any) -> dict[str, Any]:
+    """Consent record metadata only; signing document contents are never stored."""
+
+    data = dict(row)
+    scope = parse_consent_scope(data.get("consent_scope"))
+    attachment = load_json(data.get("attachment_json"), None)
+    return {
+        "id": data.get("id"),
+        "voice_id": data.get("voice_id"),
+        "consent_hash": data.get("consent_hash"),
+        "consent_scope": scope,
+        "purpose": data.get("purpose"),
+        "signed_at": data.get("signed_at"),
+        "expires_at": data.get("expires_at"),
+        "document_path": data.get("document_path"),
+        "attachment": attachment if isinstance(attachment, dict) else None,
+        "granted_by": data.get("granted_by"),
+        "created_by": data.get("created_by"),
+        "created_at": data.get("created_at"),
+        "revoked_at": data.get("revoked_at"),
     }
 
 

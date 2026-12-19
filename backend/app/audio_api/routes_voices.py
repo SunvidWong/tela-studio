@@ -29,7 +29,7 @@ from .consent import (
     require_consent,
     validate_consent_scope,
 )
-from .serializers import serialize_approval, serialize_voice
+from .serializers import serialize_approval, serialize_voice, serialize_voice_consent
 from .usage import content_hash, record_provider_call, run_provider_call
 
 router = APIRouter(dependencies=[Depends(ensure_ready)])
@@ -161,6 +161,128 @@ class VoiceCloneRequest(BaseModel):
 class RevokeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reason: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = None
+
+
+Tag = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+
+
+def _normalize_tags(value: Any) -> list[str]:
+    if isinstance(value, str):
+        items: list[Any] = [part.strip() for part in value.split(",")]
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        raise ValueError("tags must be a list of strings")
+    result: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError("tags entries must be strings")
+        text = item.strip()
+        if not text:
+            continue
+        if len(text) > 60:
+            raise ValueError("tag is too long")
+        if text not in result:
+            result.append(text)
+    if len(result) > 30:
+        raise ValueError("too many tags")
+    return result
+
+
+class VoicePatch(BaseModel):
+    """Non-consent voice-card fields only; consent is changed via /consent."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: Short | None = None
+    role: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
+    language: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=20)] | None = None
+    description: Long | None = None
+    style: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] | None = None
+    tags: list[Tag] | None = None
+    expected_version: int | None = Field(default=None, ge=1)
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _tags(cls, value):
+        if value is None:
+            return None
+        return _normalize_tags(value)
+
+    @model_validator(mode="after")
+    def _check_fields(self):
+        fields = set(self.model_fields_set) - {"expected_version"}
+        if not fields:
+            raise ValueError("no fields to update")
+        if "name" in fields and self.name is None:
+            raise ValueError("name cannot be null")
+        if "language" in fields and self.language is None:
+            raise ValueError("language cannot be null")
+        if "tags" in fields and self.tags is None:
+            raise ValueError("tags cannot be null")
+        return self
+
+
+class ConsentAttachment(BaseModel):
+    """Metadata for the signed consent document; document contents are rejected."""
+
+    model_config = ConfigDict(extra="forbid")
+    filename: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] | None = None
+    path: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1024)] | None = None
+    sha256: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True, min_length=64, max_length=64, pattern=r"^[0-9a-fA-F]{64}$"
+        ),
+    ] | None = None
+    content_type: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
+    size_bytes: int | None = Field(default=None, ge=0)
+    signed_by: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
+    notes: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] | None = None
+
+
+class VoiceConsentUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    consent_hash: HashText
+    consent_scope: list[str]
+    purpose: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] | None = None
+    expires_at: Annotated[str, StringConstraints(strip_whitespace=True, min_length=4, max_length=64)]
+    consent_signed_at: Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)] | None = None
+    attachment: ConsentAttachment | None = None
+    expected_version: int | None = Field(default=None, ge=1)
+
+    @field_validator("consent_scope", mode="before")
+    @classmethod
+    def _scope(cls, value):
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return parse_consent_scope(value)
+        return value
+
+    @field_validator("consent_scope")
+    @classmethod
+    def _scope_values(cls, value):
+        scopes = validate_consent_scope(value)
+        if not scopes:
+            raise ValueError("consent_scope must not be empty")
+        return scopes
+
+    @field_validator("expires_at")
+    @classmethod
+    def _expiry(cls, value):
+        parse_expiry(value)
+        return value
+
+    @field_validator("consent_signed_at")
+    @classmethod
+    def _signed_at(cls, value):
+        if value is None:
+            return None
+        try:
+            parse_expiry(value)
+        except ValueError as exc:
+            raise ValueError("consent_signed_at must be an ISO date/datetime") from exc
+        return value
 
 
 def _query_filter(value: str | None, field: str) -> str | None:
@@ -399,6 +521,170 @@ def create_voice(
             },
         )
         return serialize_voice(fetch_voice(db, voice_id)), 201
+
+    return run_write(request, user, key, content, action)
+
+
+@router.patch("/voices/{voice_id}")
+def patch_voice(
+    request: Request,
+    voice_id: str,
+    user: Voicer,
+    body: VoicePatch,
+    key: OptionalKey = None,
+):
+    payload = body.model_dump(mode="json", exclude_unset=True)
+    content = ["PATCH", f"/api/v1/voices/{voice_id}", payload]
+
+    def action(db):
+        from ..core import events
+
+        voice = fetch_voice(db, voice_id)
+        current_version = int(voice.get("version") or 1)
+        if body.expected_version is not None and body.expected_version != current_version:
+            raise Error("stale_version", 409, current_version=current_version)
+        fields = set(body.model_fields_set) - {"expected_version"}
+        columns = {
+            "name": "name",
+            "role": "role",
+            "language": "language",
+            "description": "description",
+            "style": "style",
+            "tags": "tags_json",
+        }
+        assignments: list[str] = []
+        params: list[Any] = []
+        changed: list[str] = []
+        for field in sorted(fields):
+            value = getattr(body, field)
+            if field == "tags":
+                value = dumps(value or [])
+            assignments.append(f"{columns[field]}=?")
+            params.append(value)
+            changed.append(field)
+        now = now_iso()
+        assignments.extend(["updated_at=?", "version=COALESCE(version,1)+1"])
+        params.extend([now, voice_id])
+        db.execute(
+            f"UPDATE voice_profile SET {', '.join(assignments)} WHERE id=?", params
+        )
+        events.append(
+            db,
+            "voice.updated",
+            voice_id,
+            {
+                "voice_id": voice_id,
+                "changed": changed,
+                "updated_by": user.agent,
+                "agent": user.agent,
+            },
+        )
+        return serialize_voice(fetch_voice(db, voice_id)), 200
+
+    return run_write(request, user, key, content, action)
+
+
+@router.post("/voices/{voice_id}/consent")
+def update_voice_consent(
+    request: Request,
+    voice_id: str,
+    user: Voicer,
+    body: VoiceConsentUpdate,
+    key: OptionalKey = None,
+):
+    payload = body.model_dump(mode="json")
+    content = ["POST", f"/api/v1/voices/{voice_id}/consent", payload]
+
+    def action(db):
+        from ..core import events
+
+        voice = fetch_voice(db, voice_id)
+        if voice.get("revoked_at") or (voice.get("status") or "").lower() == "revoked":
+            raise Error("voice_consent_revoked", 409, voice_id=voice_id)
+        current_version = int(voice.get("version") or 1)
+        if body.expected_version is not None and body.expected_version != current_version:
+            raise Error("stale_version", 409, current_version=current_version)
+        attachment = None
+        document_path = None
+        if body.attachment is not None:
+            attachment = body.attachment.model_dump(mode="json", exclude_none=True)
+            if attachment.get("path"):
+                from ..library.paths import safe_optional_relative
+
+                document_path = safe_optional_relative(
+                    request.app.state.settings.data_root,
+                    attachment["path"],
+                    field="attachment.path",
+                )
+                attachment["path"] = document_path
+        now = now_iso()
+        signed_at = body.consent_signed_at or now
+        status_row = voice.get("status")
+        db.execute(
+            "UPDATE voice_profile SET consent_hash=?, consent_scope=?, expires_at=?, "
+            "consent_signed_at=?, status=CASE WHEN status IN ('draft','designed') "
+            "THEN 'active' ELSE status END, updated_at=?, "
+            "version=COALESCE(version,1)+1 WHERE id=?",
+            (
+                body.consent_hash,
+                dumps(body.consent_scope),
+                body.expires_at,
+                signed_at,
+                now,
+                voice_id,
+            ),
+        )
+        consent_id = "vc_" + uuid4().hex
+        granted_by = (attachment or {}).get("signed_by") or user.agent
+        db.execute(
+            "INSERT INTO voice_consent(id,voice_id,consent_hash,consent_scope,signed_at,"
+            "expires_at,document_path,granted_by,created_by,created_at,revoked_at,"
+            "purpose,attachment_json) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,?,?)",
+            (
+                consent_id,
+                voice_id,
+                body.consent_hash,
+                dumps(body.consent_scope),
+                signed_at,
+                body.expires_at,
+                document_path,
+                granted_by,
+                user.agent,
+                now,
+                body.purpose,
+                dumps(attachment) if attachment is not None else None,
+            ),
+        )
+        events.append(
+            db,
+            "voice.consent_updated",
+            voice_id,
+            {
+                "voice_id": voice_id,
+                "consent_id": consent_id,
+                "consent_hash": body.consent_hash,
+                "consent_scope": body.consent_scope,
+                "purpose": body.purpose,
+                "expires_at": body.expires_at,
+                "signed_at": signed_at,
+                "document_path": document_path,
+                "attachment_present": attachment is not None,
+                "previous_status": status_row,
+                "updated_by": user.agent,
+                "agent": user.agent,
+            },
+        )
+        row = db.execute(
+            "SELECT * FROM voice_consent WHERE id=?", (consent_id,)
+        ).fetchone()
+        return (
+            {
+                "voice": serialize_voice(fetch_voice(db, voice_id)),
+                "consent": serialize_voice_consent(row),
+                "event": "voice.consent_updated",
+            },
+            200,
+        )
 
     return run_write(request, user, key, content, action)
 

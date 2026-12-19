@@ -402,6 +402,62 @@ class SkillCreate(BaseModel):
         return self
 
 
+class SkillPatch(BaseModel):
+    """Metadata-only patch for a skill (never kind/base_model/status/eval state)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    trigger_word: TriggerWord | None = None
+    recommended_strength: float | None = Field(default=None, ge=0, le=2)
+    compatible_engine_versions: list[str] | str | None = None
+    known_failures: list[str] | str | None = None
+    prohibited_uses: list[str] | str | None = None
+    notes: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] | None = None
+    tags: list[str] | str | None = None
+    license: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] | None = None
+    expected_version: int | None = Field(default=None, ge=1)
+
+    @field_validator(
+        "compatible_engine_versions", "known_failures", "prohibited_uses", mode="before"
+    )
+    @classmethod
+    def _lists(cls, value, info):
+        if value is None:
+            return None
+        return _clean_string_list(value, info.field_name)
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _tags(cls, value):
+        if value is None:
+            return None
+        items = _clean_string_list(value, "tags")
+        for item in items:
+            if len(item) > 60:
+                raise ValueError("tags entries are too long")
+        if len(items) > 30:
+            raise ValueError("tags has too many entries")
+        return items
+
+    @model_validator(mode="after")
+    def _check_fields(self):
+        fields = set(self.model_fields_set) - {"expected_version"}
+        if not fields:
+            raise ValueError("no fields to update")
+        for required in (
+            "trigger_word",
+            "recommended_strength",
+            "compatible_engine_versions",
+            "known_failures",
+            "prohibited_uses",
+            "tags",
+            "license",
+        ):
+            if required in fields and getattr(self, required) is None:
+                raise ValueError(f"{required} cannot be null")
+        return self
+
+
 class PromoteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

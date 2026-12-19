@@ -19,7 +19,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Mapping
 
-SCHEMA_VERSION = "0001_training_skill"
+SCHEMA_VERSION = "0002_training_skill_patch"
 
 NEW_TABLES: tuple[str, ...] = (
     """
@@ -191,6 +191,7 @@ EXTRA_COLUMNS: Mapping[str, Mapping[str, str]] = {
         "retired_at": "TEXT",
         "retire_reason": "TEXT",
         "notes": "TEXT",
+        "tags_json": "TEXT",
         "created_by": "TEXT",
         "created_at": "TEXT",
         "updated_at": "TEXT",
