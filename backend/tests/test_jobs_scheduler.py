@@ -1,5 +1,6 @@
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -201,7 +202,7 @@ def test_reconcile_requeues_partials_and_reports_orphans(tmp_path):
     (out / "stranger.mp4").write_bytes(b"x")
     report = reconcile_orphans(q.store, out, clock=clock, stale_all=True)
     assert report.requeued == [j.id] and len(report.partials_removed) == 2
-    assert [p.split("/")[-1] for p in report.orphan_files] == ["stranger.mp4"]
+    assert [Path(p).name for p in report.orphan_files] == ["stranger.mp4"]
     assert (out / "stranger.mp4").exists() and not (out / f"{j.id}.mp4").exists()
     assert q.store.get(j.id).state is JobState.QUEUED
     clock.advance(10)
