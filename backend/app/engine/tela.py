@@ -27,9 +27,10 @@ import os
 import re
 import subprocess
 import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -154,12 +155,12 @@ def _map_http_error(resp: Any, *, secret: str | None = None) -> TelaError:
     raw_text = ""
     try:
         raw_text = resp.text
-    except Exception:  # noqa: BLE001 - body may be unavailable
+    except Exception:
         raw_text = ""
     data: Any = None
     try:
         data = resp.json()
-    except Exception:  # noqa: BLE001
+    except Exception:
         data = None
     envelope = parse_error_envelope(data)
     body_msg = envelope.get("message") or raw_text[:500]
@@ -198,7 +199,7 @@ def _map_exception(exc: Exception, *, secret: str | None = None) -> EngineError:
 def _json_or_empty(resp: Any, *, secret: str | None = None) -> dict[str, Any]:
     try:
         data = resp.json()
-    except Exception:  # noqa: BLE001
+    except Exception:
         return {}
     data = _scrub_mapping(data, secret)
     return data if isinstance(data, dict) else {"value": data}
@@ -718,7 +719,7 @@ class TelaAdapter:
         control_timeout: float = DEFAULT_CONTROL_TIMEOUT,
         doctor_runner: DoctorRunner | None = None,
         doctor_executable: str | None = None,
-        cli_runner: "CliRunner | None" = None,
+        cli_runner: CliRunner | None = None,
         env: Mapping[str, str] | None = None,
         api_key: str | None = None,
         api_key_header: str = API_KEY_HEADER_BEARER,
@@ -790,7 +791,7 @@ class TelaAdapter:
         started = time.monotonic()
         try:
             resp = self._client.get(self._url("/health"), headers=self._headers(), timeout=self._control_timeout)
-        except Exception as exc:  # noqa: BLE001 - mapped to a report, never raised
+        except Exception as exc:
             err = _map_exception(exc, secret=self._api_key)
             return HealthReport(ok=False, status=err.code, error=str(err))
         latency = time.monotonic() - started
@@ -826,7 +827,7 @@ class TelaAdapter:
     def free(self) -> FreeResult:
         try:
             resp = self._client.post(self._url("/free"), headers=self._headers(), timeout=self._control_timeout)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             err = _map_exception(exc, secret=self._api_key)
             return FreeResult(ok=False, error=str(err), code=err.code, retryable=err.retryable)
         if resp.status_code >= 400:
@@ -869,7 +870,7 @@ class TelaAdapter:
         headers = {**self._headers(for_url=url), **dict(kwargs.pop("headers", {}) or {})}
         try:
             resp = self._client.request(method, url, headers=headers or None, **kwargs)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _map_exception(exc, secret=self._api_key) from exc
         if resp.status_code >= 400:
             raise _map_http_error(resp, secret=self._api_key)
@@ -891,7 +892,7 @@ class TelaAdapter:
         if self._doctor_runner is not None:
             try:
                 result = self._doctor_runner(self._control_timeout * 3)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 notes.append(f"doctor --json failed: {_scrub(str(exc), self._api_key)}")
                 return {}, None
             return self._normalize_doctor_result(result, notes)
@@ -899,7 +900,7 @@ class TelaAdapter:
             args = [self._doctor_executable, "doctor", "--json"]
             try:
                 code, out, err = self._cli_runner(args, self._env, self._control_timeout * 3)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 notes.append(f"doctor --json failed: {_scrub(str(exc), self._api_key)}")
                 return {}, None
             return self._normalize_doctor_result((code, out, err), notes)
@@ -1038,7 +1039,7 @@ class TelaAdapter:
                 headers=self._headers() or None,
                 timeout=self._render_timeout,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             err = _map_exception(exc, secret=self._api_key)
             return ImageResult(
                 ok=False,
@@ -1189,7 +1190,7 @@ class TelaAdapter:
                         size += len(chunk)
         except EngineError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _map_exception(exc, secret=self._api_key) from exc
         if size == 0:
             raise TelaError("tela artifact content is empty", code="bad_response", retryable=True)
@@ -1334,7 +1335,7 @@ class TelaAdapter:
                 error_code=(str(payload.get("code") or payload.get("error_code") or "") or None),
                 raw=dict(payload),
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
 
     def _wait_sse(
@@ -1381,7 +1382,7 @@ class TelaAdapter:
                         return result
         except EngineError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             mapped = _map_exception(exc, secret=self._api_key)
             if isinstance(mapped, EngineUnavailable):
                 return None
@@ -1426,7 +1427,7 @@ class TelaAdapter:
                 headers=self._headers() or None,
                 timeout=self._render_timeout,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             err = _map_exception(exc, secret=self._api_key)
             return RenderResult(
                 success=False,
@@ -1758,7 +1759,7 @@ class TelaCliAdapter:
             cmd += ["--lora", format_lora_arg(str(name), weight, str(mode) if mode else None)]
         # Sampling flags (from spec.sampling, then extra overrides).
         sampling: dict[str, Any] = dict(spec.sampling or {})
-        for key, flag in _CLI_SAMPLING_FLAGS.items():
+        for key, _flag in _CLI_SAMPLING_FLAGS.items():
             if key in extra and key not in sampling:
                 sampling[key] = extra[key]
         for key, flag in _CLI_SAMPLING_FLAGS.items():
@@ -1795,7 +1796,7 @@ class TelaCliAdapter:
     def probe(self) -> CapabilityReport:
         notes: list[str] = []
         try:
-            code, doctor, out, err, parse_error = self._run_doctor()
+            code, doctor, _out, err, parse_error = self._run_doctor()
         except EngineError as exc:
             return CapabilityReport(
                 engine=self.name,
@@ -1855,7 +1856,7 @@ class TelaCliAdapter:
     def health(self) -> HealthReport:
         started = time.monotonic()
         try:
-            code, doctor, out, err, parse_error = self._run_doctor()
+            code, doctor, _out, err, parse_error = self._run_doctor()
         except EngineError as exc:
             return HealthReport(ok=False, status=exc.code, error=str(exc))
         latency = time.monotonic() - started

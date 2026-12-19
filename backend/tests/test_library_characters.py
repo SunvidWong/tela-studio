@@ -6,8 +6,8 @@ from test_library_support import (
     BASE,
     add_token,
     auth,
-    events_of,
     event_types,
+    events_of,
     headers,
     lib,  # noqa: F401 (pytest fixture)
     write,

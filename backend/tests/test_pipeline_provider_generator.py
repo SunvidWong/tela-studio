@@ -5,8 +5,6 @@ from __future__ import annotations
 import copy
 import json
 
-from app.providers.base import ModelResponse, ProviderError, Usage
-from app.providers.fake import FakeProvider
 from test_agent_e2e_support import (
     TARGET_SENTENCE,
     create_series_episode,
@@ -14,6 +12,9 @@ from test_agent_e2e_support import (
     storyboard_payload,
 )
 from test_pipeline_support import ScriptedGenerator, good_candidate
+
+from app.providers.base import ModelResponse, ProviderError, Usage
+from app.providers.fake import FakeProvider
 
 
 def _route(env, provider_id="fake", model="fake-chat"):

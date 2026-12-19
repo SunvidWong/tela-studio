@@ -15,7 +15,7 @@ expressions such as ``CURRENT_TIMESTAMP``.
 
 from __future__ import annotations
 
-from typing import Mapping
+from collections.abc import Mapping
 
 NEW_TABLES: tuple[str, ...] = (
     """

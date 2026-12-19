@@ -25,9 +25,9 @@ from __future__ import annotations
 import json
 import logging
 import os
-from dataclasses import asdict
+from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from ..audio.qa import AudioProbe, FfmpegAudioProbe
 from ..core import events
@@ -39,8 +39,6 @@ from .models import (
     CheckStatus,
     GateCheckReport,
     ReviewGate,
-    ReviewRecord,
-    ReviewStatus,
     ReviewVerdict,
     SubjectType,
     verdict_from_checks,
@@ -551,7 +549,7 @@ def _run_q1a(
                         "needs_human_review": True,
                     },
                 )
-        except Exception as exc:  # noqa: BLE001 - probe/config errors become unsure
+        except Exception as exc:
             report = _unsure_report(
                 ReviewGate.Q1A,
                 name="audio_probe_error",
@@ -749,7 +747,7 @@ def _attach_shadow(
             "code": exc.code,
             "message": str(exc.message or exc.code)[:300],
         }
-    except Exception as exc:  # noqa: BLE001 - shadow must never block automation
+    except Exception as exc:
         shadow_doc = {
             "status": "error",
             "shadow": True,
@@ -759,7 +757,7 @@ def _attach_shadow(
     try:
         with database.write() as db:
             _update_q2_evidence(db, q2_review_id, shadow_doc)
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return shadow_doc
 
@@ -789,7 +787,7 @@ def create_render_reviews(
         try:
             with database.write() as write_db:
                 superseded = _supersede_stale_render_reviews(write_db, info)
-        except Exception:  # noqa: BLE001 - housekeeping failure must not block
+        except Exception:
             superseded = []
 
     summary: dict[str, Any] = {
@@ -808,7 +806,7 @@ def create_render_reviews(
     if ensure_q0 and info.get("prompt_id"):
         try:
             summary["q0"] = ensure_q0_review(database, info["prompt_id"])
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             summary["q0"] = {
                 "status": "error",
                 "created": False,
@@ -823,13 +821,13 @@ def create_render_reviews(
             data_root=data_root,
             video_config=video_config,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("Q1 automation failed for %s: %s", render_id, exc)
         summary["q1"] = {"status": "error", "created": False, "error": type(exc).__name__}
 
     try:
         summary["q1a"] = _run_q1a(database, info, audio_probe=audio_probe)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("Q1a automation failed for %s: %s", render_id, exc)
         summary["q1a"] = {"status": "error", "created": False, "error": type(exc).__name__}
 
@@ -839,13 +837,13 @@ def create_render_reviews(
         if callable(configured):
             try:
                 shadow_wanted = bool(configured())
-            except Exception:  # noqa: BLE001
+            except Exception:
                 shadow_wanted = False
     shadow_status = "pending" if shadow_wanted else "not_run"
     try:
         q2 = _open_q2_pending(database, info, shadow_status=shadow_status)
         summary["q2"] = q2
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("Q2 pending automation failed for %s: %s", render_id, exc)
         summary["q2"] = {"status": "error", "created": False, "error": type(exc).__name__}
         q2 = None
@@ -943,7 +941,7 @@ def on_render_succeeded(runtime: Any, render_id: str, job: Any = None) -> dict[s
             run_vlm_shadow=run_shadow,
             data_root=data_root,
         )
-    except Exception as exc:  # noqa: BLE001 - must not fail the render job
+    except Exception as exc:
         logger.warning("review automation failed for render %s: %s", render_id, exc)
         try:
             series_id = None
@@ -963,7 +961,7 @@ def on_render_succeeded(runtime: Any, render_id: str, job: Any = None) -> dict[s
                     },
                     series_id,
                 )
-        except Exception:  # noqa: BLE001 - logging is best effort
+        except Exception:
             pass
         return {
             "render_id": render_id,

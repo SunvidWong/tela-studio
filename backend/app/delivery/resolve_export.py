@@ -235,7 +235,7 @@ def render_fcpxml(ctx: dict[str, Any], ep_row, cut_row) -> str:
     )
     spine = ET.SubElement(sequence, "spine")
     first_clip = None
-    for entry, ref in zip(ctx["entries"], entry_refs):
+    for entry, ref in zip(ctx["entries"], entry_refs, strict=False):
         element = ET.SubElement(
             spine,
             "asset-clip",

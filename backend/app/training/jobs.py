@@ -7,15 +7,15 @@ import hashlib
 import inspect
 import json
 import time
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 from uuid import uuid4
 
 from ..core import events
 from ..core.auth import Principal
 from ..core.errors import Error
 from . import approvals, datasets
-from . import adapters as training_adapters
 from .adapters import TrainingCancelled, TrainingFailed
 from .common import (
     atomic_write_text,
@@ -162,9 +162,9 @@ def _acquire_gpu_lease(db, adapters, job_id: str, vram_mb: int) -> tuple[str, st
         token = None
         lease_id = None
     if not token:
-        token = "gpu_" + hashlib.sha256(f"lease:{job_id}".encode("utf8")).hexdigest()[:24]
+        token = "gpu_" + hashlib.sha256(f"lease:{job_id}".encode()).hexdigest()[:24]
     if not lease_id:
-        lease_id = "glease_" + hashlib.sha256(f"gl:{job_id}".encode("utf8")).hexdigest()[:16]
+        lease_id = "glease_" + hashlib.sha256(f"gl:{job_id}".encode()).hexdigest()[:16]
     now = now_iso()
     db.execute(
         "INSERT OR REPLACE INTO gpu_lease(id,job_type,target,vram_mb,mode,preemptible,state,"
@@ -552,10 +552,9 @@ def execute_job(request, db, job_id: str) -> None:
         if not isinstance(metrics, dict):
             metrics = {"value": metrics}
         model_sha = _result_attr(result, "model_sha256", None) or hashlib.sha256(
-            f"{job_id}:{row['manifest_hash']}:{row['config_hash']}".encode("utf8")
+            f"{job_id}:{row['manifest_hash']}:{row['config_hash']}".encode()
         ).hexdigest()
         artifact = _result_attr(result, "artifact", {}) or {}
-        result_env_lock = _result_attr(result, "env_lock", None)
         finish = now_iso()
         total_checkpoints = db.execute(
             "SELECT COUNT(*) FROM training_checkpoint WHERE job_id=?", (job_id,)

@@ -14,7 +14,6 @@ from ..core.models import ApiError, Conflict
 from . import service
 from .generator import DeterministicStoryboardGenerator, StoryboardGenerator
 from .migrations import ensure_schema
-from .provider_generator import build_provider_generator
 from .models import (
     AudioPolicyUpdate,
     DiffResponse,
@@ -36,6 +35,7 @@ from .models import (
     SeriesUpdate,
     ValidationResult,
 )
+from .provider_generator import build_provider_generator
 from .rules import RULESETS
 
 
@@ -88,7 +88,7 @@ def flush_provider_usage(request: Request, generator: StoryboardGenerator) -> No
                 status=record.get("status", "ok"),
                 series_id=record.get("series_id"),
             )
-        except Exception:  # noqa: BLE001 - usage mirroring must not fail the request
+        except Exception:
             continue
 
 

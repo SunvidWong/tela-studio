@@ -131,15 +131,15 @@ def test_clip_geometry_with_trims_and_fades():
 @pytest.mark.parametrize(
     "kwargs",
     [
-        dict(total_frames=0),
-        dict(trim_head_frames=-1),
-        dict(trim_head_frames=294, trim_tail_frames=0),
-        dict(trim_head_frames=200, trim_tail_frames=94),
-        dict(fade_in_frames=200, fade_out_frames=100, trim_head_frames=0, trim_tail_frames=0),
-        dict(fps=0),
-        dict(fps=float("nan")),
-        dict(has_audio="yes"),
-        dict(volume_db=100),
+        {"total_frames": 0},
+        {"trim_head_frames": -1},
+        {"trim_head_frames": 294, "trim_tail_frames": 0},
+        {"trim_head_frames": 200, "trim_tail_frames": 94},
+        {"fade_in_frames": 200, "fade_out_frames": 100, "trim_head_frames": 0, "trim_tail_frames": 0},
+        {"fps": 0},
+        {"fps": float("nan")},
+        {"has_audio": "yes"},
+        {"volume_db": 100},
     ],
 )
 def test_clip_validation_errors(kwargs):

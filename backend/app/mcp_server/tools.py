@@ -21,8 +21,8 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
-from uuid import uuid4
 from urllib.parse import quote
+from uuid import uuid4
 
 from .client import MAX_WAIT_SECONDS, StudioApiClient, StudioApiError
 from .rest_specs import REST_TOOLS, RestToolSpec
@@ -1002,7 +1002,7 @@ async def wait_for_event(
                 problems.append("event_types must be an array of non-empty strings")
                 fields.append("event_types")
             else:
-                wanted_types = [item for item in event_types]
+                wanted_types = list(event_types)
         if problems:
             return _fail(
                 "invalid_input",

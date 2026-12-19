@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
+
 from app.mcp_server import server as server_mod
 from app.mcp_server.client import StudioApiClient
 from app.mcp_server.fallback import FallbackMCPServer

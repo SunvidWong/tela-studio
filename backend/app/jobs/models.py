@@ -1,9 +1,10 @@
 """Job model, state machine and store protocol (self-contained)."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
-from typing import Any, Mapping, Protocol
+from typing import Any, Protocol
 
 
 class JobState(str, Enum):
@@ -78,7 +79,7 @@ class Job:
     started_at: float | None = None
     finished_at: float | None = None
 
-    def evolve(self, **changes: Any) -> "Job":
+    def evolve(self, **changes: Any) -> Job:
         """Return a copy with ``version`` bumped; validates the state transition."""
         new_state = changes.get("state")
         if new_state is not None and new_state != self.state:
@@ -92,7 +93,7 @@ class Job:
         return d
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Job":
+    def from_dict(cls, data: Mapping[str, Any]) -> Job:
         d = dict(data)
         d["state"] = JobState(d["state"])
         return cls(**d)

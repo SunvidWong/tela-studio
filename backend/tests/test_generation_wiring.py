@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import pytest
+from test_generation_support import admin_env, env  # noqa: F401 (fixtures)
 
 from app.jobs.models import JobState, NotFound, VersionConflict
 from app.jobs.queue import QueuePolicy
-from test_generation_support import admin_env, env  # noqa: F401 (fixtures)
 
 VIDEO = {"type": "video", "prompt": "audio fox", "seed": 31}
 

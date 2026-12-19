@@ -4,8 +4,9 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Callable, Protocol, Sequence
+from typing import Protocol
 
 DEFAULT_TOTAL_VRAM_MB = 85651  # RTX 6000D
 LIGHT_LIMIT_MB = 12 * 1024  # while rendering only <12GB tasks may run alongside

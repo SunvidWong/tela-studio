@@ -26,6 +26,7 @@ import json
 from pathlib import Path
 
 import pytest
+from test_pipeline_support import make_valid_storyboard
 
 from app.audio_api import apply_audio_migrations, include_audio_router
 from app.core.auth import provision
@@ -42,7 +43,6 @@ from app.reviews import migrations as review_migrations
 from app.reviews import repository
 from app.reviews.q0 import run_q0_gate
 from app.training import apply_training_migrations, include_training_router
-from test_pipeline_support import make_valid_storyboard
 
 BASE = "/api/v1"
 
@@ -291,16 +291,16 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
     } <= tables
 
     # Every W1/W2 backend module imports cleanly alongside the others.
-    import app.audio.contracts  # noqa: F401
-    import app.audio_api.routes_dubbing  # noqa: F401
-    import app.delivery.routes  # noqa: F401
-    import app.engine.mock  # noqa: F401
-    import app.generation.service  # noqa: F401
-    import app.mcp_server.tools  # noqa: F401
-    import app.pipeline.service  # noqa: F401
-    import app.providers.fake  # noqa: F401
-    import app.production.service  # noqa: F401
-    import app.reviews.audit  # noqa: F401
+    import app.audio.contracts
+    import app.audio_api.routes_dubbing
+    import app.delivery.routes
+    import app.engine.mock
+    import app.generation.service
+    import app.mcp_server.tools
+    import app.pipeline.service
+    import app.production.service
+    import app.providers.fake
+    import app.reviews.audit
     import app.training.router  # noqa: F401
 
     # M0 Windows scripts were merged as plain assets and do not affect app setup.

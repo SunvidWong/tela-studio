@@ -1,5 +1,5 @@
-from dataclasses import dataclass
-from typing import Mapping
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 
 from .base import (
     DataEgressBlocked,
@@ -26,7 +26,7 @@ class Target:
 class TaskRoute:
     targets: tuple[Target, ...]
     local_only: bool = False
-    budget: Budget = Budget()
+    budget: Budget = field(default_factory=Budget)
     timeout: float | None = None
 
 

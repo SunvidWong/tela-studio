@@ -378,7 +378,7 @@ def generate_script(
 def get_current_storyboard(
     conn: sqlite3.Connection, user, episode_id: str
 ) -> dict:
-    episode, series = _episode_rows(conn, user, episode_id)
+    episode, _series = _episode_rows(conn, user, episode_id)
     row = repo.fetch_current_script_row(conn, episode)
     if row:
         return repo.script_version_row_to_out(row)
@@ -597,12 +597,13 @@ def list_episode_prompt_tasks(
 
 
 __all__ = [
+    "RULESETS",
     "create_episode",
     "create_prompt_tasks",
     "create_series",
+    "get_current_storyboard",
     "get_episode",
     "get_series",
-    "get_current_storyboard",
     "get_version",
     "list_episodes",
     "list_series",
@@ -611,5 +612,4 @@ __all__ = [
     "update_series",
     "validate_script",
     "write_script",
-    "RULESETS",
 ]

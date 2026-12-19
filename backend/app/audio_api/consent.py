@@ -8,8 +8,9 @@ been revoked or expired (plan v4.7 sections 19/22).
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
-from typing import Any, Mapping
+from collections.abc import Mapping
+from datetime import UTC, date, datetime
+from typing import Any
 
 from ..core.errors import Error
 
@@ -86,7 +87,7 @@ def parse_expiry(value: Any) -> datetime | None:
     elif isinstance(value, date):
         parsed = datetime(
             value.year, value.month, value.day, 23, 59, 59, 999999,
-            tzinfo=timezone.utc,
+            tzinfo=UTC,
         )
         return parsed
     else:
@@ -97,14 +98,14 @@ def parse_expiry(value: Any) -> datetime | None:
             day = date.fromisoformat(text)
             return datetime(
                 day.year, day.month, day.day, 23, 59, 59, 999999,
-                tzinfo=timezone.utc,
+                tzinfo=UTC,
             )
         if text.endswith(("Z", "z")):
             text = text[:-1] + "+00:00"
         parsed = datetime.fromisoformat(text)
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _as_mapping(voice: Any) -> Mapping[str, Any]:
@@ -123,7 +124,7 @@ def evaluate_consent(
 
     data = _as_mapping(voice)
     usage = str(usage).strip().lower()
-    current = now or datetime.now(timezone.utc)
+    current = now or datetime.now(UTC)
     if data.get("revoked_at") or str(data.get("status") or "").lower() == "revoked":
         return ["voice_consent_revoked"]
     reasons: list[str] = []

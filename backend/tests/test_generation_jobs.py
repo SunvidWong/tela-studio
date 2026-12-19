@@ -8,16 +8,16 @@ import time
 
 import httpx
 import pytest
-
-from app.engine.mock import MockEngine
-from app.engine.tela import TelaAdapter
-from app.jobs.models import JobState
 from test_generation_support import (  # noqa: F401 (fixtures)
     BASE,
     admin_env,
     env,
     parse_sse,
 )
+
+from app.engine.mock import MockEngine
+from app.engine.tela import TelaAdapter
+from app.jobs.models import JobState
 
 VIDEO = {
     "type": "video",

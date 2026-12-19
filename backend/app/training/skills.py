@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 from uuid import uuid4
 
 from ..core import events
@@ -434,14 +435,14 @@ def create_skill(db, user: Principal, body) -> dict[str, Any]:
         body.config_hash
         or (job_row["config_hash"] if job_row is not None else None)
         or hashlib.sha256(
-            f"{base_model}:{body.name}:{body.semver}:{body.kind.value}".encode("utf8")
+            f"{base_model}:{body.name}:{body.semver}:{body.kind.value}".encode()
         ).hexdigest()
     )
     model_sha256 = (
         body.model_sha256
         or (job_row["model_sha256"] if job_row is not None else None)
         or hashlib.sha256(
-            f"{base_model}:{body.name}:{body.semver}:{config_hash}".encode("utf8")
+            f"{base_model}:{body.name}:{body.semver}:{config_hash}".encode()
         ).hexdigest()
     )
     license_name = body.license or (
@@ -777,7 +778,7 @@ def bake(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]:
     model_sha = str(
         data.get("model_sha256")
         or hashlib.sha256(
-            f"baked:{skill_id}:{lora_sha}:{quant}:{base}".encode("utf8")
+            f"baked:{skill_id}:{lora_sha}:{quant}:{base}".encode()
         ).hexdigest()
     )
     path = str(
@@ -1050,7 +1051,7 @@ def export_skill(
                 "config": redact(config if isinstance(config, dict) else {}),
                 "config_hash": job_row["config_hash"],
                 "manifest_hash": job_row["manifest_hash"],
-                "env_lock": redact(env_lock if isinstance(env_lock, (dict, list)) else env_lock),
+                "env_lock": redact(env_lock),
                 "metrics": redact(metrics if isinstance(metrics, dict) else {}),
                 "model_sha256": job_row["model_sha256"],
                 "artifact": redact(artifact if isinstance(artifact, dict) else {}),

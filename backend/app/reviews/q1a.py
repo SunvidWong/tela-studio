@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..audio.qa import AudioProbe, AudioQAError, AudioQ1aReport, check_audio_q1a
+from ..audio.qa import AudioProbe, AudioQ1aReport, AudioQAError, check_audio_q1a
 from ..core.errors import Error
 from . import migrations, repository
 from .models import (

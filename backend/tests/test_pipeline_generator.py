@@ -4,6 +4,7 @@ import sqlite3
 
 import pytest
 from pydantic import ValidationError
+from test_pipeline_support import make_valid_storyboard
 
 from app.core.db import Database
 from app.pipeline.diff import diff_json, diff_scripts
@@ -17,7 +18,6 @@ from app.pipeline.models import (
     Beat,
     GenerationRequest,
     PromptTaskCreate,
-    RuleSet,
     ShotBrief,
     Storyboard,
 )
@@ -28,23 +28,22 @@ from app.pipeline.rules import (
     ValidationContext,
     validate_storyboard,
 )
-from test_pipeline_support import make_valid_storyboard
 
 
 def make_request(**overrides) -> GenerationRequest:
-    values = dict(
-        series_id="s1",
-        episode_id="EP01",
-        outline="Ollie and Pinch greet each other in class.",
-        target_sentences=["Hello, Ollie!", "Good job!"],
-        characters=["ollie", "pinch"],
-        scenes=["教室", "公園"],
-        shots=[ShotBrief(shot_id=f"EP01-{i:02d}", position=i) for i in range(1, 10)],
-        frame_count=294,
-        fps=24,
-        beats_per_segment=3,
-        min_target_occurrences=2,
-    )
+    values = {
+        "series_id": "s1",
+        "episode_id": "EP01",
+        "outline": "Ollie and Pinch greet each other in class.",
+        "target_sentences": ["Hello, Ollie!", "Good job!"],
+        "characters": ["ollie", "pinch"],
+        "scenes": ["教室", "公園"],
+        "shots": [ShotBrief(shot_id=f"EP01-{i:02d}", position=i) for i in range(1, 10)],
+        "frame_count": 294,
+        "fps": 24,
+        "beats_per_segment": 3,
+        "min_target_occurrences": 2,
+    }
     values.update(overrides)
     return GenerationRequest(**values)
 

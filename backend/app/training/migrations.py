@@ -17,7 +17,7 @@ modified.
 from __future__ import annotations
 
 import sqlite3
-from typing import Mapping
+from collections.abc import Mapping
 
 SCHEMA_VERSION = "0002_training_skill_patch"
 

@@ -2,11 +2,6 @@
 
 from __future__ import annotations
 
-from app.training import (
-    DEFAULT_EVAL_SEED,
-    FakeEvaluator,
-    FakeTrainer,
-)
 from test_training_support import (  # noqa: F401
     BASE,
     approve_approval,
@@ -16,6 +11,11 @@ from test_training_support import (  # noqa: F401
     headers,
     make_frozen_dataset,
     make_succeeded_job,
+)
+
+from app.training import (
+    DEFAULT_EVAL_SEED,
+    FakeEvaluator,
 )
 
 
@@ -53,7 +53,7 @@ def evaluate_job(ctx, job_id: str, token: str = "trainer", **body):
 
 
 def test_eval_metrics_fixed_seed_independent_and_validation(ctx):
-    frozen, job = make_succeeded_job(ctx)
+    _frozen, job = make_succeeded_job(ctx)
     job_id = job["id"]
     first = evaluate_job(ctx, job_id)
     assert first.status_code == 200, first.text
@@ -146,7 +146,7 @@ def test_eval_metrics_fixed_seed_independent_and_validation(ctx):
 
 
 def test_eval_gate_skill_status_and_manual_promotion(ctx):
-    frozen, job = make_succeeded_job(ctx)
+    _frozen, job = make_succeeded_job(ctx)
     job_id = job["id"]
 
     draft = create_skill(
@@ -296,7 +296,7 @@ def test_eval_gate_skill_status_and_manual_promotion(ctx):
 
 
 def test_low_eval_blocks_promote_and_baseline_comparison(ctx):
-    frozen, job = make_succeeded_job(ctx)
+    _frozen, job = make_succeeded_job(ctx)
     ctx.adapters.evaluator = FakeEvaluator(
         {
             "style_consistency": 0.2,
@@ -411,7 +411,7 @@ def test_skill_semver_trigger_conflict_series_conflict_and_admin_promote(ctx):
     assert v2.status_code == 201, v2.text
 
     # Admin promote path still requires a passing evaluation and no trigger conflict.
-    frozen, job = make_succeeded_job(ctx)
+    _frozen, job = make_succeeded_job(ctx)
     evaluation = evaluate_job(ctx, job["id"])
     assert evaluation.status_code == 200
     make_skill = create_skill(
@@ -460,7 +460,7 @@ def test_skill_semver_trigger_conflict_series_conflict_and_admin_promote(ctx):
 
 
 def test_bake_fake_adapter_only_after_promotion(ctx):
-    frozen, job = make_succeeded_job(ctx)
+    _frozen, job = make_succeeded_job(ctx)
     assert evaluate_job(ctx, job["id"]).status_code == 200
     skill = create_skill(
         ctx,

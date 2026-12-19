@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from .base import CapabilityReport, EngineAdapter, HealthReport
 
@@ -59,13 +60,13 @@ class EngineRegistry:
         adapter = self.get(engine_id)
         try:
             health = adapter.health()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             health = HealthReport(ok=False, status="error", error=str(exc))
         capability = None
         if probe and health.ok:
             try:
                 capability = adapter.probe()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 capability = CapabilityReport(engine=engine_id, error=str(exc))
         elif not probe:
             previous = self._snapshots.get(engine_id)

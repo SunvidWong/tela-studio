@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import pytest
+from test_pipeline_support import make_valid_storyboard
 
-from app.pipeline.models import RuleSet, Segment, Storyboard
+from app.pipeline.models import RuleSet, Storyboard
 from app.pipeline.rules import (
     RULESETS,
     ShotRef,
@@ -11,7 +12,6 @@ from app.pipeline.rules import (
     split_sentences,
     validate_storyboard,
 )
-from test_pipeline_support import make_valid_storyboard
 
 
 def base_script() -> Storyboard:
@@ -21,14 +21,14 @@ def base_script() -> Storyboard:
 
 
 def ctx(**overrides) -> ValidationContext:
-    values = dict(
-        series_id="s1",
-        episode_id="EP01",
-        frame_count=294,
-        fps=24,
-        shots=None,
-        characters=["ollie", "pinch"],
-    )
+    values = {
+        "series_id": "s1",
+        "episode_id": "EP01",
+        "frame_count": 294,
+        "fps": 24,
+        "shots": None,
+        "characters": ["ollie", "pinch"],
+    }
     values.update(overrides)
     return ValidationContext(**values)
 

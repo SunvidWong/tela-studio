@@ -15,10 +15,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from .media import find_binary, path_within_root, run_command
-
 from ..core.errors import Error
 from . import migrations, repository
+from .media import find_binary, path_within_root, run_command
 from .models import (
     CheckItem,
     CheckStatus,
@@ -275,7 +274,7 @@ class FfprobeVideoProbe:
             duration = _parse_float(video_stream.get("duration"))
         frame_count = _parse_int((video_stream or {}).get("nb_frames"))
         if frame_count is None and duration is not None and fps is not None:
-            estimated = int(round(duration * fps))
+            estimated = round(duration * fps)
             if estimated > 0:
                 frame_count = estimated
 

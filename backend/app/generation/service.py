@@ -13,9 +13,10 @@ import logging
 import os
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any
 
 from app.core import events
 from app.core.auth import Principal
@@ -63,7 +64,7 @@ class SidecarError(RuntimeError):
 class SidecarArtifact(str):
     """Path string for a written sidecar, carrying its sha256/size metadata."""
 
-    def __new__(cls, path: str, sha256: str, size: int) -> "SidecarArtifact":
+    def __new__(cls, path: str, sha256: str, size: int) -> SidecarArtifact:
         obj = super().__new__(cls, path)
         obj.path = path
         obj.sha256 = sha256
@@ -80,7 +81,7 @@ class PreparedSidecar:
     size: int
     previous: bytes | None
     existed: bool
-    service: "GenerationService"
+    service: GenerationService
 
     @property
     def result_updates(self) -> dict[str, Any]:
@@ -102,7 +103,7 @@ class PreparedSidecar:
 
 
 class GenerationService:
-    def __init__(self, runtime: "GenerationRuntime") -> None:
+    def __init__(self, runtime: GenerationRuntime) -> None:
         self.rt = runtime
         self.db = runtime.db
         self.store = runtime.store
@@ -223,7 +224,7 @@ class GenerationService:
             from app.reviews import automation
 
             automation.on_render_succeeded(self.rt, str(render_id), job=job)
-        except Exception as exc:  # noqa: BLE001 - automation must never fail a job
+        except Exception as exc:
             logger.warning(
                 "review automation hook failed for %s: %s", render_id, exc
             )
@@ -1063,7 +1064,7 @@ class GenerationService:
         except InvalidTransition:
             raise Error("job_not_cancellable", 409) from None
         scheduler = self.rt.scheduler
-        with scheduler._lock:  # noqa: SLF001 - cooperative cancellation token registry
+        with scheduler._lock:
             token = scheduler._tokens.get(job_id)
         if token is not None:
             token.cancel("user")

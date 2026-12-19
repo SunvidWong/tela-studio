@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-
-from app.training import FakeTrainer, TrainingAdapters
 from test_training_support import (  # noqa: F401
     BASE,
     approve_approval,
@@ -18,6 +15,8 @@ from test_training_support import (  # noqa: F401
     make_frozen_dataset,
     make_succeeded_job,
 )
+
+from app.training import FakeTrainer
 
 
 def test_job_requires_frozen_dataset_and_valid_input(ctx):

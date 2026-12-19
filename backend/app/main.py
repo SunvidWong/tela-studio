@@ -7,18 +7,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from .admin_api import cors_origins, include_admin_router
 from .api.routes import router
 from .audio_api import include_audio_router
-from .delivery import include_delivery_router
-from .library import include_library_router
-from .reviews.routes import router as reviews_router
-from .reviews.vlm_runner import LazyVlmRunner
-from .training import include_training_router
 from .core.config import Settings, load_settings
 from .core.db import Database
 from .core.errors import install
 from .core.guards import build_env
+from .delivery import include_delivery_router
 from .generation import GenerationRuntime, generation_router
+from .library import include_library_router
 from .pipeline.router import router as pipeline_router
 from .production import include_production_router
+from .reviews.routes import router as reviews_router
+from .reviews.vlm_runner import LazyVlmRunner
+from .training import include_training_router
 
 
 def _env_flag(name: str, default: bool = False) -> bool:

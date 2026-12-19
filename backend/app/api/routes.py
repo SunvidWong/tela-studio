@@ -10,11 +10,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from ..core import events, idempotency, lease
 from ..core.auth import Principal, require
 from ..core.errors import Error
-from ..core.prompt_validation import (
-    load_json_dict,
-    merge_submission_validation,
-    requirement_problems,
-)
 from ..core.models import (
     ApiError,
     Claim,
@@ -23,6 +18,11 @@ from ..core.models import (
     Lease,
     PromptTask,
     Submission,
+)
+from ..core.prompt_validation import (
+    load_json_dict,
+    merge_submission_validation,
+    requirement_problems,
 )
 
 router = APIRouter(

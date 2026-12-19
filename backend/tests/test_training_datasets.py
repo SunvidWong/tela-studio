@@ -5,13 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from app.training.common import canonical_hash
 from test_training_support import (  # noqa: F401
     BASE,
     add_item,
     auth,
-    ctx,
     create_dataset,
+    ctx,
     dataset_body,
     headers,
     insert_review,
@@ -19,6 +18,8 @@ from test_training_support import (  # noqa: F401
     register_rejected,
     register_source,
 )
+
+from app.training.common import canonical_hash
 
 
 def test_dataset_create_list_get_and_series_scope(ctx):

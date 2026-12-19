@@ -1,4 +1,4 @@
-from app.jobs.gpu import FakeGpuLeaseClient, LeaseRequest, check_admission, LIGHT_LIMIT_MB
+from app.jobs.gpu import LIGHT_LIMIT_MB, FakeGpuLeaseClient, LeaseRequest, check_admission
 
 GB = 1024
 

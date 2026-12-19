@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproduce the CI "backend" job locally:
-#   editable install with mcp + test extras -> compileall -> pytest -q
+#   editable install with mcp + test extras -> ruff check -> compileall -> pytest -q
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -34,5 +34,6 @@ fi
 echo "==> Python: $("$PY" --version)"
 cd "$BACKEND_DIR"
 "$PY" -m pip install -e ".[mcp,test]"
+"$PY" -m ruff check .
 "$PY" -m compileall -q app tests
 "$PY" -m pytest -q

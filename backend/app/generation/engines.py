@@ -22,8 +22,9 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from app.core.errors import Error
 from app.engine.base import (
@@ -323,7 +324,7 @@ class EngineManager:
             return self._health[entry.id]
         try:
             health = entry.adapter.health()
-        except Exception as exc:  # noqa: BLE001 - engine boundary must degrade gracefully
+        except Exception as exc:
             health = HealthReport(ok=False, status="error", error=safe_error(exc))
         self._health[entry.id] = health
         self._health_at[entry.id] = self.clock()
@@ -423,10 +424,10 @@ class EngineManager:
         entry = self.entry(engine_id)
         if not entry.enabled:
             raise Error("engine_disabled", 409, engine=engine_id)
-        health = self._check_health(entry, force=True)
+        self._check_health(entry, force=True)
         try:
             capability = entry.adapter.probe()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             capability = CapabilityReport(engine=engine_id, error=safe_error(exc))
         self._capabilities[engine_id] = capability
         self._health_at[engine_id] = self.clock()
@@ -446,7 +447,7 @@ class EngineManager:
                 "freed_mb": result.freed_mb,
                 "error": redact(result.error) if result.error else None,
             }
-        except Exception as exc:  # noqa: BLE001 - never leak a 500 to the caller
+        except Exception as exc:
             outcome = {
                 "engine": engine_id,
                 "ok": False,

@@ -15,7 +15,6 @@ from app.providers.fake import FakeProvider
 from app.providers.ledger import Price
 from app.providers.routing import SeriesPolicy, Target, TaskRoute
 from app.reviews import migrations, repository, vlm_runner
-from app.reviews.models import VlmCheckResult, VlmReviewResult
 from app.reviews.vlm_runner import (
     FfmpegFrameExtractor,
     FrameExtractionResult,

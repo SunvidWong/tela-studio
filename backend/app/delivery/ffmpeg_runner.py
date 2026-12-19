@@ -31,9 +31,10 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 from ..core.errors import Error
 from ..core.guards import build_env
@@ -666,7 +667,7 @@ class FfmpegRunner:
             if frames is None:
                 basis = stream_duration if stream_duration is not None else duration
                 if basis is not None and fps:
-                    frames = int(round(basis * fps))
+                    frames = round(basis * fps)
             else:
                 frames = int(frames)
             video = {

@@ -27,9 +27,10 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from ..core.errors import Error
 from ..providers.base import (
@@ -44,7 +45,7 @@ from ..providers.base import (
     SnapshotMismatch,
     Usage,
 )
-from ..providers.ledger import Budget, Price
+from ..providers.ledger import Budget
 from ..providers.ollama import OllamaProvider
 from ..providers.openai_compatible import OpenAICompatibleProvider
 from ..providers.routing import SeriesPolicy, Target, TaskRoute
@@ -252,7 +253,7 @@ class FfmpegFrameExtractor:
         frames: list[str] = []
         errors: list[str] = []
         for index, timestamp in enumerate(timestamps):
-            target = target_dir / f"frame_{index:02d}_{int(round(timestamp * 1000)):06d}.jpg"
+            target = target_dir / f"frame_{index:02d}_{round(timestamp * 1000):06d}.jpg"
             argv = [
                 ffmpeg,
                 "-hide_banner",
@@ -747,7 +748,7 @@ class ProviderVlmRunner:
             if frame_output_dir is not None:
                 extract_kwargs["output_dir"] = frame_output_dir
             extraction = extractor.extract(str(video_path), **extract_kwargs)
-        except Exception as exc:  # noqa: BLE001 - extractor boundary
+        except Exception as exc:
             raise Error(
                 "vlm_unavailable",
                 503,
@@ -894,7 +895,7 @@ class ProviderVlmRunner:
             if self.annotate_call is not None:
                 try:
                     self.annotate_call(response, self.task, series_id)
-                except Exception:  # noqa: BLE001 - annotation is best effort
+                except Exception:
                     pass
             elif self.providers is not None:
                 try:
@@ -907,7 +908,7 @@ class ProviderVlmRunner:
                                 record["call_id"], self.task, series_id
                             )
                             break
-                except Exception:  # noqa: BLE001 - annotation is best effort
+                except Exception:
                     pass
             usage_doc = {
                 "input_tokens": response.usage.input_tokens,
@@ -1024,7 +1025,7 @@ class LazyVlmRunner:
             for route in providers.list_routes():
                 if route.get("task") == self.task and route.get("targets"):
                     return True
-        except Exception:  # noqa: BLE001 - DB may be uninitialised in dry contexts
+        except Exception:
             pass
         provider, model = self._env_provider_model()
         return bool(provider and model)
@@ -1094,7 +1095,7 @@ class LazyVlmRunner:
         providers = self._providers()
         try:
             routes = providers.routes_map()
-        except Exception:  # noqa: BLE001 - route table may not be initialised
+        except Exception:
             routes = {}
         registry: dict[str, ModelProvider] = {
             provider_id: providers.provider(provider_id)
@@ -1176,7 +1177,7 @@ class LazyVlmRunner:
             nonlocal token_series
             try:
                 records = providers.ledger.records()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return
             for record in reversed(records):
                 if (

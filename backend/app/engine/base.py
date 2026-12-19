@@ -6,9 +6,10 @@ frozen dataclasses (immutable); use ``dataclasses.replace`` to derive copies.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
-from typing import Any, Callable, Mapping, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 DEFAULT_FRAMES = 294
 DEFAULT_FPS = 24
@@ -123,7 +124,7 @@ class RenderSpec:
         return d
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "RenderSpec":
+    def from_dict(cls, data: Mapping[str, Any]) -> RenderSpec:
         known = {f.name for f in fields(cls)}
         kwargs = {k: v for k, v in data.items() if k in known}
         unknown = {k: v for k, v in data.items() if k not in known}

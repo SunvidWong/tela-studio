@@ -18,11 +18,12 @@ from ..core.errors import Error
 from .models import DialogueCheckRequest
 from .repo import (
     append_stage_event,
+    artifact_row_to_dict,
     artifact_url,
     insert_artifact,
+    list_artifact_rows,
     next_artifact_version,
 )
-from .repo import artifact_row_to_dict, list_artifact_rows
 from .sources import build_script_cues, normalize_text
 from .storage import atomic_write_text, output_root, safe_segment, sha256_text
 from .subtitles import parse_srt, resolve_transcript
@@ -462,7 +463,7 @@ def _subtitle_alignment(
     max_delta = 0.0
     compared = 0
     text_matched = 0
-    for script_item, cue, cue_norm in zip(script_items, cues, cue_norms):
+    for script_item, cue, cue_norm in zip(script_items, cues, cue_norms, strict=False):
         delta = abs(float(cue["start_sec"]) - float(script_item["start_sec"]))
         max_delta = max(max_delta, delta)
         compared += 1

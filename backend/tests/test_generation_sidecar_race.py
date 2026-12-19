@@ -12,9 +12,10 @@ import json
 import time
 from pathlib import Path
 
+from test_generation_support import env  # noqa: F401 (fixture)
+
 from app.engine.mock import MockEngine
 from app.jobs.models import JobState
-from test_generation_support import env  # noqa: F401 (fixture)
 
 VIDEO = {
     "type": "video",

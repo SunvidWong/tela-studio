@@ -18,7 +18,6 @@ from app.reviews import migrations, repository
 from app.reviews.models import ReviewGate, ReviewMode, ReviewStatus, ReviewVerdict
 from app.reviews.q0 import run_q0_gate, validate_prompt_structure
 from app.reviews.q1 import (
-    Q1Config,
     VideoMeasurements,
     VideoProbeError,
     check_video_q1,
@@ -45,21 +44,21 @@ def _db_write(client, sql, params=()):
 
 
 def seed_prompt(client, prompt_id="p", **overrides):
-    values = dict(
-        shot_id="s",
-        type="video",
-        status="submitted",
-        prompt=GOOD_PROMPT,
-        source="h3-prompt-writing",
-        skill_version="2026-11",
-        nonce="nonce-abc",
-        signature="sig-xyz",
-        author_agent="writer-bot",
-        model="qwen3-vl:8b",
-        provider="ollama",
-        request_id="req-1",
-        expected_version=1,
-    )
+    values = {
+        "shot_id": "s",
+        "type": "video",
+        "status": "submitted",
+        "prompt": GOOD_PROMPT,
+        "source": "h3-prompt-writing",
+        "skill_version": "2026-11",
+        "nonce": "nonce-abc",
+        "signature": "sig-xyz",
+        "author_agent": "writer-bot",
+        "model": "qwen3-vl:8b",
+        "provider": "ollama",
+        "request_id": "req-1",
+        "expected_version": 1,
+    }
     values.update(overrides)
     _ensure(client)
     with client.app.state.db.write() as db:
@@ -251,19 +250,19 @@ class RaisingVideoProbe:
 
 
 def good_video(path="clip.mp4", **overrides):
-    values = dict(
-        path=path,
-        decodable=True,
-        width=1376,
-        height=768,
-        frame_count=294,
-        duration_sec=12.25,
-        fps=24.0,
-        has_audio_stream=True,
-        black_frames=0,
-        frozen_frames=0,
-        errors=(),
-    )
+    values = {
+        "path": path,
+        "decodable": True,
+        "width": 1376,
+        "height": 768,
+        "frame_count": 294,
+        "duration_sec": 12.25,
+        "fps": 24.0,
+        "has_audio_stream": True,
+        "black_frames": 0,
+        "frozen_frames": 0,
+        "errors": (),
+    }
     values.update(overrides)
     return VideoMeasurements(**values)
 
@@ -401,22 +400,22 @@ class RaisingAudioProbe:
 
 
 def good_audio(path="audio.wav", **overrides):
-    values = dict(
-        path=path,
-        duration_sec=12.2,
-        integrated_lufs=-16.0,
-        true_peak_db=-1.5,
-        loudness_range_lu=5.0,
-        max_volume_db=-2.0,
-        mean_volume_db=-20.0,
-        silence_segments=(),
-        silence_available=True,
-        clipping_samples=0,
-        has_audio_stream=True,
-        sample_rate=48000,
-        channels=2,
-        errors=(),
-    )
+    values = {
+        "path": path,
+        "duration_sec": 12.2,
+        "integrated_lufs": -16.0,
+        "true_peak_db": -1.5,
+        "loudness_range_lu": 5.0,
+        "max_volume_db": -2.0,
+        "mean_volume_db": -20.0,
+        "silence_segments": (),
+        "silence_available": True,
+        "clipping_samples": 0,
+        "has_audio_stream": True,
+        "sample_rate": 48000,
+        "channels": 2,
+        "errors": (),
+    }
     values.update(overrides)
     return AudioMeasurements(**values)
 

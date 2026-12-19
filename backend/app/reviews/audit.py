@@ -23,8 +23,9 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timezone
-from typing import Any, Mapping
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
 
 from ..core.errors import Error
 from . import repository
@@ -42,11 +43,11 @@ _SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b")
 
 
 def _zero_status() -> dict[str, int]:
-    return {status: 0 for status in _STATUS_VALUES}
+    return dict.fromkeys(_STATUS_VALUES, 0)
 
 
 def _zero_verdicts() -> dict[str, int]:
-    return {verdict: 0 for verdict in _VERDICT_VALUES}
+    return dict.fromkeys(_VERDICT_VALUES, 0)
 
 
 def _placeholders(values: list[str]) -> str:
@@ -102,14 +103,14 @@ def _table_names(db) -> set[str]:
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-    except Exception:  # noqa: BLE001
+    except Exception:
         return set()
 
 
 def _table_columns(db, table: str) -> set[str]:
     try:
         return {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
-    except Exception:  # noqa: BLE001
+    except Exception:
         return set()
 
 
@@ -337,7 +338,7 @@ def _delivery_summary(
                 (episode_id,),
             ).fetchall()
             artifacts = [dict(row) for row in rows]
-        except Exception:  # noqa: BLE001 - tolerate delivery schema drift
+        except Exception:
             artifacts = []
     if "delivery_receipt" in tables:
         try:
@@ -348,7 +349,7 @@ def _delivery_summary(
                 (episode_id,),
             ).fetchall()
             receipts = [dict(row) for row in rows]
-        except Exception:  # noqa: BLE001 - tolerate delivery schema drift
+        except Exception:
             receipts = []
     latest_receipt = receipts[0] if receipts else None
     delivered = bool(
@@ -395,7 +396,7 @@ def _safe_episode_tracks(
             "SELECT tracks_json, version, updated_at FROM episode_tracks WHERE episode_id = ?",
             (episode_id,),
         ).fetchone()
-    except Exception:  # noqa: BLE001 - tolerate schema drift
+    except Exception:
         return None
     if row is None:
         return None
@@ -632,7 +633,7 @@ def episode_audit_report(db, episode_id: str, user) -> dict[str, Any]:
         "episode_id": episode["id"],
         "series_id": episode["series_id"],
         "episode_status": episode["status"],
-        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "total_reviews": len(reviews),
         "pending_review_ids": pending_ids,
         "by_status": by_status,

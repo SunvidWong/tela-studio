@@ -75,9 +75,9 @@ class ProviderRouter:
                 error = exc
                 continue
             start = monotonic()
-            event = dict(
-                task=task, provider=target.provider, model=target.model, call_id=call_id
-            )
+            event = {
+                "task": task, "provider": target.provider, "model": target.model, "call_id": call_id
+            }
             if index:
                 try:
                     self.emit(

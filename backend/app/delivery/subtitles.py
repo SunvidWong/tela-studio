@@ -5,9 +5,8 @@ from __future__ import annotations
 import difflib
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
-
 from pathlib import Path
+from typing import Any
 
 from ..audio.timeline import SubtitleCue
 from ..core.errors import Error
@@ -17,7 +16,6 @@ from .repo import (
     artifact_url,
     col,
     insert_artifact,
-    latest_artifact,
     next_artifact_version,
     series_row,
 )
@@ -727,17 +725,14 @@ def generate_subtitles(
         created_by=getattr(user, "agent", None),
     )
     ass_metadata = dict(metadata)
-    ass_metadata["burn_in"] = {
-        key: value
-        for key, value in build_burn_metadata(
+    ass_metadata["burn_in"] = dict(build_burn_metadata(
             config,
             srt_path=str(srt_path),
             ass_path=str(ass_path),
             episode_id=episode_id,
             data_root=settings.data_root,
             series_id=ep_row["series_id"],
-        ).items()
-    }
+        ).items())
     ass_artifact = insert_artifact(
         db,
         episode_id=episode_id,

@@ -9,8 +9,9 @@ helper; ``verify_assets_for_delivery`` adds DB lookups and episode cut checks.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from ..audio.contracts import AudioContractError, EpisodeTracks
 from .consent import evaluate_consent

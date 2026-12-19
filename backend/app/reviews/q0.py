@@ -13,7 +13,8 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from typing import Any, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 from ..core.errors import Error
 from . import migrations, repository
@@ -346,7 +347,7 @@ def _evaluate(
             for raw in stored_evidence.get("checks") or []:
                 try:
                     stored_checks.append(CheckItem.model_validate(raw))
-                except Exception:  # noqa: BLE001 - fall back to live checks
+                except Exception:
                     stored_checks = []
                     break
             if stored_checks:
@@ -404,16 +405,16 @@ def run_q0_gate(
 ) -> GateCheckReport:
     """Run the Q0 prompt gate and optionally record a Q0 review row."""
 
-    kwargs = dict(
-        prompt_text=prompt_text,
-        series_audio_policy=series_audio_policy,
-        voice_consent_ok=voice_consent_ok,
-        required_fields=required_fields,
-        end_seconds=end_seconds,
-        structure_validator=structure_validator,
-        verify_nonce=verify_nonce,
-        verify_signature=verify_signature,
-    )
+    kwargs = {
+        "prompt_text": prompt_text,
+        "series_audio_policy": series_audio_policy,
+        "voice_consent_ok": voice_consent_ok,
+        "required_fields": required_fields,
+        "end_seconds": end_seconds,
+        "structure_validator": structure_validator,
+        "verify_nonce": verify_nonce,
+        "verify_signature": verify_signature,
+    }
     migrations.ensure_schema(database)
     if record:
         with database.write() as db:

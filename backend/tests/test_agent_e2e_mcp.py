@@ -6,11 +6,6 @@ import json
 
 import httpx
 import pytest
-
-from app.mcp_server import tools
-from app.mcp_server.client import StudioApiClient
-from app.providers.base import ProviderError
-from app.providers.fake import FakeProvider
 from test_agent_e2e_support import (
     BASE,
     GOOD_PROMPT,
@@ -18,6 +13,11 @@ from test_agent_e2e_support import (
     async_env,
     storyboard_payload,
 )
+
+from app.mcp_server import tools
+from app.mcp_server.client import StudioApiClient
+from app.providers.base import ProviderError
+from app.providers.fake import FakeProvider
 
 
 async def _seed_base(env) -> tuple[str, list[str]]:

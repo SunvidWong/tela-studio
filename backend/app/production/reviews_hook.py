@@ -9,9 +9,9 @@ errors into structured stage notes so one failed probe cannot fail the API.
 from __future__ import annotations
 
 import json
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
-from ..core.errors import Error
 from ..reviews import automation as reviews_automation
 from ..reviews import q0 as q0_module
 
@@ -38,7 +38,7 @@ def ensure_prompt_q0(database, prompt_id: str) -> dict[str, Any]:
 
     try:
         result = reviews_automation.ensure_q0_review(database, prompt_id)
-    except Exception as exc:  # noqa: BLE001 - fallback keeps produce resilient
+    except Exception as exc:
         result = {"status": "error", "created": False, "error": type(exc).__name__}
     if not isinstance(result, dict):
         result = {"status": "ok", "created": False, "raw": str(result)[:200]}
@@ -66,7 +66,7 @@ def ensure_prompt_q0(database, prompt_id: str) -> dict[str, Any]:
                     == "fail"
                 ],
             }
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             result = {
                 "status": "error",
                 "created": False,
@@ -89,7 +89,7 @@ def resolve_vlm_shadow(request, auto_vlm_shadow: bool) -> tuple[Any | None, dict
     if callable(configured):
         try:
             ok = bool(configured())
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return None, {
                 "status": "skipped",
                 "reason": "vlm_configuration_error",
@@ -125,7 +125,7 @@ def _update_q2_shadow_note(
                 "UPDATE review SET evidence_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (json.dumps(evidence, ensure_ascii=False), row["id"]),
             )
-    except Exception:  # noqa: BLE001 - shadow notes must never fail produce
+    except Exception:
         return
 
 
@@ -214,7 +214,7 @@ def create_render_reviews(
         summary = reviews_automation.create_render_reviews(
             database, render_id, **kwargs
         )
-    except Exception as exc:  # noqa: BLE001 - shadow errors must not lose Q0/Q1/Q1a/Q2
+    except Exception as exc:
         if kwargs.get("run_vlm_shadow"):
             error_note = {
                 "status": "error",
@@ -237,7 +237,7 @@ def create_render_reviews(
                 summary["vlm_shadow_error"] = error_note
                 _update_q2_shadow_note(database, render_id, version, error_note)
                 return summary
-            except Exception as retry_exc:  # noqa: BLE001
+            except Exception as retry_exc:
                 return {
                     "render_id": render_id,
                     "render_version": version,

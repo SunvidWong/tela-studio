@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
+
 from app.mcp_server.client import (
     DEFAULT_BASE_URL,
     StudioApiClient,

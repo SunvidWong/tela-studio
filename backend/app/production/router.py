@@ -75,7 +75,7 @@ def ensure_ready(request: Request) -> None:
         from ..delivery import ensure_schema as delivery_ensure_schema
 
         delivery_ensure_schema(state.db)
-    except Exception:  # noqa: BLE001 - delivery schema is additive/best effort
+    except Exception:
         pass
     state.production_schema_ready = True
 

@@ -3,8 +3,6 @@ import threading
 import time
 from pathlib import Path
 
-import pytest
-
 from app.engine.base import RenderSpec
 from app.engine.mock import MockEngine
 from app.jobs.gpu import FakeGpuLeaseClient
@@ -46,7 +44,7 @@ def build(tmp_path, engine=None, *, gpu=None, cfg=None, clock=None, **policy):
 
 
 def test_runs_job_with_mock_engine(tmp_path):
-    q, sched, eng, _ = build(tmp_path)
+    q, sched, _eng, _ = build(tmp_path)
     job, _ = q.submit(payload(), group_key="ck1")
     out = sched.run_once()
     assert out.state == "succeeded" and out.job.state is JobState.SUCCEEDED
@@ -77,7 +75,7 @@ def test_failure_retries_then_parks(tmp_path):
 
 
 def test_retry_then_success(tmp_path):
-    q, sched, eng, clock = build(tmp_path, MockEngine(fail_first=1))
+    q, sched, _eng, clock = build(tmp_path, MockEngine(fail_first=1))
     j, _ = q.submit(payload())
     assert sched.run_once().state == "retrying"
     assert sched.run_once() is None  # backing off
@@ -88,13 +86,13 @@ def test_retry_then_success(tmp_path):
 
 def test_non_retryable_failure(tmp_path):
     q, sched, *_ = build(tmp_path, MockEngine(fail_first=1, fail_retryable=False))
-    j, _ = q.submit(payload())
+    _j, _ = q.submit(payload())
     assert sched.run_once().state == "failed"
 
 
 def test_unknown_engine_is_bad_job(tmp_path):
     q, sched, *_ = build(tmp_path)
-    j, _ = q.submit({**payload(), "engine": "nope"})
+    _j, _ = q.submit({**payload(), "engine": "nope"})
     out = sched.run_once()
     assert out.state == "failed" and "bad job" in out.job.last_error
 
@@ -136,7 +134,7 @@ def test_job_timeout_fails_and_frees(tmp_path):
 
 def test_heartbeat_extends_lease_during_render(tmp_path):
     q, sched, *_ = build(tmp_path, MockEngine(render_seconds=0.3), lease_ttl=60)
-    j, _ = q.submit(payload())
+    _j, _ = q.submit(payload())
     versions = []
     orig = q.heartbeat
     q.heartbeat = lambda *a, **k: (versions.append(1), orig(*a, **k))[1]
@@ -159,7 +157,7 @@ def test_gpu_gate_defers_and_releases(tmp_path):
 
 
 def test_gate_hook_blocks_heavy_jobs_while_light_allowed(tmp_path):
-    q, sched, eng, _ = build(tmp_path)
+    q, sched, _eng, _ = build(tmp_path)
     sched.gate = lambda job: job.vram_mb < 12 * GB
     q.submit(payload("heavy"), priority=9, vram_mb=30 * GB)
     q.submit(payload("light"), priority=1, vram_mb=4 * GB)
@@ -188,7 +186,7 @@ def test_two_workers_never_double_claim(tmp_path):
 # ---- reconcile -------------------------------------------------------------
 def test_reconcile_adopts_complete_output_without_regenerating(tmp_path):
     out = tmp_path / "out"
-    q, sched, eng, clock = build(tmp_path)
+    q, _sched, eng, clock = build(tmp_path)
     j, _ = q.submit(payload())
     q.claim_next("w")  # running, then "crash"
     eng.render(RenderSpec(prompt="fox", output_dir=str(out), output_name=j.id))
@@ -201,7 +199,7 @@ def test_reconcile_adopts_complete_output_without_regenerating(tmp_path):
 def test_reconcile_requeues_partials_and_reports_orphans(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
-    q, sched, eng, clock = build(tmp_path)
+    q, sched, _eng, clock = build(tmp_path)
     j, _ = q.submit(payload())
     q.claim_next("w")
     (out / f"{j.id}.mp4.part").write_bytes(b"half")
@@ -219,7 +217,7 @@ def test_reconcile_requeues_partials_and_reports_orphans(tmp_path):
 
 
 def test_reconcile_respects_live_leases_and_busy_engine(tmp_path):
-    q, sched, eng, clock = build(tmp_path, lease_ttl=30)
+    q, _sched, _eng, clock = build(tmp_path, lease_ttl=30)
     a, _ = q.submit(payload())
     q.claim_next("w")
     r = reconcile_orphans(q.store, tmp_path / "out", clock=clock)  # lease still valid
@@ -232,7 +230,7 @@ def test_reconcile_respects_live_leases_and_busy_engine(tmp_path):
 
 
 def test_reconcile_parks_after_repeated_orphaning(tmp_path):
-    q, sched, eng, clock = build(tmp_path)
+    q, _sched, _eng, clock = build(tmp_path)
     j, _ = q.submit(payload())
     for _ in range(3):
         clock.advance(100)
@@ -256,7 +254,7 @@ def test_output_suffixes_cover_png_and_orphan_scan_recognizes_png(tmp_path):
     assert ".png.part" in OUTPUT_SUFFIXES
     out = tmp_path / "out"
     out.mkdir()
-    q, sched, eng, clock = build(tmp_path)
+    q, _sched, _eng, clock = build(tmp_path)
     j, _ = q.submit(first_frame_payload())
     q.claim_next("w")
     (out / f"{j.id}.png").write_bytes(b"png")
@@ -281,7 +279,7 @@ def test_output_suffixes_cover_png_and_orphan_scan_recognizes_png(tmp_path):
 def test_reconcile_adopts_first_frame_png_with_engine_sidecar(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
-    q, sched, eng, clock = build(tmp_path)
+    q, _sched, _eng, clock = build(tmp_path)
     j, _ = q.submit(first_frame_payload())
     q.claim_next("w")
     (out / f"{j.id}.png").write_bytes(b"\x89PNG\r\n")
@@ -301,7 +299,7 @@ def test_reconcile_adopts_first_frame_png_with_engine_sidecar(tmp_path):
 def test_reconcile_adopts_first_frame_png_with_generation_sidecar(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
-    q, sched, eng, clock = build(tmp_path)
+    q, _sched, _eng, clock = build(tmp_path)
     j, _ = q.submit(first_frame_payload())
     q.claim_next("w")
     (out / f"{j.id}.png").write_bytes(b"\x89PNG\r\n")
@@ -330,7 +328,7 @@ def test_reconcile_adopts_first_frame_png_with_generation_sidecar(tmp_path):
 def test_reconcile_requeues_and_cleans_first_frame_png_without_sidecar(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
-    q, sched, eng, clock = build(tmp_path)
+    q, _sched, _eng, clock = build(tmp_path)
     j, _ = q.submit(first_frame_payload())
     q.claim_next("w")
     (out / f"{j.id}.png.part").write_bytes(b"half")

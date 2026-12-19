@@ -237,7 +237,6 @@ def _materialize(
 ) -> dict[str, Any]:
     """Ensure a real rendered cut exists, then burn-in subtitles + stems."""
 
-    episode_id = ep_row["id"]
     cut_id = cut_row["id"]
     cut_version = int(cut_row["version"] or 1)
     result: dict[str, Any] = {
@@ -1226,7 +1225,7 @@ def deliver_episode(
         response_deliverables[key]["artifact_id"] = doc["id"]
         response_deliverables[key]["url"] = artifact_url(episode_id, doc["id"])
     response_stems = copy.deepcopy(stems_entries)
-    for entry, doc in zip(response_stems, artifact_docs["stems"]):
+    for entry, doc in zip(response_stems, artifact_docs["stems"], strict=False):
         entry["artifact_id"] = doc["id"]
         entry["url"] = artifact_url(episode_id, doc["id"])
     response_deliverables["stems"] = response_stems

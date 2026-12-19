@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import Any
 
 from .common import load_json, redact
 
@@ -48,7 +48,7 @@ def _string_list(value: Any) -> list[str]:
 
 
 def serialize_item(row: Any) -> dict[str, Any]:
-    data = dict(row) if not isinstance(row, Mapping) else dict(row)
+    data = dict(row)
     meta = load_json(data.get("source_meta_json"), {})
     return {
         "id": data.get("id"),

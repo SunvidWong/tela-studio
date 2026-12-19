@@ -32,10 +32,9 @@ from ..core.errors import Error
 from .assemble_tracks import required_tracks_for
 from .ffmpeg_runner import (
     FfmpegUnavailable,
-    PathPolicyError as RunnerPathError,
-    resolve_runner,
     runner_or_error,
 )
+from .ffmpeg_runner import PathPolicyError as RunnerPathError
 from .media_ops import media_summary, verify_audio, verify_clip
 from .repo import (
     append_event,
@@ -411,7 +410,7 @@ def create_assemble_plan(
     final_output = (workspace / "assembled.mp4").resolve()
     concat_output = (workspace / "video_cut.mp4").resolve() if tracks else final_output
     expected_duration = float(timeline.total_duration_sec)
-    expected_frames = int(round(expected_duration * float(timeline.fps or 24.0)))
+    expected_frames = round(expected_duration * float(timeline.fps or 24.0))
 
     try:
         concat_filter = build_concat_filter(timeline)

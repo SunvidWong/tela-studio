@@ -15,7 +15,8 @@ and may return a :class:`GateCheckReport`, a dict with ``passed``/``blocked``/
 from __future__ import annotations
 
 import json
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from app.core.errors import Error
 from app.reviews import migrations as review_migrations

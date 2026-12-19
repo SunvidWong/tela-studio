@@ -20,8 +20,9 @@ import json
 import re
 import sqlite3
 import time
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any
 
 from app.core.db import Database
 from app.core.errors import Error
@@ -94,7 +95,7 @@ class ProviderRuntime:
         error = None
         try:
             models = list(provider.list_models())
-        except Exception as exc:  # noqa: BLE001 - degrade gracefully, redact
+        except Exception as exc:
             ok = False
             error = safe_error(exc)
         doc = {
@@ -122,7 +123,7 @@ class ProviderRuntime:
                 "count": len(models),
                 "error": None,
             }
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return {
                 "provider": provider_id,
                 "ok": False,
@@ -137,7 +138,7 @@ class ProviderRuntime:
         try:
             ok = bool(provider.test_connection())
             error = None
-        except Exception as exc:  # noqa: BLE001 - never a 500, never a leaked key
+        except Exception as exc:
             ok = False
             error = safe_error(exc)
         latency_ms = round((time.monotonic() - started) * 1000, 3)

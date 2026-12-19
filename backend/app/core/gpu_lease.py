@@ -43,7 +43,7 @@ class GpuLeaseManager:
                 self.draining = None
             elif any(r.mode == "exclusive" for r in running):
                 raise Error("gpu_busy")
-            tasks = running + [req]
+            tasks = [*running, req]
             renders = [r for r in tasks if r.job_type == "render"]
             if len(renders) > 1 or (
                 renders

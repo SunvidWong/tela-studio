@@ -74,7 +74,7 @@ def beats_from_lines(lines: Sequence[Mapping[str, Any]], fps: float) -> list[dic
 def _expand_shots(shots: Sequence[Any], fps: float, default_frames: int) -> list[dict[str, Any]]:
     beats: list[dict[str, Any]] = []
     offset = 0.0
-    for index, shot in enumerate(shots):
+    for _index, shot in enumerate(shots):
         if not isinstance(shot, Mapping):
             raise Error("invalid_script", 422, detail="shots entries must be objects")
         shot_frames = _as_float(shot.get("frame_count") or shot.get("frames")) or float(default_frames)
@@ -140,7 +140,7 @@ def load_beats_from_db(db, ep_row, series, fps: float) -> list[dict[str, Any]]:
     ).fetchall()
     beats: list[dict[str, Any]] = []
     offset = 0.0
-    for index, shot in enumerate(shots):
+    for _index, shot in enumerate(shots):
         raw = shot["storyboard_json"]
         if not raw:
             offset += frame_count
