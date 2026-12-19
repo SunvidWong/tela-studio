@@ -2,8 +2,8 @@
 
 `backend/app/mcp_server` 是 Tela Studio 的 MCP／Agent Control 層：透過 HTTP 呼叫後端 REST `/api/v1`
 （不直接寫 DB、不 import 後端 core、不發外部網路請求），提供第 1 週 MVP 的 7 個工具，以及 W3 擴充的
-82 個工具（series／劇本、生成／引擎／providers、審核、後期／交付、音訊／聲音／配音、訓練 Skill、
-審批），共 **89 個工具**，並支援 **stdio** 與 **Streamable HTTP** 兩種傳輸。
+83 個工具（series／劇本、production、生成／引擎／providers、審核、後期／交付、音訊／聲音／配音、訓練 Skill、
+審批），共 **90 個工具**，並支援 **stdio** 與 **Streamable HTTP** 兩種傳輸。
 
 - 傳輸：stdio（本機子行程；token 由環境變數讀取）＋ Streamable HTTP（每個 request 的
   `Authorization: Bearer <token>` 會傳入 client）。
@@ -152,7 +152,7 @@ fallback JSON-RPC（`initialize` / `tools/list` / `tools/call`），`--transport
   scope，而計劃書規定 admin token 只允許本機 REST、不暴露在 MCP；工具存在是為了介面完整，接上非
   admin token 會回 403 `forbidden`，正式部署不要把 admin token 設給 MCP client。
 
-## 4. 工具目錄（89）
+## 4. 工具目錄（90）
 
 ### 4.1 MVP 7 工具（保留原名稱／行為）
 
@@ -189,7 +189,8 @@ header），完整參數 schema 以 `tools/list` 回傳的 JSON schema 為準；
 | `validate_script` | `POST /episodes/{episode_id}/script:validate` | `episode_id`, `script` | —（讀取／動作） |
 | `generate_script` | `POST /episodes/{episode_id}/script:generate` | `episode_id`, `expected_version`, `target_sentences` | 必要 `idempotency_key` |
 | `create_prompt_tasks` | `POST /episodes/{episode_id}/prompt-tasks` | `episode_id` | 必要 `idempotency_key` |
-| `produce_episode` | `POST /episodes/{episode_id}/produce` | `episode_id` | 必要 `idempotency_key`（分階段 MVP：validate → prompt tasks → mock renders → pending Q2；可帶 `dry_run`；cut／assemble／deliver 未實作） |
+| `produce_episode` | `POST /episodes/{episode_id}/produce` | `episode_id` | 必要 `idempotency_key`（W4 全流程：validate → prompt tasks（可選 `auto_prompt` 自動撰寫/提交）→ renders → reviews Q0/Q1/Q1a/Q2（可選 `auto_vlm_shadow`）→ draft `episode_cut` → delivery assemble（plan 或 `assemble_execute`，草稿 cut 會降級記錄）→ subtitles → dialogue-check，最後停在 `awaiting_human_review`；支援 `until`、`dry_run`、`strict`、`expected_script_version`；不自動放行 Q2/Q3、不 freeze cut、不 deliver） |
+| `get_production` | `GET /productions/{production_id}` | `production_id` | —（讀取／動作）取得 production job 完整階段結果、prompt/render/review 摘要、draft cut、assemble/subtitles/dialogue 結果與人工待辦（pending Q2 review ids、artifacts、delivery audit 連結） |
 
 ### 生成／引擎／Providers（generation）
 
@@ -423,7 +424,7 @@ SQLite tmp_path，透過 MCP 工具跑 `list_series`／`validate_script`／`writ
   - `POST /api-keys`、`GET /agents/connections`、`GET /assets/{id}`（admin／二進位）、`POST /webhooks`、
     `GET /episodes/{ep}/artifacts/{id}/content`（二進位下載）未暴露；admin 路由不進 MCP（計劃書規定
     admin token 只允許本機 REST），二進位下載請走 REST；MCP 只回 JSON metadata／URL。
-  - `POST /episodes/{ep}/produce` 對應的 `produce_episode` 已是分階段 MVP orchestrator（validate → prompt tasks → mock renders → pending Q2，`dry_run` 可只規劃）；`GET /productions/{production_id}` 尚未包成 MCP 工具，可用 REST 查詢；cut／assemble／subtitles／dialogue-check／Q3／deliver 階段仍未實作（回應列於 `not_implemented`）。
+  - `POST /episodes/{ep}/produce` 對應的 `produce_episode` 已是 W4 全流程 orchestrator（validate → prompt tasks／可選 `auto_prompt` → mock renders → 自動 Q0/Q1/Q1a/Q2 → draft `episode_cut` → delivery assemble／subtitles／dialogue-check → `awaiting_human_review`）；`GET /productions/{production_id}` 對應 `get_production`。人工關卡（Q2/Q3 判定、cut approve/freeze、deliver）與 Resolve Bridge/P1 仍未自動化，保留在回應的 `not_implemented`／`handoff` 待辦清單。
   - 未單獨暴露但 REST 已存在：`create_series`／`create_episode`／`GET /series/{id}`、
     `POST /episodes/{ep}/storyboard`、`POST /episodes/{ep}/dub`（等價 `dubbing_start`）、
     `GET /library/music`（可用 `list_audio_tracks` 過濾）、`POST /audio/dialogue-strategy`、

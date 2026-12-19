@@ -62,7 +62,7 @@ def require_any(*scopes: str):
 
 
 def ensure_ready(request: Request) -> None:
-    """Apply production + pipeline/review schema additions once per app."""
+    """Apply production + pipeline/review/delivery schema additions once per app."""
 
     state = request.app.state
     if getattr(state, "production_schema_ready", False):
@@ -71,6 +71,12 @@ def ensure_ready(request: Request) -> None:
         pipeline_migrations.ensure_schema(db)
         production_migrations.apply(db)
     review_migrations.ensure_schema(state.db)
+    try:
+        from ..delivery import ensure_schema as delivery_ensure_schema
+
+        delivery_ensure_schema(state.db)
+    except Exception:  # noqa: BLE001 - delivery schema is additive/best effort
+        pass
     state.production_schema_ready = True
 
 

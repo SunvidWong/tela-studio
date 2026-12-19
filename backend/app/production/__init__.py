@@ -1,4 +1,4 @@
-"""One-click episode production orchestration (W3 Produce MVP).
+"""One-click episode production orchestration (W4 Produce full draft flow).
 
 Owns:
 
@@ -6,10 +6,13 @@ Owns:
   :mod:`app.production.migrations`; core ``0001_initial.sql`` stays untouched),
 * ``POST /api/v1/episodes/{episode_id}/produce`` and
   ``GET /api/v1/productions/{production_id}``,
-* the staged MVP orchestration: validate script -> ensure prompt tasks ->
-  submit (mock) render jobs for shots with Q0-passing submitted prompts ->
-  open pending Q2 reviews for succeeded renders.  Downstream stages
-  (cut/assemble/subtitles/Q3/deliver) are reported as not implemented.
+* the staged orchestration: validate script -> ensure prompt tasks (optional
+  auto prompt writing through the core claim/submit contract) -> submit
+  (mock) render jobs for Q0-passing prompts -> automatic Q0/Q1/Q1a/Q2 reviews
+  (optional shadow-only VLM suggestion) -> draft episode_cut -> delivery
+  assemble/subtitles/dialogue-check draft results.  The run stops at
+  awaiting_human_review: Q2/Q3 verdicts, cut approve/freeze, deliver and the
+  Resolve Bridge/P1 items remain human/not implemented.
 
 Mount with ``include_production_router(app)`` from ``app.main.create_app``.
 """

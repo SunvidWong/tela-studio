@@ -474,19 +474,46 @@ add(
     "produce_episode",
     "POST",
     "/episodes/{episode_id}/produce",
-    "Run the staged one-click episode production MVP (202): validate script, "
-    "ensure prompt tasks, render shots with Q0-passing prompts and open Q2 "
-    "reviews. Use dry_run=true to validate and plan without side effects; "
-    "cut/assemble/deliver stages remain not implemented.",
+    "Run the staged one-click episode production flow (202): validate script, "
+    "ensure prompt tasks (auto_prompt=true writes/submits H3 prompts through "
+    "the prompt-task claim/submit contract), render Q0-passing shots, create/"
+    "reuse automatic Q0/Q1/Q1a/Q2 reviews (optional shadow-only "
+    "auto_vlm_shadow), create a draft episode_cut, then call delivery "
+    "assemble/subtitles/dialogue-check and stop at awaiting_human_review "
+    "(Q2/Q3 verdicts, cut approve/freeze and deliver remain human). "
+    "Use dry_run=true to validate and plan without side effects, until=<stage> "
+    "to stop early, and strict=true to turn failed/degraded stages into 409/422.",
     [
         P("episode_id", "Episode id."),
-        B("until", "Optional target stage (<=40 chars).", max_len=40),
+        B(
+            "until",
+            "Optional early-stop stage: validate/prompts/prompt_tasks/renders/"
+            "reviews/cut_draft/assemble/subtitles/dialogue_check/full "
+            "(delivered/full are aliases that still stop before delivery).",
+            max_len=40,
+        ),
         B("review", "Optional review mode (<=40 chars).", max_len=40),
         B("priority", "Optional queue priority.", kind="integer", minimum=-100, maximum=1000, default=0, nullable=False),
         B("expected_script_version", "Optional expected script version.", kind="integer", minimum=0),
         B("dry_run", "Validate and plan without side effects.", kind="boolean", default=False, nullable=False),
+        B("auto_prompt", "Automatically write and submit H3 prompts for open/pending prompt tasks.", kind="boolean", default=False, nullable=False),
+        B("auto_vlm_shadow", "Request a shadow-only VLM suggestion for renders (never changes Q2).", kind="boolean", default=False, nullable=False),
+        B("strict", "Return 409/422 when a downstream stage fails or degrades.", kind="boolean", default=False, nullable=False),
+        B("assemble_execute", "Request real delivery assemble execution (requires a frozen cut and real media/ffmpeg).", kind="boolean", default=False, nullable=False),
+        B("subtitles_retime", "Retime subtitle cues against a transcript when available.", kind="boolean", default=True, nullable=False),
     ],
     idempotency="required",
+)
+
+add(
+    "get_production",
+    "GET",
+    "/productions/{production_id}",
+    "Get a production job document: status, full stage list/results, prompt "
+    "writing summary, render/review summaries, draft cut, assemble/subtitles/"
+    "dialogue-check results and the human handoff (pending Q2 review ids, "
+    "artifacts and delivery audit links).",
+    [P("production_id", "Production job id (prod_...).")],
 )
 
 # ============================================================================

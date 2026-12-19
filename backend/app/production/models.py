@@ -4,14 +4,36 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+UNTIL_STAGES = (
+    "validate",
+    "prompts",
+    "prompt_tasks",
+    "prompt",
+    "renders",
+    "reviews",
+    "cut_draft",
+    "cuts",
+    "cut",
+    "assemble",
+    "subtitles",
+    "dialogue_check",
+    "full",
+    "all",
+    "delivered",
+    "awaiting_human_review",
+)
+
 
 class ProduceRequest(BaseModel):
     """Body for ``POST /api/v1/episodes/{episode_id}/produce``.
 
     ``until`` / ``review`` / ``priority`` / ``expected_script_version`` keep the
     original stub contract.  ``dry_run`` is additive: it validates and returns
-    a plan/counts without creating prompt tasks, render jobs, reviews, a
-    production job or events.
+    a plan/counts without side effects.  ``auto_prompt`` writes/submits H3
+    prompts through the normal prompt-task contract; ``auto_vlm_shadow``
+    requests a shadow-only VLM suggestion (never a verdict); ``strict`` turns a
+    failed/degraded downstream stage into 409/422; ``assemble_execute`` asks
+    delivery to run real ffmpeg assemble (still only on a frozen cut).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -21,6 +43,11 @@ class ProduceRequest(BaseModel):
     priority: int = Field(default=0, ge=-100, le=100)
     expected_script_version: int | None = Field(default=None, ge=0)
     dry_run: bool = False
+    auto_prompt: bool = False
+    auto_vlm_shadow: bool = False
+    strict: bool = False
+    assemble_execute: bool = False
+    subtitles_retime: bool = True
 
     @field_validator("until", "review")
     @classmethod
@@ -36,5 +63,15 @@ class ProduceRequest(BaseModel):
             raise ValueError("invalid value")
         return text
 
+    @field_validator("until")
+    @classmethod
+    def _valid_until(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        if text not in UNTIL_STAGES:
+            raise ValueError("invalid until stage")
+        return text
 
-__all__ = ["ProduceRequest"]
+
+__all__ = ["UNTIL_STAGES", "ProduceRequest"]

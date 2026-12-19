@@ -151,7 +151,7 @@ def test_produce_mock_renders_and_pending_reviews(tmp_path):
         )
         assert response.status_code == 202, response.text
         doc = response.json()
-        assert doc["status"] == "succeeded", doc
+        assert doc["status"] == "awaiting_human_review", doc
         assert doc["executed"] is True and doc["implemented"] is True
         assert doc["prompt_tasks"]["created"] == 0
         assert doc["prompt_tasks"]["existing"] == 2
@@ -183,7 +183,47 @@ def test_produce_mock_renders_and_pending_reviews(tmp_path):
             "prompt_tasks": "succeeded",
             "renders": "succeeded",
             "reviews": "succeeded",
+            "cut_draft": "succeeded",
+            "assemble": "degraded",
+            "subtitles": "succeeded",
+            "dialogue_check": "unsupported",
         }
+        # Automatic Q0/Q1/Q1a/Q2 rows were created by the render hook and
+        # reused idempotently by the review stage.
+        assert doc["reviews"]["q1"]["existing"] == 2
+        assert doc["reviews"]["q1a"]["existing"] == 2
+        assert len(doc["pending_review_ids"]) == 2
+        assert doc["handoff"]["status"] == "awaiting_human_review"
+        assert doc["handoff"]["not_delivered"] is True
+        assert doc["handoff"]["links"]["delivery_audit"].endswith(
+            f"/episodes/{episode_id}/delivery-audit"
+        )
+        cut_draft = doc["cut_draft"]
+        assert cut_draft["status"] == "succeeded"
+        assert cut_draft["created"] is True
+        assert cut_draft["cut"]["status"] == "draft"
+        assert cut_draft["frozen"] is False
+        assert cut_draft["render_ids"] == [
+            entry["render_id"] for entry in renders["shots"]
+        ]
+        assemble = doc["assemble"]
+        assert assemble["status"] == "degraded"
+        assert assemble["executed"] is False
+        assert assemble["degraded"] is True
+        assert assemble["reasons"][0]["code"] == "cut_not_frozen"
+        subtitles = doc["subtitles"]
+        assert subtitles["status"] == "succeeded"
+        assert Path(subtitles["srt"]["path"]).is_file()
+        assert Path(subtitles["ass"]["path"]).is_file()
+        assert subtitles["count"] >= 1
+        dialogue = doc["dialogue_check"]
+        assert dialogue["status"] == "unsupported"
+        assert dialogue["verdict"] == "unsupported"
+        assert dialogue["reasons"][0]["code"] == "transcriber_unavailable"
+        assert "deliver" in doc["result"]["not_implemented"]
+        assert "cut_approve_freeze" in doc["result"]["not_implemented"]
+        assert "resolve_bridge" in doc["result"]["not_implemented"]
+        assert "prompt_writing" not in doc["result"]["not_implemented"]
 
         with env.app.state.db.connect() as db:
             q0_rows = db.execute(
@@ -202,6 +242,11 @@ def test_produce_mock_renders_and_pending_reviews(tmp_path):
             queued = db.execute(
                 "SELECT COUNT(*) FROM event WHERE type='job.queued'"
             ).fetchone()[0]
+            cut_rows = db.execute("SELECT * FROM episode_cut").fetchall()
+            q3_rows = db.execute("SELECT * FROM review WHERE gate='Q3'").fetchall()
+            receipt_rows = db.execute(
+                "SELECT COUNT(*) FROM delivery_receipt"
+            ).fetchone()[0]
         assert len(q0_rows) == 2
         assert all(row["verdict"] == "pass" and row["status"] == "decided" for row in q0_rows)
         assert len(q2_rows) == 2
@@ -210,6 +255,11 @@ def test_produce_mock_renders_and_pending_reviews(tmp_path):
         assert all(row["status"] == "succeeded" for row in renders_rows)
         assert needed == 2
         assert queued == 2
+        assert len(cut_rows) == 1
+        assert cut_rows[0]["status"] == "draft"
+        assert cut_rows[0]["approved_by"] is None
+        assert q3_rows == []
+        assert receipt_rows == 0
 
         queue = env.get("reader", "/reviews/queue", params={"gate": "Q2"})
         assert queue.status_code == 200
@@ -217,8 +267,20 @@ def test_produce_mock_renders_and_pending_reviews(tmp_path):
 
         fetched = env.get("reader", f"/productions/{doc['production_id']}")
         assert fetched.status_code == 200
-        assert fetched.json()["status"] == "succeeded"
+        assert fetched.json()["status"] == "awaiting_human_review"
         assert "deliver" in fetched.json()["result"]["not_implemented"]
+        assert [stage["name"] for stage in fetched.json()["stages"]] == [
+            "validate",
+            "prompt_tasks",
+            "renders",
+            "reviews",
+            "cut_draft",
+            "assemble",
+            "subtitles",
+            "dialogue_check",
+        ]
+        assert fetched.json()["pending_review_ids"] == doc["pending_review_ids"]
+        assert fetched.json()["cut_id"] == cut_draft["cut_id"]
 
         # Re-running produce reuses the existing renders and pending Q2 rows.
         again = env.post(
@@ -227,16 +289,23 @@ def test_produce_mock_renders_and_pending_reviews(tmp_path):
         assert again.status_code == 202, again.text
         again_doc = again.json()
         assert again_doc["production_id"] != doc["production_id"]
-        assert again_doc["status"] == "succeeded"
+        assert again_doc["status"] == "awaiting_human_review"
         assert again_doc["prompt_tasks"]["created"] == 0
         assert again_doc["prompt_tasks"]["existing"] == 2
         assert again_doc["renders"]["reused"] == 2
         assert again_doc["renders"]["submitted"] == 0
         assert again_doc["renders"]["completed"] == 2
         assert again_doc["reviews"]["q0"]["existing"] == 2
+        assert again_doc["reviews"]["q1"]["created"] == 0
+        assert again_doc["reviews"]["q1"]["existing"] == 2
         assert again_doc["reviews"]["q2"]["created"] == 0
         assert again_doc["reviews"]["q2"]["existing"] == 2
         assert again_doc["reviews"]["q2"]["pending"] == 2
+        assert again_doc["cut_draft"]["created"] is False
+        assert again_doc["cut_draft"]["reused"] is True
+        assert again_doc["cut_draft"]["cut_id"] == cut_draft["cut_id"]
+        assert again_doc["subtitles"]["reused"] is True
+        assert again_doc["subtitles"]["srt"]["artifact_id"] == subtitles["srt"]["artifact_id"]
         with env.app.state.db.connect() as db:
             assert db.execute(
                 "SELECT COUNT(*) FROM gen_render WHERE shot_id IN (?,?)",
@@ -245,6 +314,14 @@ def test_produce_mock_renders_and_pending_reviews(tmp_path):
             assert db.execute(
                 "SELECT COUNT(*) FROM review WHERE gate='Q2' AND status='pending'"
             ).fetchone()[0] == 2
+            assert db.execute("SELECT COUNT(*) FROM episode_cut").fetchone()[0] == 1
+            assert db.execute("SELECT COUNT(*) FROM prompt_task").fetchone()[0] == 2
+            assert db.execute(
+                "SELECT COUNT(*) FROM delivery_artifact WHERE kind='srt'"
+            ).fetchone()[0] == 1
+            assert db.execute(
+                "SELECT COUNT(*) FROM delivery_artifact WHERE kind='ass'"
+            ).fetchone()[0] == 1
         assert len(
             env.get("reader", "/reviews/queue", params={"gate": "Q2"}).json()
         ) == 2
@@ -273,6 +350,16 @@ def test_produce_opens_reviews_after_manual_mock_render_completion(tmp_path):
         assert first_doc["reviews"]["status"] == "awaiting_render"
         assert first_doc["reviews"]["q2"]["pending"] == 0
         assert first_doc["reviews"]["q0"]["created"] == 2
+        first_stages = {
+            stage["name"]: stage["status"] for stage in first_doc["stages"]
+        }
+        assert first_stages["renders"] == "queued"
+        assert first_stages["reviews"] == "awaiting_render"
+        assert first_stages["cut_draft"] == "skipped"
+        assert first_stages["assemble"] == "skipped"
+        assert first_stages["subtitles"] == "skipped"
+        assert first_stages["dialogue_check"] == "skipped"
+        assert first_doc["cut_draft"]["reason"] == "no_completed_renders"
         assert env.get("reader", "/reviews/queue", params={"gate": "Q2"}).json() == []
 
         outcomes = []
@@ -285,14 +372,18 @@ def test_produce_opens_reviews_after_manual_mock_render_completion(tmp_path):
         second = env.post("writer", f"/episodes/{episode_id}/produce", json={})
         assert second.status_code == 202, second.text
         second_doc = second.json()
-        assert second_doc["status"] == "succeeded"
+        assert second_doc["status"] == "awaiting_human_review"
         assert second_doc["renders"]["reused"] == 2
         assert second_doc["renders"]["submitted"] == 0
         assert second_doc["renders"]["completed"] == 2
         assert second_doc["reviews"]["q0"]["existing"] == 2
+        assert second_doc["reviews"]["q1"]["existing"] == 2
+        assert second_doc["reviews"]["q1a"]["existing"] == 2
         assert second_doc["reviews"]["q2"]["created"] == 0
         assert second_doc["reviews"]["q2"]["existing"] == 2
         assert second_doc["reviews"]["q2"]["pending"] == 2
+        assert second_doc["cut_draft"]["created"] is True
+        assert second_doc["cut_draft"]["cut"]["status"] == "draft"
         queue = env.get("reader", "/reviews/queue", params={"gate": "Q2"})
         assert len(queue.json()) == 2
 
@@ -370,7 +461,13 @@ def test_produce_until_prompts_skips_render_and_executes_validation(tmp_path):
             "prompt_tasks": "succeeded",
             "renders": "skipped",
             "reviews": "skipped",
+            "cut_draft": "skipped",
+            "assemble": "skipped",
+            "subtitles": "skipped",
+            "dialogue_check": "skipped",
         }
+        assert doc["prompt_writing"]["status"] == "skipped"
+        assert doc["prompt_writing"]["reason"] == "auto_prompt_disabled"
         assert _event_count(env, "job.queued") == 0
         with env.app.state.db.connect() as db:
             rows = db.execute(
