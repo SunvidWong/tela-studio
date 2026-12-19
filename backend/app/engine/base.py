@@ -146,6 +146,8 @@ class RenderResult:
     error_code: str | None = None
     retryable: bool = True
     cancelled: bool = False
+    job_id: str | None = None
+    status: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -155,12 +157,14 @@ class RenderResult:
 class CapabilityReport:
     engine: str
     version: str | None = None
+    abi_version: str | None = None
     features: Mapping[str, Tri] = field(default_factory=dict)
     sync_render: Tri = Tri.UNKNOWN
     async_render: Tri = Tri.UNKNOWN
     progress: Tri = Tri.UNKNOWN
     cancel: Tri = Tri.UNKNOWN
     doctor: Mapping[str, Any] = field(default_factory=dict)
+    missing: tuple[str, ...] = ()
     verified: bool = False  # True only after M0 probing confirms the facts
     notes: tuple[str, ...] = ()
     error: str | None = None
@@ -168,6 +172,7 @@ class CapabilityReport:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["features"] = {k: Tri(v).value for k, v in self.features.items()}
+        d["missing"] = list(self.missing)
         for key in ("sync_render", "async_render", "progress", "cancel"):
             d[key] = Tri(getattr(self, key)).value
         return d
@@ -187,6 +192,8 @@ class FreeResult:
     ok: bool
     freed_mb: int | None = None
     error: str | None = None
+    code: str | None = None
+    retryable: bool = False
 
 
 @runtime_checkable
