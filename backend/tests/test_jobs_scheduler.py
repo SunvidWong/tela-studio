@@ -1,0 +1,233 @@
+import threading
+import time
+
+import pytest
+
+from app.engine.base import RenderSpec
+from app.engine.mock import MockEngine
+from app.jobs.gpu import FakeGpuLeaseClient
+from app.jobs.memory_store import InMemoryJobStore
+from app.jobs.models import JobState
+from app.jobs.queue import JobQueue, QueuePolicy
+from app.jobs.scheduler import ReconcileReport, Scheduler, SchedulerConfig, reconcile_orphans
+
+GB = 1024
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, dt):
+        self.t += dt
+
+
+def payload(prompt="fox", **kw):
+    return {"spec": RenderSpec(prompt=prompt, **kw).to_dict()}
+
+
+def build(tmp_path, engine=None, *, gpu=None, cfg=None, clock=None, **policy):
+    clock = clock or Clock()
+    q = JobQueue(InMemoryJobStore(), QueuePolicy(aging_interval=0, backoff_base=1, **policy), clock=clock)
+    eng = engine or MockEngine()
+    sched = Scheduler(q, {"mock": eng}, output_dir=tmp_path / "out", gpu=gpu, config=cfg or SchedulerConfig(poll_interval=0.01, heartbeat_interval=0.02))
+    return q, sched, eng, clock
+
+
+def test_runs_job_with_mock_engine(tmp_path):
+    q, sched, eng, _ = build(tmp_path)
+    job, _ = q.submit(payload(), group_key="ck1")
+    out = sched.run_once()
+    assert out.state == "succeeded" and out.job.state is JobState.SUCCEEDED
+    assert (tmp_path / "out" / f"{job.id}.mp4").exists() and (tmp_path / "out" / f"{job.id}.json").exists()
+    assert out.job.result["frames"] == 294
+    assert sched.run_once() is None
+
+
+def test_priority_order_executed(tmp_path):
+    q, sched, eng, _ = build(tmp_path)
+    q.submit(payload("low"), priority=1)
+    q.submit(payload("high"), priority=9)
+    sched.run_until_idle()
+    assert [s.prompt for s in eng.specs] == ["high", "low"]
+
+
+def test_failure_retries_then_parks(tmp_path):
+    q, sched, eng, clock = build(tmp_path, MockEngine(fail_first=99))
+    j, _ = q.submit(payload())
+    states = []
+    for _ in range(3):
+        out = sched.run_once()
+        states.append(out.state)
+        clock.advance(100)
+    assert states == ["retrying", "retrying", "parked"]
+    assert q.store.get(j.id).state is JobState.PARKED and eng.render_calls == 3
+    assert sched.run_once() is None
+
+
+def test_retry_then_success(tmp_path):
+    q, sched, eng, clock = build(tmp_path, MockEngine(fail_first=1))
+    j, _ = q.submit(payload())
+    assert sched.run_once().state == "retrying"
+    assert sched.run_once() is None  # backing off
+    clock.advance(5)
+    assert sched.run_once().state == "succeeded"
+    assert q.store.get(j.id).attempts == 2
+
+
+def test_non_retryable_failure(tmp_path):
+    q, sched, *_ = build(tmp_path, MockEngine(fail_first=1, fail_retryable=False))
+    j, _ = q.submit(payload())
+    assert sched.run_once().state == "failed"
+
+
+def test_unknown_engine_is_bad_job(tmp_path):
+    q, sched, *_ = build(tmp_path)
+    j, _ = q.submit({**payload(), "engine": "nope"})
+    out = sched.run_once()
+    assert out.state == "failed" and "bad job" in out.job.last_error
+
+
+def test_cancel_running_job(tmp_path):
+    q, sched, eng, _ = build(tmp_path, MockEngine(render_seconds=10))
+    j, _ = q.submit(payload())
+    box = {}
+    t = threading.Thread(target=lambda: box.update(out=sched.run_once()))
+    t.start()
+    deadline = time.time() + 5
+    while q.store.get(j.id).state is not JobState.RUNNING and time.time() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.05)
+    sched.request_cancel(j.id)
+    t.join(5)
+    assert not t.is_alive() and box["out"].state == "cancelled"
+    assert q.store.get(j.id).state is JobState.CANCELLED and eng.free_calls == 1
+    assert not list((tmp_path / "out").glob("*.mp4"))
+
+
+def test_cancel_queued(tmp_path):
+    q, sched, *_ = build(tmp_path)
+    j, _ = q.submit(payload())
+    assert sched.request_cancel(j.id).state is JobState.CANCELLED
+    assert sched.run_once() is None
+
+
+def test_job_timeout_fails_and_frees(tmp_path):
+    cfg = SchedulerConfig(poll_interval=0.01, heartbeat_interval=1, job_timeout=0.1, cancel_grace=1)
+    q, sched, eng, _ = build(tmp_path, MockEngine(render_seconds=30), cfg=cfg)
+    j, _ = q.submit(payload())
+    t0 = time.time()
+    out = sched.run_once()
+    assert out.state == "timeout" and time.time() - t0 < 3
+    stored = q.store.get(j.id)
+    assert stored.state is JobState.QUEUED and "timeout" in stored.last_error and eng.free_calls == 1
+
+
+def test_heartbeat_extends_lease_during_render(tmp_path):
+    q, sched, *_ = build(tmp_path, MockEngine(render_seconds=0.3), lease_ttl=60)
+    j, _ = q.submit(payload())
+    versions = []
+    orig = q.heartbeat
+    q.heartbeat = lambda *a, **k: (versions.append(1), orig(*a, **k))[1]
+    assert sched.run_once().state == "succeeded"
+    assert len(versions) >= 2
+
+
+def test_gpu_gate_defers_and_releases(tmp_path):
+    gpu = FakeGpuLeaseClient()
+    q, sched, eng, clock = build(tmp_path, gpu=gpu)
+    held = gpu.acquire(__import__("app.jobs.gpu", fromlist=["LeaseRequest"]).LeaseRequest("train", 60 * GB, "exclusive"))
+    j, _ = q.submit(payload(), vram_mb=14 * GB)
+    assert sched.run_once() is None  # denied -> deferred, not failed
+    stored = q.store.get(j.id)
+    assert stored.state is JobState.QUEUED and stored.attempts == 0 and eng.render_calls == 0
+    gpu.release(held.lease_id)
+    clock.advance(10)
+    assert sched.run_once().state == "succeeded"
+    assert gpu.active() == []  # lease released
+
+
+def test_gate_hook_blocks_heavy_jobs_while_light_allowed(tmp_path):
+    q, sched, eng, _ = build(tmp_path)
+    sched.gate = lambda job: job.vram_mb < 12 * GB
+    q.submit(payload("heavy"), priority=9, vram_mb=30 * GB)
+    q.submit(payload("light"), priority=1, vram_mb=4 * GB)
+    assert sched.run_until_idle()[0].job.payload["spec"]["prompt"] == "light"
+    assert len(sched.run_until_idle()) == 0
+
+
+def test_two_workers_never_double_claim(tmp_path):
+    store = InMemoryJobStore()
+    q = JobQueue(store, QueuePolicy(aging_interval=0))
+    for _ in range(20):
+        q.submit({})
+    got, lock = [], threading.Lock()
+
+    def work(name):
+        while (c := q.claim_next(name)) is not None:
+            with lock:
+                got.append(c.id)
+
+    ts = [threading.Thread(target=work, args=(f"w{i}",)) for i in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert len(got) == 20 and len(set(got)) == 20
+
+
+# ---- reconcile -------------------------------------------------------------
+def test_reconcile_adopts_complete_output_without_regenerating(tmp_path):
+    out = tmp_path / "out"
+    q, sched, eng, clock = build(tmp_path)
+    j, _ = q.submit(payload())
+    q.claim_next("w")  # running, then "crash"
+    eng.render(RenderSpec(prompt="fox", output_dir=str(out), output_name=j.id))
+    report = reconcile_orphans(q.store, out, clock=clock, stale_all=True)
+    assert report.adopted == [j.id] and report.requeued == []
+    stored = q.store.get(j.id)
+    assert stored.state is JobState.SUCCEEDED and stored.result["adopted"] is True
+
+
+def test_reconcile_requeues_partials_and_reports_orphans(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    q, sched, eng, clock = build(tmp_path)
+    j, _ = q.submit(payload())
+    q.claim_next("w")
+    (out / f"{j.id}.mp4.part").write_bytes(b"half")
+    (out / f"{j.id}.mp4").write_bytes(b"video-without-sidecar")
+    (out / "stranger.mp4").write_bytes(b"x")
+    report = reconcile_orphans(q.store, out, clock=clock, stale_all=True)
+    assert report.requeued == [j.id] and len(report.partials_removed) == 2
+    assert [p.split("/")[-1] for p in report.orphan_files] == ["stranger.mp4"]
+    assert (out / "stranger.mp4").exists() and not (out / f"{j.id}.mp4").exists()
+    assert q.store.get(j.id).state is JobState.QUEUED
+    clock.advance(10)
+    assert sched.run_once().state == "succeeded"
+    r2 = reconcile_orphans(q.store, out, clock=clock, delete_orphan_files=True)
+    assert r2.orphans_deleted and not (out / "stranger.mp4").exists()
+
+
+def test_reconcile_respects_live_leases_and_busy_engine(tmp_path):
+    q, sched, eng, clock = build(tmp_path, lease_ttl=30)
+    a, _ = q.submit(payload())
+    q.claim_next("w")
+    r = reconcile_orphans(q.store, tmp_path / "out", clock=clock)  # lease still valid
+    assert r == ReconcileReport()
+    clock.advance(100)
+    r = reconcile_orphans(q.store, tmp_path / "out", clock=clock, engine_busy=lambda job: True)
+    assert r.still_running == [a.id] and q.store.get(a.id).state is JobState.RUNNING
+    r = reconcile_orphans(q.store, tmp_path / "out", clock=clock)
+    assert r.requeued == [a.id]
+
+
+def test_reconcile_parks_after_repeated_orphaning(tmp_path):
+    q, sched, eng, clock = build(tmp_path)
+    j, _ = q.submit(payload())
+    for _ in range(3):
+        clock.advance(100)
+        q.claim_next("w")
+        reconcile_orphans(q.store, tmp_path / "out", clock=clock, stale_all=True)
+    assert q.store.get(j.id).state is JobState.PARKED
