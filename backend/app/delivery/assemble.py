@@ -168,45 +168,98 @@ def check_track_integrity(db, resolved_tracks: list[dict[str, Any]]) -> list[dic
     return issues
 
 
+def _existence_only_probe(path: Any, *, reason: str) -> dict[str, Any]:
+    """Minimal probe used when ffmpeg/ffprobe is unavailable.
+
+    File existence is checked first and does not depend on the ffmpeg binary,
+    so a missing render clip is always reported as ``clip_missing`` even on a
+    machine without ffmpeg.
+    """
+
+    target = Path(str(path or ""))
+    exists = target.is_file()
+    return {
+        "ok": False,
+        "exists": exists,
+        "path": str(target),
+        "error": None if exists else "file_missing",
+        "has_video": False,
+        "has_audio": False,
+        "duration_sec": None,
+        "frame_count": None,
+        "decodable": False,
+        "reasons": [] if exists else ["file_missing"],
+        "probe_skipped": reason,
+    }
+
+
 def _preflight_media(
     runner,
     clip_infos: list[dict[str, Any]],
     resolved_tracks: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Probe every input file; returns (issues, probe map)."""
+    """Check every input file; returns (issues, probe map).
+
+    Order is fixed and independent of the environment: missing paths are
+    reported first (``clip_missing`` / ``track_file_missing`` /
+    ``bookend_unavailable``) purely from the filesystem, then — only when a
+    runner exists — decodability is probed.  ``ffmpeg_unavailable`` is appended
+    by the caller *after* these media issues.
+    """
 
     issues: list[dict[str, Any]] = []
     probes: dict[str, Any] = {"clips": [], "tracks": []}
     for info in clip_infos:
-        if "render_id" not in info:
+        path = info.get("path", "")
+        if runner is None:
+            probe = _existence_only_probe(path, reason="ffmpeg_unavailable")
+        elif "render_id" not in info:
             # Bookend (intro/outro): needs to be a decodable video too.
-            probe = verify_clip(runner, info.get("path", ""), require_video=False)
+            probe = verify_clip(runner, path, require_video=False)
+        else:
+            probe = verify_clip(runner, path)
+        if "render_id" not in info:
             probes["clips"].append({"kind": info.get("kind"), **probe})
-            if not probe["decodable"]:
+            if not probe["decodable"] and not probe.get("exists", False):
                 issues.append(
                     {
                         "code": "bookend_unavailable",
                         "kind": info.get("kind"),
                         "path": info.get("path"),
-                        "reasons": probe["reasons"],
+                        "reasons": probe.get("reasons") or ["file_missing"],
+                    }
+                )
+            elif not probe["decodable"] and runner is not None:
+                issues.append(
+                    {
+                        "code": "bookend_unavailable",
+                        "kind": info.get("kind"),
+                        "path": info.get("path"),
+                        "reasons": probe.get("reasons") or ["not_decodable"],
                     }
                 )
             continue
-        probe = verify_clip(runner, info.get("path", ""))
         probes["clips"].append({"render_id": info["render_id"], **probe})
         if not probe["decodable"]:
-            code = "clip_missing" if not probe.get("exists") else "clip_not_decodable"
-            issues.append(
-                {
-                    "code": code,
-                    "render_id": info["render_id"],
-                    "path": info.get("path"),
-                    "reasons": probe["reasons"],
-                    "placeholder_path": info.get("placeholder"),
-                }
-            )
+            missing = not probe.get("exists", False)
+            if missing or runner is not None:
+                issues.append(
+                    {
+                        "code": "clip_missing" if missing else "clip_not_decodable",
+                        "render_id": info["render_id"],
+                        "path": info.get("path"),
+                        "reasons": probe.get("reasons")
+                        or (["file_missing"] if missing else ["not_decodable"]),
+                        "placeholder_path": info.get("placeholder"),
+                        "probe_skipped": probe.get("probe_skipped"),
+                    }
+                )
     for resolved in resolved_tracks:
-        probe = verify_audio(runner, resolved["path"])
+        path = resolved["path"]
+        if runner is None:
+            probe = _existence_only_probe(path, reason="ffmpeg_unavailable")
+        else:
+            probe = verify_audio(runner, path)
         probes["tracks"].append(
             {
                 "track_type": resolved["track_type"],
@@ -216,23 +269,22 @@ def _preflight_media(
             }
         )
         if not probe["decodable"]:
-            code = (
-                "track_file_missing"
-                if not probe.get("exists")
-                else "track_not_decodable"
-            )
-            issues.append(
-                {
-                    "code": code,
-                    "track_type": resolved["track_type"],
-                    "asset_id": resolved["asset_id"],
-                    "version": resolved["version"],
-                    "path": resolved["path"],
-                    "path_source": resolved.get("path_source"),
-                    "placeholder": bool(resolved.get("placeholder")),
-                    "reasons": probe["reasons"],
-                }
-            )
+            missing = not probe.get("exists", False)
+            if missing or runner is not None:
+                issues.append(
+                    {
+                        "code": "track_file_missing" if missing else "track_not_decodable",
+                        "track_type": resolved["track_type"],
+                        "asset_id": resolved["asset_id"],
+                        "version": resolved["version"],
+                        "path": path,
+                        "path_source": resolved.get("path_source"),
+                        "placeholder": bool(resolved.get("placeholder")),
+                        "reasons": probe.get("reasons")
+                        or (["file_missing"] if missing else ["not_decodable"]),
+                        "probe_skipped": probe.get("probe_skipped"),
+                    }
+                )
     return issues, probes
 
 
@@ -470,6 +522,9 @@ def create_assemble_plan(
             execution["runner"] = runner.diagnostics()
         except Exception:  # pragma: no cover - injected fake
             execution["runner"] = {}
+    elif runner_error and runner_error.get("diagnostics"):
+        # Unavailable runner: keep the discovery diagnostics for debugging.
+        execution["runner"] = dict(runner_error["diagnostics"])
 
     executed = False
     job_status = "planned"
@@ -479,13 +534,19 @@ def create_assemble_plan(
 
     if execute_requested:
         issues: list[dict[str, Any]] = []
+        # 1) media existence + decodability (existence never depends on ffmpeg)
+        media_issues, probes = _preflight_media(runner, clip_infos, resolved_tracks)
+        execution["probes"] = probes
+        issues.extend(media_issues)
+        # 2) ffmpeg/ffprobe availability comes after media problems so the first
+        #    reason is stable across environments (clip_missing before
+        #    ffmpeg_unavailable).
         if runner is None:
             issues.append(runner_error or {"code": "ffmpeg_unavailable"})
-        else:
-            probe_issues, probes = _preflight_media(runner, clip_infos, resolved_tracks)
-            execution["probes"] = probes
-            issues.extend(probe_issues)
-        issues.extend(issue for issue in integrity_issues if issue["code"] != "track_version_mismatch")
+        # 3) stale/unregistered track assets
+        issues.extend(
+            issue for issue in integrity_issues if issue["code"] != "track_version_mismatch"
+        )
         if issues:
             execution["status"] = "unavailable"
             execution["reasons"] = issues

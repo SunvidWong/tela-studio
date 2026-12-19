@@ -101,6 +101,66 @@ def test_assemble_execute_missing_media_is_structured_and_strict_422(dclient):
     assert error["details"]["reasons"][0]["code"] == "clip_missing"
 
 
+def test_preflight_order_is_stable_without_ffmpeg(dclient):
+    """Missing media must be reported before ffmpeg availability (CI contract).
+
+    Simulates a host without ffmpeg regardless of the real environment: the
+    reason list is [clip_missing, track_file_missing, ffmpeg_unavailable] and
+    the first reason never becomes ffmpeg_unavailable.
+    """
+
+    dclient.app.state.ffmpeg_runner = FakeFfmpegRunner(available=False)
+    clip_missing = str(dclient.tmp_path / "clips" / "gone.mp4")
+    track_missing = str(dclient.tmp_path / "audio" / "gone.wav")
+    seed_render(dclient, "r1", path=clip_missing)
+    cut = create_approved_cut(
+        dclient,
+        ("r1",),
+        tracks=[{"type": "dialogue", "asset_id": "d1", "version": 1, "path": track_missing}],
+    )
+    response = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut["id"], "execute": True},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["executed"] is False
+    assert body["execution"]["status"] == "unavailable"
+    reasons = body["execution"]["reasons"]
+    codes = [reason["code"] for reason in reasons]
+    assert codes[0] == "clip_missing"
+    assert codes.index("clip_missing") < codes.index("track_file_missing") < codes.index(
+        "ffmpeg_unavailable"
+    )
+    assert reasons[0]["render_id"] == "r1"
+    assert reasons[0]["reasons"] == ["file_missing"]
+    assert reasons[0]["probe_skipped"] == "ffmpeg_unavailable"
+    assert body["execution"]["runner"]["available"] is False
+    assert body["execution"]["probes"]["clips"][0]["exists"] is False
+
+    strict = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut["id"], "execute": True, "strict": True},
+    )
+    assert strict.status_code == 422, strict.text
+    assert strict.json()["details"]["reasons"][0]["code"] == "clip_missing"
+
+    # Media present but ffmpeg missing -> the only reason is ffmpeg_unavailable.
+    present = make_file(dclient, "clips/present.mp4", "some-bytes")
+    seed_render(dclient, "r1", path=present)
+    # Explicit empty tracks: approving the previous cut synced the episode lanes.
+    cut2 = create_approved_cut(dclient, ("r1",), tracks=[])
+    only_ffmpeg = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut2["id"], "execute": True},
+    )
+    assert only_ffmpeg.status_code == 200, only_ffmpeg.text
+    only_codes = [r["code"] for r in only_ffmpeg.json()["execution"]["reasons"]]
+    assert only_codes == ["ffmpeg_unavailable"]
+    # Existence is still verified without ffmpeg: present file is not "missing".
+    assert only_ffmpeg.json()["execution"]["probes"]["clips"][0]["exists"] is True
+
+
 def test_assemble_track_version_mismatch_409(dclient):
     _set_policy(dclient, "external_dub")
     wav = make_file(dclient, "audio/d1.wav", "dialogue-bytes")
