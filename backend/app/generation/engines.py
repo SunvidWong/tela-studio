@@ -365,11 +365,11 @@ class EngineManager:
             sync_render=Tri.YES if legacy else Tri.NO,
             async_render=Tri.YES,
             progress=Tri.YES,
-            cancel=Tri.UNKNOWN,
+            cancel=Tri.YES,
             verified=False,
             notes=(
                 entry.note or "disabled; provisional",
-                "cancel=unknown (no HTTP cancel route for in-progress jobs)",
+                "cancel=yes via DELETE /v1/videos/{id} (verified on gpu-host; 409 conflict surfaced)",
             ),
         )
 

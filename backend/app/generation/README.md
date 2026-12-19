@@ -22,7 +22,7 @@ is hooked into the existing lifespan.
 | GET | `/shots/{id}/renders` | read | Render versions of a shot |
 | GET | `/jobs?status=` | read | Reads the core `job` table, enriched from `gen_job`/`gen_render` |
 | GET | `/jobs/{id}` | read | Job + render + event log entries for that job |
-| POST | `/jobs/{id}/cancel` | produce | Queued/parked → cancelled; running → `cancel_requested` (engine stopped cooperatively); 409 `job_not_cancellable` / `stale_version` |
+| POST | `/jobs/{id}/cancel` | produce | Queued/parked → cancelled; running → `cancel_requested` + waits up to `cancel_grace` for cooperative stop, returning `cancelled` when settled (or `running` + `cancel_requested=true` if not yet stopped); 409 `job_not_cancellable` / `stale_version` |
 | PATCH | `/jobs/{id}` | produce | Priority with optional `expected_version` optimistic lock |
 | GET | `/providers` | read | Registry summary (no secret material) |
 | GET | `/providers/{id}/models` | read | Model allowlist; provider failures return `ok:false` with redacted error |

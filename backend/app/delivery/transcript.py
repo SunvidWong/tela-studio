@@ -38,6 +38,29 @@ from typing import Any, Protocol, runtime_checkable
 from .ffmpeg_runner import PathPolicyError, PathSandbox
 
 WHISPER_ENV = "TELA_WHISPER_CMD"
+
+# Patched in tests to exercise the Windows tokenizer on any platform.
+_IS_WINDOWS = os.name == "nt"
+
+
+def _split_command(command: str) -> list[str]:
+    """Split a CLI command template into argv (never via a shell).
+
+    POSIX ``shlex.split`` treats backslashes as escapes, which strips the
+    separators from Windows paths such as ``<tela-root>\\...\\python.exe``;
+    on Windows split in non-POSIX mode and strip matching surrounding quotes.
+    """
+    if not _IS_WINDOWS:
+        return shlex.split(command)
+    parts = shlex.split(command, posix=False)
+    cleaned: list[str] = []
+    for part in parts:
+        if len(part) >= 2 and part[0] == part[-1] and part[0] in ("\"", "'"):
+            part = part[1:-1]
+        cleaned.append(part)
+    return cleaned
+
+
 WHISPER_TIMEOUT_ENV = "TELA_WHISPER_TIMEOUT"
 
 
@@ -236,7 +259,7 @@ class WhisperCliProvider:
         timeout: int = 900,
         env: dict[str, str] | None = None,
     ):
-        parts = shlex.split(command) if isinstance(command, str) else list(command)
+        parts = _split_command(command) if isinstance(command, str) else list(command)
         if not parts:
             raise TranscriptError("TELA_WHISPER_CMD is empty")
         self.argv = parts

@@ -159,7 +159,7 @@ def test_default_engines_mock_and_provisional_tela(env, monkeypatch):
     assert capability["sync_render"] == "no"
     assert capability["async_render"] == "yes"
     assert capability["progress"] == "yes"
-    assert capability["cancel"] == "unknown"
+    assert capability["cancel"] == "yes"
     # Lazy construction: the HTTP client for tela is never even created.
     assert env.runtime.engines.entries["tela"]._adapter is None
 
@@ -493,7 +493,7 @@ def test_tela_probe_api_reports_adapter_capabilities_and_missing_models(env):
     assert capability["verified"] is False
     assert capability["async_render"] == "yes"
     assert capability["progress"] == "yes"
-    assert capability["cancel"] == "unknown"
+    assert capability["cancel"] == "yes"
     assert capability["sync_render"] == "no"
     assert capability["features"]["legacy_render"] == "no"
     assert capability["features"]["image"] == "yes"
@@ -523,7 +523,7 @@ def test_tela_probe_api_reports_adapter_capabilities_and_missing_models(env):
     assert ok_cap["version"] == "0.5.20" and ok_cap["abi_version"] == "5"
     assert ok_cap["async_render"] == "yes"
     assert ok_cap["progress"] == "yes"
-    assert ok_cap["cancel"] == "unknown"
+    assert ok_cap["cancel"] == "yes"
     assert ok_cap["features"]["image"] == "yes"
     assert ok_cap["features"]["video"] == "no"
 
@@ -548,6 +548,6 @@ def test_tela_missing_doctor_executable_probe_is_unknown_not_crash(env):
     assert capability["missing"] == []
     assert capability["features"]["image"] == "yes"
     assert capability["async_render"] == "yes"
-    assert capability["cancel"] == "unknown"
+    assert capability["cancel"] == "yes"
     assert any("doctor --json failed" in note for note in capability["notes"])
     assert body["probe_status"] == "provisional"

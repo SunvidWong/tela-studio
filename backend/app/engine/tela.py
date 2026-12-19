@@ -56,6 +56,7 @@ DEFAULT_MODEL = "tela"
 DEFAULT_RENDER_TIMEOUT = 1800.0
 DEFAULT_CONTROL_TIMEOUT = 10.0
 DEFAULT_POLL_INTERVAL = 1.0
+DEFAULT_FREE_TIMEOUT = 120.0
 
 API_KEY_HEADER_BEARER = "bearer"
 API_KEY_HEADER_X = "x-api-key"
@@ -577,19 +578,22 @@ def build_video_payload(spec: RenderSpec) -> dict[str, Any]:
     if spec.lora:
         modes = (spec.extra or {}).get("lora_modes")
         global_mode = (spec.extra or {}).get("lora_mode")
-        loras: list[dict[str, Any]] = []
+        loras: list[str] = []
         for name, weight in spec.lora:
             mode = None
             if isinstance(modes, Mapping):
                 mode = modes.get(name)
             mode = mode or global_mode
-            item: dict[str, Any] = {"name": name, "weight": weight}
-            if mode:
-                item["mode"] = mode
-            loras.append(item)
+            loras.append(format_lora_arg(str(name), weight, str(mode) if mode else None))
+        # tela 0.5.20 /v1/videos: ``lora`` is a string or an array of strings
+        # (objects are rejected with "'lora' entries must be strings").
         payload["lora"] = loras
     if spec.sampling:
-        payload["sampling"] = dict(spec.sampling)
+        # tela 0.5.20 has no nested ``sampling`` field ("'sampling' must be a
+        # scalar value"); sampling keys are top-level CLI-style options.
+        for key, value in dict(spec.sampling).items():
+            if value is not None and key not in payload:
+                payload[key] = value
     if spec.checkpoint:
         payload["checkpoint"] = spec.checkpoint
     for key, value in (spec.extra or {}).items():
@@ -826,7 +830,13 @@ class TelaAdapter:
 
     def free(self) -> FreeResult:
         try:
-            resp = self._client.post(self._url("/free"), headers=self._headers(), timeout=self._control_timeout)
+            # Unloading weights takes >10s on the RTX 6000D (~21 GB); the
+            # 10s control timeout fires while the server is still freeing.
+            resp = self._client.post(
+                self._url("/free"),
+                headers=self._headers(),
+                timeout=max(self._control_timeout, DEFAULT_FREE_TIMEOUT),
+            )
         except Exception as exc:
             err = _map_exception(exc, secret=self._api_key)
             return FreeResult(ok=False, error=str(err), code=err.code, retryable=err.retryable)
@@ -934,8 +944,22 @@ class TelaAdapter:
         try:
             model = self.get_model(DEFAULT_MODEL)
         except EngineError as exc:
-            notes.append(f"models capabilities unavailable: {_scrub(str(exc), self._api_key)}")
-            return {}, False
+            # With checkpoints loaded, tela 0.5.x lists them by filename and
+            # GET /v1/models/tela returns 404 model_not_found; fall back to the
+            # first entry of GET /v1/models so capabilities are still probed.
+            try:
+                models = self.list_models()
+            except EngineError:
+                notes.append(f"models capabilities unavailable: {_scrub(str(exc), self._api_key)}")
+                return {}, False
+            if not models:
+                notes.append(f"models capabilities unavailable: {_scrub(str(exc), self._api_key)}")
+                return {}, False
+            model = models[0]
+            notes.append(
+                f"/v1/models/{DEFAULT_MODEL} unavailable ({_scrub(str(exc), self._api_key)}); "
+                f"using /v1/models[0] id={model.get('id')!r}"
+            )
         caps = model.get("capabilities")
         return (dict(caps) if isinstance(caps, Mapping) else {}), isinstance(caps, Mapping)
 
@@ -979,8 +1003,9 @@ class TelaAdapter:
             "sidecar": Tri.UNKNOWN,
         }
         notes.append(
-            "async_render=yes via /v1/videos; progress=yes candidate (job.progress + SSE; "
-            "only video_job_failed observed); cancel=unknown (no HTTP cancel route for in_progress jobs)"
+            "async_render=yes via /v1/videos; progress=yes (job.progress integer percent + SSE "
+            "progress/completed events); cancel=yes via DELETE /v1/videos/{id} for queued, "
+            "in_progress and completed jobs (409 conflict surfaced as non-retryable)"
         )
         if caps_known and caps.get("video") is False:
             notes.append("/v1/models/tela advertises video=false (no video checkpoint loaded)")
@@ -1011,7 +1036,7 @@ class TelaAdapter:
             sync_render=Tri.YES if self._allow_legacy_render else Tri.NO,
             async_render=Tri.YES,
             progress=Tri.YES,
-            cancel=Tri.UNKNOWN,
+            cancel=Tri.YES,
             doctor=doctor,
             missing=tuple(missing),
             verified=verified,
@@ -1200,9 +1225,14 @@ class TelaAdapter:
         return _atomic_write_bytes(dest, data)
 
     def cancel_video(self, job_id: str) -> CancelResult:
-        """Cancel is UNKNOWN for in-progress jobs in tela 0.5.20.
+        """Cancel/delete a video job via ``DELETE /v1/videos/{id}``.
 
-        Only non-``in_progress`` jobs can be deleted (``DELETE /v1/videos/{id}``).
+        Verified against tela 0.5.20 on the RTX 6000D host: DELETE is accepted
+        for queued, in-progress and completed jobs and returns
+        ``{"deleted": true, "id": ..., "object": "video.deleted"}``; the job
+        then disappears from ``GET /v1/videos/{id}``. A 409 conflict
+        (``cannot delete a video job while in_progress``) is surfaced as a
+        non-retryable failure.
         """
         try:
             job = self.get_video(job_id)
@@ -1215,19 +1245,6 @@ class TelaAdapter:
                 error_code=exc.code,
                 retryable=exc.retryable,
             )
-        if job.normalized_status in _IN_PROGRESS_STATUSES or not job.is_terminal:
-            return CancelResult(
-                ok=False,
-                supported=False,
-                status=job.status,
-                error=(
-                    "tela 0.5.20 has no HTTP API to cancel an in-progress video job "
-                    "(only DELETE for non-in_progress jobs)"
-                ),
-                error_code="cancel_unsupported",
-                retryable=False,
-                raw=dict(job.raw),
-            )
         try:
             resp = self._request(
                 "DELETE", f"/v1/videos/{quote(str(job_id), safe='')}", timeout=self._control_timeout
@@ -1235,7 +1252,7 @@ class TelaAdapter:
         except EngineError as exc:
             return CancelResult(
                 ok=False,
-                supported=True,
+                supported=getattr(exc, "http_status", None) != 409,
                 status=job.status,
                 error=str(exc),
                 error_code=exc.code,
@@ -1254,9 +1271,13 @@ class TelaAdapter:
     ) -> None:
         if on_progress is None or not isinstance(value, (int, float)) or isinstance(value, bool):
             return
-        frac = float(value)
-        if frac > 1.0:
-            frac = frac / 100.0 if frac <= 100.0 else 1.0
+        if isinstance(value, int):
+            # tela 0.5.20 reports progress as an integer percentage 0..100.
+            frac = value / 100.0
+        else:
+            frac = float(value)
+            if frac > 1.0:
+                frac = frac / 100.0 if frac <= 100.0 else 1.0
         frac = max(0.0, min(1.0, frac))
         on_progress(frac, message)
 
@@ -1656,8 +1677,13 @@ class TelaAdapter:
 # CLI adapter
 # ---------------------------------------------------------------------------
 def default_cli_runner(args: Sequence[str], env: Mapping[str, str], timeout: float) -> tuple[int, str, str]:
+    # ``env`` only carries the injected overrides (COMFYUI_MODELS=off + TELA_*),
+    # so merge the parent environment; otherwise the child loses TELA_MODELS,
+    # TELA_CACHE, TEMP/TMP, USERPROFILE, PATH and SystemRoot (tela would fall
+    # back to C: defaults).
+    child_env = {**os.environ, **{str(k): str(v) for k, v in dict(env).items()}}
     try:
-        proc = subprocess.run(list(args), env=dict(env), capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(list(args), env=child_env, capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
         raise EngineTimeout(f"tela render timed out after {timeout}s") from exc
     except FileNotFoundError as exc:

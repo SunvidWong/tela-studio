@@ -27,6 +27,7 @@ from app.jobs.models import (
     TERMINAL,
     InvalidTransition,
     Job,
+    JobState,
     NotFound,
     VersionConflict,
 )
@@ -1068,8 +1069,29 @@ class GenerationService:
             token = scheduler._tokens.get(job_id)
         if token is not None:
             token.cancel("user")
+        # A running job stops cooperatively (scheduler poll + engine cancel
+        # token). Wait up to cancel_grace so the response reports the settled
+        # state deterministically: normally ``cancelled``; if the engine has
+        # not acknowledged yet the job is still ``running`` with
+        # ``cancel_requested=True``. Queued/parked jobs were already
+        # transitioned to ``cancelled`` by queue.cancel().
+        current = updated
+        if updated.state is JobState.RUNNING:
+            grace = max(0.0, float(scheduler.config.cancel_grace))
+            deadline = time.monotonic() + grace
+            while True:
+                try:
+                    current = self.store.get(job_id)
+                except NotFound:
+                    raise Error("not_found", 404, job=job_id) from None
+                if current.state in TERMINAL:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.01, remaining))
         result = self.get_job(user, job_id)
-        result["cancel_requested"] = bool(updated.cancel_requested)
+        result["cancel_requested"] = bool(current.cancel_requested)
         return result
 
     def patch_job(

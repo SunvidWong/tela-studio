@@ -155,7 +155,7 @@
 | GET | `/shots/{shot_id}/renders` | read | 鏡頭版本清單 |
 | GET | `/jobs` | read | 任務清單（query `status`：`queued`／`running`／`succeeded`／`failed`／`parked`／`cancelled`） |
 | GET | `/jobs/{job_id}` | read | job＋render＋事件紀錄 |
-| POST | `/jobs/{job_id}/cancel` | produce | 取消（queued/parked→cancelled；running→cancel_requested）；可帶 `expected_version`；409 `job_not_cancellable`／`stale_version` |
+| POST | `/jobs/{job_id}/cancel` | produce | 取消（queued/parked→cancelled；running→cancel_requested 並等待至多 `cancel_grace` 讓引擎合作停止：回應最終 `cancelled`，若尚未停止則回 `running`＋`cancel_requested=true`）；可帶 `expected_version`；409 `job_not_cancellable`／`stale_version` |
 | PATCH | `/jobs/{job_id}` | produce | 調整 `priority`（可帶 `expected_version`） |
 | GET | `/providers` | read | provider 摘要（預設只註冊 `FakeProvider`；不回傳秘密） |
 | GET | `/providers/{provider_id}/models` | read | provider 模型 allowlist（失敗回 `ok:false`、錯誤去敏） |
