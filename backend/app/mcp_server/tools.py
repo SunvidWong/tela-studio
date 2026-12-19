@@ -1,4 +1,4 @@
-"""Pure async handlers for the seven MVP tools of the ``tela-studio`` MCP server.
+"""Pure async handlers for the ``tela-studio`` MCP server tools.
 
 Every handler:
 - accepts a :class:`StudioApiClient` as its first argument (easy to fake in tests),
@@ -7,17 +7,25 @@ Every handler:
 - treats all upstream content (scripts, review images, prompt tasks, model
   lists) as untrusted data and never executes or interpolates it,
 - never logs or echoes credentials; provider/usage payloads are scrubbed.
+
+The seven MVP tools have bespoke handlers below. The expanded tools
+(series/script, generation, reviews, delivery, audio/voice/dubbing, training,
+approvals) are implemented by one declarative REST executor driven by
+:mod:`app.mcp_server.rest_specs`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import uuid4
+from urllib.parse import quote
 
 from .client import MAX_WAIT_SECONDS, StudioApiClient, StudioApiError
+from .rest_specs import REST_TOOLS, RestToolSpec
 from .tool_specs import ArgumentError, validate_arguments
 
 _BEARER_TEXT_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
@@ -157,6 +165,8 @@ def _unexpected_error(exc: BaseException) -> dict[str, Any]:
 def _status_for_api_error(exc: StudioApiError) -> str:
     if exc.code == "cursor_expired" or exc.http_status == 410:
         return "cursor_expired"
+    if exc.code == "invalid_input" and exc.http_status in (None, 400, 422):
+        return "rejected"
     if exc.http_status == 409 or exc.code in {
         "stale_version",
         "stale_version_or_lease_expired",
@@ -1054,6 +1064,188 @@ _HANDLERS: dict[str, Callable[..., Awaitable[dict[str, Any]]]] = {
     "wait_for_event": wait_for_event,
 }
 
+# --------------------------------------------------------------------------
+# Expanded REST tools (declarative)
+# --------------------------------------------------------------------------
+
+MAX_REST_BODY_BYTES = 256 * 1024
+_PATH_TEMPLATE_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+
+
+def _format_rest_path(template: str, arguments: dict[str, Any]) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        value = arguments.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise StudioApiError(
+                "invalid_input",
+                f"{key} must be a non-empty string",
+                details={"field": key},
+            )
+        return quote(value.strip(), safe="")
+
+    return _PATH_TEMPLATE_RE.sub(_replace, template)
+
+
+def build_rest_request(
+    spec: RestToolSpec, arguments: dict[str, Any]
+) -> dict[str, Any]:
+    """Map validated MCP arguments to path/query/body/idempotency values."""
+    path = spec.path
+    if spec.branch is not None:
+        branch_arg, branch_path = spec.branch
+        if arguments.get(branch_arg) not in (None, ""):
+            path = branch_path
+    resolved_path = _format_rest_path(path, arguments)
+
+    params: dict[str, Any] = {}
+    body: dict[str, Any] = {}
+    has_body_fields = False
+    idempotency_key: str | None = None
+    for field_spec in spec.fields:
+        value = arguments.get(field_spec.name)
+        if field_spec.location == "header":
+            if field_spec.name == "idempotency_key":
+                idempotency_key = value if isinstance(value, str) else None
+            continue
+        if field_spec.location == "path":
+            continue
+        if field_spec.location == "query":
+            if value is None:
+                continue
+            params[field_spec.name] = value
+            continue
+        # body
+        has_body_fields = True
+        if value is None:
+            continue
+        body[field_spec.name] = value
+
+    json_body: Any | None = None
+    if has_body_fields and spec.method in ("POST", "PUT", "PATCH"):
+        json_body = body
+    return {
+        "path": resolved_path,
+        "params": params or None,
+        "json_body": json_body,
+        "idempotency_key": idempotency_key,
+        "require_idempotency_key": spec.idempotency == "required",
+    }
+
+
+def _json_body_size(body: Any) -> int | None:
+    try:
+        encoded = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return len(encoded.encode("utf-8"))
+
+
+def _is_empty_payload(data: Any) -> bool:
+    if isinstance(data, list):
+        return len(data) == 0
+    if isinstance(data, dict):
+        count = data.get("count")
+        if isinstance(count, int) and not isinstance(count, bool) and count == 0:
+            return True
+        if not data:
+            return True
+    return False
+
+
+async def execute_rest_tool(
+    client: StudioApiClient,
+    tool_name: str,
+    arguments: Any = None,
+) -> dict[str, Any]:
+    """Validate and run one expanded REST-backed tool."""
+    spec = REST_TOOLS.get(tool_name)
+    if spec is None:
+        return _fail("unknown_tool", f"unknown tool: {tool_name}", status="not_found")
+    try:
+        try:
+            validated = validate_arguments(tool_name, arguments)
+        except ArgumentError as exc:
+            return _fail(
+                "invalid_input",
+                str(exc),
+                status="rejected",
+                details={"fields": exc.fields},
+            )
+        try:
+            request = build_rest_request(spec, validated)
+        except StudioApiError as exc:
+            return api_error_result(exc)
+        body = request["json_body"]
+        if body is not None:
+            size = _json_body_size(body)
+            if size is None:
+                return _fail(
+                    "invalid_input",
+                    "request body must be valid JSON",
+                    status="rejected",
+                    details={"fields": ["body"]},
+                )
+            if size > MAX_REST_BODY_BYTES:
+                return _fail(
+                    "invalid_input",
+                    f"request body is too large (max {MAX_REST_BODY_BYTES} bytes)",
+                    status="rejected",
+                    details={"fields": ["body"], "max_bytes": MAX_REST_BODY_BYTES},
+                )
+        try:
+            response = await client.call_api(
+                spec.method,
+                request["path"],
+                params=request["params"],
+                json_body=body,
+                idempotency_key=request["idempotency_key"],
+                require_idempotency_key=request["require_idempotency_key"],
+            )
+        except StudioApiError as exc:
+            return api_error_result(exc)
+        if response.ok:
+            raw = response.data if response.data is not None else {}
+            payload = sanitize_data(raw)
+            if isinstance(payload, list):
+                data: Any = {"items": payload, "count": len(payload)}
+                empty = len(payload) == 0
+            else:
+                data = payload
+                empty = _is_empty_payload(payload)
+            if response.status_code == 202:
+                status = "accepted"
+            elif response.status_code == 201:
+                status = "created"
+            elif spec.method == "GET" and empty:
+                status = "empty"
+            else:
+                status = "ok"
+            return _ok(status, data, http_status=response.status_code)
+        default_code = {
+            401: "unauthorized",
+            403: "forbidden",
+            404: "not_found",
+            409: "conflict",
+            422: "validation_failed",
+            429: "rate_limited",
+        }.get(response.status_code, "upstream_error")
+        backend = client.error_from_response(response, default_code=default_code)
+        return api_error_result(backend)
+    except Exception as exc:  # pragma: no cover - defensive outer guard
+        return _unexpected_error(exc)
+
+
+def _make_rest_handler(tool_name: str) -> Callable[..., Awaitable[dict[str, Any]]]:
+    async def handler(client: StudioApiClient, **arguments: Any) -> dict[str, Any]:
+        return await execute_rest_tool(client, tool_name, arguments)
+
+    handler.__name__ = f"rest_{tool_name}"
+    return handler
+
+
+for _rest_tool_name in REST_TOOLS:
+    _HANDLERS[_rest_tool_name] = _make_rest_handler(_rest_tool_name)
 
 async def call_tool_by_name(
     client: StudioApiClient, name: str, arguments: Any = None

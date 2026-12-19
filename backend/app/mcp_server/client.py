@@ -451,6 +451,24 @@ class StudioApiClient:
                 raw_details = err.get("details")
                 if isinstance(raw_details, dict):
                     details.update(raw_details)
+            # Accept the alternate FastAPI / legacy shapes as well:
+            #   {"detail": "..."} (HTTPException), {"status": "rejected",
+            #   "problems": [...]} (prompt submission examples), and top-level
+            #   "fields"/"problems" arrays mirroring ApiError.details.
+            if isinstance(data.get("problems"), list):
+                details.setdefault("problems", data["problems"])
+            if isinstance(data.get("fields"), list):
+                details.setdefault("fields", data["fields"])
+            detail = data.get("detail")
+            if isinstance(detail, str) and detail and (
+                message.startswith("Studio API returned HTTP")
+                or message == code.replace("_", " ")
+            ):
+                message = detail
+            elif detail is not None:
+                details.setdefault("detail", detail)
+            if isinstance(data.get("status"), str) and data["status"]:
+                details.setdefault("backend_status", data["status"])
             if request_id is None and isinstance(data.get("request_id"), str):
                 request_id = data["request_id"]
         details = _scrub_value(details, self._token)
@@ -461,6 +479,45 @@ class StudioApiClient:
             http_status=response.status_code,
             details=details,
             request_id=request_id,
+        )
+
+    async def call_api(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        json_body: Any | None = None,
+        idempotency_key: str | None = None,
+        require_idempotency_key: bool = False,
+    ) -> ApiResponse:
+        """Send one ``/api/v1`` request and return the parsed :class:`ApiResponse`.
+
+        Used by the expanded MCP tools so every REST endpoint shares a single
+        transport path: bearer token in the ``Authorization`` header only,
+        optional ``Idempotency-Key`` header, injected ``httpx`` transport in
+        tests, and uniform scrubbing of upstream payloads.
+        """
+        if not isinstance(method, str) or not method.strip():
+            raise StudioApiError(
+                "invalid_input",
+                "method must be a non-empty string",
+                details={"field": "method"},
+            )
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise StudioApiError(
+                "invalid_input",
+                "path must be an absolute API path starting with '/'",
+                details={"field": "path"},
+            )
+        return await self._request(
+            method.upper(),
+            path,
+            params=params,
+            json_body=json_body,
+            idempotency_key=idempotency_key,
+            require_idempotency_key=require_idempotency_key,
+            token=self._token,
         )
 
     def _ensure_ok(

@@ -1,13 +1,25 @@
-"""Static JSON schemas and validation for the seven MVP MCP tools.
+"""Static JSON schemas and validation for all MCP tools.
 
 Keeping the schemas in one place lets us (a) register identical strict schemas
 on the official ``mcp`` SDK, (b) run a pure-Python fallback server when the SDK
 is unavailable, and (c) unit-test the contract without a network or SDK.
+
+The original seven MVP tool schemas are kept verbatim below; the expanded
+series/script/generation/review/delivery/audio/training tool schemas are
+defined declaratively in :mod:`app.mcp_server.rest_specs` and merged at import
+time.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+from .rest_specs import (
+    EXPANSION_DESCRIPTIONS,
+    EXPANSION_SCHEMAS,
+    EXPANSION_TOOL_NAMES,
+)
 
 TOOL_NAMES: tuple[str, ...] = (
     "studio_status",
@@ -262,6 +274,13 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     ),
 }
 
+# Merge the expanded tool catalog after the seven MVP tools so tool ordering is
+# stable (MVP first, then query/script, generation, reviews, delivery, audio,
+# training, approvals).
+TOOL_NAMES = (*TOOL_NAMES, *EXPANSION_TOOL_NAMES)
+TOOL_SCHEMAS.update(EXPANSION_SCHEMAS)
+TOOL_DESCRIPTIONS.update(EXPANSION_DESCRIPTIONS)
+
 
 class ArgumentError(ValueError):
     def __init__(self, message: str, fields: list[str] | None = None) -> None:
@@ -312,6 +331,8 @@ def _validate_value(name: str, field_name: str, value: Any, schema: dict[str, An
             raise ArgumentError(f"{field_name} is too short", [field_name])
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             raise ArgumentError(f"{field_name} is too long", [field_name])
+        if "pattern" in schema and re.search(schema["pattern"], value) is None:
+            raise ArgumentError(f"{field_name} has an invalid format", [field_name])
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in schema and value < schema["minimum"]:
             raise ArgumentError(f"{field_name} must be >= {schema['minimum']}", [field_name])
@@ -320,6 +341,8 @@ def _validate_value(name: str, field_name: str, value: Any, schema: dict[str, An
     if isinstance(value, list):
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             raise ArgumentError(f"{field_name} has too many items", [field_name])
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            raise ArgumentError(f"{field_name} has too few items", [field_name])
         item_schema = schema.get("items")
         if isinstance(item_schema, dict):
             validated = [

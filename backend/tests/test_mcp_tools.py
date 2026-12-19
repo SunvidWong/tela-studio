@@ -907,7 +907,7 @@ async def test_call_tool_by_name_is_strict():
         {("GET", "/api/v1/jobs/job_1"): {"id": "job_1", "status": "done"}}
     )
     try:
-        unknown = await tools.call_tool_by_name(client, "list_episodes", {})
+        unknown = await tools.call_tool_by_name(client, "not_a_real_tool", {})
         extra = await tools.call_tool_by_name(
             client, "get_job", {"job_id": "job_1", "unexpected": 1}
         )
