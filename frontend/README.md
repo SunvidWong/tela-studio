@@ -1,10 +1,10 @@
-# Tela Studio 前端工作台（W2：Live API wiring）
+# Tela Studio 前端工作台（W3：Live API wiring Phase 2）
 
-Tela Studio 本地影片生產工作台的 React + Vite + TypeScript 前端，對齊 `docs/tela-h3-development-plan.md` v4.7（第七、九、十一、二十二節）與 integration branch 實際 `/api/v1` 後端路由。
+Tela Studio 本地影片生產工作台的 React + Vite + TypeScript 前端，對齊 `docs/tela-h3-development-plan.md` v4.7（第七、九、十一、二十二節）與 integration branch `SunvidWong/w2-integration` 實際 `/api/v1` 後端路由。
 
 - **15 頁導航完整保留**（總覽、系列、劇本與分鏡、集數詳情、提示詞工坊、生成任務、審核中心、剪輯時間線、音樂與音效、配音與聲音、資產庫、模型與路由、Agent 與 API、訓練 Skill 工坊、設定），深淺主題與 responsive 樣式沿用原有 CSS 設計系統。
-- **預設 mock 模式**：`VITE_API_MODE=mock`（預設）時所有資料仍來自 `src/lib/mock.ts`，**不發任何網路請求**，畫面與 W1 骨架一致。
-- **live 模式**：`VITE_API_MODE=live` 時，已接上後端 routes 的頁面走 `HttpTelaApi`（fetch + AbortController／timeout + Bearer token + 統一錯誤解析）；無後端端點的頁面保留 mock 並明確標示「後端待接」。
+- **預設 mock 模式**：`VITE_API_MODE=mock`（預設）時所有頁面仍用 `src/lib/mock.ts`，**不發任何網路請求**。
+- **live 模式**：`VITE_API_MODE=live` 時全部 15 頁都有 live 分支（W2：總覽／系列／劇本／集數詳情／提示詞工坊／生成任務／審核中心／模型與路由；**W3 Phase 2 新增：剪輯時間線、音樂與音效、配音與聲音、訓練 Skill 工坊、資產庫**，並在總覽加入 pending approvals）。沒有後端端點的區塊維持 mock 並明確標示「後端待接」。
 - **相依極簡**：只有 `react`、`react-dom`、`vite`、`@vitejs/plugin-react`、`typescript` 與 React 型別；沒有 UI／router／圖表 library，無外部字型或 CDN。
 - 介面文字全為繁體中文。
 
@@ -19,7 +19,7 @@ npm ci                               # 依 package-lock 安裝（可用 NPM_CONF
 npm run dev                          # Vite dev server：http://127.0.0.1:5173（/api proxy → 127.0.0.1:7860）
 npm run build                        # tsc --noEmit + vite production build → dist/
 npm run typecheck                    # 只跑 tsc --noEmit（0 錯誤）
-npm run smoke                        # Vite SSR 冒煙：15 頁 mock + 8 頁 live（loading）＋ client/helper 檢查，不發真 HTTP
+npm run smoke                        # Vite SSR 冒煙：15 頁 mock + 13 頁 live（loading）＋ client/helper 檢查，不發真 HTTP
 npm run preview                      # 預覽 dist/
 ```
 
@@ -32,7 +32,7 @@ npm run preview                      # 預覽 dist/
 ```env
 VITE_API_MODE=mock              # mock（預設）或 live
 VITE_API_BASE_URL=/api/v1       # 預設 /api/v1；可覆寫為 http://127.0.0.1:7860/api/v1
-VITE_TELA_TOKEN=replace-...     # 開發用 placeholder；正式請由設定頁／Agent 與 API 頁輸入
+VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／Agent 與 API 頁輸入
 ```
 
 - `VITE_API_BASE_URL` 優先；相容舊名 `VITE_API_BASE`。未設定時用 `/api/v1`（同源；建議走 Vite dev proxy 或由後端提供 dist）。
@@ -43,84 +43,119 @@ VITE_TELA_TOKEN=replace-...     # 開發用 placeholder；正式請由設定頁�
 ### Token 管理（只存 localStorage）
 
 - 在**設定**頁（所有分頁上方）或**Agent 與 API → OpenAPI 與 SSE** 分頁的「API 連線與認證」面板輸入 token；只存瀏覽器 `localStorage`（key：`tela-api-token`），可清除。
-- 介面只顯示遮罩（`tela••••••••abcd`）；**token 不寫 console／log、不進 repo、不會出現在 DOM 文字**。
+- 介面只顯示遮罩（`tela••••••••abcd`）；**token 不寫 console／log、不進 repo、不會出現在 DOM 文字**（內容 URL 只顯示路徑，下載時需自行帶 `Authorization: Bearer`）。
 - 請求自動帶 `Authorization: Bearer <token>`；`Idempotency-Key` 由 client 自動產生（或由呼叫端傳入）。
 - token source 優先序：localStorage → `VITE_TELA_TOKEN`／`VITE_API_TOKEN` → 無。
+- **live 新頁面需要的 scope**：`read`（全部 GET）、`produce`（cuts／tracks／assemble／subtitles／dialogue-check／deliver／resolve-export、`music:select`、`dubbing/jobs`、`episodes/{ep}/dub`）、`voice`（`POST /voices`、`/voices:design`、`/voices/{id}/clone`、`/voices/{id}/revoke`）、`train`（training datasets／items／snapshot／jobs／eval／skills／promote／bake／retire／export）、`admin`（`POST /approvals/{id}/approve|reject`，admin token 僅允許 127.0.0.1／::1 REST）。沒有對應 scope 時後端回 **403**，UI 會顯示 scope／系列限制提示。
 
-## Live 模式已接上的後端端點與頁面
+## Live 模式頁面與已接上的後端端點（對照實際 FastAPI 路由）
 
-以下端點皆對照 integration branch 目前 `backend/app/main.py` 實際載入的 routers（core auth/prompt-tasks、pipeline、reviews、generation），前端沒有假設不存在的路由。
+以下端點皆對照 `backend/app/main.py` 實際載入的 routers（core auth/prompt-tasks、pipeline、reviews、generation、delivery、audio_api、training）；`reviews` 擁有 `GET /episodes/{ep}/audit-report`，`delivery` 只在該路徑未被佔用時才掛 audit route（實際由 reviews 提供；交付版 audit 由 `POST /deliver` 回傳並存成 `audit_report` artifact）。
+
+### W2 已接（本案沿用）
 
 | 頁面（live 分支） | 端點／流程 |
 | --- | --- |
-| 總覽 `OverviewPage` → `LiveOverviewPage` | `GET /health`、`GET /system/host`、`GET /engines`、`POST /engines/{id}/probe`、`POST /engines/{id}/free`、`GET /jobs`、`GET /reviews/queue?status=pending`、`GET /model-routes`、`GET /usage`；loading／error／重新整理；無 token 顯示提示 |
-| 系列 `SeriesPage` → `LiveSeriesPage` | `GET /series`、`POST /series`（新建表單、201/409/422/403 錯誤）、`GET /series/{id}/episodes`、`POST /series/{id}/episodes`、`PUT /series/{id}/audio-policy`（帶 `expected_version`，409 stale 提示）；系列切換、集數選擇寫入 localStorage 供其他頁使用 |
-| 劇本與分鏡 `ScriptStoryboardPage` → `LiveScriptStoryboardPage` | `GET /episodes/{ep}`、`GET /episodes/{ep}/script`、`PUT /episodes/{ep}/script`（JSON 編輯器＋expected_version）、`POST /episodes/{ep}/script:validate`（problems 表格）、`POST /episodes/{ep}/script:generate`（outline／target_sentences／characters／scenes，attempts 與 422 問題）、`GET /episodes/{ep}/script/versions`、`GET /script/versions/{v}`（client 具備）、`GET /script/diff`（最近兩版比較） |
-| 集數詳情 `EpisodeDetailPage` → `LiveEpisodeDetailPage` | `GET /episodes/{ep}`（shots／storyboard）、`GET /episodes/{ep}/prompt-tasks`、`GET /episodes/{ep}/audit-report`、`GET /shots/{id}/renders`、`GET /renders/{id}`、`POST /shots/{id}/render`（202／422 prompt_required／409 engine_disabled／gpu_busy）、`POST /shots/{id}/retake`（帶 base_render_id）、`POST /renders/{id}/vlm-review`（503 vlm_unavailable 明確顯示）、`GET /engines`（engine 選單） |
-| 提示詞工坊 `PromptWorkshopPage` → `LivePromptWorkshopPage` | `GET /prompt-tasks?status=open|claimed|submitted`、`GET /prompt-tasks/{id}`、`POST /prompt-tasks/{id}/claim`（回 lease_token／expected_version／nonce／signature）、`POST /prompt-tasks/{id}/heartbeat`、`PUT /prompt-tasks/{id}`（必帶 `Idempotency-Key`；200 ready／422 rejected／409 conflict 分開呈現）、`POST /episodes/{ep}/prompt-tasks`（派發工單表單，409 script_missing／task_exists 等） |
-| 生成任務 `JobsPage` → `LiveJobsPage` | `GET /jobs`、`GET /jobs/{id}`（含事件列表、render 摘要）、`POST /jobs/{id}/cancel`（帶 expected_version，409 stale／job_not_cancellable）、`PATCH /jobs/{id}`（priority，409）、`POST /renders`（自由生成表單，202/422/409）、`GET /engines`（engine 選單）；5 秒自動更新可切換；篩選含 succeeded→done 映射 |
-| 審核中心 `ReviewCenterPage` → `LiveReviewCenterPage` | `GET /reviews/queue`（status／gate／subject_type 篩選）、`GET /reviews/{id}`、`POST /reviews/{id}/verdict`（必帶 Idempotency-Key、expected_version、subject_type/id、gate；409 stale／already_decided、403 自審／scope）、`POST /renders/{id}/vlm-review`（只支援 render；503 vlm_unavailable 顯示）、`GET /episodes/{ep}/audit-report`（gate 統計、pending ids、q3 delivery_blocked、reviews 列表）；evidence JSON 與 VLM shadow checks 呈現 |
-| 模型與路由 `ModelsRoutesPage` → `LiveModelsRoutesPage` | `GET /providers`、`GET /providers/{id}/models`、`POST /providers/{id}/test`（403 scope 提示）、`GET /model-routes`、`GET /model-routes/{task}`、`PATCH /model-routes`（local_only toggle 與 JSON 編輯器，需 admin scope）、`POST /model-routes/{task}`、`GET /usage`（provider／task／episode／status 篩選、totals 與 items） |
-| Agent 與 API `AgentApiPage` | API 連線與 token 面板；live 模式的 SSE 訂閱（`GET /api/v1/events?since=&timeout=25`，fetch stream 帶 Bearer，可停止／重設游標、顯示事件與 cursor）；MCP 工具清單、agent connections／tokens／approvals 無 REST 端點，維持 mock／說明 |
-| 設定 `SettingsPage` | API 連線與 token 面板（輸入／清除／遮罩／`/health` + `/system/host` 測試）；健康檢查按鈕 live 時實際呼叫 `GET /health` 與 `GET /system/host`；其餘路徑／備份／C: 守衛屬靜態規劃資訊 |
+| 總覽 `LiveOverviewPage` | `GET /health`、`GET /system/host`、`GET /engines`、`POST /engines/{id}/probe`、`POST /engines/{id}/free`、`GET /jobs`、`GET /reviews/queue?status=pending`、`GET /approvals?status=pending`（W3 新增）、`GET /model-routes`、`GET /usage`；loading／error／重新整理；無 token 顯示提示 |
+| 系列 `LiveSeriesPage` | `GET /series`、`POST /series`、`GET /series/{id}/episodes`、`POST /series/{id}/episodes`、`PUT /series/{id}/audio-policy`（帶 `expected_version`，409 stale） |
+| 劇本與分鏡 `LiveScriptStoryboardPage` | `GET /episodes/{ep}`、`GET/PUT /episodes/{ep}/script`、`POST /episodes/{ep}/script:validate`、`POST /episodes/{ep}/script:generate`、`GET /episodes/{ep}/script/versions`、`GET /script/versions/{v}`、`GET /script/diff` |
+| 集數詳情 `LiveEpisodeDetailPage` | `GET /episodes/{ep}`、`GET /episodes/{ep}/prompt-tasks`、`GET /episodes/{ep}/audit-report`、`GET /shots/{id}/renders`、`GET /renders/{id}`、`POST /shots/{id}/render`、`POST /shots/{id}/retake`、`POST /renders/{id}/vlm-review`、`GET /engines`；剪輯／後期面板改為指向「剪輯時間線（Live）」 |
+| 提示詞工坊 `LivePromptWorkshopPage` | `GET /prompt-tasks`、`GET /prompt-tasks/{id}`、`POST /prompt-tasks/{id}/claim`、`POST /prompt-tasks/{id}/heartbeat`、`PUT /prompt-tasks/{id}`（必帶 `Idempotency-Key`）、`POST /episodes/{ep}/prompt-tasks` |
+| 生成任務 `LiveJobsPage` | `GET /jobs`、`GET /jobs/{id}`、`POST /jobs/{id}/cancel`、`PATCH /jobs/{id}`、`POST /renders`、`GET /engines` |
+| 審核中心 `LiveReviewCenterPage` | `GET /reviews/queue`、`GET /reviews/{id}`、`POST /reviews/{id}/verdict`、`POST /renders/{id}/vlm-review`、`GET /episodes/{ep}/audit-report` |
+| 模型與路由 `LiveModelsRoutesPage` | `GET /providers`、`GET /providers/{id}/models`、`POST /providers/{id}/test`、`GET /model-routes`、`GET /model-routes/{task}`、`PATCH /model-routes`、`POST /model-routes/{task}`、`GET /usage` |
+| Agent 與 API `AgentApiPage` | API 連線與 token 面板；live SSE（`GET /api/v1/events?since=&timeout=25`，fetch stream 帶 Bearer）；MCP／agent connections／api-keys 無端點維持說明 |
+| 設定 `SettingsPage` | API 連線與 token 面板；live 健康檢查 `GET /health`、`GET /system/host`；路徑／備份／C: 守衛屬靜態規劃 |
 
-### API client 設計
+### W3 Phase 2 新增 live 頁面
 
-- `src/lib/backendTypes.ts`：對齊後端 Pydantic schema 的 snake_case domain types（`SeriesOut`、`EpisodeOut`、`ScriptVersionOut`、`ValidationResultOut`、`PromptTaskOut`、`ClaimResponse`、`ReviewRecordOut`、`VerdictBody`、`VlmReviewResultOut`、`AuditReportOut`、`EngineInfo`、`RenderResponse`、`RenderOut`、`JobRecord`、`ProviderInfo`、`RouteOut`、`UsageResponse`、`EventItemOut` 等）。
+| 頁面（live 分支） | 端點／流程 |
+| --- | --- |
+| 剪輯時間線 `LiveTimelinePage` | `GET /episodes/{ep}/cuts`、`POST /episodes/{ep}/cuts`、`PATCH /cuts/{id}`（`expected_version`；409 `stale_version`／`cut_frozen`）、`POST /cuts/{id}/approve`（409 `cut_frozen`；422 `empty_cut`）、`POST /cuts/{id}/impact`（乾跑：clips／subtitles／audio／assemble／final）、`GET/PATCH /episodes/{ep}/tracks`（回 `stale_cuts`／`updated_drafts`；422 `invalid_track`）、`POST /episodes/{ep}/assemble`（`execute` 選項；409 `stale_tracks`／`cut_not_frozen`；422 `missing_track`）、`POST /episodes/{ep}/subtitles`（retime、orientation、snap；回 cues／SRT／ASS artifacts）、`POST /episodes/{ep}/dialogue-check`（只標疑點、`auto_reject=false`）、`POST /episodes/{ep}/deliver`（200 回 manifest／audit／checksums／deliverables／events；409 `delivery_gate_failed` 顯示 gates＋reasons）、`GET /episodes/{ep}/resolve-export?format=fcpxml|edl&force=`（回 content／validation checks／relink media／checksum manifest；`resolve_bridge.status=planned`）、`GET /episodes/{ep}/artifacts?kind=`、`GET /episodes/{ep}/artifacts/{id}`、`GET /episodes/{ep}/artifacts/{id}/content`（僅文字預覽）、`GET /episodes/{ep}/audit-report`（reviews 聚合：q3、cuts、待審） |
+| 音樂與音效 `LiveMusicSfxPage` | `POST /audio/music:generate`、`POST /audio/sfx:generate`（`Idempotency-Key`；fake adapter 直接回 201 succeeded＋placeholder asset）、`GET /audio/generations/{id}`、`GET /audio/tracks?type=&episode=&license_status=`、`GET /library/music?episode=&license_status=`、`POST /episodes/{ep}/music:select`（回 cut_id／cut_version／tracks／license_status／deliverable／warnings／delivery_reasons；409 `asset_stale`；422 `invalid_asset_type`）、`GET /audio/delivery-gate?episode_id=&informative=true|false`（非 informative 且 blocked → 409 `delivery_blocked`） |
+| 配音與聲音 `LiveVoicePage` | `GET /voices?status=&language=&role=`、`GET /voices/{id}`、`POST /voices`（`voice`/`train` scope；`consent_hash` 需 `consent_scope`＋`expires_at`，否則 422）、`POST /voices:design`、`POST /voices/{id}/clone`（202 `pending_approval`；409 `voice_consent_*`）、`POST /voices/{id}/revoke`（voice scope；回 cascade `dubbing_jobs`／`audio_assets`／`rejected_approvals`）、`GET/POST /approvals`、`GET /approvals/{id}`、`POST /approvals/{id}/approve|reject`（admin scope；409 `already_decided`）、`POST /audio/dialogue-strategy`、`POST /dubbing/jobs`、`POST /episodes/{ep}/dub`、`GET /dubbing/jobs/{id}`、`POST /dubbing/jobs/{id}/cancel`（409 `stale_version`／`invalid_state`）、`GET /audio/delivery-gate`、`POST /audio/lipsync`（預期 **501 `lipsync_planned`** 明確顯示 P1 規劃中） |
+| 訓練 Skill 工坊 `LiveTrainingSkillPage` | `GET/POST /training/datasets`、`GET /training/datasets/{id}`（含 items）、`POST /training/datasets/{id}/items`、`POST /training/datasets/{id}/snapshot`（409 `dataset_empty`／`negative_in_train_split`／`stale_version`）、`GET /training/datasets/{id}/manifest`（409 `dataset_not_frozen`）、`GET/POST /training/jobs`（202；409 `dataset_not_frozen`；422 `exclusive_required`）、`GET /training/jobs/{id}`（含 env_lock／config／metrics／result／checkpoints）、`POST /training/jobs/{id}/cancel`、`POST /training/jobs/{id}/retry`、`POST /training/jobs/{id}/eval`（10–20 提示或預設；回 thresholds／verdict／evaluator／ab_blind_review）、`GET /training/jobs/{id}/checkpoints`、`GET/POST /training/skills`、`GET /training/skills/{id}`、`POST /training/skills/{id}/promote`（409 `evaluation_required`／`evaluation_below_threshold`／`trigger_word_conflict`／`approval_pending`；403 `approval_rejected`）、`POST /training/skills/{id}/bake`（409 `skill_not_promoted`）、`POST /training/skills/{id}/retire`、`GET /training/skills/{id}/export?approval_request_id=`（需 train scope＋已通過 approval） |
+| 資產庫 `LiveAssetsPage` | 真實來源：`GET /episodes/{ep}/artifacts?kind=`（＋ metadata／content 預覽）、`GET /library/music`、`GET /training/skills`、`GET /voices`；角色卡／場景卡／檢查點沒有端點 → 保留 mock.ts 展示並明確標示「後端待接」 |
+| 總覽 `LiveOverviewPage`（更新） | 新增 `GET /approvals?status=pending` 的 tile 與待審批清單（approve／reject 在「配音與聲音 → 審批佇列」）；gpu_lease 仍無 API → 維持 mock／後端待接說明 |
+
+### 端點對照表（W3 新增，依分類）
+
+| 分類 | 已接端點 | 對應頁面 |
+| --- | --- | --- |
+| cuts／tracks | `GET/POST /episodes/{ep}/cuts`、`PATCH /cuts/{id}`、`POST /cuts/{id}/approve`、`POST /cuts/{id}/impact`、`GET/PATCH /episodes/{ep}/tracks` | 剪輯時間線 |
+| 後期／交付 | `POST /episodes/{ep}/assemble`、`POST /episodes/{ep}/subtitles`、`POST /episodes/{ep}/dialogue-check`、`POST /episodes/{ep}/deliver`、`GET /episodes/{ep}/resolve-export` | 剪輯時間線 |
+| artifacts／audit | `GET /episodes/{ep}/artifacts`、`…/artifacts/{id}`、`…/artifacts/{id}/content`、`GET /episodes/{ep}/audit-report` | 剪輯時間線、資產庫 |
+| 音樂／音效 | `POST /audio/music:generate`、`POST /audio/sfx:generate`、`GET /audio/generations/{id}`、`GET /audio/tracks`、`GET /library/music`、`POST /episodes/{ep}/music:select`、`GET /audio/delivery-gate`、`POST /audio/dialogue-strategy` | 音樂與音效、配音與聲音 |
+| 聲音／配音／審批 | `GET/POST /voices`、`GET /voices/{id}`、`POST /voices:design`、`POST /voices/{id}/clone`、`POST /voices/{id}/revoke`、`GET/POST /approvals`、`GET /approvals/{id}`、`POST /approvals/{id}/approve|reject`、`POST /dubbing/jobs`、`GET /dubbing/jobs/{id}`、`POST /dubbing/jobs/{id}/cancel`、`POST /episodes/{ep}/dub`、`POST /audio/lipsync`（501） | 配音與聲音、總覽（pending approvals） |
+| 訓練 Skill | `/training/datasets`（list/create/get/items/snapshot/manifest）、`/training/jobs`（list/create/get/cancel/retry/eval/checkpoints）、`/training/skills`（list/create/get/promote/bake/retire/export） | 訓練 Skill 工坊、資產庫 |
+
+> 注意：本 integration branch 的 `PUT /prompt-tasks/{id}` 僅核驗 lease／版本／來源憑證，不驗提示詞內容；前端 `validatePromptText` 為送出前同步校驗（client 防護）。
+
+## API client 設計
+
+- `src/lib/backendTypes.ts`：對齊後端 Pydantic schema 的 snake_case domain types。W3 新增：`CutOut`／`CutListOut`／`CutCreateBody`／`CutPatchBody`／`CutApproveBody`／`ImpactOut`、`EpisodeTracksOut`／`TracksPatchBody`、`AssembleOut`、`SubtitlesOut`／`SubtitleCueOut`、`DialogueCheckOut`／`DialogueFlagOut`、`DeliverOut`／`DeliverableFileOut`、`ResolveExportOut`、`ArtifactOut`／`ArtifactListOut`、`AudioAssetOut`／`AudioGenerationOut`／`MusicSelectOut`／`AudioDeliveryGateOut`／`DialogueStrategyOut`、`VoiceOut`／`VoiceCreateBody`／`VoiceDesignOut`／`VoiceCloneOut`／`VoiceRevokeOut`／`ApprovalOut`／`ApprovalDecisionOut`／`DubbingJobOut`、`TrainingDatasetOut`／`TrainingDatasetItemOut`／`TrainingJobOut`／`TrainingCheckpointOut`／`TrainingEvalOut`／`TrainingSkillOut`／`TrainingBakeOut`／`TrainingExportOut` 等。
 - `src/lib/api.ts`：
   - `TelaApiClient` 介面 + `MockTelaApi`（預設；模擬後端形狀、不發 HTTP）＋`HttpTelaApi`（live）。
-  - `HttpTelaApi.request()`：`AbortController`＋timeout（預設 15s）、JSON 解析、`Authorization: Bearer`、`Idempotency-Key`；非 2xx 解析後端 `{code,message,details,request_id}` 轉 `ApiError`；網路錯誤／timeout 轉結構化 `ApiError(kind)`。
-  - `describeApiError()`：401（未認證／token 提示）、403（scope／系列限制／admin 本機限制）、409（stale／lease／idempotency／already_decided 等提示重新整理）、422（problems／fields 列表）、404、410（SSE cursor_expired）、429（rate limit）、503 vlm_unavailable（提示後端需注入 vlm_runner）、network/timeout（含 CORS 設定提示）。
-  - `streamTelaEvents()`：fetch stream SSE helper（可帶 `since`、`AbortSignal`、`onOpen/onEvent/onError/onCursor`、自動重連、`timeout=25` 長輪詢）。瀏覽器 `EventSource` 不能自訂 `Authorization` header，因此以 fetch stream 取代；同時提供 `eventsUrl()` 供同源／proxy 情境參考。
-  - Token / selection / `useLiveResource` / `useAction` / `useApiTokenSummary` / `useAutoRefresh` 等 hooks。
-- `src/lib/selection.ts`：live 頁面之間共用目前選取的系列／集數（localStorage；mock 模式不依賴）。
-- `src/components/ApiConnectionPanel.tsx`、`LiveStates.tsx`（Loading／Error／「後端待接」標示）、`src/pages/live/*`：live 分支頁面；原有 mock 頁面原封不動保留，最外層依 `api.mode` 切換。
+  - `HttpTelaApi.request()`：`AbortController`＋timeout（預設 15s）、JSON 解析、`Authorization: Bearer`、`Idempotency-Key`；非 2xx 解析後端 `{code,message,details,request_id}` 轉 `ApiError`；網路錯誤／timeout 轉結構化 `ApiError(kind)`。`getArtifactContent()` 以 raw fetch 取文字內容（同樣帶 token／timeout／錯誤解析）。
+  - `describeApiError()`：401（未認證／token 提示）、403（scope／系列限制／admin 本機限制，提示 voice／train／admin scope）、409（`CONFLICT_HINTS`：`cut_frozen`／`cut_not_frozen`／`stale_tracks`／`empty_cut`／`delivery_gate_failed`／`delivery_blocked`／`approval_required`／`approval_pending`／`evaluation_required`／`evaluation_below_threshold`／`trigger_word_conflict`／`skill_not_promoted`／`dataset_not_frozen`／`already_decided` 等）、422（problems／fields／missing／detail 列表）、404、410（SSE cursor_expired）、429（rate limit）、501（`lipsync_planned` → P1 規劃中）、502（上游 adapter 失敗）、503（服務不可用／`vlm_unavailable`）、network/timeout（含 CORS 提示）。
+  - `artifactContentUrl(episodeId, artifactId)`：回傳 `/api/v1/episodes/{ep}/artifacts/{id}/content` 路徑（下載需自行帶 token／走同源 proxy）。
+  - `streamTelaEvents()`：fetch stream SSE helper（帶 `since`、`AbortSignal`、`onOpen/onEvent/onError/onCursor`、自動重連、`timeout=25` 長輪詢）；同時提供 `eventsUrl()` 供同源／proxy 情境參考。
+  - Token / selection / `useLiveResource` / `useAction` / `useApiTokenSummary` / `useAutoRefresh` 等 hooks；`src/lib/useEpisodes.ts` 提供 live 頁面共用的集數選單（`GET /series` → 逐一 `GET /series/{id}/episodes`，不假設有全域 `/episodes` 清單）。
+  - `src/lib/selection.ts`：live 頁面之間共用目前選取的系列／集數（localStorage）。
+  - `src/components/LiveHelpers.tsx`：`EpisodeSelect`、`JsonBlock`、`FakeAdapterBadge`、`Kv`、`Details` 等 live 共用小元件。
+  - `src/components/ApiConnectionPanel.tsx`、`LiveStates.tsx`（Loading／Error／「後端待接」標示）、`src/pages/live/*`：live 分支頁面；原有 mock 頁面原封不動保留，最外層依 `api.mode` 切換（`TimelinePage`／`MusicSfxPage`／`VoicePage`／`TrainingSkillPage`／`AssetsPage` 已加 wrapper）。
 
 ## UI 行為（live 模式）
 
-- 每個 live 頁面都有 **loading／empty／error（含 retry／重新整理）** 狀態；從後端載入失敗會顯示錯誤碼、HTTP status、`X-Request-ID`（若有）與中文提示。
-- 表單提交呼叫對應 API，成功顯示 201／202／200 等結果摘要；錯誤依 409（stale／已判定／已領單）、422（校驗問題列表）、403（scope／自審）、429、503 等分別以 `ErrorBlock`／`InfoNote` 呈現。
-- 所有寫入型請求帶 `Idempotency-Key`（client 自動產生）與 `expected_version`（由目前載入資料帶入）；版本衝突回 409 時提示重新整理取得最新版本，不沿用舊簽核。
-- 提示詞工坊：claim 後在記憶體保存 lease_token／nonce／signature（不落地），提交前做三段式／觸發詞／12.25 秒／音樂指令／台詞引用檢查（`native_music_off` 允許 `no music`），提交後顯示 200 ready／422 rejected／409 conflict；lease 到期時間以倒數顯示。
-- 深淺主題、15 頁導航、responsive 版型沿用原有樣式；`Shell` 在 live 模式顯示目前選取系列／集數、API base、token 遮罩與「後端待接」的 GPU／C: 狀態。
+- 每個 live 頁面都有 **loading／empty／error（含 retry／重新整理）** 狀態；從後端載入失敗會顯示錯誤碼、HTTP status、`X-Request-ID`（若有）、problems 清單（例如交付 gate 的 gates／reasons、audio blocked reasons、422 fields）與中文提示。
+- 表單提交呼叫對應 API，成功顯示 200／201／202 結果摘要；錯誤依 409（stale／已判定／已領單／`delivery_gate_failed`）、422（校驗問題列表）、403（scope／自審／admin 限制）、429、501、502、503 等分別以 `ErrorBlock`／`InfoNote` 呈現。
+- 所有寫入型請求帶 `Idempotency-Key`（client 自動產生）與 `expected_version`（由目前載入資料帶入）；版本衝突回 409 時提示重新整理取得最新版本。每個頁面使用單一 `useAction` 的 `pending` 狀態，**loading 時停用送出按鈕**避免重複送出。
+- **fake adapter／trainer 標示**：音樂／音效／聲音／配音與訓練頁依後端回傳的 `provider`／`model`／`metadata.placeholder`／`trainer_adapter`／`evaluator.name`／`placeholder` 顯示「fake adapter」徽章，明確區分 deterministic fake 與真實引擎；不假裝已跑真實生成／訓練。
+- 剪輯時間線：cuts 列表／選取、新建 cut、片段 trim／fade／volume／排序 PATCH、approve 凍結、變更影響預覽（乾跑）、episode tracks 新增／移除（顯示 `stale_cuts`／`updated_drafts`）、assemble（plan vs execute）、字幕（orientation／snap_to_frame）、台詞核對（flags 表格、不自動判退）、deliver（gates 徽章、deliverables 表格、manifest／audit JSON）、resolve-export（validation checks、readback 內容、relink／checksums）、artifacts 列表＋文字內容預覽＋metadata、audit-report 摘要。
+- 音樂與音效：music／sfx 生成表單、generation 查詢與完整結果（asset metadata／license／deliverable／delivery_reasons）、音樂庫與音軌篩選、選用（顯示 cut 版本與 warnings）、delivery gate（informative 檢視與非 informative 409 驗證）。
+- 配音與聲音：聲音卡同意 hash／scope／到期／撤銷／`consent_valid`（dubbing／clone）、建立聲音卡、聲音設計、克隆（202 待審批）、撤銷級聯結果、聲音卡詳細、配音工單建立（voice_map 列＋`start|end|speaker|text` 行）與查詢／取消、對白策略（retries＋Whisper 失敗 → replace）、audio delivery gate、審批佇列（approve／reject、原因、已決定再決定 409）、建立審批、lipsync 501 明確顯示。
+- 訓練 Skill 工坊：資料集建立／items 加入／snapshot／manifest、job 建立（config JSON、gpu exclusive/shared、require_approval、approval_request_id）、job 詳情（env_lock／config／metrics／result／checkpoints）、cancel／retry、留出集評估（eval_set 10–20 或預設、seed、baseline_metrics）、Skill 建立／promote／bake／retire／export、待審批 id 複製。
+- 資產庫：episode artifacts（kind 篩選、內容預覽、metadata、URL）、音樂庫、訓練 Skill、聲音卡；其他 mock 區塊有「後端待接」標示。
+- 提示詞工坊／審核中心／生成任務等 W2 行為不變（claim 後 lease_token／nonce／signature 只存記憶體；審核 verdict 帶 Idempotency-Key／expected_version）。
 
 ## 仍為 mock／後端待接的頁面與端點
 
-以下頁面或區塊目前在 live 模式仍使用 mock／靜態資料，頁面上有明確「後端待接」標示（沒有偽造後端資料）：
+以下頁面或區塊在 live 模式仍使用 mock／靜態資料，頁面上有明確「後端待接」標示（沒有偽造後端資料）：
 
 | 頁面／區塊 | 後端缺少的端點（目前 integration branch） |
 | --- | --- |
-| 資產庫 `AssetsPage` | `GET /assets`、`GET /assets/{id}/thumb`、角色／場景卡、LoRA、檢查點上傳與烘焙端點 |
-| 剪輯時間線 `TimelinePage` | `GET/POST /episodes/{ep}/cuts`、`POST /cuts/{id}/approve|impact`、`PATCH /cuts/{id}`、`GET/PATCH /episodes/{ep}/tracks` |
-| 音樂與音效 `MusicSfxPage` | `POST /audio/music:generate`、`POST /audio/sfx:generate`、`GET /audio/generations/{id}`、`GET /audio/tracks`、`POST /episodes/{ep}/music:select`、`GET /library/music` |
-| 配音與聲音 `VoicePage` | `GET/POST /voices`、`POST /voices:design`、`POST /voices/{id}/clone`、`POST /dubbing/jobs`、`GET /dubbing/jobs/{id}`、`POST /episodes/{ep}/dub`、`POST /audio/lipsync`、`POST /voices/{id}/revoke` |
-| 訓練 Skill 工坊 `TrainingSkillPage`（P1） | `/training/datasets`、`/training/datasets/{id}/items|snapshot`、`/training/jobs`、`/training/skills`、promote／bake／export 等全部 `/training/*` |
-| 總覽／設定部分區塊 | GPU 使用率／顯存與 gpu_lease 租約表（`GET /system/host` 目前只回 system／machine／python）、`GET /approvals`、C: 零寫入掃描結果、路徑／磁碟用量、備份狀態與還原驗證 |
-| 集數詳情部分區塊 | 選片集 tracks[]／變更影響預覽／assemble／subtitles／dialogue-check／deliver、首幀圖片上傳與 asset 縮圖、播放器串流 |
-| 審核中心部分區塊 | contact sheet 圖片檔（只顯示 `contact_sheet_url` 文字連結，不載入外部圖）；Q0/Q1/Q1a/Q2 checklist 模板無後端欄位（顯示 evidence 與 VLM checks）；無鍵盤快捷鍵（mock 頁保留） |
-| 提示詞工坊部分區塊 | 手動 release lease 端點、prompt.rewrite 自動改寫、prompt_task 版本歷程（後端僅保留目前列與 request_id），lease 會依 expires_at 自動釋放 |
+| 資產庫 `LiveAssetsPage`（角色卡／場景卡／檢查點） | `GET /assets`、`GET /assets/{id}`、`GET /assets/{id}/thumb`、角色／場景卡 CRUD、參考圖上傳、LoRA 上傳、檢查點清單／設為預設、角色 embedding（P1）、磁碟空間與 C: 掃描 |
+| 剪輯時間線部分區塊 | `license_status` 確認（改成 `verified`）端點、artifact 刪除、cut 片段縮圖／影片播放器（cut 只帶 `render_id`，要播放請到集數詳情查 render）、Resolve Bridge 腳本（`resolve_bridge.status=planned`，只做 FCPXML／EDL 匯出與讀回驗證） |
+| 音樂與音效部分區塊 | 真實 ACE-Step 1.5／線上供應商 adapter（目前 fake-ace-step／fake-sfx-step＋placeholder JSON）、音檔上傳、音樂庫標籤編輯、`license_status` 確認、loop／fade 與多候選（一次生成 2–4 首）、音訊試聽串流 |
+| 配音與聲音部分區塊 | 真實 Qwen3-TTS／VoxCPM2／線上 TTS／Dubbing provider（目前 fake adapters）、聲音卡編輯 `PATCH /voices/{id}`、補簽同意／同意檔上傳與 hash 計算、多語言翻譯配音、單句重跑、回聽 QA、`POST /audio/lipsync`（P1，501 planned） |
+| 訓練 Skill 工坊部分區塊 | 真實 trainer（miles-diffusion／ai-toolkit／musubi／Unsloth）與 GPU 配置、caption 編輯／item 編輯刪除、A/B 盲審提交端點、Skill PATCH、tela 升版回歸標記；目前 trainer／evaluator／baker 皆 fake adapters（`result.simulated=true`、placeholder checkpoint、`fake_tela_quantize`） |
+| 總覽／設定部分區塊 | GPU 使用率／顯存與 gpu_lease 租約表（`GET /system/host` 目前只回 system／machine／python）、C: 零寫入掃描結果、路徑／磁碟用量、備份狀態與還原驗證、審核規則模板；`GET /approvals` 已接（pending 顯示），approve／reject 在配音頁 |
+| 系列部分區塊 | 集數 10 階段逐階段狀態（`EpisodeSummary` 只回 `status`／`current_script_version`）、磁碟用量、批次排產 |
+| 集數詳情部分區塊 | 首幀圖片上傳／換首幀、asset 縮圖、播放器串流；cut／tracks 操作已移到剪輯時間線頁 |
+| 審核中心部分區塊 | contact sheet 圖片檔（只顯示 `contact_sheet_url` 文字連結）、Q0／Q1／Q1a／Q2 checklist 模板無後端欄位（顯示 evidence 與 VLM checks）、無鍵盤快捷鍵（mock 頁保留） |
+| 提示詞工坊部分區塊 | 手動 release lease 端點、prompt.rewrite 自動改寫、prompt_task 版本歷程（後端僅保留目前列與 request_id），lease 依 expires_at 自動釋放 |
 | 生成任務部分區塊 | 任務 retry／parked 解除／孤兒檔對帳／排程暫停恢復端點（目前只支援 cancel 與 priority PATCH；失敗或 cancelled 可重新提交 render／retake） |
-| Agent 與 API 部分區塊 | `GET /agents/connections`、`GET/POST/revoke /api-keys`、`GET/POST /approvals`；MCP server 狀態與 7 工具為說明；OpenAPI 連結為文字說明（不發真實請求） |
+| Agent 與 API 部分區塊 | `GET /agents/connections`、`GET/POST/revoke /api-keys`；MCP server 狀態與 7 工具為說明；OpenAPI 連結為文字說明（不發真實請求） |
 | 模型與路由部分區塊 | `POST /providers` 新增供應商、金鑰遮罩管理、外送白名單矩陣、預算上限調整／預扣對帳端點（live 只讀 `GET /usage` 與路由 PATCH／POST） |
-
-> 注意：本 integration branch 的 `POST /prompt-tasks/{id}` PUT 僅核驗 lease／版本／來源憑證，不驗提示詞內容；前端的 `validatePromptText` 為送出前的同步校驗（與計劃書三段式規則一致，屬 client 防護），後端仍以 lease／nonce／signature／expected_version 為準。
 
 ## 驗證紀錄（2026-12-19，Node v24.10.0 / npm 11.6.0）
 
 | 指令 | 結果 |
 | --- | --- |
-| `npm_config_cache=/tmp/tela-npm-cache npm --prefix frontend ci` | 成功（added 121 packages，0 vulnerabilities） |
+| `npm_config_cache=/tmp/tela-npm-cache npm --prefix frontend ci` | 成功（added 121 packages，found 0 vulnerabilities） |
 | `npm --prefix frontend run typecheck`（`tsc --noEmit`） | 成功，**0 錯誤** |
-| `npm --prefix frontend run build` | 成功：`dist/index.html` 0.59 kB、CSS 47.77 kB、JS 599.84 kB（gzip 172.78 kB）；Vite 提示 JS chunk > 500 kB 非錯誤 |
-| `npm --prefix frontend run smoke`（Vite SSR renderToString，不發 HTTP） | 成功：15 頁 mock + Shell + ApiConnectionPanel、8 頁 live（loading 狀態）、`MockTelaApi` 端點形狀、`HttpTelaApi` 建構、`validatePromptText`／`maskToken`／`describeApiError`／`parseSseText` 全部通過；mock 呼叫以 fetch guard 確認 0 次 HTTP |
+| `npm --prefix frontend run build` | 成功：`dist/index.html` 0.59 kB、CSS 47.77 kB、JS 824.44 kB（gzip 228.94 kB）；Vite 提示 JS chunk > 500 kB 非錯誤 |
+| `npm --prefix frontend run smoke`（Vite SSR renderToString，不發 HTTP） | 成功：15 頁 mock + Shell + ApiConnectionPanel、**13 頁 live**（loading 狀態，含 5 個 W3 新 live 頁）、`MockTelaApi` 全部新舊端點形狀（cuts／tracks／assemble／subtitles／dialogue-check／deliver／resolve-export／artifacts、audio／music／sfx／gate／dialogue-strategy、voices／design／clone／revoke、approvals、dubbing jobs、lipsync 501、training datasets／items／snapshot／manifest／jobs／cancel／retry／eval／checkpoints／skills／promote／bake／retire／export）、`HttpTelaApi` 建構、`validatePromptText`／`maskToken`／`describeApiError`（401／403／409 cut_frozen／409 delivery_gate_failed／422 missing+fields／501 lipsync／502）／`parseSseText`／`artifactContentUrl` 全部通過；mock 呼叫以 fetch guard 確認 **0 次 HTTP** |
 
-本次驗證沒有啟動後端、沒有發送任何真實 HTTP 請求；live API 行為以 integration branch 的 router schema 對照與 TypeScript 型別檢查驗證。
+本次驗證沒有啟動後端、沒有發送任何真實 HTTP 請求；live API 行為以 integration branch 的實際 router schema 對照與 TypeScript 型別檢查驗證。
 
 ## 已知限制
 
 - 沒有真實後端整合測試（依指示不發真 HTTP、不引入重測試框架）；`npm run smoke` 只驗 SSR／import／mock 形狀與純函式。
 - 瀏覽器跨來源打後端需後端 CORS（目前後端未載入 CORS middleware）；建議使用同源 `/api/v1`（dev proxy 或後端直接提供 dist）。
 - `EventSource` 不能帶 `Authorization` header，因此 live SSE 以 fetch stream 實作；若後端需要在反向代理層終止 SSE，請確認 proxy 不緩衝 `text/event-stream`。
-- live 審核中心沒有 mock 頁的鍵盤快捷鍵與模擬播放器（等待 assets／播放器端點）；contact sheet 只顯示 URL。
+- artifact 內容下載需要 `Authorization`；`<a href>` 直連不會帶 token，本 UI 只提供路徑提示與 fetch 文字預覽（影片／音檔未做 blob 下載）。
+- 音訊／訓練相關的 adapter 目前皆為 deterministic fakes；UI 依回傳 metadata 顯示 fake 徽章，實際生成／訓練品質未驗證。
+- live 審核中心沒有 mock 頁的鍵盤快捷鍵與模擬播放器；contact sheet 只顯示 URL。
 - 深淺主題／responsive 沿用原 CSS（`color-mix()` 需較新瀏覽器）。
 - 本工作只修改 `frontend/**`；未改 `backend/**`、`docs/**`、`README.md`、`scripts/**`，未 merge 任何 branch。

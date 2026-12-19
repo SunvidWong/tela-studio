@@ -18,12 +18,18 @@ import { MUSIC_CANDIDATES, MUSIC_LIBRARY } from '../lib/mock';
 import type { PageProps } from '../lib/nav';
 import type { MusicCandidate, MusicLibraryItem } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api } from '../lib/api';
+import { LiveMusicSfxPage } from './live/LiveMusicSfxPage';
 
 type TabId = 'music' | 'sfx' | 'library';
 
 const KINDS: MusicCandidate['kind'][] = ['配樂', '片頭尾 jingle', '環境音', '音效'];
 
-export function MusicSfxPage({ onNavigate }: PageProps) {
+export function MusicSfxPage(props: PageProps) {
+  return api.mode === 'live' ? <LiveMusicSfxPage {...props} /> : <MockMusicSfxPage {...props} />;
+}
+
+function MockMusicSfxPage({ onNavigate }: PageProps) {
   const [tab, setTab] = useState<TabId>('music');
   const [kind, setKind] = useState<MusicCandidate['kind']>('配樂');
   const [style, setStyle] = useState('light acoustic ukulele, glockenspiel, storybook, warm');
@@ -171,7 +177,7 @@ export function MusicSfxPage({ onNavigate }: PageProps) {
       />
       <NoticeBar notice={notice} />
       <InfoNote tone="info">
-        後端待接：此頁保留 mock 展示（live 模式亦然）；後端尚未提供 /audio/music:generate、/audio/sfx:generate、/audio/generations/{'{id}'}、/library/music、/episodes/{'{ep}'}/music:select 端點。
+        mock 模式：此頁保留 mock.ts 展示（不發網路請求）；切換 VITE_API_MODE=live 後改走 /audio/music:generate、/audio/sfx:generate、/audio/generations/{'{id}'}、/audio/tracks、/library/music、/episodes/{'{ep}'}/music:select、/audio/delivery-gate（fake adapters，見 LiveMusicSfxPage）。
       </InfoNote>
 
       <div className="stat-grid stat-grid-4">

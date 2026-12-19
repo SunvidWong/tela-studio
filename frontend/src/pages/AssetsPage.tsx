@@ -16,6 +16,8 @@ import { ASSETS } from '../lib/mock';
 import type { PageProps } from '../lib/nav';
 import type { AssetItem } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api } from '../lib/api';
+import { LiveAssetsPage } from './live/LiveAssetsPage';
 
 type Filter = 'all' | AssetItem['kind'];
 
@@ -28,7 +30,11 @@ const FILTERS: { id: Filter; label: string }[] = [
   { id: '配樂', label: '配樂' },
 ];
 
-export function AssetsPage({ onNavigate }: PageProps) {
+export function AssetsPage(props: PageProps) {
+  return api.mode === 'live' ? <LiveAssetsPage {...props} /> : <MockAssetsPage {...props} />;
+}
+
+function MockAssetsPage({ onNavigate }: PageProps) {
   const [assets, setAssets] = useState<AssetItem[]>(ASSETS.map((a) => ({ ...a })));
   const [filter, setFilter] = useState<Filter>('all');
   const [notice, pushNotice] = useNotice();
@@ -63,7 +69,7 @@ export function AssetsPage({ onNavigate }: PageProps) {
       />
       <NoticeBar notice={notice} />
       <InfoNote tone="info">
-        後端待接：此頁保留 mock 展示（live 模式亦然）；後端尚未提供 /assets 與資產上傳／編輯端點（角色卡、場景卡、LoRA、檢查點管理）。
+        mock 模式：此頁保留 mock.ts 展示（不發網路請求）；live 模式改為真實來源：episode artifacts、/library/music、/training/skills、/voices；角色卡／場景卡／檢查點仍為 mock／後端待接（見 LiveAssetsPage）。
       </InfoNote>
 
       <div className="stat-grid stat-grid-5">

@@ -13,6 +13,7 @@ import {
 import { BackendPendingNote, ErrorBlock, LoadingBlock } from '../../components/LiveStates';
 import { api, describeApiError } from '../../lib/api';
 import type {
+  ApprovalOut,
   EngineInfo,
   HealthResponse,
   HostResponse,
@@ -32,6 +33,7 @@ interface OverviewData {
   engines: EngineInfo[];
   jobs: JobRecord[];
   reviews: ReviewRecordOut[];
+  approvals: ApprovalOut[];
   routes: RouteOut[];
   usage: UsageResponse;
 }
@@ -53,16 +55,17 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
   const [lastOperation, setLastOperation] = useState<string | null>(null);
 
   const resource = useLiveResource<OverviewData>(async () => {
-    const [health, host, engines, jobs, reviews, routes, usage] = await Promise.all([
+    const [health, host, engines, jobs, reviews, approvals, routes, usage] = await Promise.all([
       api.health(),
       api.systemHost(),
       api.listEngines(),
       api.listJobs(),
       api.getReviewQueue({ status: 'pending' }),
+      api.listApprovals({ status: 'pending' }),
       api.listModelRoutes(),
       api.getUsage(),
     ]);
-    return { health, host, engines, jobs, reviews, routes, usage };
+    return { health, host, engines, jobs, reviews, approvals, routes, usage };
   }, []);
 
   const data = resource.data;
@@ -247,7 +250,7 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
         index={1}
         title="總覽（Live）"
         priorities={['P0-MVP']}
-        subtitle="即時讀取後端 /health、/system/host、/engines、/jobs、/reviews/queue、/model-routes 與 /usage。"
+        subtitle="即時讀取後端 /health、/system/host、/engines、/jobs、/reviews/queue、/approvals、/model-routes 與 /usage。"
         actions={
           <>
             <button
@@ -289,7 +292,7 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
 
       {data && (
         <>
-          <div className="stat-grid stat-grid-5">
+          <div className="stat-grid">
             <StatTile
               label="後端健康"
               value={data.health.status}
@@ -320,6 +323,14 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
               tone={data.reviews.length > 0 ? 'warn' : 'ok'}
               icon="✓"
               onClick={() => onNavigate('review')}
+            />
+            <StatTile
+              label="待審批"
+              value={data.approvals.length}
+              hint="GET /approvals?status=pending（voice clone／training／external export）"
+              tone={data.approvals.length > 0 ? 'warn' : 'ok'}
+              icon="◈"
+              onClick={() => onNavigate('voice')}
             />
             <StatTile
               label="用量成本"
@@ -399,6 +410,49 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
           </div>
 
           <Panel
+            title="待審批佇列（GET /approvals?status=pending）"
+            subtitle="高風險操作（聲音克隆、外部 GPU 匯出、訓練、promote）需 approval_request；approve／reject 需 admin scope（admin token 僅本機 REST）。"
+            padded={false}
+            actions={
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => onNavigate('voice')}>
+                前往審批佇列 →
+              </button>
+            }
+          >
+            {data.approvals.length === 0 ? (
+              <EmptyState icon="✓" title="目前沒有待審批事項" description="建立 voice clone、訓練 job 或外部匯出時會產生 approval_request。" />
+            ) : (
+              <table className="table table-dense">
+                <thead>
+                  <tr>
+                    <th>approval id</th>
+                    <th>type</th>
+                    <th>target</th>
+                    <th>requested_by</th>
+                    <th>created_at</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.approvals.map((approval) => (
+                    <tr key={approval.id}>
+                      <td className="mono small">{approval.id}</td>
+                      <td>
+                        <Badge tone="warn">{approval.type}</Badge>
+                      </td>
+                      <td className="mono small">{approval.target}</td>
+                      <td className="small">{approval.requested_by ?? '—'}</td>
+                      <td className="mono small">{formatTimestamp(approval.created_at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            <div className="panel-foot-note">
+              approve／reject 端點：POST /approvals/{'{id}'}/approve、POST /approvals/{'{id}'}/reject（admin scope）；在「配音與聲音 → 審批佇列」操作。
+            </div>
+          </Panel>
+
+          <Panel
             title="模型路由摘要（GET /model-routes）"
             subtitle="完整路由設定、供應商測試與用量帳本在「模型與路由」頁。"
             padded={false}
@@ -415,16 +469,16 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
             )}
           </Panel>
 
-          <Panel title="此 integration branch 尚未提供的後端端點（後端待接）" subtitle="總覽中屬於 mock 展示的區塊在 live 模式不偽造資料。">
+          <Panel title="此 integration branch 尚未提供的後端端點（後端待接）" subtitle="總覽中屬於 mock 展示的區塊在 live 模式不偽造資料；已接通的頁面不再列於此。">
             <div className="stack">
               <BackendPendingNote>
-                GPU 使用率／顯存、gpu_lease 租約表：目前 <span className="mono">GET /system/host</span> 只回 system／machine／python，尚無 GPU 欄位或 gpu_lease 查詢端點。
+                GPU 使用率／顯存、gpu_lease 租約表：目前 <span className="mono">GET /system/host</span> 只回 system／machine／python，尚無 GPU 欄位或 gpu_lease 查詢端點，維持 mock 展示。
               </BackendPendingNote>
               <BackendPendingNote>
-                approval_request 審批佇列（<span className="mono">GET /approvals</span>）與 C: 零寫入掃描結果：後端尚未提供端點。
+                C: 零寫入掃描結果、磁碟空間與備份狀態：後端尚未提供查詢端點，維持靜態規劃資訊（設定頁）。
               </BackendPendingNote>
               <BackendPendingNote>
-                音樂／音效、配音／聲音克隆、訓練 Skill、剪輯 cuts／tracks 與資產庫端點：後端尚未合併，相關頁面保留 mock 並標示「後端待接」。
+                資產庫 <span className="mono">GET /assets</span>（角色卡／場景卡／檢查點／縮圖）：後端尚未提供；其餘 cuts／tracks／assemble／subtitles／dialogue-check／deliver／resolve-export／artifacts、音樂／音效、配音／聲音／審批與訓練 Skill 端點已接通，見各 live 頁面。
               </BackendPendingNote>
             </div>
           </Panel>

@@ -13,6 +13,8 @@ import { EP07_BEATS, EP07_CUT_CLIPS, EP07_TRACKS, EPISODE_SECONDS, FPS, SHOT_FRA
 import type { PageProps } from '../lib/nav';
 import type { BadgeTone, CutTrack } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api } from '../lib/api';
+import { LiveTimelinePage } from './live/LiveTimelinePage';
 
 const TRACK_TONE: Record<CutTrack['kind'], BadgeTone> = {
   native: 'neutral',
@@ -29,7 +31,11 @@ function fmtTimecode(sec: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
 }
 
-export function TimelinePage({ onNavigate }: PageProps) {
+export function TimelinePage(props: PageProps) {
+  return api.mode === 'live' ? <LiveTimelinePage {...props} /> : <MockTimelinePage {...props} />;
+}
+
+function MockTimelinePage({ onNavigate }: PageProps) {
   const [clips, setClips] = useState(() => EP07_CUT_CLIPS.map((c) => ({ ...c })));
   const [tracks, setTracks] = useState(() => EP07_TRACKS.map((t) => ({ ...t })));
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -140,7 +146,7 @@ export function TimelinePage({ onNavigate }: PageProps) {
       />
       <NoticeBar notice={notice} />
       <InfoNote tone="info">
-        後端待接：此頁保留 mock 展示（live 模式亦然）；後端尚未提供 /episodes/{'{ep}'}/cuts、/cuts/{'{id}'}/*、/episodes/{'{ep}'}/tracks 與 assemble／deliver 端點。
+        mock 模式：此頁保留 mock.ts 展示（不發網路請求）；切換 VITE_API_MODE=live 後改走 /episodes/{'{ep}'}/cuts、/cuts/{'{id}'}/*、/episodes/{'{ep}'}/tracks、assemble／subtitles／dialogue-check／deliver、resolve-export、artifacts（見 LiveTimelinePage）。
       </InfoNote>
 
       <div className="stat-grid stat-grid-5">

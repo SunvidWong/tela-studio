@@ -16,10 +16,16 @@ import { DATASETS, SKILL_VERSIONS, TRAINERS, TRAINING_JOBS } from '../lib/mock';
 import type { PageProps } from '../lib/nav';
 import type { DatasetItem, SkillVersion, TrainingJob } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api } from '../lib/api';
+import { LiveTrainingSkillPage } from './live/LiveTrainingSkillPage';
 
 type TabId = 'datasets' | 'trainers' | 'jobs' | 'eval' | 'skills';
 
-export function TrainingSkillPage({ onNavigate }: PageProps) {
+export function TrainingSkillPage(props: PageProps) {
+  return api.mode === 'live' ? <LiveTrainingSkillPage {...props} /> : <MockTrainingSkillPage {...props} />;
+}
+
+function MockTrainingSkillPage({ onNavigate }: PageProps) {
   const [tab, setTab] = useState<TabId>('datasets');
   const [datasets, setDatasets] = useState<DatasetItem[]>(DATASETS.map((d) => ({ ...d })));
   const [trainerId, setTrainerId] = useState(TRAINERS.find((t) => t.recommended)?.id ?? TRAINERS[0].id);
@@ -277,7 +283,7 @@ export function TrainingSkillPage({ onNavigate }: PageProps) {
       />
       <NoticeBar notice={notice} />
       <InfoNote tone="info">
-        後端待接（P1）：此頁保留 mock 展示（live 模式亦然）；後端尚未提供 /training/* 端點。
+        mock 模式：此頁保留 mock.ts 展示（不發網路請求）；切換 VITE_API_MODE=live 後改走 /training/datasets（items／snapshot／manifest）、/training/jobs（cancel／retry／eval／checkpoints）、/training/skills（promote／bake／retire／export），目前為 fake trainer／adapters（見 LiveTrainingSkillPage）。
       </InfoNote>
 
       <InfoNote tone="warn">

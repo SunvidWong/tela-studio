@@ -14,8 +14,79 @@ import {
 import type { Series } from './types';
 import type {
   ApiErrorBody,
+  ApprovalCreateBody,
+  ApprovalDecisionBody,
+  ApprovalDecisionOut,
+  ApprovalOut,
+  ArtifactListOut,
+  ArtifactOut,
+  AssembleBody,
+  AssembleOut,
+  AudioAssetOut,
+  AudioDeliveryGateOut,
+  AudioGenerationOut,
   AuditReportOut,
   ClaimResponse,
+  ClipEditOut,
+  CutApproveBody,
+  CutCreateBody,
+  CutListOut,
+  CutOut,
+  CutPatchBody,
+  CutTimelineOut,
+  DeliverBody,
+  DeliverOut,
+  DeliverableFileOut,
+  DialogueCheckBody,
+  DialogueCheckOut,
+  DialogueStrategyBody,
+  DialogueStrategyOut,
+  DubbingCancelBody,
+  DubbingEpisodeBody,
+  DubbingJobBody,
+  DubbingJobOut,
+  EpisodeTracksOut,
+  ImpactBody,
+  ImpactOut,
+  MusicGenerateBody,
+  MusicSelectBody,
+  MusicSelectOut,
+  ResolveExportOut,
+  SfxGenerateBody,
+  SubtitlesBody,
+  SubtitlesOut,
+  SubtitleArtifactOut,
+  TracksPatchBody,
+  TrainingBakeBody,
+  TrainingBakeOut,
+  TrainingCheckpointOut,
+  TrainingDatasetCreateBody,
+  TrainingDatasetItemBody,
+  TrainingDatasetItemOut,
+  TrainingDatasetOut,
+  TrainingEvalBody,
+  TrainingEvalOut,
+  TrainingExportOut,
+  TrainingJobCancelBody,
+  TrainingJobCreateBody,
+  TrainingJobFilters,
+  TrainingJobOut,
+  TrainingJobRetryBody,
+  TrainingPromoteBody,
+  TrainingRetireBody,
+  TrainingSkillCreateBody,
+  TrainingSkillFilters,
+  TrainingSkillOut,
+  TrainingSnapshotBody,
+  TrackRefOut,
+  VoiceCloneBody,
+  VoiceCloneOut,
+  VoiceCreateBody,
+  VoiceDesignBody,
+  VoiceDesignOut,
+  VoiceOut,
+  VoiceRevokeBody,
+  VoiceRevokeOut,
   DiffResponseOut,
   EngineInfo,
   EpisodeCreateBody,
@@ -284,8 +355,103 @@ function problemsFromDetails(details: Record<string, unknown>): string[] {
       else if (Array.isArray(field)) problems.push(`欄位錯誤：${field.join('.')}`);
     }
   }
+  const missing = details.missing;
+  if (Array.isArray(missing)) {
+    for (const item of missing) {
+      if (typeof item === 'string') problems.push(`缺少 required 項目：${item}`);
+      else if (item && typeof item === 'object') {
+        const entry = item as Record<string, unknown>;
+        const label = typeof entry.type === 'string' ? entry.type : typeof entry.track_type === 'string' ? entry.track_type : '';
+        if (label) problems.push(`缺少 required 項目：${label}`);
+      }
+    }
+  }
+  const reasons = details.reasons;
+  if (Array.isArray(reasons)) {
+    for (const item of reasons) {
+      if (typeof item === 'string') {
+        problems.push(item);
+      } else if (item && typeof item === 'object') {
+        const entry = item as Record<string, unknown>;
+        const gate = typeof entry.gate === 'string' ? `[${entry.gate}] ` : '';
+        const code = typeof entry.code === 'string' ? `${entry.code}：` : '';
+        const message = typeof entry.message === 'string' ? entry.message : '';
+        const line = `${gate}${code}${message}`.trim();
+        if (line) problems.push(line);
+      }
+    }
+  }
+  const gates = details.gates;
+  if (Array.isArray(gates)) {
+    for (const item of gates) {
+      if (item && typeof item === 'object') {
+        const gate = item as Record<string, unknown>;
+        if (gate.passed === false && typeof gate.gate === 'string') {
+          if (!problems.some((line) => line.includes(gate.gate as string))) {
+            problems.push(`交付 gate 未通過：${gate.gate}`);
+          }
+        }
+      }
+    }
+  }
+  const blocked = details.blocked;
+  if (Array.isArray(blocked)) {
+    for (const item of blocked) {
+      if (item && typeof item === 'object') {
+        const entry = item as Record<string, unknown>;
+        const assetId = typeof entry.asset_id === 'string' ? entry.asset_id : '（cut／episode）';
+        const reasons = Array.isArray(entry.reasons)
+          ? entry.reasons.filter((reason): reason is string => typeof reason === 'string').join('、')
+          : '';
+        problems.push(`音訊交付阻擋：${assetId}（${reasons || 'unknown'}）`);
+      }
+    }
+  }
+  const conflict = details.conflict;
+  if (conflict && typeof conflict === 'object') {
+    const data = conflict as Record<string, unknown>;
+    const label = typeof data.trigger_word === 'string' ? data.trigger_word : typeof data.skill_name === 'string' ? data.skill_name : typeof data.name === 'string' ? data.name : '';
+    if (label) problems.push(`衝突對象：${label}${typeof data.message === 'string' ? `（${data.message}）` : ''}`);
+  }
+  const detail = details.detail;
+  if (typeof detail === 'string' && detail.trim()) problems.push(detail);
   return problems;
 }
+
+const CONFLICT_HINTS: Record<string, string> = {
+  stale_version: '資料已被更新（expected_version 不符）；請重新整理取得最新版本後再送出。',
+  cut_frozen: '此 cut 已凍結（frozen）：不可再 PATCH 或重複 approve；請建立新的 cut 版本。',
+  cut_not_frozen: '此 cut 尚未凍結：請先 approve（POST /cuts/{id}/approve）再 assemble／deliver／resolve-export。',
+  stale_tracks: 'cut 的 tracks 已變更（stale）：請重新 approve 新版本，或先更新 tracks 再凍結。',
+  empty_cut: 'cut 沒有任何 render_ids：請先 PATCH 補上片段。',
+  delivery_gate_failed: '交付 gate 未通過（見下方 gates／reasons：cut 凍結、tracks、Q3 成片審核、音訊授權／同意）。',
+  delivery_blocked: '音訊交付 gate 未通過：license_status 未確認（unverified）或被撤銷同意的資產不可進入 delivered。',
+  approval_pending: '此操作需要人工審批：請到「Agent 與 API」或本頁審批佇列，由 admin 審批後再重試（帶 approval_request_id）。',
+  approval_required: '此操作需要 approval_request：請先建立審批並由 admin 通過（外部匯出／promote 等高風險操作）。',
+  approval_type_mismatch: 'approval_request 的 type 與此操作不符；請建立對應 type 的審批。',
+  approval_target_mismatch: 'approval_request 的 target 與此 skill／job 不符。',
+  evaluation_required: 'promote 需要先完成留出集評估（POST /training/jobs/{id}/eval）。',
+  evaluation_below_threshold: '留出集評估未達門檻／未勝過基準；請調整訓練或評估後再 promote。',
+  trigger_word_conflict: 'trigger_word 已被其他 active skill 或系列 style_lora 使用（如 3dsrx）；請改用其他觸發詞。',
+  skill_not_promoted: '只有 promoted 的 skill 可以 bake。',
+  already_promoted: '此 skill 已經 promote。',
+  already_retired: '此 skill 已經 retired。',
+  invalid_state: '目前狀態不允許此操作（狀態已變更請重新整理）。',
+  already_decided: '此審批已判定（approved／rejected），不可重複決定。',
+  dataset_not_frozen: '資料集尚未凍結（draft）：請先建立快照（POST /training/datasets/{id}/snapshot）。',
+  dataset_empty: '資料集沒有項目：請先加入已核准素材。',
+  manifest_missing: '找不到 manifest：請先建立不可變快照。',
+  manifest_hash_mismatch: '資料集 manifest hash 不符（可能被更動）；請重新建立快照。',
+  negative_in_train_split: '負樣本不可放在 train split（只能 val／eval_only）。',
+  job_not_succeeded: '訓練 job 尚未成功完成，不可執行留出集評估。',
+  skill_version_conflict: '同名同 semver 的 Skill 已存在；請調整 semver。',
+  asset_stale: '音訊資產已標 stale（例如聲音同意已撤銷），不可選用。',
+  invalid_asset_type: 'asset type 與 track_type 不符。',
+  idempotency_conflict: '同一個 Idempotency-Key 被用於不同內容；請用新的 key 重送。',
+  engine_disabled: '引擎目前停用（provisional／disabled）。',
+  gpu_busy: 'GPU 租約忙碌中（exclusive 訓練或渲染中）；請稍後再試或降低 vram_mb。',
+  exclusive_required: 'GPU 模式需為 exclusive（training job 獨佔）。',
+};
 
 export function describeApiError(err: unknown): ApiErrorInfo {
   if (!(err instanceof ApiError)) {
@@ -351,7 +517,7 @@ export function describeApiError(err: unknown): ApiErrorInfo {
     return {
       title: '403 權限不足',
       message: 'Token scope 不足、系列受限，或 admin token 嘗試從非本機呼叫。',
-      hint: '請確認 token 具備所需 scope（read／produce／review／models／train／voice／admin）與系列限制；審核／路由設定需對應 scope。',
+      hint: '請確認 token 具備所需 scope（read／produce／review／models／train／voice／admin）與系列限制：聲音卡／同意管理需 voice、訓練與外部匯出需 train、審批決定需 admin（且只允許本機 REST）。',
       status: 403,
       code: err.code,
       auth: true,
@@ -382,9 +548,11 @@ export function describeApiError(err: unknown): ApiErrorInfo {
     return {
       title: `409 衝突（${err.code}）`,
       message: err.message || '版本、租約或冪等鍵衝突。',
-      hint: staleCodes.has(err.code)
-        ? '資料可能已被更新或 lease 已過期；請重新整理取得最新 expected_version 後再送出（不沿用舊通過結果）。'
-        : '請重新整理資料後再試。',
+      hint:
+        CONFLICT_HINTS[err.code] ??
+        (staleCodes.has(err.code)
+          ? '資料可能已被更新或 lease 已過期；請重新整理取得最新 expected_version 後再送出（不沿用舊通過結果）。'
+          : '請重新整理資料後再試。'),
       status: 409,
       code: err.code,
       auth: false,
@@ -445,6 +613,56 @@ export function describeApiError(err: unknown): ApiErrorInfo {
       title: '503 VLM runner 尚未注入',
       message: '後端尚未設定 app.state.vlm_runner，無法執行 VLM 影子預審。',
       hint: '此為後端部署設定問題（非前端錯誤）；請確認後端已注入 VLM runner 後再試。',
+      status: 503,
+      code: err.code,
+      auth: false,
+      stale: false,
+      validation: false,
+      offline: false,
+      requestId: err.requestId,
+      problems,
+    };
+  }
+  if (err.status === 501) {
+    const planned = err.code === 'lipsync_planned';
+    return {
+      title: planned ? '501 口型同步為 P1 規劃中（lipsync_planned）' : `501 尚未實作（${err.code}）`,
+      message: planned
+        ? 'POST /audio/lipsync（TBDub 視覺配音）列 P1，後端目前明確回 501 planned：不是前端錯誤，也不會建立任何 job。'
+        : err.message || '此端點為規劃中功能，後端尚未實作。',
+      hint: planned
+        ? '對白策略預設沿用 H3 原生音訊＋Whisper 核對；需要口型時請等 P1 TBDub 落地或改用 external_dub 後期替換。'
+        : '請確認此端點是否屬於後續里程碑（P1）；UI 已標示為「後端待接」。',
+      status: 501,
+      code: err.code,
+      auth: false,
+      stale: false,
+      validation: false,
+      offline: false,
+      requestId: err.requestId,
+      problems,
+    };
+  }
+  if (err.status === 502) {
+    return {
+      title: `502 上游服務失敗（${err.code}）`,
+      message: err.message || 'adapter／供應商呼叫失敗。',
+      hint: '請確認 adapter（fake 或實際供應商）狀態；音訊生成失敗仍會留下 failed generation 紀錄可供查詢。',
+      status: 502,
+      code: err.code,
+      auth: false,
+      stale: false,
+      validation: false,
+      offline: false,
+      requestId: err.requestId,
+      problems,
+    };
+  }
+  if (err.status === 503) {
+    return {
+      title: `503 服務不可用（${err.code}）`,
+      message: err.message || '後端依賴尚未注入或暫時不可用。',
+      hint: '此為後端部署設定問題（非前端錯誤）；請確認 adapters／VLM runner／evaluator 已注入後再試。',
       status: 503,
       code: err.code,
       auth: false,
@@ -579,6 +797,89 @@ export interface TelaApiClient {
   saveModelRoute(task: string, body: RouteBodyIn): Promise<RouteOut>;
   patchModelRoute(body: ModelRoutePatchBody): Promise<RouteOut>;
   getUsage(filters?: UsageFilters): Promise<UsageResponse>;
+
+  /* 剪輯時間線 / tracks / 後期 / 交付 */
+  listCuts(episodeId: string): Promise<CutListOut>;
+  createCut(episodeId: string, body: CutCreateBody, idempotencyKey?: string): Promise<CutOut>;
+  patchCut(cutId: string, body: CutPatchBody, idempotencyKey?: string): Promise<CutOut>;
+  approveCut(cutId: string, body: CutApproveBody, idempotencyKey?: string): Promise<CutOut>;
+  impactCut(cutId: string, body: ImpactBody): Promise<ImpactOut>;
+  getEpisodeTracks(episodeId: string): Promise<EpisodeTracksOut>;
+  patchEpisodeTracks(episodeId: string, body: TracksPatchBody, idempotencyKey?: string): Promise<EpisodeTracksOut>;
+  assembleEpisode(episodeId: string, body: AssembleBody, idempotencyKey?: string): Promise<AssembleOut>;
+  generateSubtitles(episodeId: string, body: SubtitlesBody, idempotencyKey?: string): Promise<SubtitlesOut>;
+  dialogueCheck(episodeId: string, body: DialogueCheckBody, idempotencyKey?: string): Promise<DialogueCheckOut>;
+  deliverEpisode(episodeId: string, body: DeliverBody, idempotencyKey?: string): Promise<DeliverOut>;
+  resolveExport(
+    episodeId: string,
+    format: 'fcpxml' | 'edl',
+    options?: { force?: boolean; cutId?: string },
+  ): Promise<ResolveExportOut>;
+  listArtifacts(episodeId: string, kind?: string): Promise<ArtifactListOut>;
+  getArtifact(episodeId: string, artifactId: string): Promise<ArtifactOut>;
+  getArtifactContent(episodeId: string, artifactId: string): Promise<string>;
+
+  /* 音樂與音效 */
+  generateMusic(body: MusicGenerateBody, idempotencyKey?: string): Promise<AudioGenerationOut>;
+  generateSfx(body: SfxGenerateBody, idempotencyKey?: string): Promise<AudioGenerationOut>;
+  getAudioGeneration(generationId: string): Promise<AudioGenerationOut>;
+  listAudioTracks(filters?: { type?: string; episode?: string; license_status?: string }): Promise<AudioAssetOut[]>;
+  listMusicLibrary(filters?: { episode?: string; license_status?: string }): Promise<AudioAssetOut[]>;
+  selectEpisodeMusic(episodeId: string, body: MusicSelectBody, idempotencyKey?: string): Promise<MusicSelectOut>;
+  getAudioDeliveryGate(params: {
+    episode_id?: string;
+    asset_id?: string[];
+    informative?: boolean;
+  }): Promise<AudioDeliveryGateOut>;
+  getDialogueStrategy(body: DialogueStrategyBody): Promise<DialogueStrategyOut>;
+
+  /* 配音與聲音 / 審批 */
+  listVoices(filters?: { status?: string; language?: string; role?: string }): Promise<VoiceOut[]>;
+  getVoice(voiceId: string): Promise<VoiceOut>;
+  createVoice(body: VoiceCreateBody, idempotencyKey?: string): Promise<VoiceOut>;
+  designVoice(body: VoiceDesignBody, idempotencyKey?: string): Promise<VoiceDesignOut>;
+  cloneVoice(voiceId: string, body: VoiceCloneBody, idempotencyKey?: string): Promise<VoiceCloneOut>;
+  revokeVoice(voiceId: string, body?: VoiceRevokeBody, idempotencyKey?: string): Promise<VoiceRevokeOut>;
+  listApprovals(filters?: { status?: string; type?: string }): Promise<ApprovalOut[]>;
+  getApproval(approvalId: string): Promise<ApprovalOut>;
+  createApproval(body: ApprovalCreateBody, idempotencyKey?: string): Promise<ApprovalOut>;
+  approveApproval(approvalId: string, body?: ApprovalDecisionBody, idempotencyKey?: string): Promise<ApprovalDecisionOut>;
+  rejectApproval(approvalId: string, body?: ApprovalDecisionBody, idempotencyKey?: string): Promise<ApprovalDecisionOut>;
+  createDubbingJob(body: DubbingJobBody, idempotencyKey?: string): Promise<DubbingJobOut>;
+  dubEpisode(episodeId: string, body: DubbingEpisodeBody, idempotencyKey?: string): Promise<DubbingJobOut>;
+  getDubbingJob(jobId: string): Promise<DubbingJobOut>;
+  cancelDubbingJob(jobId: string, body?: DubbingCancelBody, idempotencyKey?: string): Promise<DubbingJobOut>;
+  requestLipsync(body?: Record<string, unknown>): Promise<unknown>;
+
+  /* 訓練 Skill 工坊 */
+  listTrainingDatasets(): Promise<TrainingDatasetOut[]>;
+  createTrainingDataset(body: TrainingDatasetCreateBody, idempotencyKey?: string): Promise<TrainingDatasetOut>;
+  getTrainingDataset(datasetId: string): Promise<TrainingDatasetOut>;
+  addTrainingDatasetItem(
+    datasetId: string,
+    body: TrainingDatasetItemBody,
+    idempotencyKey?: string,
+  ): Promise<TrainingDatasetItemOut>;
+  snapshotTrainingDataset(
+    datasetId: string,
+    body?: TrainingSnapshotBody,
+    idempotencyKey?: string,
+  ): Promise<TrainingDatasetOut>;
+  getTrainingDatasetManifest(datasetId: string): Promise<Record<string, unknown>>;
+  listTrainingJobs(filters?: TrainingJobFilters): Promise<TrainingJobOut[]>;
+  createTrainingJob(body: TrainingJobCreateBody, idempotencyKey?: string): Promise<TrainingJobOut>;
+  getTrainingJob(jobId: string): Promise<TrainingJobOut>;
+  cancelTrainingJob(jobId: string, body?: TrainingJobCancelBody, idempotencyKey?: string): Promise<TrainingJobOut>;
+  retryTrainingJob(jobId: string, body?: TrainingJobRetryBody, idempotencyKey?: string): Promise<TrainingJobOut>;
+  evaluateTrainingJob(jobId: string, body?: TrainingEvalBody, idempotencyKey?: string): Promise<TrainingEvalOut>;
+  listTrainingCheckpoints(jobId: string): Promise<TrainingCheckpointOut[]>;
+  listTrainingSkills(filters?: TrainingSkillFilters): Promise<TrainingSkillOut[]>;
+  createTrainingSkill(body: TrainingSkillCreateBody, idempotencyKey?: string): Promise<TrainingSkillOut>;
+  getTrainingSkill(skillId: string): Promise<TrainingSkillOut>;
+  promoteTrainingSkill(skillId: string, body?: TrainingPromoteBody, idempotencyKey?: string): Promise<TrainingSkillOut>;
+  bakeTrainingSkill(skillId: string, body?: TrainingBakeBody, idempotencyKey?: string): Promise<TrainingBakeOut>;
+  retireTrainingSkill(skillId: string, body?: TrainingRetireBody, idempotencyKey?: string): Promise<TrainingSkillOut>;
+  exportTrainingSkill(skillId: string, approvalRequestId?: string): Promise<TrainingExportOut>;
 }
 
 /* ── HttpTelaApi ─────────────────────────────────────────── */
@@ -1084,6 +1385,463 @@ export class HttpTelaApi implements TelaApiClient {
     const qs = params.toString();
     return this.get<UsageResponse>(`/usage${qs ? `?${qs}` : ''}`);
   }
+
+  /* 剪輯時間線 / tracks / 後期 / 交付 */
+
+  listCuts(episodeId: string): Promise<CutListOut> {
+    return this.get<CutListOut>(`/episodes/${encodeURIComponent(episodeId)}/cuts`);
+  }
+
+  createCut(episodeId: string, body: CutCreateBody, idempotencyKey?: string): Promise<CutOut> {
+    return this.post<CutOut>(
+      `/episodes/${encodeURIComponent(episodeId)}/cuts`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  patchCut(cutId: string, body: CutPatchBody, idempotencyKey?: string): Promise<CutOut> {
+    return this.patch<CutOut>(`/cuts/${encodeURIComponent(cutId)}`, body, this.idem({ idempotencyKey }));
+  }
+
+  approveCut(cutId: string, body: CutApproveBody, idempotencyKey?: string): Promise<CutOut> {
+    return this.post<CutOut>(
+      `/cuts/${encodeURIComponent(cutId)}/approve`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  impactCut(cutId: string, body: ImpactBody): Promise<ImpactOut> {
+    return this.post<ImpactOut>(`/cuts/${encodeURIComponent(cutId)}/impact`, body);
+  }
+
+  getEpisodeTracks(episodeId: string): Promise<EpisodeTracksOut> {
+    return this.get<EpisodeTracksOut>(`/episodes/${encodeURIComponent(episodeId)}/tracks`);
+  }
+
+  patchEpisodeTracks(
+    episodeId: string,
+    body: TracksPatchBody,
+    idempotencyKey?: string,
+  ): Promise<EpisodeTracksOut> {
+    return this.patch<EpisodeTracksOut>(
+      `/episodes/${encodeURIComponent(episodeId)}/tracks`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  assembleEpisode(episodeId: string, body: AssembleBody, idempotencyKey?: string): Promise<AssembleOut> {
+    return this.post<AssembleOut>(
+      `/episodes/${encodeURIComponent(episodeId)}/assemble`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  generateSubtitles(episodeId: string, body: SubtitlesBody, idempotencyKey?: string): Promise<SubtitlesOut> {
+    return this.post<SubtitlesOut>(
+      `/episodes/${encodeURIComponent(episodeId)}/subtitles`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  dialogueCheck(episodeId: string, body: DialogueCheckBody, idempotencyKey?: string): Promise<DialogueCheckOut> {
+    return this.post<DialogueCheckOut>(
+      `/episodes/${encodeURIComponent(episodeId)}/dialogue-check`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  deliverEpisode(episodeId: string, body: DeliverBody, idempotencyKey?: string): Promise<DeliverOut> {
+    return this.post<DeliverOut>(
+      `/episodes/${encodeURIComponent(episodeId)}/deliver`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  resolveExport(
+    episodeId: string,
+    format: 'fcpxml' | 'edl',
+    options?: { force?: boolean; cutId?: string },
+  ): Promise<ResolveExportOut> {
+    const params = new URLSearchParams({ format });
+    if (options?.force) params.set('force', 'true');
+    if (options?.cutId) params.set('cut_id', options.cutId);
+    return this.get<ResolveExportOut>(
+      `/episodes/${encodeURIComponent(episodeId)}/resolve-export?${params.toString()}`,
+    );
+  }
+
+  listArtifacts(episodeId: string, kind?: string): Promise<ArtifactListOut> {
+    const qs = kind ? `?kind=${encodeURIComponent(kind)}` : '';
+    return this.get<ArtifactListOut>(`/episodes/${encodeURIComponent(episodeId)}/artifacts${qs}`);
+  }
+
+  getArtifact(episodeId: string, artifactId: string): Promise<ArtifactOut> {
+    return this.get<ArtifactOut>(
+      `/episodes/${encodeURIComponent(episodeId)}/artifacts/${encodeURIComponent(artifactId)}`,
+    );
+  }
+
+  async getArtifactContent(episodeId: string, artifactId: string): Promise<string> {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
+    try {
+      const token = currentToken();
+      const res = await fetch(
+        this.url(
+          `/episodes/${encodeURIComponent(episodeId)}/artifacts/${encodeURIComponent(artifactId)}/content`,
+        ),
+        {
+          method: 'GET',
+          headers: {
+            Accept: '*/*',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          signal: controller.signal,
+        },
+      );
+      if (!res.ok) {
+        const text = await res.text();
+        let parsed: unknown;
+        try {
+          parsed = text ? JSON.parse(text) : undefined;
+        } catch {
+          parsed = undefined;
+        }
+        const fields = extractErrorFields(res.status, parsed);
+        throw new ApiError(res.status, fields.code, fields.message, {
+          details: fields.details,
+          requestId: fields.requestId ?? res.headers.get('X-Request-ID') ?? undefined,
+        });
+      }
+      return await res.text();
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      if (timedOut) {
+        throw new ApiError(0, 'timeout', `請求逾時（${this.timeoutMs / 1000}s）`, { kind: 'timeout' });
+      }
+      throw new ApiError(0, 'network_error', '無法讀取 artifact 內容或請求被瀏覽器 CORS 封鎖', {
+        kind: 'network',
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  /* 音樂與音效 */
+
+  generateMusic(body: MusicGenerateBody, idempotencyKey?: string): Promise<AudioGenerationOut> {
+    return this.post<AudioGenerationOut>('/audio/music:generate', body, this.idem({ idempotencyKey }));
+  }
+
+  generateSfx(body: SfxGenerateBody, idempotencyKey?: string): Promise<AudioGenerationOut> {
+    return this.post<AudioGenerationOut>('/audio/sfx:generate', body, this.idem({ idempotencyKey }));
+  }
+
+  getAudioGeneration(generationId: string): Promise<AudioGenerationOut> {
+    return this.get<AudioGenerationOut>(`/audio/generations/${encodeURIComponent(generationId)}`);
+  }
+
+  listAudioTracks(filters: { type?: string; episode?: string; license_status?: string } = {}): Promise<AudioAssetOut[]> {
+    const params = new URLSearchParams();
+    if (filters.type) params.set('type', filters.type);
+    if (filters.episode) params.set('episode', filters.episode);
+    if (filters.license_status) params.set('license_status', filters.license_status);
+    const qs = params.toString();
+    return this.get<AudioAssetOut[]>(`/audio/tracks${qs ? `?${qs}` : ''}`);
+  }
+
+  listMusicLibrary(filters: { episode?: string; license_status?: string } = {}): Promise<AudioAssetOut[]> {
+    const params = new URLSearchParams();
+    if (filters.episode) params.set('episode', filters.episode);
+    if (filters.license_status) params.set('license_status', filters.license_status);
+    const qs = params.toString();
+    return this.get<AudioAssetOut[]>(`/library/music${qs ? `?${qs}` : ''}`);
+  }
+
+  selectEpisodeMusic(episodeId: string, body: MusicSelectBody, idempotencyKey?: string): Promise<MusicSelectOut> {
+    return this.post<MusicSelectOut>(
+      `/episodes/${encodeURIComponent(episodeId)}/music:select`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  getAudioDeliveryGate(params: {
+    episode_id?: string;
+    asset_id?: string[];
+    informative?: boolean;
+  }): Promise<AudioDeliveryGateOut> {
+    const query = new URLSearchParams();
+    if (params.episode_id) query.set('episode_id', params.episode_id);
+    for (const assetId of params.asset_id ?? []) query.append('asset_id', assetId);
+    if (params.informative) query.set('informative', 'true');
+    const qs = query.toString();
+    return this.get<AudioDeliveryGateOut>(`/audio/delivery-gate${qs ? `?${qs}` : ''}`);
+  }
+
+  getDialogueStrategy(body: DialogueStrategyBody): Promise<DialogueStrategyOut> {
+    return this.post<DialogueStrategyOut>('/audio/dialogue-strategy', body);
+  }
+
+  /* 配音與聲音 / 審批 */
+
+  listVoices(filters: { status?: string; language?: string; role?: string } = {}): Promise<VoiceOut[]> {
+    const params = new URLSearchParams();
+    if (filters.status) params.set('status', filters.status);
+    if (filters.language) params.set('language', filters.language);
+    if (filters.role) params.set('role', filters.role);
+    const qs = params.toString();
+    return this.get<VoiceOut[]>(`/voices${qs ? `?${qs}` : ''}`);
+  }
+
+  getVoice(voiceId: string): Promise<VoiceOut> {
+    return this.get<VoiceOut>(`/voices/${encodeURIComponent(voiceId)}`);
+  }
+
+  createVoice(body: VoiceCreateBody, idempotencyKey?: string): Promise<VoiceOut> {
+    return this.post<VoiceOut>('/voices', body, this.idem({ idempotencyKey }));
+  }
+
+  designVoice(body: VoiceDesignBody, idempotencyKey?: string): Promise<VoiceDesignOut> {
+    return this.post<VoiceDesignOut>('/voices:design', body, this.idem({ idempotencyKey }));
+  }
+
+  cloneVoice(voiceId: string, body: VoiceCloneBody, idempotencyKey?: string): Promise<VoiceCloneOut> {
+    return this.post<VoiceCloneOut>(
+      `/voices/${encodeURIComponent(voiceId)}/clone`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  revokeVoice(voiceId: string, body?: VoiceRevokeBody, idempotencyKey?: string): Promise<VoiceRevokeOut> {
+    return this.post<VoiceRevokeOut>(
+      `/voices/${encodeURIComponent(voiceId)}/revoke`,
+      body ?? {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  listApprovals(filters: { status?: string; type?: string } = {}): Promise<ApprovalOut[]> {
+    const params = new URLSearchParams();
+    if (filters.status) params.set('status', filters.status);
+    if (filters.type) params.set('type', filters.type);
+    const qs = params.toString();
+    return this.get<ApprovalOut[]>(`/approvals${qs ? `?${qs}` : ''}`);
+  }
+
+  getApproval(approvalId: string): Promise<ApprovalOut> {
+    return this.get<ApprovalOut>(`/approvals/${encodeURIComponent(approvalId)}`);
+  }
+
+  createApproval(body: ApprovalCreateBody, idempotencyKey?: string): Promise<ApprovalOut> {
+    return this.post<ApprovalOut>('/approvals', body, this.idem({ idempotencyKey }));
+  }
+
+  approveApproval(
+    approvalId: string,
+    body?: ApprovalDecisionBody,
+    idempotencyKey?: string,
+  ): Promise<ApprovalDecisionOut> {
+    return this.post<ApprovalDecisionOut>(
+      `/approvals/${encodeURIComponent(approvalId)}/approve`,
+      body ?? {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  rejectApproval(
+    approvalId: string,
+    body?: ApprovalDecisionBody,
+    idempotencyKey?: string,
+  ): Promise<ApprovalDecisionOut> {
+    return this.post<ApprovalDecisionOut>(
+      `/approvals/${encodeURIComponent(approvalId)}/reject`,
+      body ?? {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  createDubbingJob(body: DubbingJobBody, idempotencyKey?: string): Promise<DubbingJobOut> {
+    return this.post<DubbingJobOut>('/dubbing/jobs', body, this.idem({ idempotencyKey }));
+  }
+
+  dubEpisode(episodeId: string, body: DubbingEpisodeBody, idempotencyKey?: string): Promise<DubbingJobOut> {
+    return this.post<DubbingJobOut>(
+      `/episodes/${encodeURIComponent(episodeId)}/dub`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  getDubbingJob(jobId: string): Promise<DubbingJobOut> {
+    return this.get<DubbingJobOut>(`/dubbing/jobs/${encodeURIComponent(jobId)}`);
+  }
+
+  cancelDubbingJob(jobId: string, body?: DubbingCancelBody, idempotencyKey?: string): Promise<DubbingJobOut> {
+    return this.post<DubbingJobOut>(
+      `/dubbing/jobs/${encodeURIComponent(jobId)}/cancel`,
+      body ?? {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  requestLipsync(body?: Record<string, unknown>): Promise<unknown> {
+    return this.post<unknown>('/audio/lipsync', body ?? {});
+  }
+
+  /* 訓練 Skill 工坊 */
+
+  listTrainingDatasets(): Promise<TrainingDatasetOut[]> {
+    return this.get<TrainingDatasetOut[]>('/training/datasets');
+  }
+
+  createTrainingDataset(body: TrainingDatasetCreateBody, idempotencyKey?: string): Promise<TrainingDatasetOut> {
+    return this.post<TrainingDatasetOut>('/training/datasets', body, this.idem({ idempotencyKey }));
+  }
+
+  getTrainingDataset(datasetId: string): Promise<TrainingDatasetOut> {
+    return this.get<TrainingDatasetOut>(`/training/datasets/${encodeURIComponent(datasetId)}`);
+  }
+
+  addTrainingDatasetItem(
+    datasetId: string,
+    body: TrainingDatasetItemBody,
+    idempotencyKey?: string,
+  ): Promise<TrainingDatasetItemOut> {
+    return this.post<TrainingDatasetItemOut>(
+      `/training/datasets/${encodeURIComponent(datasetId)}/items`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  snapshotTrainingDataset(
+    datasetId: string,
+    body?: TrainingSnapshotBody,
+    idempotencyKey?: string,
+  ): Promise<TrainingDatasetOut> {
+    return this.post<TrainingDatasetOut>(
+      `/training/datasets/${encodeURIComponent(datasetId)}/snapshot`,
+      body ?? {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  getTrainingDatasetManifest(datasetId: string): Promise<Record<string, unknown>> {
+    return this.get<Record<string, unknown>>(
+      `/training/datasets/${encodeURIComponent(datasetId)}/manifest`,
+    );
+  }
+
+  listTrainingJobs(filters: TrainingJobFilters = {}): Promise<TrainingJobOut[]> {
+    const params = new URLSearchParams();
+    if (filters.status) params.set('status', filters.status);
+    if (filters.dataset_id) params.set('dataset_id', filters.dataset_id);
+    if (filters.skill_type) params.set('skill_type', filters.skill_type);
+    if (filters.limit) params.set('limit', String(filters.limit));
+    const qs = params.toString();
+    return this.get<TrainingJobOut[]>(`/training/jobs${qs ? `?${qs}` : ''}`);
+  }
+
+  createTrainingJob(body: TrainingJobCreateBody, idempotencyKey?: string): Promise<TrainingJobOut> {
+    return this.post<TrainingJobOut>('/training/jobs', body, this.idem({ idempotencyKey }));
+  }
+
+  getTrainingJob(jobId: string): Promise<TrainingJobOut> {
+    return this.get<TrainingJobOut>(`/training/jobs/${encodeURIComponent(jobId)}`);
+  }
+
+  cancelTrainingJob(jobId: string, body?: TrainingJobCancelBody, idempotencyKey?: string): Promise<TrainingJobOut> {
+    return this.post<TrainingJobOut>(
+      `/training/jobs/${encodeURIComponent(jobId)}/cancel`,
+      body ?? {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  retryTrainingJob(jobId: string, body?: TrainingJobRetryBody, idempotencyKey?: string): Promise<TrainingJobOut> {
+    return this.post<TrainingJobOut>(
+      `/training/jobs/${encodeURIComponent(jobId)}/retry`,
+      body ?? {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  evaluateTrainingJob(jobId: string, body?: TrainingEvalBody, idempotencyKey?: string): Promise<TrainingEvalOut> {
+    return this.post<TrainingEvalOut>(
+      `/training/jobs/${encodeURIComponent(jobId)}/eval`,
+      body ?? {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  listTrainingCheckpoints(jobId: string): Promise<TrainingCheckpointOut[]> {
+    return this.get<TrainingCheckpointOut[]>(`/training/jobs/${encodeURIComponent(jobId)}/checkpoints`);
+  }
+
+  listTrainingSkills(filters: TrainingSkillFilters = {}): Promise<TrainingSkillOut[]> {
+    const params = new URLSearchParams();
+    if (filters.status) params.set('status', filters.status);
+    if (filters.kind) params.set('kind', filters.kind);
+    if (filters.trigger_word) params.set('trigger_word', filters.trigger_word);
+    const qs = params.toString();
+    return this.get<TrainingSkillOut[]>(`/training/skills${qs ? `?${qs}` : ''}`);
+  }
+
+  createTrainingSkill(body: TrainingSkillCreateBody, idempotencyKey?: string): Promise<TrainingSkillOut> {
+    return this.post<TrainingSkillOut>('/training/skills', body, this.idem({ idempotencyKey }));
+  }
+
+  getTrainingSkill(skillId: string): Promise<TrainingSkillOut> {
+    return this.get<TrainingSkillOut>(`/training/skills/${encodeURIComponent(skillId)}`);
+  }
+
+  promoteTrainingSkill(
+    skillId: string,
+    body?: TrainingPromoteBody,
+    idempotencyKey?: string,
+  ): Promise<TrainingSkillOut> {
+    return this.post<TrainingSkillOut>(
+      `/training/skills/${encodeURIComponent(skillId)}/promote`,
+      body ?? {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  bakeTrainingSkill(skillId: string, body?: TrainingBakeBody, idempotencyKey?: string): Promise<TrainingBakeOut> {
+    return this.post<TrainingBakeOut>(
+      `/training/skills/${encodeURIComponent(skillId)}/bake`,
+      body ?? {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  retireTrainingSkill(skillId: string, body?: TrainingRetireBody, idempotencyKey?: string): Promise<TrainingSkillOut> {
+    return this.post<TrainingSkillOut>(
+      `/training/skills/${encodeURIComponent(skillId)}/retire`,
+      body ?? {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  exportTrainingSkill(skillId: string, approvalRequestId?: string): Promise<TrainingExportOut> {
+    const qs = approvalRequestId
+      ? `?approval_request_id=${encodeURIComponent(approvalRequestId)}`
+      : '';
+    return this.get<TrainingExportOut>(`/training/skills/${encodeURIComponent(skillId)}/export${qs}`);
+  }
 }
 
 /* ── MockTelaApi（預設；不發網路請求） ───────────────────── */
@@ -1425,6 +2183,444 @@ function routeToOut(route: (typeof MODEL_ROUTES)[number]): RouteOut {
     version: 1,
     updated_by: 'mock',
     updated_at: '2026-12-19T00:00:00Z',
+  };
+}
+
+const MOCK_TS = '2026-12-19T00:00:00Z';
+
+function mockTracks(): TrackRefOut[] {
+  return [
+    {
+      type: 'native',
+      asset_id: 'native_ep07_v1',
+      version: 1,
+      path: '<tela-root>/projects/ollie/episodes/EP07/clips/clip03_v1.mp4',
+      meta: { license_status: 'verified' },
+    },
+    {
+      type: 'music',
+      asset_id: 'music_colors_v2',
+      version: 2,
+      path: '<tela-root>/library/music/music_colors_v2.json',
+      meta: { license_status: 'unverified', source: 'ACE-Step 1.5（MIT）' },
+    },
+  ];
+}
+
+function mockCut(episodeId: string, overrides: Partial<CutOut> = {}): CutOut {
+  const clips: Record<string, ClipEditOut> = {
+    r_ep07_01: { render_id: 'r_ep07_01', trim_head_frames: 0, trim_tail_frames: 0, fade_in_frames: 0, fade_out_frames: 0, volume_db: 0, total_frames: 294 },
+    r_ep07_02: { render_id: 'r_ep07_02', trim_head_frames: 2, trim_tail_frames: 0, fade_in_frames: 0, fade_out_frames: 0, volume_db: 0, total_frames: 294 },
+  };
+  const timeline: CutTimelineOut = { clips };
+  return {
+    id: 'cut_mock_ep07_v1',
+    episode_id: episodeId,
+    series_id: 'ollie',
+    render_ids: ['r_ep07_01', 'r_ep07_02', 'r_ep07_03'],
+    tracks: mockTracks(),
+    tracks_fingerprint: 'fp_mock_tracks',
+    version: 1,
+    status: 'draft',
+    approved_by: null,
+    approved_at: null,
+    stale: false,
+    stale_reason: null,
+    timeline,
+    note: null,
+    created_by: 'mock',
+    author_agent: 'mock',
+    author_model: 'mock',
+    created_at: MOCK_TS,
+    updated_at: MOCK_TS,
+    ...overrides,
+  };
+}
+
+function mockAudioAsset(id = 'music_mock_1', type = 'music', overrides: Partial<AudioAssetOut> = {}): AudioAssetOut {
+  return {
+    id,
+    type,
+    version: 1,
+    path: `<tela-root>/library/music/${id}.json`,
+    sha256: 'a'.repeat(64),
+    license_status: 'unverified',
+    status: 'ready',
+    voice_id: null,
+    voice_ids: [],
+    series_id: 'ollie',
+    episode_id: 'EP07',
+    shot_id: null,
+    provider: 'fake-ace-step',
+    model: 'ace-step-1.5-fake',
+    model_snapshot: 'ace-step-1.5-fake@mock',
+    source_request_id: 'fake-ace-step-0001',
+    prompt: 'light acoustic ukulele, glockenspiel, storybook, warm',
+    lyrics: null,
+    language: 'en',
+    duration_sec: 12.25,
+    lufs: -19.4,
+    true_peak_db: -1.2,
+    metadata: { placeholder: true, local: true, adapter_metadata: { fake: true } },
+    created_by: 'mock',
+    created_at: MOCK_TS,
+    updated_at: MOCK_TS,
+    stale_at: null,
+    deliverable: false,
+    delivery_reasons: ['license_unverified'],
+    ...overrides,
+  };
+}
+
+function mockAudioGeneration(id: string, kind: string, body: MusicGenerateBody): AudioGenerationOut {
+  const prefix = kind === 'sfx' ? 'sfx' : 'music';
+  const asset = mockAudioAsset(`${prefix}_mock_asset`, kind);
+  return {
+    id,
+    kind,
+    status: 'succeeded',
+    episode_id: body.episode_id ?? null,
+    series_id: body.episode_id ? 'ollie' : null,
+    provider: 'fake-ace-step',
+    model: 'ace-step-1.5-fake',
+    model_snapshot: 'ace-step-1.5-fake@mock',
+    request_id: 'fake-ace-step-0001',
+    route: body.route ?? `${kind}.generate`,
+    asset_id: asset.id,
+    asset,
+    license_status: 'unverified',
+    deliverable: false,
+    delivery_reasons: ['license_unverified'],
+    request: { ...body },
+    result: { asset_id: asset.id, duration_sec: asset.duration_sec, license_status: 'unverified' },
+    error: null,
+    created_by: 'mock',
+    created_at: MOCK_TS,
+    started_at: MOCK_TS,
+    finished_at: MOCK_TS,
+    updated_at: MOCK_TS,
+  };
+}
+
+function mockVoice(id = 'voice_mock_1', overrides: Partial<VoiceOut> = {}): VoiceOut {
+  return {
+    id,
+    name: 'Ollie 聲音卡',
+    role: 'ollie',
+    language: 'en',
+    description: '明亮、慢速、清楚咬字的兒童英語教學旁白',
+    style: 'warm, clear, slow',
+    ref_audio_path: '<tela-root>/library/voices/ollie_ref.wav',
+    provider: 'fake-qwen3-tts',
+    model: 'qwen3-tts-fake',
+    model_snapshot: 'qwen3-tts-fake@mock',
+    status: 'active',
+    clone_status: null,
+    consent: {
+      hash: 'consent_mock_hash_12345678',
+      scope: ['dubbing', 'clone'],
+      signed_at: MOCK_TS,
+      expires_at: '2027-12-31',
+      revoked_at: null,
+    },
+    consent_valid: {
+      dubbing: { valid: true, reasons: [] },
+      clone: { valid: true, reasons: [] },
+    },
+    voice_design: {},
+    metadata: {},
+    created_by: 'mock',
+    created_at: MOCK_TS,
+    updated_at: MOCK_TS,
+    ...overrides,
+  };
+}
+
+function mockApproval(id = 'apr_mock_1', overrides: Partial<ApprovalOut> = {}): ApprovalOut {
+  return {
+    id,
+    type: 'voice_clone',
+    target: 'voice_mock_1',
+    requested_by: 'mock-agent',
+    status: 'pending',
+    decided_by: null,
+    reason: null,
+    payload: { voice_id: 'voice_mock_1', patch: {} },
+    created_at: MOCK_TS,
+    decided_at: null,
+    updated_at: MOCK_TS,
+    ...overrides,
+  };
+}
+
+function mockDubbingJob(id: string, episodeId: string, overrides: Partial<DubbingJobOut> = {}): DubbingJobOut {
+  const output = mockAudioAsset('dub_mock_asset', 'dubbing', {
+    metadata: { placeholder: true, voice_ids: ['voice_mock_1'] },
+    delivery_reasons: ['license_unverified'],
+  });
+  return {
+    id,
+    episode_id: episodeId,
+    series_id: 'ollie',
+    script_version: 1,
+    target_language: 'en',
+    language: 'en',
+    voice_map: { ollie: 'voice_mock_1' },
+    status: 'succeeded',
+    lip_sync: false,
+    version: 1,
+    lines: [{ index: 0, text: "What color is it?", speaker: 'ollie', start_sec: 0.5, end_sec: 2.5, status: 'ok' }],
+    results: [{ index: 0, text: "What color is it?", status: 'ok', duration_sec: 1.8, stretch_pct: 0 }],
+    stems: [{ kind: 'dialogue', path: '<tela-root>/projects/ollie/episodes/EP07/audio/dub/stem_dialogue.wav', placeholder: true }],
+    metrics: { lines: 1, needs_human: 0, total_duration_sec: 1.8 },
+    provider: 'fake-qwen3-tts',
+    model: 'qwen3-tts-fake',
+    provider_request_id: 'fake-qwen3-tts-0001',
+    output_asset_id: output.id,
+    output,
+    error: null,
+    stale: false,
+    stale_at: null,
+    stale_reason: null,
+    voice_consent: { voice_mock_1: { valid: true, reasons: [] } },
+    created_by: 'mock',
+    created_at: MOCK_TS,
+    started_at: MOCK_TS,
+    finished_at: MOCK_TS,
+    updated_at: MOCK_TS,
+    ...overrides,
+  };
+}
+
+function mockDataset(id = 'ds_mock_1', overrides: Partial<TrainingDatasetOut> = {}): TrainingDatasetOut {
+  return {
+    id,
+    dataset_id: id,
+    name: 'Ollie 風格首幀資料集',
+    series_id: 'ollie',
+    kind: 'style',
+    type: 'style',
+    description: '只含 EP05–EP07 已核准首幀（排除 pass-flagged／重做過）',
+    license: 'internal-approved',
+    consent: null,
+    status: 'draft',
+    version: 1,
+    item_count: 0,
+    train_count: 0,
+    val_count: 0,
+    negative_count: 0,
+    manifest_hash: null,
+    manifest_path: null,
+    frozen_at: null,
+    manifest: null,
+    created_by: 'mock',
+    created_at: MOCK_TS,
+    updated_at: MOCK_TS,
+    ...overrides,
+  };
+}
+
+function mockDatasetItem(datasetId: string, overrides: Partial<TrainingDatasetItemOut> = {}): TrainingDatasetItemOut {
+  return {
+    id: 'dsi_mock_1',
+    dataset_id: datasetId,
+    source_type: 'render',
+    source_id: 'r_ep07_01',
+    source_review_id: 'rv_mock_1',
+    path: '<tela-root>/projects/ollie/episodes/EP07/ff/ff01_v1.png',
+    sha256: 'b'.repeat(64),
+    split: 'train',
+    negative: false,
+    status: 'accepted',
+    caption: '3dsrx, Ollie yellow duck with teal scarf in a sunny garden',
+    tags: ['ollie', 'first_frame'],
+    license: 'internal-approved',
+    consent: null,
+    approved_by: 'mock',
+    source_meta: {},
+    created_by: 'mock',
+    created_at: MOCK_TS,
+    updated_at: MOCK_TS,
+    ...overrides,
+  };
+}
+
+function mockTrainingJob(id = 'trj_mock_1', overrides: Partial<TrainingJobOut> = {}): TrainingJobOut {
+  const adapter = 'fake-trainer';
+  return {
+    id,
+    job_id: id,
+    dataset_id: 'ds_mock_1',
+    manifest_hash: 'c'.repeat(64),
+    series_id: 'ollie',
+    skill_type: 'style',
+    skill_name: 'skill-ollie-style',
+    base_model: 'qwen-image-2.1',
+    base_checkpoint: null,
+    trainer_adapter: adapter,
+    trainer_version: '0.1.0-fake',
+    env_lock: { pip_freeze: [], commit: 'mock', cuda: 'mock' },
+    config: { rank: 8, alpha: 16, steps: 20, lr: 0.0001, batch: 1, epochs: 1 },
+    config_hash: 'd'.repeat(64),
+    priority: 0,
+    budget: null,
+    status: 'succeeded',
+    progress: 100,
+    current_step: 20,
+    total_steps: 20,
+    loss: 0.0412,
+    metrics: { final_loss: 0.0412, simulated: true },
+    result: { status: 'succeeded', simulated: true },
+    model_sha256: 'e'.repeat(64),
+    artifact: { path: '<tela-root>/models/loras/mock.safetensors', placeholder: true },
+    error: null,
+    error_code: null,
+    gpu: { mode: 'exclusive', vram_mb: 80000, lease_id: null, lease_token: null, leased: false },
+    approval_id: null,
+    approval_status: 'not_required',
+    latest_checkpoint: '<tela-root>/training/runs/trj_mock_1/step-0020',
+    checkpoint_count: 1,
+    retry_count: 0,
+    created_by: 'mock',
+    created_at: MOCK_TS,
+    started_at: MOCK_TS,
+    finished_at: MOCK_TS,
+    updated_at: MOCK_TS,
+    version: 1,
+    ...overrides,
+  };
+}
+
+function mockCheckpoint(jobId: string): TrainingCheckpointOut {
+  return {
+    id: 'ckpt_mock_1',
+    job_id: jobId,
+    step: 20,
+    epoch: 1,
+    path: `<tela-root>/training/runs/${jobId}/step-0020`,
+    sha256: 'f'.repeat(64),
+    metrics: { loss: 0.0412 },
+    size_bytes: 4096,
+    placeholder: true,
+    meta_path: null,
+    created_at: MOCK_TS,
+  };
+}
+
+function mockEval(jobId: string, overrides: Partial<TrainingEvalOut> = {}): TrainingEvalOut {
+  return {
+    id: 'trev_mock_1',
+    job_id: jobId,
+    skill_id: 'skill_mock_1',
+    eval_set: ['Ollie in a sunny garden', 'Pinch holding a shell'],
+    eval_set_hash: '1234abcd',
+    sample_count: 12,
+    seed: 12345,
+    metrics: { style_consistency: 0.82, character_consistency: 0.84, qa_pass_rate: 0.88 },
+    thresholds: { style_consistency: 0.75, character_consistency: 0.75, qa_pass_rate: 0.8 },
+    thresholds_met: true,
+    verdict: 'pass',
+    ab_blind_review: { required: true, blind: true, completed: false, flag: true, reviewer: 'mock-reviewer' },
+    ab_blind_review_required: true,
+    ab_blind_review_completed: false,
+    evaluator: { name: 'fake-independent-evaluator', version: '0.1.0-fake', independent: true, self_evaluated: false },
+    self_evaluated: false,
+    baseline_metrics: { style_consistency: 0.74, character_consistency: 0.7, qa_pass_rate: 0.79 },
+    baseline_comparison: null,
+    sample_path: null,
+    reviewer: 'mock-reviewer',
+    status: 'completed',
+    created_by: 'mock',
+    created_at: MOCK_TS,
+    ...overrides,
+  };
+}
+
+function mockBake(skillId: string, quant = 'int4'): TrainingBakeOut {
+  return {
+    id: 'bake_mock_1',
+    skill_id: skillId,
+    kind: 'baked_checkpoint',
+    quant,
+    base_checkpoint: 'h3-int4-fast8',
+    lora_sha256: 'e'.repeat(64),
+    model_sha256: '9'.repeat(64),
+    path: `<tela-root>/models/loras/baked/${skillId}/${quant}.safetensors`,
+    checkpoint_path: `<tela-root>/models/loras/baked/${skillId}/${quant}.safetensors`,
+    baked_checkpoint: `<tela-root>/models/loras/baked/${skillId}/${quant}.safetensors`,
+    command: ['tela', 'quantize', '--lora', `skill:${quant}`, '--base', 'h3-int4-fast8'],
+    placeholder: true,
+    metadata: { method: 'fake_tela_quantize_lora' },
+    created_by: 'mock',
+    created_at: MOCK_TS,
+  };
+}
+
+function mockSkill(id = 'skill_mock_1', overrides: Partial<TrainingSkillOut> = {}): TrainingSkillOut {
+  const status = overrides.status ?? 'evaluated';
+  return {
+    id,
+    skill_id: id,
+    name: 'skill-ollie-style',
+    kind: 'lora',
+    base_model: 'qwen-image-2.1',
+    training_job_id: 'trj_mock_1',
+    job_id: 'trj_mock_1',
+    dataset_id: 'ds_mock_1',
+    config_hash: 'd'.repeat(64),
+    model_sha256: 'e'.repeat(64),
+    semver: '0.3.0',
+    trigger_word: '3dsrx_ollie',
+    trigger_word_conflict: false,
+    recommended_strength: 0.8,
+    compatible_engine_versions: ['tela 0.5.20'],
+    known_failures: ['雨天場景偶爾多餘雨滴'],
+    prohibited_uses: [],
+    license: 'internal-approved',
+    status,
+    series_id: 'ollie',
+    last_eval_id: 'trev_mock_1',
+    last_eval: { id: 'trev_mock_1', verdict: 'pass', metrics: { qa_pass_rate: 0.88 }, thresholds_met: true, seed: 12345 },
+    approval_id: null,
+    promoted_by: null,
+    promoted_at: null,
+    baked: null,
+    retired_at: null,
+    retire_reason: null,
+    notes: null,
+    model_card: { name: 'skill-ollie-style', semver: '0.3.0', trigger_word: '3dsrx_ollie' },
+    created_by: 'mock',
+    created_at: MOCK_TS,
+    updated_at: MOCK_TS,
+    version: 1,
+    ...overrides,
+  };
+}
+
+function mockArtifact(
+  episodeId: string,
+  id: string,
+  kind: string,
+  version = 1,
+  overrides: Partial<ArtifactOut> = {},
+): ArtifactOut {
+  return {
+    id,
+    episode_id: episodeId,
+    series_id: 'ollie',
+    cut_id: null,
+    cut_version: null,
+    kind,
+    version,
+    path: `<tela-root>/projects/ollie/episodes/${episodeId}/out/${kind}_v${version}`,
+    sha256: '7'.repeat(64),
+    size_bytes: 1024,
+    metadata: {},
+    created_by: 'mock',
+    created_at: MOCK_TS,
+    url: `/api/v1/episodes/${episodeId}/artifacts/${id}/content`,
+    download_url: `/api/v1/episodes/${episodeId}/artifacts/${id}/content`,
+    ...overrides,
   };
 }
 
@@ -2009,6 +3205,849 @@ class MockTelaApi implements TelaApiClient {
       items,
     };
   }
+
+  /* 剪輯時間線 / tracks / 後期 / 交付 */
+
+  async listCuts(episodeId: string): Promise<CutListOut> {
+    await delay(20);
+    const cut = mockCut(episodeId);
+    return {
+      episode_id: episodeId,
+      series_id: 'ollie',
+      count: 1,
+      cuts: [cut],
+      latest_cut_id: cut.id,
+      latest_frozen_id: null,
+    };
+  }
+
+  async createCut(episodeId: string, body: CutCreateBody): Promise<CutOut> {
+    await delay(120);
+    return mockCut(episodeId, {
+      id: `cut_mock_${Date.now().toString(36)}`,
+      version: 2,
+      render_ids: body.render_ids ?? ['r_ep07_01'],
+      tracks: body.tracks ? body.tracks.map((t) => ({ ...t })) : mockTracks(),
+      note: body.note ?? null,
+    });
+  }
+
+  async patchCut(cutId: string, body: CutPatchBody): Promise<CutOut> {
+    await delay(120);
+    const base = mockCut('EP07', { id: cutId, version: body.expected_version });
+    return {
+      ...base,
+      version: body.expected_version + 1,
+      render_ids: body.render_ids ?? base.render_ids,
+      note: body.note ?? base.note,
+    };
+  }
+
+  async approveCut(cutId: string, body: CutApproveBody): Promise<CutOut> {
+    await delay(120);
+    const base = mockCut('EP07', { id: cutId, version: body.expected_version });
+    return {
+      ...base,
+      status: 'frozen',
+      approved_by: 'mock-agent',
+      approved_at: new Date().toISOString(),
+      version: body.expected_version + 1,
+      note: body.note ?? base.note,
+    };
+  }
+
+  async impactCut(cutId: string, body: ImpactBody): Promise<ImpactOut> {
+    await delay(80);
+    const trackChange = body.change_type === 'track';
+    const clipCount = trackChange ? 0 : 1;
+    return {
+      cut_id: cutId,
+      episode_id: 'EP07',
+      cut_version: 1,
+      cut_status: 'draft',
+      change_type: body.change_type,
+      target_id: body.id ?? body.render_id ?? body.asset_id ?? null,
+      track_type: body.track_type ?? null,
+      version: body.version ?? null,
+      clips: trackChange
+        ? []
+        : [{ render_id: body.id ?? 'r_ep07_01', index: 0, shot_id: 'EP07-01', path: null, action: 'replace_and_reassemble', trim: {} }],
+      subtitles: [{ index: 0, action: trackChange ? 'realign' : 'retime' }],
+      audio: trackChange
+        ? [{ track_type: body.track_type ?? 'music', asset_id: body.asset_id ?? 'music_colors_v2', version: body.version ?? 2, action: 'replace_and_remix' }]
+        : [],
+      assemble: {
+        required: true,
+        cut_id: cutId,
+        cut_version: 1,
+        reason: 'mock impact preview (dry run)',
+        actions: ['reassemble'],
+      },
+      final: { required: true, variants: ['full_subs.mp4', 'full_nosubs.mp4'], reason: 'mock impact preview (dry run)' },
+      requires_cut_update: true,
+      requires_new_cut_version: false,
+      executed: false,
+      dry_run: true,
+      summary: {
+        clips: clipCount,
+        subtitles: 1,
+        audio: trackChange ? 1 : 0,
+        assemble_required: true,
+        final_required: true,
+        matched: 1,
+      },
+      reasons: ['mock impact preview（乾跑，不執行）'],
+    };
+  }
+
+  async getEpisodeTracks(episodeId: string): Promise<EpisodeTracksOut> {
+    await delay(20);
+    return {
+      episode_id: episodeId,
+      series_id: 'ollie',
+      audio_policy: 'native',
+      tracks: mockTracks(),
+      tracks_fingerprint: 'fp_mock_tracks',
+      version: 1,
+      source: 'default',
+      updated_by: null,
+      updated_at: null,
+    };
+  }
+
+  async patchEpisodeTracks(episodeId: string, body: TracksPatchBody): Promise<EpisodeTracksOut> {
+    await delay(120);
+    if (body.expected_version !== 1) this.fail(409, 'stale_version', 'tracks 版本已更新');
+    return {
+      episode_id: episodeId,
+      series_id: 'ollie',
+      audio_policy: 'native',
+      tracks: body.tracks.map((t) => ({ ...t })),
+      tracks_fingerprint: 'fp_mock_tracks_next',
+      version: body.expected_version + 1,
+      source: 'episode',
+      updated_by: 'mock-agent',
+      updated_at: new Date().toISOString(),
+      stale_cuts: [],
+      updated_drafts: [],
+    };
+  }
+
+  async assembleEpisode(episodeId: string, body: AssembleBody): Promise<AssembleOut> {
+    await delay(160);
+    const cutId = body.cut_id ?? 'cut_mock_ep07_v1';
+    return {
+      job_id: 'job_mock_assemble',
+      job: { id: 'job_mock_assemble', type: 'assemble', status: body.execute ? 'succeeded' : 'planned' },
+      status: body.execute ? 'succeeded' : 'planned',
+      episode_id: episodeId,
+      series_id: 'ollie',
+      cut_id: cutId,
+      cut_version: 1,
+      audio_policy: 'native',
+      required_tracks: [],
+      tracks: [],
+      tracks_fingerprint: 'fp_mock_tracks',
+      empty_tracks: false,
+      timeline: {},
+      placements: [],
+      clips: [],
+      output: {
+        path: `<tela-root>/projects/ollie/episodes/${episodeId}/out/assemble/assembled.mp4`,
+        video_cut_path: `<tela-root>/projects/ollie/episodes/${episodeId}/out/assemble/video_cut.mp4`,
+        mix_path: null,
+        stems_dir: null,
+        workspace: `<tela-root>/projects/ollie/episodes/${episodeId}/out/assemble`,
+        placeholder: !body.execute,
+      },
+      plan: { execute_requested: Boolean(body.execute), warnings: [] },
+      artifact: {
+        artifact_id: 'art_mock_assembled',
+        url: `/api/v1/episodes/${episodeId}/artifacts/art_mock_assembled/content`,
+        path: `<tela-root>/projects/ollie/episodes/${episodeId}/out/assemble/assembled.mp4`,
+        kind: 'assembled',
+        version: 1,
+        sha256: '4'.repeat(64),
+        placeholder: !body.execute,
+      },
+      executed: Boolean(body.execute),
+      retry_count: 0,
+      warnings: [],
+      events: [{ type: 'job.queued', cursor: 1 }],
+      created_at: new Date().toISOString(),
+    };
+  }
+
+  async generateSubtitles(episodeId: string, body: SubtitlesBody): Promise<SubtitlesOut> {
+    await delay(140);
+    const artifact = (kind: string): SubtitleArtifactOut => ({
+      artifact_id: `art_mock_${kind}`,
+      url: `/api/v1/episodes/${episodeId}/artifacts/art_mock_${kind}/content`,
+      path: `<tela-root>/projects/ollie/episodes/${episodeId}/out/${episodeId}.${kind}`,
+      sha256: '5'.repeat(64),
+      size_bytes: 512,
+      version: 1,
+    });
+    return {
+      episode_id: episodeId,
+      series_id: 'ollie',
+      cut_id: body.cut_id ?? 'cut_mock_ep07_v1',
+      cut_version: 1,
+      version: 1,
+      cues: [
+        { index: 0, start_sec: 0.4, end_sec: 2.2, text: 'What color is it?', segment_id: 'r_ep07_01', speaker: 'ollie', meta: { target: true } },
+        { index: 1, start_sec: 2.4, end_sec: 4.6, text: "It's yellow!", segment_id: 'r_ep07_01', speaker: 'pinch', meta: { target: true } },
+      ],
+      count: 2,
+      target_indices: [0, 1],
+      retime: body.retime ?? true,
+      snap_to_frame: body.snap_to_frame ?? false,
+      fps: body.fps ?? 24,
+      total_duration_sec: 12.25,
+      timeline: null,
+      srt: artifact('srt'),
+      ass: artifact('ass'),
+      burn_in: { enabled: true, note: 'mock burn-in metadata only' },
+      whisper: { used: false, source: 'mock' },
+      language: body.language ?? 'en',
+      beats_origin: 'script',
+      warnings: [],
+    };
+  }
+
+  async dialogueCheck(episodeId: string, body: DialogueCheckBody): Promise<DialogueCheckOut> {
+    await delay(140);
+    return {
+      episode_id: episodeId,
+      series_id: 'ollie',
+      cut_id: body.cut_id ?? 'cut_mock_ep07_v1',
+      cut_version: 1,
+      passed: true,
+      verdict: 'clean',
+      auto_reject: false,
+      rejection_reason: null,
+      flags: [],
+      suggested_clips: [],
+      summary: { script_lines: 2, transcript_segments: 2, matched: 2, missing: 0, extra: 0, repeat_mismatch: 0, flags: 0 },
+      match_threshold: body.match_threshold ?? 0.6,
+      script_lines: [{ index: 0, text: 'What color is it?', start_sec: 0.4, end_sec: 2.2, segment_id: 'r_ep07_01' }],
+      transcript: [{ index: 0, text: 'What color is it?', start_sec: 0.4, end_sec: 2.2, segment_id: 'r_ep07_01' }],
+      whisper: { used: false, matched: 2, source: 'mock' },
+      note: 'Dialogue check only flags suspicions with suggested clip times; it never auto-rejects.',
+      version: 1,
+      artifact: {
+        artifact_id: 'art_mock_dialogue',
+        url: `/api/v1/episodes/${episodeId}/artifacts/art_mock_dialogue/content`,
+        path: `<tela-root>/projects/ollie/episodes/${episodeId}/out/dialogue_check_v1.json`,
+        sha256: '6'.repeat(64),
+        size_bytes: 768,
+        version: 1,
+      },
+    };
+  }
+
+  async deliverEpisode(episodeId: string, body: DeliverBody): Promise<DeliverOut> {
+    await delay(180);
+    const file = (key: string, placeholder = false): DeliverableFileOut => ({
+      path: `<tela-root>/projects/ollie/episodes/${episodeId}/out/delivery/v1/${key}`,
+      relative: key,
+      sha256: '8'.repeat(64),
+      size_bytes: 2048,
+      placeholder,
+      artifact_id: `art_mock_${key.replace(/\W+/g, '_')}`,
+      url: `/api/v1/episodes/${episodeId}/artifacts/art_mock_${key.replace(/\W+/g, '_')}/content`,
+    });
+    return {
+      delivery_id: 'dlv_mock_1',
+      episode_id: episodeId,
+      series_id: 'ollie',
+      version: 1,
+      idempotent_replay: false,
+      created_at: new Date().toISOString(),
+      created_by: 'mock-agent',
+      audio_policy: 'native',
+      cut: { id: body.cut_id ?? 'cut_mock_ep07_v1', version: 2, status: 'frozen' },
+      gates: [
+        { gate: 'cut_frozen', passed: true, detail: {} },
+        { gate: 'tracks_fresh', passed: true, detail: {} },
+        { gate: 'q3_review', passed: true, detail: {} },
+        { gate: 'audio_license', passed: true, detail: {} },
+      ],
+      review: {},
+      license: { passed: true, violations: [] },
+      subtitles: { cues: 2 },
+      deliverables: {
+        full_subs: { ...file(`${episodeId}_full_subs.mp4`, true), artifact_id: 'art_mock_full_subs', url: `/api/v1/episodes/${episodeId}/artifacts/art_mock_full_subs/content` },
+        full_nosubs: { ...file(`${episodeId}_full_nosubs.mp4`, true), artifact_id: 'art_mock_full_nosubs', url: `/api/v1/episodes/${episodeId}/artifacts/art_mock_full_nosubs/content` },
+        srt: file(`${episodeId}.srt`),
+        ass: file(`${episodeId}.ass`),
+        audit_report: file(`${episodeId}_audit_report.json`),
+        manifest: file(`${episodeId}_delivery_manifest.json`),
+        checksums: file(`${episodeId}_checksums.json`),
+        stems: [],
+      },
+      checksums: { algorithm: 'sha256', files: {} },
+      manifest: { delivery_id: 'dlv_mock_1' },
+      audit_report: { episode_id: episodeId },
+      events: [{ type: 'episode.delivered', cursor: 1 }],
+    };
+  }
+
+  async resolveExport(
+    episodeId: string,
+    format: 'fcpxml' | 'edl',
+    options?: { force?: boolean; cutId?: string },
+  ): Promise<ResolveExportOut> {
+    await delay(140);
+    const cutId = options?.cutId ?? 'cut_mock_ep07_v1';
+    return {
+      episode_id: episodeId,
+      series_id: 'ollie',
+      cut_id: cutId,
+      cut_version: 1,
+      format,
+      version: 1,
+      cached: false,
+      path: `<tela-root>/projects/ollie/episodes/${episodeId}/out/resolve/${episodeId}_${format}.${format === 'fcpxml' ? 'fcpxml' : 'edl'}`,
+      url: `/api/v1/episodes/${episodeId}/artifacts/art_mock_${format}/content`,
+      sha256: '3'.repeat(64),
+      size_bytes: 4096,
+      content: format === 'fcpxml' ? '<?xml version="1.0"?><fcpxml version="1.10"><!-- mock --></fcpxml>' : 'TITLE: EP07_CUT_MOCK\nFCM: NON-DROP FRAME\n',
+      validation: { passed: true, format, checks: [{ name: 'mock_validation', passed: true }] },
+      relink: { artifact_id: 'art_mock_relink', url: `/api/v1/episodes/${episodeId}/artifacts/art_mock_relink/content`, path: null, sha256: null, media: [], missing: 0 },
+      checksum_manifest: { artifact_id: 'art_mock_checksums', url: `/api/v1/episodes/${episodeId}/artifacts/art_mock_checksums/content`, path: null, sha256: null, algorithm: 'sha256', files: {} },
+      timeline: {
+        fps: 24,
+        total_frames: 294,
+        total_duration_sec: 12.25,
+        clips: [{ name: 'EP07-01', path: '<tela-root>/projects/ollie/episodes/EP07/clips/clip01_v1.mp4', offset_frames: 0, effective_frames: 294 }],
+        tracks: [{ track_type: 'native', asset_id: 'native_ep07_v1', version: 1, path: '' }],
+      },
+      resolve_bridge: {
+        status: 'planned',
+        note: 'Resolve Bridge timeline script is P1/planned; Delivery only exports FCPXML/EDL + relink/checksum manifests (P0).',
+      },
+      generated_at: new Date().toISOString(),
+    };
+  }
+
+  async listArtifacts(episodeId: string, kind?: string): Promise<ArtifactListOut> {
+    await delay(20);
+    const all = [
+      mockArtifact(episodeId, 'art_mock_srt', 'srt', 1),
+      mockArtifact(episodeId, 'art_mock_fcpxml', 'fcpxml', 1),
+    ];
+    const artifacts = kind ? all.filter((item) => item.kind === kind) : all;
+    return { episode_id: episodeId, count: artifacts.length, artifacts };
+  }
+
+  async getArtifact(episodeId: string, artifactId: string): Promise<ArtifactOut> {
+    await delay(20);
+    return mockArtifact(episodeId, artifactId, 'srt', 1);
+  }
+
+  async getArtifactContent(episodeId: string, artifactId: string): Promise<string> {
+    await delay(20);
+    return `（mock）artifact ${artifactId} @ ${episodeId} 無真實檔案內容`;
+  }
+
+  /* 音樂與音效 */
+
+  async generateMusic(body: MusicGenerateBody): Promise<AudioGenerationOut> {
+    await delay(160);
+    return mockAudioGeneration('musicgen_mock_1', 'music', body);
+  }
+
+  async generateSfx(body: SfxGenerateBody): Promise<AudioGenerationOut> {
+    await delay(160);
+    return mockAudioGeneration('sfxgen_mock_1', 'sfx', body);
+  }
+
+  async getAudioGeneration(generationId: string): Promise<AudioGenerationOut> {
+    await delay(20);
+    return mockAudioGeneration(generationId, 'music', { prompt: 'mock generation lookup' });
+  }
+
+  async listAudioTracks(filters: { type?: string; episode?: string; license_status?: string } = {}): Promise<AudioAssetOut[]> {
+    await delay(20);
+    const assets = [
+      mockAudioAsset('music_colors_v2', 'music', { version: 2, episode_id: filters.episode ?? 'EP07' }),
+      mockAudioAsset('sfx_garden_v1', 'sfx', { license_status: 'verified', deliverable: true, delivery_reasons: [], episode_id: filters.episode ?? 'EP07' }),
+    ];
+    return assets.filter((asset) => {
+      if (filters.type && asset.type !== filters.type) return false;
+      if (filters.license_status && asset.license_status !== filters.license_status) return false;
+      return true;
+    });
+  }
+
+  async listMusicLibrary(filters: { episode?: string; license_status?: string } = {}): Promise<AudioAssetOut[]> {
+    await delay(20);
+    return [
+      mockAudioAsset('music_colors_v2', 'music', { version: 2, episode_id: filters.episode ?? 'EP07' }),
+      mockAudioAsset('music_jingle_v1', 'music', { license_status: 'verified', deliverable: true, delivery_reasons: [], episode_id: null, duration_sec: 8 }),
+    ].filter((asset) => (filters.license_status ? asset.license_status === filters.license_status : true));
+  }
+
+  async selectEpisodeMusic(episodeId: string, body: MusicSelectBody): Promise<MusicSelectOut> {
+    await delay(140);
+    const asset = mockAudioAsset(body.asset_id, body.track_type ?? 'music');
+    return {
+      id: 'sel_mock_1',
+      episode_id: episodeId,
+      asset_id: body.asset_id,
+      track_type: body.track_type ?? 'music',
+      cut_id: 'cut_mock_ep07_v1',
+      cut_version: 2,
+      cut_status: 'draft',
+      tracks: [...mockTracks().filter((t) => t.type !== (body.track_type ?? 'music')), { type: body.track_type ?? 'music', asset_id: asset.id, version: asset.version, path: asset.path, meta: { license_status: asset.license_status } }],
+      previous_tracks: mockTracks(),
+      license_status: asset.license_status,
+      deliverable: asset.deliverable,
+      delivery_reasons: asset.delivery_reasons,
+      warnings: asset.deliverable ? [] : asset.delivery_reasons,
+      created_by: 'mock-agent',
+      created_at: new Date().toISOString(),
+    };
+  }
+
+  async getAudioDeliveryGate(params: {
+    episode_id?: string;
+    asset_id?: string[];
+    informative?: boolean;
+  }): Promise<AudioDeliveryGateOut> {
+    await delay(60);
+    const report: AudioDeliveryGateOut = {
+      ok: false,
+      episode_id: params.episode_id ?? null,
+      checked: 1,
+      allowed: [],
+      blocked: [{ asset_id: 'music_colors_v2', reasons: ['license_unverified'] }],
+    };
+    if (!report.ok && !params.informative) {
+      throw new ApiError(409, 'delivery_blocked', 'delivery blocked', { details: { ...report } });
+    }
+    return report;
+  }
+
+  async getDialogueStrategy(body: DialogueStrategyBody): Promise<DialogueStrategyOut> {
+    await delay(60);
+    const retries = body.retries ?? 0;
+    const replace = Boolean(body.whisper_issues) && retries >= 2;
+    return {
+      audio_policy: body.audio_policy ?? 'native',
+      default_policy: 'native',
+      retries,
+      min_retries_before_replace: 2,
+      should_replace: replace,
+      recommended_action: replace ? 'replace_with_tts_or_external_dub' : 'keep_native_audio',
+      tela_audio_args: ['--audio', 'generate'],
+      reason: 'native audio preferred; replacement only after >=2 retries and a Whisper dialogue-check failure',
+    };
+  }
+
+  /* 配音與聲音 / 審批 */
+
+  async listVoices(filters: { status?: string; language?: string; role?: string } = {}): Promise<VoiceOut[]> {
+    await delay(20);
+    const voices = [
+      mockVoice('voice_mock_1'),
+      mockVoice('voice_mock_2', {
+        name: 'Pinch 聲音卡（缺同意）',
+        role: 'pinch',
+        status: 'draft',
+        consent: { hash: null, scope: [], signed_at: null, expires_at: null, revoked_at: null },
+        consent_valid: {
+          dubbing: { valid: false, reasons: ['voice_consent_missing', 'voice_consent_expiry_required'] },
+          clone: { valid: false, reasons: ['voice_consent_missing', 'voice_consent_expiry_required'] },
+        },
+      }),
+    ];
+    return voices.filter((voice) => {
+      if (filters.status && voice.status !== filters.status) return false;
+      if (filters.language && voice.language !== filters.language) return false;
+      if (filters.role && voice.role !== filters.role) return false;
+      return true;
+    });
+  }
+
+  async getVoice(voiceId: string): Promise<VoiceOut> {
+    await delay(20);
+    if (voiceId === 'voice_missing') this.fail(404, 'not_found', `找不到聲音卡 ${voiceId}`);
+    return mockVoice(voiceId);
+  }
+
+  async createVoice(body: VoiceCreateBody): Promise<VoiceOut> {
+    await delay(140);
+    const hasConsent = Boolean(body.consent_hash);
+    return mockVoice(`voice_mock_${Date.now().toString(36)}`, {
+      name: body.name,
+      role: body.role ?? null,
+      language: body.language ?? 'en',
+      description: body.description ?? null,
+      style: body.style ?? null,
+      ref_audio_path: body.ref_audio_path ?? null,
+      status: hasConsent ? 'active' : 'draft',
+      consent: {
+        hash: body.consent_hash ?? null,
+        scope: body.consent_scope ?? [],
+        signed_at: hasConsent ? body.consent_signed_at ?? MOCK_TS : null,
+        expires_at: body.expires_at ?? null,
+        revoked_at: null,
+      },
+    });
+  }
+
+  async designVoice(body: VoiceDesignBody): Promise<VoiceDesignOut> {
+    await delay(160);
+    const voice = mockVoice('voice_mock_design', {
+      name: body.name,
+      role: body.role ?? null,
+      language: body.language ?? 'en',
+      description: body.description,
+      style: body.style ?? null,
+      status: 'designed',
+      provider: 'fake-voice-design',
+      model: 'voice-design-fake',
+      consent: { hash: null, scope: [], signed_at: null, expires_at: null, revoked_at: null },
+      consent_valid: {
+        dubbing: { valid: false, reasons: ['voice_consent_missing', 'voice_consent_expiry_required'] },
+        clone: { valid: false, reasons: ['voice_consent_missing', 'voice_consent_expiry_required'] },
+      },
+    });
+    return { voice, design: { ...body, provider: 'fake-voice-design', model: 'voice-design-fake' } };
+  }
+
+  async cloneVoice(voiceId: string, body: VoiceCloneBody): Promise<VoiceCloneOut> {
+    await delay(140);
+    if (voiceId === 'voice_mock_2') {
+      this.fail(409, 'voice_consent_missing', '聲音卡缺少有效 clone 同意');
+    }
+    const voice = mockVoice(voiceId);
+    if (!voice.consent_valid.clone.valid) {
+      this.fail(409, 'voice_consent_missing', '聲音卡缺少有效 clone 同意');
+    }
+    const approval = mockApproval('apr_mock_clone', { target: voiceId, payload: { voice_id: voiceId, patch: { ...body } } });
+    return { status: 'pending_approval', approval_id: approval.id, approval, voice };
+  }
+
+  async revokeVoice(voiceId: string, body?: VoiceRevokeBody): Promise<VoiceRevokeOut> {
+    await delay(140);
+    const voice = mockVoice(voiceId, {
+      status: 'revoked',
+      consent: {
+        hash: 'consent_mock_hash_12345678',
+        scope: ['dubbing', 'clone'],
+        signed_at: MOCK_TS,
+        expires_at: '2027-12-31',
+        revoked_at: new Date().toISOString(),
+      },
+      consent_valid: {
+        dubbing: { valid: false, reasons: ['voice_consent_revoked'] },
+        clone: { valid: false, reasons: ['voice_consent_revoked'] },
+      },
+    });
+    void body;
+    return {
+      voice,
+      revoked_at: new Date().toISOString(),
+      cascade: { dubbing_jobs: ['dub_mock_1'], audio_assets: ['dub_mock_asset'], rejected_approvals: ['apr_mock_clone'] },
+      event: 'voice.consent_revoked',
+    };
+  }
+
+  async listApprovals(filters: { status?: string; type?: string } = {}): Promise<ApprovalOut[]> {
+    await delay(20);
+    const approvals = [
+      mockApproval('apr_mock_1', { type: 'voice_clone', target: 'voice_mock_1' }),
+      mockApproval('apr_mock_2', { type: 'external_export', target: 'skill_mock_1', status: 'approved', decided_by: 'admin', decided_at: MOCK_TS }),
+    ];
+    return approvals.filter((approval) => {
+      if (filters.status && approval.status !== filters.status) return false;
+      if (filters.type && approval.type !== filters.type) return false;
+      return true;
+    });
+  }
+
+  async getApproval(approvalId: string): Promise<ApprovalOut> {
+    await delay(20);
+    return mockApproval(approvalId);
+  }
+
+  async createApproval(body: ApprovalCreateBody): Promise<ApprovalOut> {
+    await delay(100);
+    return mockApproval(`apr_mock_${Date.now().toString(36)}`, {
+      type: body.type,
+      target: body.target,
+      payload: body.payload ?? {},
+    });
+  }
+
+  async approveApproval(approvalId: string): Promise<ApprovalDecisionOut> {
+    await delay(120);
+    const approval = mockApproval(approvalId, {
+      status: 'approved',
+      decided_by: 'mock-admin',
+      decided_at: new Date().toISOString(),
+    });
+    const out: ApprovalDecisionOut = { approval };
+    if (approval.type === 'voice_clone') out.voice = mockVoice(approval.target, { clone_status: 'cloned' });
+    return out;
+  }
+
+  async rejectApproval(approvalId: string, body?: ApprovalDecisionBody): Promise<ApprovalDecisionOut> {
+    await delay(120);
+    return {
+      approval: mockApproval(approvalId, {
+        status: 'rejected',
+        decided_by: 'mock-admin',
+        reason: body?.reason ?? null,
+        decided_at: new Date().toISOString(),
+      }),
+    };
+  }
+
+  async createDubbingJob(body: DubbingJobBody): Promise<DubbingJobOut> {
+    await delay(180);
+    return mockDubbingJob('dub_mock_created', body.episode_id, {
+      script_version: body.script_version,
+      target_language: body.target_language,
+      language: body.target_language,
+      voice_map: body.voice_map,
+      lip_sync: Boolean(body.lip_sync),
+    });
+  }
+
+  async dubEpisode(episodeId: string, body: DubbingEpisodeBody): Promise<DubbingJobOut> {
+    await delay(180);
+    return mockDubbingJob('dub_mock_episode', episodeId, {
+      script_version: body.script_version,
+      target_language: body.target_language,
+      language: body.target_language,
+      voice_map: body.voice_map,
+      lip_sync: Boolean(body.lip_sync),
+    });
+  }
+
+  async getDubbingJob(jobId: string): Promise<DubbingJobOut> {
+    await delay(20);
+    return mockDubbingJob(jobId, 'EP07');
+  }
+
+  async cancelDubbingJob(jobId: string, body?: DubbingCancelBody): Promise<DubbingJobOut> {
+    await delay(100);
+    void body;
+    return mockDubbingJob(jobId, 'EP07', { status: 'cancelled' });
+  }
+
+  async requestLipsync(_body?: Record<string, unknown>): Promise<unknown> {
+    await delay(40);
+    throw new ApiError(501, 'lipsync_planned', 'lipsync_planned', {
+      details: { planned: true, milestone: 'P1', route: 'POST /api/v1/audio/lipsync' },
+    });
+  }
+
+  /* 訓練 Skill 工坊 */
+
+  async listTrainingDatasets(): Promise<TrainingDatasetOut[]> {
+    await delay(20);
+    return [mockDataset('ds_mock_1'), mockDataset('ds_mock_2', { status: 'frozen', manifest_hash: 'c'.repeat(64), item_count: 2, train_count: 1, val_count: 1, frozen_at: MOCK_TS })];
+  }
+
+  async createTrainingDataset(body: TrainingDatasetCreateBody): Promise<TrainingDatasetOut> {
+    await delay(140);
+    return mockDataset(`ds_mock_${Date.now().toString(36)}`, {
+      name: body.name,
+      series_id: body.series_id ?? null,
+      kind: body.kind,
+      type: body.kind,
+      description: body.description ?? '',
+      license: body.license ?? null,
+      consent: body.consent ?? null,
+    });
+  }
+
+  async getTrainingDataset(datasetId: string): Promise<TrainingDatasetOut> {
+    await delay(20);
+    return mockDataset(datasetId, {
+      status: 'frozen',
+      manifest_hash: 'c'.repeat(64),
+      item_count: 1,
+      train_count: 1,
+      items: [mockDatasetItem(datasetId)],
+    });
+  }
+
+  async addTrainingDatasetItem(datasetId: string, body: TrainingDatasetItemBody): Promise<TrainingDatasetItemOut> {
+    await delay(120);
+    return mockDatasetItem(datasetId, {
+      source_type: body.source_type,
+      source_id: body.source_id,
+      source_review_id: body.source_review_id ?? null,
+      split: body.split ?? (body.negative ? 'val' : 'train'),
+      negative: Boolean(body.negative),
+      caption: body.caption ?? null,
+      tags: body.tags ?? [],
+      path: body.path ?? null,
+    });
+  }
+
+  async snapshotTrainingDataset(datasetId: string, body?: TrainingSnapshotBody): Promise<TrainingDatasetOut> {
+    await delay(140);
+    const manifest = {
+      dataset_id: datasetId,
+      manifest_hash: 'c'.repeat(64),
+      item_count: 1,
+      train_count: 1,
+      val_count: 0,
+      negative_count: 0,
+      note: body?.note ?? null,
+    };
+    return mockDataset(datasetId, {
+      status: 'frozen',
+      manifest_hash: 'c'.repeat(64),
+      manifest,
+      item_count: 1,
+      train_count: 1,
+      frozen_at: new Date().toISOString(),
+    });
+  }
+
+  async getTrainingDatasetManifest(datasetId: string): Promise<Record<string, unknown>> {
+    await delay(20);
+    return { dataset_id: datasetId, manifest_hash: 'c'.repeat(64), item_count: 1, items: [] };
+  }
+
+  async listTrainingJobs(filters: TrainingJobFilters = {}): Promise<TrainingJobOut[]> {
+    await delay(20);
+    const jobs = [mockTrainingJob('trj_mock_1')];
+    return filters.status ? jobs.filter((job) => job.status === filters.status) : jobs;
+  }
+
+  async createTrainingJob(body: TrainingJobCreateBody): Promise<TrainingJobOut> {
+    await delay(180);
+    return mockTrainingJob(`trj_mock_${Date.now().toString(36)}`, {
+      dataset_id: body.dataset_id,
+      skill_type: body.skill_type ?? null,
+      skill_name: body.skill_name ?? null,
+      base_model: body.base_model ?? null,
+      base_checkpoint: body.base_checkpoint ?? null,
+      trainer_adapter: body.trainer_adapter ?? 'fake-trainer',
+      config: { ...(body.config ?? {}) },
+      priority: body.priority ?? 0,
+      approval_status: body.require_approval ? 'pending' : 'not_required',
+      approval_id: body.require_approval ? 'apr_mock_training' : null,
+      status: body.auto_start === false ? 'queued' : 'succeeded',
+      progress: body.auto_start === false ? 0 : 100,
+    });
+  }
+
+  async getTrainingJob(jobId: string): Promise<TrainingJobOut> {
+    await delay(20);
+    return mockTrainingJob(jobId, { checkpoints: [mockCheckpoint(jobId)] });
+  }
+
+  async cancelTrainingJob(jobId: string, body?: TrainingJobCancelBody): Promise<TrainingJobOut> {
+    await delay(100);
+    void body;
+    return mockTrainingJob(jobId, { status: 'cancelled', progress: 40 });
+  }
+
+  async retryTrainingJob(jobId: string, body?: TrainingJobRetryBody): Promise<TrainingJobOut> {
+    await delay(120);
+    return mockTrainingJob(jobId, {
+      status: body?.auto_start === false ? 'queued' : 'succeeded',
+      retry_count: 1,
+      error: null,
+      error_code: null,
+    });
+  }
+
+  async evaluateTrainingJob(jobId: string, body?: TrainingEvalBody): Promise<TrainingEvalOut> {
+    await delay(160);
+    return mockEval(jobId, {
+      skill_id: body?.skill_id ?? null,
+      seed: body?.seed ?? 12345,
+      baseline_metrics: body?.baseline_metrics ?? null,
+      reviewer: body?.reviewer ?? 'mock-reviewer',
+    });
+  }
+
+  async listTrainingCheckpoints(jobId: string): Promise<TrainingCheckpointOut[]> {
+    await delay(20);
+    return [mockCheckpoint(jobId)];
+  }
+
+  async listTrainingSkills(filters: TrainingSkillFilters = {}): Promise<TrainingSkillOut[]> {
+    await delay(20);
+    const skills = [
+      mockSkill('skill_mock_1'),
+      mockSkill('skill_mock_2', { name: 'ollie-firstframe-qwen', semver: '1.0.0', trigger_word: '3dsrx', status: 'promoted', promoted_by: 'admin', promoted_at: MOCK_TS }),
+    ];
+    return skills.filter((skill) => {
+      if (filters.status && skill.status !== filters.status) return false;
+      if (filters.kind && skill.kind !== filters.kind) return false;
+      if (filters.trigger_word && skill.trigger_word !== filters.trigger_word) return false;
+      return true;
+    });
+  }
+
+  async createTrainingSkill(body: TrainingSkillCreateBody): Promise<TrainingSkillOut> {
+    await delay(140);
+    return mockSkill(`skill_mock_${Date.now().toString(36)}`, {
+      name: body.name,
+      kind: body.kind ?? 'lora',
+      base_model: body.base_model ?? null,
+      training_job_id: body.training_job_id ?? null,
+      job_id: body.training_job_id ?? null,
+      dataset_id: body.dataset_id ?? null,
+      semver: body.semver,
+      trigger_word: body.trigger_word,
+      recommended_strength: body.recommended_strength ?? 0.8,
+      known_failures: Array.isArray(body.known_failures) ? body.known_failures : [],
+      status: body.status ?? 'draft',
+    });
+  }
+
+  async getTrainingSkill(skillId: string): Promise<TrainingSkillOut> {
+    await delay(20);
+    return mockSkill(skillId);
+  }
+
+  async promoteTrainingSkill(skillId: string, body?: TrainingPromoteBody): Promise<TrainingSkillOut> {
+    await delay(140);
+    void body;
+    return mockSkill(skillId, { status: 'promoted', promoted_by: 'mock-admin', promoted_at: new Date().toISOString(), version: 2 });
+  }
+
+  async bakeTrainingSkill(skillId: string, body?: TrainingBakeBody): Promise<TrainingBakeOut> {
+    await delay(140);
+    return mockBake(skillId, body?.quant ?? 'int4');
+  }
+
+  async retireTrainingSkill(skillId: string, body?: TrainingRetireBody): Promise<TrainingSkillOut> {
+    await delay(120);
+    return mockSkill(skillId, { status: 'retired', retired_at: new Date().toISOString(), retire_reason: body?.reason ?? null });
+  }
+
+  async exportTrainingSkill(skillId: string, approvalRequestId?: string): Promise<TrainingExportOut> {
+    await delay(140);
+    return {
+      export_version: 1,
+      export_id: 'exp_mock_1',
+      generated_at: new Date().toISOString(),
+      generated_by: 'mock',
+      skill: mockSkill(skillId),
+      dataset: { id: 'ds_mock_1', manifest_hash: 'c'.repeat(64) },
+      training_job: null,
+      artifacts: [],
+      approval: approvalRequestId ? { ...mockApproval(approvalRequestId, { status: 'approved' }) } : null,
+      external_gpu: { required: true, owner_approval_required: true },
+      redactions: { secrets_removed: true },
+      contains_secrets: false,
+      approved: true,
+    };
+  }
 }
 
 /* ── SSE helper（fetch stream；帶 Bearer，避免 EventSource 不能帶 Authorization 的限制） ── */
@@ -2200,6 +4239,11 @@ export async function streamTelaEvents(options: StreamEventsOptions = {}): Promi
 /** EventSource 版 URL（注意：瀏覽器 EventSource 無法自訂 Authorization header；需同源 proxy 或另走 token 方案） */
 export function eventsUrl(since = 0): string {
   return `${getApiBaseUrl()}/events?since=${Math.max(0, since)}&timeout=${SSE_TIMEOUT_SECONDS}`;
+}
+
+/** Artifact 內容 URL（GET /episodes/{ep}/artifacts/{id}/content；下載連結需自行帶 Bearer token 或走同源 proxy）。 */
+export function artifactContentUrl(episodeId: string, artifactId: string): string {
+  return `${getApiBaseUrl()}/episodes/${encodeURIComponent(episodeId)}/artifacts/${encodeURIComponent(artifactId)}/content`;
 }
 
 /* ── 工廠與全域單例 ─────────────────────────────────────── */

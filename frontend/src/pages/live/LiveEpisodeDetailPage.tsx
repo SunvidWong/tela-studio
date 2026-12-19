@@ -797,11 +797,22 @@ export function LiveEpisodeDetailPage({ onNavigate }: PageProps) {
             )}
           </Panel>
 
-          <Panel title="剪輯／音軌／後期（後端待接）" subtitle="此 integration branch 尚未載入 cuts／tracks／assemble 路由。">
+          <Panel title="剪輯／音軌／後期（已接通 delivery 路由）" subtitle="cuts／tracks／assemble／subtitles／dialogue-check／deliver／resolve-export／artifacts 已由 delivery 路由提供，操作集中在「剪輯時間線（Live）」頁。">
             <div className="stack">
-              <BackendPendingNote>
-                選片集與 tracks[]（native／dialogue／music／sfx）、變更影響預覽、assemble／subtitles／dialogue-check／deliver：後端尚無對應 /api/v1 路由，維持 mock 展示（剪輯時間線頁）。
-              </BackendPendingNote>
+              <InfoNote tone="info">
+                選片集與 tracks[]（native／dialogue／music／sfx）、變更影響預覽、assemble／subtitles／dialogue-check／deliver、Resolve 匯出與 artifacts 已接通；請到剪輯時間線頁操作（會沿用目前選取的集數 {episodeId ?? '—'}）。
+              </InfoNote>
+              <ActionRow>
+                <button type="button" className="btn btn-primary" onClick={() => onNavigate('timeline')}>
+                  前往剪輯時間線 →
+                </button>
+                <button type="button" className="btn" onClick={() => onNavigate('music')}>
+                  音樂與音效 →
+                </button>
+                <button type="button" className="btn" onClick={() => onNavigate('voice')}>
+                  配音與聲音 →
+                </button>
+              </ActionRow>
               <BackendPendingNote>首幀圖片上傳、換首幀、asset 縮圖與播放器預覽（/assets）尚未提供。</BackendPendingNote>
             </div>
           </Panel>
