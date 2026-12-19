@@ -3,15 +3,16 @@
 The W1 smoke test already covers core/providers/audio/engine/jobs. This file
 adds the W2 integration surface:
 
-1. the single FastAPI app mounts core, pipeline and reviews routers together
+1. the single FastAPI app mounts generation, core, pipeline and reviews routers together
    (no duplicate operation ids, no shadowed routes) and imports every module;
 2. the core ``0001_initial.sql`` migration, the pipeline ``ALTER``/new-table
-   helper and the reviews ``ALTER``/index helper compose in any order and stay
-   idempotent when re-run;
+   helper, the reviews ``ALTER``/index helper and the generation ``gen_*``
+   schema helper compose in any order and stay idempotent when re-run;
 3. a deterministic cross-module flow without any real LLM/VLM:
    series -> episode -> script -> validate -> prompt tasks -> core
-   claim/submit -> reviews Q0 gate -> reviews Q2 queue -> verdict (optimistic
-   lock + idempotency) -> audit report -> shared event log.
+   claim/submit -> generation mock render -> reviews Q0 gate -> reviews Q2
+   queue -> verdict (optimistic lock + idempotency) -> audit report -> shared
+   event log.
 
 Only mocks/fakes are used; no ffmpeg, Ollama or tela binary is required.
 """
@@ -25,6 +26,7 @@ import pytest
 
 from app.core.auth import provision
 from app.core.db import Database
+from app.generation.store import init_schema as generation_init_schema
 from app.pipeline import migrations as pipeline_migrations
 from app.reviews import migrations as review_migrations
 from app.reviews import repository
@@ -123,13 +125,29 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
     assert response.status_code == 200
     paths = response.json()["paths"]
 
-    # Core, pipeline and reviews routes are all present on the same app.
+    # Generation, core, pipeline and reviews routes are all present on one app.
     for path in (
         BASE + "/health",
         BASE + "/prompt-tasks/{id}/claim",
         BASE + "/prompt-tasks/{id}",
         BASE + "/events",
         BASE + "/jobs",
+        BASE + "/jobs/{job_id}",
+        BASE + "/jobs/{job_id}/cancel",
+        BASE + "/engines",
+        BASE + "/engines/{engine_id}/probe",
+        BASE + "/engines/{engine_id}/free",
+        BASE + "/shots/{shot_id}/render",
+        BASE + "/shots/{shot_id}/retake",
+        BASE + "/shots/{shot_id}/renders",
+        BASE + "/renders",
+        BASE + "/renders/{render_id}",
+        BASE + "/providers",
+        BASE + "/providers/{provider_id}/models",
+        BASE + "/providers/{provider_id}/test",
+        BASE + "/model-routes",
+        BASE + "/model-routes/{task}",
+        BASE + "/usage",
         BASE + "/series",
         BASE + "/series/{series_id}/episodes",
         BASE + "/episodes/{episode_id}/script",
@@ -154,9 +172,26 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
     # Health still answers with every router mounted.
     assert client.get(BASE + "/health").json() == {"status": "ok"}
 
+    # First use of each router applies its lazy schema extension; the
+    # generation lifespan hook has already created its own tables.
+    assert client.get(BASE + "/rule-sets").status_code == 200
+    assert client.get(BASE + "/reviews/queue").status_code == 200
+    with client.app.state.db.connect() as db:
+        tables = _tables(db)
+    assert {
+        "gen_job",
+        "gen_render",
+        "gen_model_route",
+        "gen_usage_meta",
+        "provider_call_ledger",
+        "script_version",
+        "reviews_schema",
+    } <= tables
+
     # Every W1/W2 backend module imports cleanly alongside the others.
     import app.audio.contracts  # noqa: F401
     import app.engine.mock  # noqa: F401
+    import app.generation.service  # noqa: F401
     import app.mcp_server.tools  # noqa: F401
     import app.pipeline.service  # noqa: F401
     import app.providers.fake  # noqa: F401
@@ -201,6 +236,25 @@ def test_w2_schema_extensions_compose_and_are_idempotent(tmp_path):
         pipeline_migrations.ensure_schema(conn)
     review_migrations.ensure_schema(second)
     _assert_composed_schema(second)
+
+    # Generation's gen_* helper is independent and re-runnable in both orders.
+    generation_init_schema(first)
+    generation_init_schema(first)
+    generation_init_schema(second)
+    with first.connect() as conn:
+        assert {
+            "gen_job",
+            "gen_render",
+            "gen_model_route",
+            "gen_usage_meta",
+        } <= _tables(conn)
+    with second.connect() as conn:
+        assert {
+            "gen_job",
+            "gen_render",
+            "gen_model_route",
+            "gen_usage_meta",
+        } <= _tables(conn)
 
 
 def test_w2_cross_module_series_script_prompt_reviews_flow(client):
@@ -316,6 +370,49 @@ def test_w2_cross_module_series_script_prompt_reviews_flow(client):
     assert listed_task["prompt"] == GOOD_PROMPT
     assert listed_task["payload"]["script_version"] == 1
 
+    # 3b. generation: render the shot using the submitted prompt (mock engine).
+    render_submit = client.post(
+        f"{BASE}/shots/EP01-01/render",
+        json={"type": "video", "seed": 7, "gpu": {"vram_mb": 8960, "mode": "shared"}},
+        headers=_auth(writer, **{"Idempotency-Key": "w2-render-1"}),
+    )
+    assert render_submit.status_code == 202, render_submit.text
+    queued = render_submit.json()
+    assert queued["status"] == "queued"
+    assert queued["series_id"] == "s1" and queued["shot_id"] == "EP01-01"
+    job_id, render_id = queued["job_id"], queued["render_id"]
+
+    outcome = client.app.state.generation.run_once()
+    assert outcome is not None and outcome.state == "succeeded"
+
+    # Core job/render mirrors and generation records agree in the shared DB.
+    with client.app.state.db.connect() as db:
+        job_row = dict(db.execute("SELECT * FROM job WHERE id=?", (job_id,)).fetchone())
+        render_row = dict(
+            db.execute("SELECT * FROM render WHERE id=?", (render_id,)).fetchone()
+        )
+        gen_render_row = dict(
+            db.execute("SELECT * FROM gen_render WHERE id=?", (render_id,)).fetchone()
+        )
+    assert job_row["status"] == "succeeded" and job_row["type"] == "render"
+    assert job_row["series_id"] == "s1" and job_row["target"] == "EP01-01"
+    assert render_row["status"] == "succeeded" and render_row["shot_id"] == "EP01-01"
+    assert gen_render_row["status"] == "succeeded"
+    assert gen_render_row["prompt"] == GOOD_PROMPT
+
+    # The extended generation /jobs handler is the effective GET /jobs route.
+    jobs = client.get(BASE + "/jobs", params={"status": "succeeded"}, headers=_auth(writer))
+    assert jobs.status_code == 200, jobs.text
+    assert [item["id"] for item in jobs.json()] == [job_id]
+    assert jobs.json()[0]["render_id"] == render_id
+    assert jobs.json()[0]["render"]["status"] == "succeeded"
+
+    fetched_render = client.get(
+        f"{BASE}/renders/{render_id}", headers=_auth(writer)
+    )
+    assert fetched_render.status_code == 200, fetched_render.text
+    assert fetched_render.json()["prompt"] == GOOD_PROMPT
+
     # 4. reviews: Q0 gate runs against the pipeline prompt task + core provenance.
     q0 = run_q0_gate(client.app.state.db, task_id)
     assert q0.passed is True and q0.blocked is False
@@ -418,6 +515,9 @@ def test_w2_cross_module_series_script_prompt_reviews_flow(client):
     assert "prompt_task.opened" in kinds
     assert "prompt_task.claimed" in kinds
     assert "prompt_task.submitted" in kinds
+    assert "job.queued" in kinds
+    assert "job.started" in kinds
+    assert "job.done" in kinds
     assert "review.recorded" in kinds
     assert "review.needed" in kinds
     assert "review.decided" in kinds
