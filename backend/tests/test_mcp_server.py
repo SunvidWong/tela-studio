@@ -421,7 +421,7 @@ async def test_fallback_serve_stdio_line_protocol():
     messages = [json.loads(line) for line in written]
     assert messages[0]["result"]["serverInfo"]["name"] == "tela-studio"
     assert messages[1]["error"]["code"] == -32700
-    assert len(messages[2]["result"]["tools"]) == 7
+    assert len(messages[2]["result"]["tools"]) == len(TOOL_NAMES)
     tool_payload = json.loads(messages[3]["result"]["content"][0]["text"])
     assert tool_payload["ok"] is True
     assert tool_payload["data"]["status"] == "done"

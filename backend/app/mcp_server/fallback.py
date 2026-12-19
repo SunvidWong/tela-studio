@@ -18,7 +18,7 @@ from .client import StudioApiClient
 from .tool_specs import TOOL_DESCRIPTIONS, TOOL_NAMES, TOOL_SCHEMAS
 from .tools import _fail, call_tool_by_name
 
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 
 ReadLine = Callable[[], Awaitable[str]]
@@ -42,7 +42,7 @@ def _jsonrpc_error(msg_id: Any, code: int, message: str, data: Any = None) -> di
 
 
 class FallbackMCPServer:
-    """SDK-free MCP server exposing the same seven tools over stdio."""
+    """SDK-free MCP server exposing the same tool catalog over stdio."""
 
     def __init__(
         self,

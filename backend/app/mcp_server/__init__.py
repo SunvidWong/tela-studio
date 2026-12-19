@@ -1,4 +1,4 @@
-"""Tela Studio MCP server package (MVP 7 tools).
+"""Tela Studio MCP server package (7 MVP tools + W3 REST expansion).
 
 Public entry points:
 - ``app.mcp_server.client.StudioApiClient``: REST client for ``/api/v1``.
@@ -22,4 +22,4 @@ __all__ = [
     "StudioApiClient",
     "StudioApiError",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"
