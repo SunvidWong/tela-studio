@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage*
+*.egg-info/
+build/
+dist/
+.env
+.env.*
+secrets/
+*.db*
+*.sqlite*
+.DS_Store
