@@ -62,3 +62,12 @@ export function parseCommaList(value: string): string[] {
     .map((item) => item.trim())
     .filter(Boolean);
 }
+
+export function formatBytes(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KiB`;
+  if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(2)} MiB`;
+  if (value < 1024 ** 4) return `${(value / 1024 ** 3).toFixed(2)} GiB`;
+  return `${(value / 1024 ** 4).toFixed(2)} TiB`;
+}

@@ -4,6 +4,8 @@ import { renderToString } from 'react-dom/server';
 import { Shell } from './components/Shell';
 import { ApiConnectionPanel } from './components/ApiConnectionPanel';
 import { AssetPreview } from './components/AssetPreview';
+import { LibraryAssetPreview } from './components/LibraryAssetPreview';
+import { LiveOperationsPanel } from './components/LiveOperations';
 import {
   ApiError,
   HttpTelaApi,
@@ -12,6 +14,7 @@ import {
   assetBlobPath,
   createApiClient,
   describeApiError,
+  libraryAssetBlobPath,
   maskToken,
   parseSseText,
   validatePromptText,
@@ -498,6 +501,354 @@ export async function runSmoke(): Promise<{
     const srtAsset = (await api.listAssets({ kind: 'srt', limit: 10 })).items[0];
     check(Boolean(srtAsset) && assetMediaKind(srtAsset) === 'text', 'assetMediaKind srt text');
 
+    // W4 Library：角色卡／場景卡（mock 不發 HTTP）
+    const characters = await api.listLibraryCharacters();
+    check(characters.length >= 2 && characters[0].reference_images.length >= 1, 'mock library characters list');
+    const createdChar = await api.createLibraryCharacter({
+      name: 'Smoke 角色',
+      role: 'smoke',
+      prompt_tokens: ['3dsrx'],
+      reference_images: [{ path: 'library/characters/smoke/ref.png', caption: 'smoke' }],
+      tags: ['smoke'],
+    });
+    check(createdChar.id.startsWith('char_mock_') && createdChar.version === 1, 'mock create character');
+    const charDetail = await api.getLibraryCharacter(createdChar.id);
+    check(
+      charDetail.id === createdChar.id && charDetail.reference_images[0]?.path === 'library/characters/smoke/ref.png',
+      'mock character detail reference_images metadata',
+    );
+    const patchedChar = await api.patchLibraryCharacter(createdChar.id, {
+      description: 'updated',
+      expected_version: 1,
+    });
+    check(patchedChar.version === 2 && patchedChar.description === 'updated', 'mock patch character');
+    let charStale409 = false;
+    try {
+      await api.patchLibraryCharacter(createdChar.id, { name: 'x', expected_version: 1 });
+    } catch (err) {
+      charStale409 = err instanceof ApiError && err.status === 409 && err.code === 'stale_version';
+    }
+    check(charStale409, 'mock character stale_version 409');
+    let charConflict409 = false;
+    try {
+      await api.createLibraryCharacter({ name: 'Ollie' });
+    } catch (err) {
+      charConflict409 = err instanceof ApiError && err.status === 409 && err.code === 'name_conflict';
+    }
+    check(charConflict409, 'mock character name_conflict 409');
+    const archivedChar = await api.patchLibraryCharacter(createdChar.id, {
+      status: 'archived',
+      expected_version: 2,
+    });
+    check(archivedChar.status === 'archived' && archivedChar.version === 3, 'mock character archive');
+    const deletedChar = await api.deleteLibraryCharacter(createdChar.id);
+    check(deletedChar.deleted && !deletedChar.already_deleted, 'mock delete character');
+    const deletedCharAgain = await api.deleteLibraryCharacter(createdChar.id);
+    check(deletedCharAgain.already_deleted === true, 'mock delete character already_deleted');
+
+    const scenes = await api.listLibraryScenes();
+    check(scenes.length >= 2 && scenes.some((scene) => scene.location !== null), 'mock library scenes list');
+    const createdScene = await api.createLibraryScene({
+      name: 'Smoke 場景',
+      location: 'test',
+      reference_images: [{ path: 'library/scenes/smoke/ref.png' }],
+    });
+    const patchedScene = await api.patchLibraryScene(createdScene.id, { lighting: 'moon', expected_version: 1 });
+    check(patchedScene.version === 2 && patchedScene.lighting === 'moon', 'mock patch scene');
+    const sceneDetail = await api.getLibraryScene(createdScene.id);
+    check(sceneDetail.id === createdScene.id, 'mock scene detail');
+    const deletedScene = await api.deleteLibraryScene(createdScene.id);
+    check(deletedScene.deleted && !deletedScene.already_deleted, 'mock delete scene');
+
+    // W4 模型註冊（checkpoint／LoRA）
+    const models = await api.listLibraryModels();
+    check(
+      models.length >= 2 && models.some((model) => model.availability === false) && models.some((model) => model.availability === true),
+      'mock library models availability flag',
+    );
+    const ckpts = await api.listLibraryCheckpoints();
+    const loras = await api.listLibraryLoras();
+    check(
+      ckpts.length >= 1 && ckpts.every((model) => model.kind === 'checkpoint') && loras.every((model) => model.kind === 'lora'),
+      'mock checkpoints/loras kind filter',
+    );
+    const newLora = await api.createLibraryLora({
+      name: 'smoke-lora',
+      path: 'models/loras/smoke.safetensors',
+      base_model: 'qwen-image-2.1',
+      trigger_word: 'smoke',
+      recommended_strength: 0.7,
+      license_status: 'unverified',
+    });
+    check(newLora.kind === 'lora' && newLora.availability === true, 'mock register lora');
+    const missingLora = await api.createLibraryLora({
+      name: 'smoke-missing',
+      path: 'models/loras/missing/x.safetensors',
+    });
+    check(missingLora.availability === false, 'mock availability=false for missing path');
+    let invalidPath422 = false;
+    try {
+      await api.createLibraryCheckpoint({ name: 'bad-path', path: '../escape.safetensors' });
+    } catch (err) {
+      invalidPath422 = err instanceof ApiError && err.status === 422 && err.code === 'invalid_path';
+    }
+    check(invalidPath422, 'mock model invalid_path 422');
+    let modelConflict409 = false;
+    try {
+      await api.createLibraryCheckpoint({ name: 'h3-int4-fast8', path: 'models/checkpoints/other.safetensors' });
+    } catch (err) {
+      modelConflict409 = err instanceof ApiError && err.status === 409 && err.code === 'model_conflict';
+    }
+    check(modelConflict409, 'mock model_conflict 409');
+    const patchedLora = await api.patchLibraryLora(newLora.id, {
+      notes: 'patched',
+      recommended_strength: 0.9,
+      expected_version: 1,
+    });
+    check(
+      patchedLora.version === 2 && patchedLora.notes === 'patched' && patchedLora.recommended_strength === 0.9,
+      'mock patch lora',
+    );
+    const modelDetail = await api.getLibraryModel(newLora.id);
+    check(modelDetail.id === newLora.id, 'mock model detail');
+    const deletedLora = await api.deleteLibraryLora(newLora.id);
+    check(deletedLora.deleted && !deletedLora.already_deleted, 'mock delete lora');
+
+    // W4 上傳與 library assets／license
+    const uploadText = 'data:text/plain;base64,SGVsbG8gdGVsYQ==';
+    const uploaded = await api.uploadLibraryAsset({
+      filename: 'smoke.txt',
+      content_type: 'text/plain',
+      data_base64: uploadText,
+      tags: ['smoke'],
+      notes: 'upload smoke',
+    });
+    check(
+      uploaded.kind === 'text' && uploaded.size_bytes > 0 && uploaded.sha256.length === 64 && uploaded.reused === false,
+      'mock upload library asset',
+    );
+    const uploadedAgain = await api.uploadLibraryAsset({
+      filename: 'smoke.txt',
+      content_type: 'text/plain',
+      data_base64: uploadText,
+    });
+    check(uploadedAgain.reused === true && uploadedAgain.id === uploaded.id, 'mock upload reused same sha+filename');
+    const uploadedSecond = await api.uploadLibraryAsset({
+      filename: 'smoke2.txt',
+      content_type: 'text/plain',
+      data_base64: 'data:text/plain;base64,QW5vdGhlcg==',
+    });
+    check(uploadedSecond.reused === false && uploadedSecond.id !== uploaded.id, 'mock upload second library asset');
+    let upload413 = false;
+    try {
+      await api.uploadLibraryAsset({ filename: 'huge.bin', data_base64: 'A'.repeat(36_000_000) });
+    } catch (err) {
+      upload413 = err instanceof ApiError && err.status === 413 && err.code === 'payload_too_large';
+    }
+    check(upload413, 'mock upload payload_too_large 413');
+    const libAssetsPage = await api.listLibraryAssets({ limit: 2, offset: 0 });
+    check(
+      libAssetsPage.items.length === 2 &&
+        libAssetsPage.total !== null &&
+        libAssetsPage.total >= 2 &&
+        libAssetsPage.headersAvailable === true &&
+        libAssetsPage.nextOffset === 2,
+      'mock library assets pagination',
+    );
+    const libAssetsPage2 = await api.listLibraryAssets({ limit: 2, offset: 2 });
+    check(
+      libAssetsPage2.items.length >= 1 && libAssetsPage2.items[0].id !== libAssetsPage.items[0].id,
+      'mock library assets page 2',
+    );
+    const libTextFilter = await api.listLibraryAssets({ kind: 'text', limit: 50 });
+    check(
+      libTextFilter.items.length >= 1 && libTextFilter.items.every((asset) => asset.kind === 'text'),
+      'mock library assets kind filter',
+    );
+    const libAssetDetail = await api.getLibraryAsset(uploaded.id);
+    check(
+      libAssetDetail.id === uploaded.id && libAssetDetail.content_url.includes(`/library/assets/${uploaded.id}/content`),
+      'mock library asset detail + urls',
+    );
+    const libThumb = await api.fetchLibraryAssetBlob(uploaded.id, 'thumb');
+    check(libThumb.contentType.startsWith('image/svg+xml') && libThumb.blob.size > 0, 'mock library asset thumb blob');
+    const libContent = await api.fetchLibraryAssetBlob(uploaded.id, 'content');
+    check(libContent.contentType.startsWith('text/plain') && libContent.blob.size > 0, 'mock library asset content blob');
+    const licenseResult = await api.setLibraryAssetLicense(uploaded.id, {
+      license_status: 'verified',
+      evidence: 'smoke license evidence',
+      notes: 'smoke ok',
+      expected_version: 1,
+    });
+    check(
+      licenseResult.license_status === 'verified' &&
+        licenseResult.synced.includes('library_asset') &&
+        licenseResult.verified_by === 'mock-admin' &&
+        licenseResult.asset?.license_status === 'verified' &&
+        licenseResult.asset?.license.notes === 'smoke ok',
+      'mock library asset license verified',
+    );
+    let licenseStale409 = false;
+    try {
+      await api.setLibraryAssetLicense(uploaded.id, { license_status: 'rejected', expected_version: 1 });
+    } catch (err) {
+      licenseStale409 = err instanceof ApiError && err.status === 409 && err.code === 'stale_version';
+    }
+    check(licenseStale409, 'mock license update stale_version 409');
+    const modelLicense = await api.setLibraryAssetLicense('mdl_mock_lora_3dsrx', {
+      license_status: 'restricted',
+      notes: 'model license',
+    });
+    check(
+      modelLicense.synced.includes('library_model') && modelLicense.model?.license_status === 'restricted',
+      'mock library model license sync',
+    );
+    const softDeleted = await api.deleteLibraryAsset(uploaded.id);
+    check(
+      softDeleted.deleted && softDeleted.already_deleted === false && softDeleted.purged === false,
+      'mock soft delete library asset',
+    );
+    const purged = await api.deleteLibraryAsset(uploaded.id, { purge: true });
+    check(purged.already_deleted === true && purged.purged === true, 'mock purge library asset');
+    let deletedAsset404 = false;
+    try {
+      await api.getLibraryAsset(uploaded.id);
+    } catch (err) {
+      deletedAsset404 = err instanceof ApiError && err.status === 404;
+    }
+    check(deletedAsset404, 'mock deleted library asset 404');
+    check(
+      libraryAssetBlobPath('a b', 'thumb', '/api/v1') === '/api/v1/library/assets/a%20b/thumb',
+      'libraryAssetBlobPath helper encodes id',
+    );
+
+    // W4 聲音卡 PATCH／同意 metadata、Skill PATCH
+    const patchedVoice = await api.patchVoice('voice_mock_1', {
+      name: 'Ollie 聲音卡 v2',
+      tags: ['ollie', 'smoke'],
+      expected_version: 1,
+    });
+    check(
+      patchedVoice.version === 2 && patchedVoice.name === 'Ollie 聲音卡 v2' && patchedVoice.tags.includes('smoke'),
+      'mock patch voice',
+    );
+    let voiceStale409 = false;
+    try {
+      await api.patchVoice('voice_mock_1', { name: 'x', expected_version: 1 });
+    } catch (err) {
+      voiceStale409 = err instanceof ApiError && err.status === 409 && err.code === 'stale_version';
+    }
+    check(voiceStale409, 'mock patch voice stale_version 409');
+    let voiceRevoked409 = false;
+    try {
+      await api.updateVoiceConsent('voice_revoked', {
+        consent_hash: 'consent_hash_1234',
+        consent_scope: ['dubbing'],
+        expires_at: '2027-12-31',
+      });
+    } catch (err) {
+      voiceRevoked409 = err instanceof ApiError && err.status === 409 && err.code === 'voice_consent_revoked';
+    }
+    check(voiceRevoked409, 'mock voice consent revoked 409');
+    let voiceConsent422 = false;
+    try {
+      await api.updateVoiceConsent('voice_mock_1', {
+        consent_hash: 'x',
+        consent_scope: [],
+        expires_at: 'bad',
+      });
+    } catch (err) {
+      voiceConsent422 = err instanceof ApiError && err.status === 422;
+    }
+    check(voiceConsent422, 'mock voice consent validation 422');
+    const consentResult = await api.updateVoiceConsent('voice_mock_2', {
+      consent_hash: 'consent_hash_smoke_1',
+      consent_scope: ['dubbing', 'clone'],
+      purpose: 'smoke dubbing',
+      expires_at: '2027-12-31',
+      consent_signed_at: '2026-12-19',
+      attachment: {
+        filename: 'consent.pdf',
+        path: 'library/voices/consent/consent.pdf',
+        sha256: 'f'.repeat(64),
+        signed_by: 'owner',
+      },
+      expected_version: 1,
+    });
+    check(
+      consentResult.voice.status === 'active' &&
+        consentResult.consent.id.startsWith('vc_') &&
+        consentResult.consent.attachment?.filename === 'consent.pdf' &&
+        consentResult.consent.consent_scope.includes('clone') &&
+        consentResult.event === 'voice.consent_updated',
+      'mock voice consent metadata update',
+    );
+    check(!JSON.stringify(consentResult).includes('SGVsbG8'), 'mock consent result must not include document contents');
+
+    const patchedSkill = await api.patchTrainingSkill('skill_mock_1', {
+      trigger_word: '3dsrx_new',
+      recommended_strength: 0.65,
+      compatible_engine_versions: ['tela 0.5.21'],
+      known_failures: ['x'],
+      prohibited_uses: ['y'],
+      notes: 'smoke patch',
+      tags: ['smoke'],
+      license: 'internal-approved',
+      expected_version: 1,
+    });
+    check(
+      patchedSkill.version === 2 &&
+        patchedSkill.trigger_word === '3dsrx_new' &&
+        patchedSkill.recommended_strength === 0.65 &&
+        patchedSkill.tags.includes('smoke') &&
+        patchedSkill.notes === 'smoke patch',
+      'mock patch skill metadata',
+    );
+    let triggerConflict409 = false;
+    try {
+      await api.patchTrainingSkill('skill_mock_1', { trigger_word: '3dsrx', expected_version: 2 });
+    } catch (err) {
+      triggerConflict409 = err instanceof ApiError && err.status === 409 && err.code === 'trigger_word_conflict';
+    }
+    check(triggerConflict409, 'mock patch skill trigger_word_conflict 409');
+    let skillStale409 = false;
+    try {
+      await api.patchTrainingSkill('skill_mock_1', { notes: 'x', expected_version: 1 });
+    } catch (err) {
+      skillStale409 = err instanceof ApiError && err.status === 409 && err.code === 'stale_version';
+    }
+    check(skillStale409, 'mock patch skill stale_version 409');
+
+    // W4 Operations（唯讀；C: 掃描不得假裝有結果）
+    const disk = await api.systemDisk();
+    check(
+      disk.path.length > 0 &&
+        disk.total_bytes > 0 &&
+        disk.free_bytes > 0 &&
+        disk.used_bytes > 0 &&
+        disk.read_only === true,
+      'mock system disk shape',
+    );
+    const cscan = await api.systemCScan();
+    check(
+      cscan.status === 'unknown' && cscan.scan_executed === false && cscan.allowlist.length === 0 && cscan.source === null,
+      'mock c-scan unknown / not faked',
+    );
+    const backups = await api.systemBackups();
+    check(backups.status === 'none' && backups.count === 0 && backups.backups.length === 0, 'mock backups none');
+    const gpuLeases = await api.listGpuLeases();
+    check(
+      gpuLeases.counts.active + gpuLeases.counts.released + gpuLeases.counts.expired + gpuLeases.counts.other ===
+        gpuLeases.total &&
+        gpuLeases.leases.every((lease) => !('lease_token' in lease)),
+      'mock gpu leases shape (token presence only)',
+    );
+    const activeLeases = await api.listGpuLeases({ active: true });
+    check(
+      activeLeases.leases.length >= 1 && activeLeases.leases.every((lease) => lease.state === 'active' && !lease.expired),
+      'mock gpu leases active filter',
+    );
+
     checks.push(`mock endpoints: engines=${engines.length}, series=${series.length}, tasks=${tasks.length}, reviews=${reviews.length}, jobs=${jobs.length}, routes=${routes.length}, usage=${usage.count}, cuts=${cuts.count}, artifacts=${artifacts.count}, voices=${voices.length}, approvals=${approvals.length}, datasets=${datasets.length}, trainingJobs=${trainingJobs.length}, skills=${skills.length}, apiKeys=${afterCreate.length}, connections=${connections.length}, audit=${auditAll.count}, assets=${assetPage.total ?? assetPage.items.length}`);
   } finally {
     globalThis.fetch = originalFetch;
@@ -538,6 +889,28 @@ export async function runSmoke(): Promise<{
   check(previewHtml.includes('Asset 詳情與預覽') && previewHtml.includes('audio_m1'), 'AssetPreview SSR renders asset info');
   check(previewHtml.includes('縮圖') && previewHtml.includes('載入內容預覽'), 'AssetPreview SSR renders thumb/content placeholders');
   check(!previewHtml.includes('Authorization: Bearer') && !previewHtml.includes('token='), 'AssetPreview must not embed token in URL');
+
+  // W4：LibraryAssetPreview 與 LiveOperationsPanel SSR（不執行 effect、不發 HTTP）
+  const libAssetForPreview = (await api.listLibraryAssets({ limit: 1, offset: 0 })).items[0];
+  check(Boolean(libAssetForPreview), 'mock library asset for preview');
+  const libPreviewHtml = renderToString(
+    createElement(LibraryAssetPreview, { asset: libAssetForPreview }),
+  );
+  check(
+    libPreviewHtml.includes('Library asset 詳情與預覽') && libPreviewHtml.includes(libAssetForPreview.id),
+    'LibraryAssetPreview SSR renders library asset info',
+  );
+  check(
+    libPreviewHtml.includes('縮圖') && libPreviewHtml.includes('載入內容預覽'),
+    'LibraryAssetPreview SSR renders thumb/content placeholders',
+  );
+  check(!libPreviewHtml.includes('token='), 'LibraryAssetPreview must not embed token in URL');
+  const opsHtml = renderToString(createElement(LiveOperationsPanel));
+  check(
+    opsHtml.includes('Operations 區塊說明') && opsHtml.includes('GET /system/disk'),
+    'LiveOperationsPanel SSR renders operations loading state',
+  );
+  check(!opsHtml.includes('模擬'), 'LiveOperationsPanel must not show mock simulation labels');
 
   // HttpTelaApi：用 fake fetch 驗證 GET /assets 分頁 header 與 asset blob fetch（不發真 HTTP）。
   const fakeCalls: { url: string; method: string; headers: Record<string, string> }[] = [];
@@ -613,6 +986,300 @@ export async function runSmoke(): Promise<{
   }
   checks.push('asset blob URL registry create/release OK; AssetPreview SSR OK; HttpTelaApi asset pagination/blob fetch (fake fetch, 0 real HTTP) OK');
 
+  // W4：HttpTelaApi Library／voice PATCH／consent／skill PATCH／operations（fake fetch；0 真 HTTP）
+  const w4Calls: {
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    body: string | null;
+  }[] = [];
+  const realFetchForW4 = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const headers: Record<string, string> = {};
+    if (init?.headers && typeof init.headers === 'object' && !Array.isArray(init.headers)) {
+      for (const [key, value] of Object.entries(init.headers as Record<string, string>)) {
+        headers[key] = String(value);
+      }
+    }
+    const method = init?.method ?? 'GET';
+    w4Calls.push({ url, method, headers, body: typeof init?.body === 'string' ? init.body : null });
+    const json = (status: number, payload: unknown, extra: Record<string, string> = {}) =>
+      new Response(JSON.stringify(payload), {
+        status,
+        headers: { 'Content-Type': 'application/json', ...extra },
+      });
+    if (url.endsWith('/library/characters') && method === 'POST') {
+      return json(201, { id: 'char_http_1', kind: 'character', name: 'HTTP 角色', version: 1 });
+    }
+    if (url.includes('/library/characters/char_1')) {
+      return json(409, {
+        code: 'stale_version',
+        message: 'stale_version',
+        details: { current_version: 3 },
+      });
+    }
+    if (url.includes('/library/assets?')) {
+      return json(
+        200,
+        [
+          {
+            id: 'asset_1',
+            kind: 'image',
+            filename: 'a.png',
+            content_type: 'image/png',
+            size_bytes: 3,
+            sha256: 'a'.repeat(64),
+            license_status: 'unverified',
+            license: { status: 'unverified', evidence: null, notes: null, verified_by: null, verified_at: null },
+            content_url: '/api/v1/library/assets/asset_1/content',
+            thumb_url: '/api/v1/library/assets/asset_1/thumb',
+          },
+        ],
+        { 'X-Total-Count': '9', 'X-Limit': '2', 'X-Offset': '0', 'X-Next-Offset': '2' },
+      );
+    }
+    if (url.includes('/library/assets/asset_1/thumb')) {
+      return new Response(new Blob(['<svg></svg>'], { type: 'image/svg+xml' }), {
+        status: 200,
+        headers: { 'Content-Type': 'image/svg+xml' },
+      });
+    }
+    if (url.endsWith('/library/uploads') && method === 'POST') {
+      return json(201, {
+        id: 'asset_upload_1',
+        kind: 'text',
+        filename: 'a.txt',
+        sha256: 'b'.repeat(64),
+        size_bytes: 5,
+        reused: false,
+      });
+    }
+    if (url.endsWith('/library/assets/asset_1?purge=true') && method === 'DELETE') {
+      return json(200, {
+        id: 'asset_1',
+        deleted: true,
+        already_deleted: false,
+        purged: true,
+        status: 'deleted',
+        deleted_at: '2026-12-19T00:00:00Z',
+        event: 'library.asset.deleted',
+      });
+    }
+    if (url.endsWith('/library/assets/asset_2') && method === 'DELETE') {
+      return json(200, {
+        id: 'asset_2',
+        deleted: true,
+        already_deleted: false,
+        purged: false,
+        status: 'deleted',
+        deleted_at: '2026-12-19T00:00:00Z',
+        event: 'library.asset.deleted',
+      });
+    }
+    if (url.endsWith('/library/assets/asset_1/license') && method === 'POST') {
+      return json(200, {
+        id: 'asset_1',
+        license_status: 'verified',
+        evidence: 'ev',
+        notes: 'n',
+        verified_by: 'admin',
+        verified_at: '2026-12-19T00:00:00Z',
+        synced: ['library_asset'],
+        skipped: [],
+        asset: null,
+        model: null,
+        event: 'library.license.updated',
+      });
+    }
+    if (url.endsWith('/voices/voice_1') && method === 'PATCH') {
+      return json(200, { id: 'voice_1', name: 'Voice P', version: 2 });
+    }
+    if (url.endsWith('/voices/voice_1/consent') && method === 'POST') {
+      return json(200, {
+        voice: { id: 'voice_1', version: 2 },
+        consent: { id: 'vc_http_1', consent_scope: ['dubbing'] },
+        event: 'voice.consent_updated',
+      });
+    }
+    if (url.endsWith('/training/skills/skill_1') && method === 'PATCH') {
+      return json(200, { id: 'skill_1', name: 'skill', version: 2, trigger_word: 'newtw' });
+    }
+    if (url.endsWith('/system/disk')) {
+      return json(200, { path: '/data', free_bytes: 10 });
+    }
+    if (url.endsWith('/system/c-scan')) {
+      return json(200, { status: 'unknown', scan_executed: false, allowlist: [] });
+    }
+    if (url.endsWith('/system/backups')) {
+      return json(200, { status: 'none', backups: [], count: 0 });
+    }
+    if (url.includes('/gpu/leases')) {
+      return json(200, {
+        leases: [],
+        count: 0,
+        total: 0,
+        counts: { active: 0, expired: 0, released: 0, other: 0 },
+        active_count: 0,
+      });
+    }
+    return json(404, { code: 'not_found', message: 'not_found', details: {} });
+  }) as typeof fetch;
+  try {
+    const liveHttpW4 = new HttpTelaApi('http://127.0.0.1:8000/api/v1', 500);
+    const httpChar = await liveHttpW4.createLibraryCharacter({ name: 'HTTP 角色' });
+    check(httpChar.id === 'char_http_1', 'HttpTelaApi createLibraryCharacter');
+    const createCall = w4Calls.find((call) => call.url.endsWith('/library/characters') && call.method === 'POST');
+    check(
+      Boolean(
+        createCall &&
+          createCall.headers['Idempotency-Key'] &&
+          createCall.headers['Content-Type'] === 'application/json',
+      ),
+      'HttpTelaApi library create sends Idempotency-Key + JSON content-type',
+    );
+    let httpStale409 = false;
+    try {
+      await liveHttpW4.patchLibraryCharacter('char_1', { name: 'x', expected_version: 1 });
+    } catch (err) {
+      httpStale409 =
+        err instanceof ApiError && err.status === 409 && err.code === 'stale_version' && err.details.current_version === 3;
+    }
+    check(httpStale409, 'HttpTelaApi library 409 stale_version mapping');
+    const httpAssets = await liveHttpW4.listLibraryAssets({ limit: 2, offset: 0, kind: 'image' });
+    check(
+      httpAssets.items.length === 1 &&
+        httpAssets.total === 9 &&
+        httpAssets.nextOffset === 2 &&
+        httpAssets.headersAvailable === true,
+      'HttpTelaApi listLibraryAssets parses pagination headers',
+    );
+    check(
+      w4Calls.some(
+        (call) => call.url === 'http://127.0.0.1:8000/api/v1/library/assets?limit=2&offset=0&kind=image',
+      ),
+      'HttpTelaApi listLibraryAssets url/query',
+    );
+    const httpLibBlob = await liveHttpW4.fetchLibraryAssetBlob('asset_1', 'thumb');
+    check(httpLibBlob.contentType === 'image/svg+xml' && httpLibBlob.blob.size > 0, 'HttpTelaApi fetchLibraryAssetBlob returns blob');
+    const httpBlobCall = w4Calls.find((call) => call.url.endsWith('/library/assets/asset_1/thumb'));
+    check(
+      Boolean(
+        httpBlobCall &&
+          httpBlobCall.method === 'GET' &&
+          !httpBlobCall.url.includes('token') &&
+          !httpBlobCall.url.includes('?') &&
+          (!httpBlobCall.headers.Authorization || httpBlobCall.headers.Authorization.startsWith('Bearer ')),
+      ),
+      'HttpTelaApi library blob uses Authorization header only (no token in URL)',
+    );
+    const httpUpload = await liveHttpW4.uploadLibraryAsset({
+      filename: 'a.txt',
+      content_type: 'text/plain',
+      data_base64: 'data:text/plain;base64,SGVsbG8=',
+    });
+    check(httpUpload.id === 'asset_upload_1' && httpUpload.reused === false, 'HttpTelaApi uploadLibraryAsset');
+    const uploadCall = w4Calls.find((call) => call.url.endsWith('/library/uploads') && call.method === 'POST');
+    check(
+      Boolean(
+        uploadCall &&
+          uploadCall.body &&
+          JSON.parse(uploadCall.body).data_base64.includes('SGVsbG8=') &&
+          uploadCall.headers['Idempotency-Key'],
+      ),
+      'HttpTelaApi upload sends base64 JSON body + Idempotency-Key',
+    );
+    const httpPurge = await liveHttpW4.deleteLibraryAsset('asset_1', { purge: true });
+    check(httpPurge.purged === true, 'HttpTelaApi deleteLibraryAsset purge result');
+    const purgeCall = w4Calls.find(
+      (call) => call.method === 'DELETE' && call.url.endsWith('/library/assets/asset_1?purge=true'),
+    );
+    check(Boolean(purgeCall && purgeCall.headers['Idempotency-Key']), 'HttpTelaApi purge DELETE query + Idempotency-Key');
+    const httpSoft = await liveHttpW4.deleteLibraryAsset('asset_2');
+    check(httpSoft.deleted === true && httpSoft.purged === false, 'HttpTelaApi soft delete library asset');
+    const httpLicense = await liveHttpW4.setLibraryAssetLicense('asset_1', {
+      license_status: 'verified',
+      evidence: 'ev',
+      notes: 'n',
+      expected_version: 2,
+    });
+    check(
+      httpLicense.license_status === 'verified' && httpLicense.synced.includes('library_asset'),
+      'HttpTelaApi setLibraryAssetLicense',
+    );
+    const licenseCall = w4Calls.find(
+      (call) => call.method === 'POST' && call.url.endsWith('/library/assets/asset_1/license'),
+    );
+    check(
+      Boolean(
+        licenseCall &&
+          licenseCall.body &&
+          JSON.parse(licenseCall.body).expected_version === 2 &&
+          licenseCall.headers['Idempotency-Key'],
+      ),
+      'HttpTelaApi license POST body + Idempotency-Key',
+    );
+    const httpVoice = await liveHttpW4.patchVoice('voice_1', { name: 'Voice P', expected_version: 1 });
+    check(httpVoice.version === 2 && httpVoice.id === 'voice_1', 'HttpTelaApi patchVoice');
+    const patchVoiceCall = w4Calls.find((call) => call.method === 'PATCH' && call.url.endsWith('/voices/voice_1'));
+    check(
+      Boolean(
+        patchVoiceCall &&
+          patchVoiceCall.body &&
+          JSON.parse(patchVoiceCall.body).expected_version === 1 &&
+          patchVoiceCall.headers['Idempotency-Key'],
+      ),
+      'HttpTelaApi patchVoice body + Idempotency-Key',
+    );
+    const httpConsent = await liveHttpW4.updateVoiceConsent('voice_1', {
+      consent_hash: 'consent_hash_http_1',
+      consent_scope: ['dubbing'],
+      expires_at: '2027-12-31',
+      expected_version: 1,
+    });
+    check(httpConsent.consent.id === 'vc_http_1', 'HttpTelaApi updateVoiceConsent');
+    const consentCall = w4Calls.find((call) => call.method === 'POST' && call.url.endsWith('/voices/voice_1/consent'));
+    check(
+      Boolean(
+        consentCall &&
+          consentCall.body &&
+          JSON.parse(consentCall.body).consent_hash === 'consent_hash_http_1' &&
+          consentCall.headers['Idempotency-Key'],
+      ),
+      'HttpTelaApi consent POST body + Idempotency-Key',
+    );
+    const httpSkill = await liveHttpW4.patchTrainingSkill('skill_1', { trigger_word: 'newtw', expected_version: 1 });
+    check(httpSkill.version === 2 && httpSkill.trigger_word === 'newtw', 'HttpTelaApi patchTrainingSkill');
+    const skillCall = w4Calls.find((call) => call.method === 'PATCH' && call.url.endsWith('/training/skills/skill_1'));
+    check(
+      Boolean(
+        skillCall &&
+          skillCall.body &&
+          JSON.parse(skillCall.body).trigger_word === 'newtw' &&
+          skillCall.headers['Idempotency-Key'],
+      ),
+      'HttpTelaApi skill PATCH body + Idempotency-Key',
+    );
+    const httpDisk = await liveHttpW4.systemDisk();
+    check(httpDisk.path === '/data' && httpDisk.free_bytes === 10, 'HttpTelaApi systemDisk');
+    const httpCScan = await liveHttpW4.systemCScan();
+    check(httpCScan.status === 'unknown' && httpCScan.scan_executed === false, 'HttpTelaApi systemCScan unknown');
+    const httpBackups = await liveHttpW4.systemBackups();
+    check(httpBackups.status === 'none' && httpBackups.count === 0, 'HttpTelaApi systemBackups none');
+    const httpLeases = await liveHttpW4.listGpuLeases({ active: true, limit: 50 });
+    check(httpLeases.count === 0 && httpLeases.total === 0, 'HttpTelaApi listGpuLeases');
+    check(
+      w4Calls.some((call) => call.url === 'http://127.0.0.1:8000/api/v1/gpu/leases?active=true&limit=50'),
+      'HttpTelaApi gpu leases query params',
+    );
+    check(w4Calls.every((call) => !call.url.includes('token')), 'HttpTelaApi W4 calls never put token in URL');
+  } finally {
+    globalThis.fetch = realFetchForW4;
+  }
+  checks.push(
+    'W4 library/voice/skill/ops HttpTelaApi fake fetch OK (characters/assets pagination/library blob Authorization/upload base64/purge query/license/voice PATCH+consent/skill PATCH/disk+c-scan+backups+gpu leases; 0 real HTTP)',
+  );
+
   const validPrompt = [
     'integrated_multimodal_description: 3dsrx, timeline 0.00s to 12.25s.',
     'overall_soundscape: clear dialogue.',
@@ -661,6 +1328,26 @@ export async function runSmoke(): Promise<{
   check(gateListInfo.problems.some((line) => line.includes('dialogue')) && gateListInfo.problems.some((line) => line.includes('gpu.mode')), 'describeApiError 422 missing/fields');
   const providerFailInfo = describeApiError(new ApiError(502, 'provider_failed'));
   check(providerFailInfo.status === 502, 'describeApiError 502 provider_failed');
+  const tooLargeInfo = describeApiError(
+    new ApiError(413, 'payload_too_large', 'payload_too_large', { details: { limit_bytes: 26214400 } }),
+  );
+  check(
+    tooLargeInfo.status === 413 && tooLargeInfo.problems.some((line) => line.includes('26214400')),
+    'describeApiError 413 payload_too_large',
+  );
+  const nameConflictInfo = describeApiError(new ApiError(409, 'name_conflict'));
+  check(nameConflictInfo.hint.includes('角色卡'), 'describeApiError 409 name_conflict hint');
+  const modelConflictInfo = describeApiError(new ApiError(409, 'model_conflict'));
+  check(modelConflictInfo.hint.includes('模型'), 'describeApiError 409 model_conflict hint');
+  const voiceRevokedInfo = describeApiError(new ApiError(409, 'voice_consent_revoked'));
+  check(voiceRevokedInfo.hint.includes('撤銷'), 'describeApiError 409 voice_consent_revoked hint');
+  const invalidPathInfo = describeApiError(
+    new ApiError(422, 'invalid_path', 'invalid_path', { details: { field: 'path', reason: 'not_inside_data_root' } }),
+  );
+  check(
+    invalidPathInfo.validation && invalidPathInfo.problems.some((line) => line.includes('path')),
+    'describeApiError 422 invalid_path field/reason',
+  );
 
   const sseBlocks = parseSseText(
     'retry: 2000\n\nid: 5\ndata: {"cursor":5,"type":"job.queued","target":"job_1","payload":{}}\n\n',

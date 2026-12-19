@@ -25,6 +25,13 @@ import type { AudioPolicy, EnvGuardItem, PathSetting } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
 import { api, describeApiError } from '../lib/api';
 import { ApiConnectionPanel } from '../components/ApiConnectionPanel';
+import {
+  LiveBackupsPanel,
+  LiveCScanPanel,
+  LiveDiskPanel,
+  LiveOpsStatGrid,
+  useLiveOperations,
+} from '../components/LiveOperations';
 
 type TabId = 'paths' | 'guard' | 'rules' | 'license';
 
@@ -43,6 +50,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
   const [audioPolicy, setAudioPolicy] = useState<AudioPolicy>(AUDIO_DEFAULT_POLICY);
   const [toggles, setToggles] = useState({ strictGuard: true, autoBackup: true, scanDaily: true });
   const [notice, pushNotice] = useNotice();
+  const ops = useLiveOperations(api.mode === 'live');
 
   const runHealthCheck = async () => {
     if (api.mode !== 'live') {
@@ -112,16 +120,20 @@ export function SettingsPage({ onNavigate }: PageProps) {
       <ApiConnectionPanel />
       {api.mode === 'live' && (
         <InfoNote tone="info">
-          Live 模式：本頁路徑規劃、C: 零寫入守衛、備份狀態與審核規則屬靜態規劃資料，後端目前無對應查詢端點（後端待接），僅作設定參考；API base、token 與連線測試見上方「API 連線與認證」。
+          Live 模式：磁碟用量（GET /system/disk）、C: 掃描 baseline 摘要（GET /system/c-scan）、備份摘要（GET /system/backups）與 GPU 租約（GET /gpu/leases）改為真實唯讀資料，沒有資料時顯示 unknown／尚未執行（不偽造掃描結果）；路徑規劃表、C: 守衛開關、音訊政策與審核規則仍是靜態規劃／尚未有寫入端點。API base、token 與連線測試見上方「API 連線與認證」。
         </InfoNote>
       )}
 
-      <div className="stat-grid stat-grid-4">
-        <StatTile label="根目錄" value="<tela-root>" hint="剩餘 1.86 TB；唯一開發／執行根目錄，不使用 C:" tone="ok" icon="◈" />
-        <StatTile label="C: 零寫入守衛" value={C_GUARD.state === 'ok' ? '正常' : '告警'} hint={`上次掃描 ${C_GUARD.lastScanAt} · 24h 新檔 ${C_GUARD.newFiles24h}`} tone={C_GUARD.state === 'ok' ? 'ok' : 'danger'} icon="⛨" />
-        <StatTile label="引擎" value={`tela ${ENGINE_STATUS.version}`} hint={`${ENGINE_STATUS.abi} · 版本鎖定 · ${ENGINE_STATUS.listen}`} tone="p0mvp" icon="▶" />
-        <StatTile label="備份" value={BACKUP_STATUS.restoreVerified ? '還原驗證通過' : '待驗證'} hint={`${BACKUP_STATUS.schedule} → ${BACKUP_STATUS.target}`} tone={BACKUP_STATUS.restoreVerified ? 'ok' : 'warn'} icon="⛁" />
-      </div>
+      {api.mode === 'live' ? (
+        <LiveOpsStatGrid ops={ops} />
+      ) : (
+        <div className="stat-grid stat-grid-4">
+          <StatTile label="根目錄" value="<tela-root>" hint="剩餘 1.86 TB；唯一開發／執行根目錄，不使用 C:" tone="ok" icon="◈" />
+          <StatTile label="C: 零寫入守衛" value={C_GUARD.state === 'ok' ? '正常' : '告警'} hint={`上次掃描 ${C_GUARD.lastScanAt} · 24h 新檔 ${C_GUARD.newFiles24h}`} tone={C_GUARD.state === 'ok' ? 'ok' : 'danger'} icon="⛨" />
+          <StatTile label="引擎" value={`tela ${ENGINE_STATUS.version}`} hint={`${ENGINE_STATUS.abi} · 版本鎖定 · ${ENGINE_STATUS.listen}`} tone="p0mvp" icon="▶" />
+          <StatTile label="備份" value={BACKUP_STATUS.restoreVerified ? '還原驗證通過' : '待驗證'} hint={`${BACKUP_STATUS.schedule} → ${BACKUP_STATUS.target}`} tone={BACKUP_STATUS.restoreVerified ? 'ok' : 'warn'} icon="⛁" />
+        </div>
+      )}
 
       <Tabs
         items={[
@@ -136,12 +148,16 @@ export function SettingsPage({ onNavigate }: PageProps) {
 
       {tab === 'paths' && (
         <>
+          {api.mode === 'live' && <LiveDiskPanel ops={ops} />}
           <Panel title="路徑規劃（不使用 C:）" subtitle="專案檔、快取、模型、工具、DB、備份全部落在 <tela-root>（可選 R: 歸檔、B: 備份）。" padded={false}>
             <Table columns={pathColumns} rows={PATH_SETTINGS} rowKey={(p) => p.key} dense />
             <div className="panel-foot-note">
               長路徑與中文空格需測試（subprocess 全用 list args，不拼 shell）；每個 adapter 加中文空格路徑測試；MVP 用服務帳號跑 acl-probe，失敗 fail-fast。
             </div>
           </Panel>
+          {api.mode === 'live' ? (
+            <LiveBackupsPanel ops={ops} />
+          ) : (
           <Panel title="備份狀態" subtitle="每日自動備份資料庫與關鍵 metadata 到 B:（含還原驗證腳本）；素材不自動刪除。">
             <div className="kv-grid">
               <div className="kv">
@@ -178,11 +194,20 @@ export function SettingsPage({ onNavigate }: PageProps) {
               </button>
             </ActionRow>
           </Panel>
+          )}
         </>
       )}
 
       {tab === 'guard' && (
         <>
+          {api.mode === 'live' ? (
+            <>
+              <LiveCScanPanel ops={ops} />
+              <InfoNote tone="info">
+                Live 模式：守衛開關、Job Object 測試與手動重新掃描目前沒有後端寫入端點（唯讀 baseline 摘要如上）；以下為靜態規劃參考，不假裝掃描結果。
+              </InfoNote>
+            </>
+          ) : (
           <Panel
             title="C: 零寫入守衛（P0-MVP）"
             subtitle="啟動自檢＋每日掃描 C: 近 24h 新檔（OS pagefile／崩潰傾印除外）；Job Object 子行程樹。"
@@ -229,6 +254,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
               </button>
             </ActionRow>
           </Panel>
+          )}
 
           <Panel
             title="子行程環境變數注入"

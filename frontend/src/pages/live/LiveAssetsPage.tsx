@@ -12,21 +12,21 @@ import {
   Tabs,
   type Column,
 } from '../../components/ui';
-import { BackendPendingNote, ErrorBlock, LoadingBlock } from '../../components/LiveStates';
+import { ErrorBlock, LoadingBlock } from '../../components/LiveStates';
 import { EpisodeSelect, JsonBlock, Kv } from '../../components/LiveHelpers';
 import { AssetPreview } from '../../components/AssetPreview';
 import { api, artifactContentUrl } from '../../lib/api';
 import type { ArtifactOut, AssetOut, AudioAssetOut, TrainingSkillOut, VoiceOut } from '../../lib/backendTypes';
 import { assetDisplayName, assetTypeLabel } from '../../lib/assetMedia';
-import { ASSETS } from '../../lib/mock';
 import { formatTimestamp, truncateText } from '../../lib/format';
 import type { PageProps } from '../../lib/nav';
 import { getSelectedEpisodeId, setSelectedEpisodeId } from '../../lib/selection';
 import { pickEpisodeId, useEpisodeOptions } from '../../lib/useEpisodes';
 import { useAction, useLiveResource } from '../../lib/useLive';
 import { NoticeBar, useNotice } from '../../lib/useNotice';
+import { CharactersPanel, LibraryAssetsPanel, ModelsRegistryPanel, ScenesPanel } from './LibraryPanels';
 
-type TabId = 'assets' | 'artifacts' | 'music' | 'skills' | 'voices' | 'mock';
+type TabId = 'assets' | 'characters' | 'scenes' | 'models' | 'library' | 'artifacts' | 'music' | 'skills' | 'voices';
 
 export function LiveAssetsPage({ onNavigate }: PageProps) {
   const episodeState = useEpisodeOptions();
@@ -320,7 +320,6 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
     { key: 'expires', header: '到期／撤銷', render: (voice) => <span className="mono small">{voice.consent.expires_at ?? '—'} / {formatTimestamp(voice.consent.revoked_at)}</span> },
   ];
 
-  const mockAssets = ASSETS.filter((asset) => asset.kind === '角色卡' || asset.kind === '場景卡' || asset.kind === '檢查點');
   const assets = assetsRes.data?.items ?? [];
   const artifacts = artifactsRes.data?.artifacts ?? [];
 
@@ -330,7 +329,7 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
         index={11}
         title="資產庫（Live）"
         priorities={['P0-MVP']}
-        subtitle="主要來源：GET /assets（audio_asset／delivery_artifact／render／voice_profile 聚合，含縮圖與內容 blob 預覽）、GET /assets/{id}；並保留 episode artifacts、/library/music、/training/skills、/voices。角色卡／場景卡／檢查點無端點，維持 mock 並明確標示。"
+        subtitle="主要來源：GET /assets（audio_asset／delivery_artifact／render／voice_profile 聚合）、GET /assets/{id}；W4 新增角色卡／場景卡 CRUD、模型註冊（checkpoint／LoRA）、Library 上傳與資產庫（base64 上傳、blob 預覽、license 驗證、軟刪除／purge）；並保留 episode artifacts、/library/music、/training/skills、/voices。"
         actions={
           <>
             <button type="button" className="btn" onClick={() => onNavigate('training')}>
@@ -416,12 +415,20 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
           onClick={() => setTab('voices')}
         />
         <StatTile
-          label="其他資產"
-          value={`${mockAssets.length}（mock）`}
-          hint="角色卡／場景卡／檢查點：後端待接"
-          tone="muted"
-          icon="◇"
-          onClick={() => setTab('mock')}
+          label="角色／場景卡"
+          value="Live"
+          hint="GET/POST /library/characters、/library/scenes"
+          tone="info"
+          icon="☺"
+          onClick={() => setTab('characters')}
+        />
+        <StatTile
+          label="模型註冊／上傳"
+          value="Live"
+          hint="GET /library/models、POST /library/uploads、GET /library/assets"
+          tone="info"
+          icon="❖"
+          onClick={() => setTab('library')}
         />
       </div>
 
@@ -431,11 +438,14 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
       <Tabs
         items={[
           { id: 'assets', label: '全部資產（GET /assets）', count: assetsRes.data?.total ?? assets.length },
+          { id: 'characters', label: '角色卡（/library/characters）' },
+          { id: 'scenes', label: '場景卡（/library/scenes）' },
+          { id: 'models', label: '模型註冊（checkpoint／LoRA）' },
+          { id: 'library', label: 'Library 上傳與資產庫' },
           { id: 'artifacts', label: '剪輯產物 artifacts', count: artifactsRes.data?.count ?? 0 },
           { id: 'music', label: '音樂庫', count: musicRes.data?.length ?? 0 },
           { id: 'skills', label: '訓練 Skill（LoRA）', count: skillsRes.data?.length ?? 0 },
           { id: 'voices', label: '角色聲音卡', count: voicesRes.data?.length ?? 0 },
-          { id: 'mock', label: '其他（mock／後端待接）', count: mockAssets.length },
         ]}
         active={tab}
         onChange={(id) => setTab(id as TabId)}
@@ -573,6 +583,14 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
           </Panel>
         </>
       )}
+
+      {tab === 'characters' && <CharactersPanel />}
+
+      {tab === 'scenes' && <ScenesPanel />}
+
+      {tab === 'models' && <ModelsRegistryPanel />}
+
+      {tab === 'library' && <LibraryAssetsPanel />}
 
       {tab === 'artifacts' && (
         <Panel
@@ -767,64 +785,6 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
         </Panel>
       )}
 
-      {tab === 'mock' && (
-        <>
-          <InfoNote tone="info">
-            <Badge tone="muted">mock／後端待接</Badge> 以下為 mock.ts 的展示資料：<span className="mono">GET /assets</span> 已存在並可查 audio_asset／delivery_artifact／render／voice_profile（見「全部資產」分頁），但後端仍沒有角色卡、場景卡、參考圖上傳、LoRA 上傳或檢查點管理端點；表格不假裝來自後端。
-          </InfoNote>
-          <Panel title="角色卡／場景卡／檢查點（mock 展示，後端待接）" subtitle="資料來源：src/lib/mock.ts ASSETS；實際 backend 的 /assets 只聚合資料庫既有資產（audio_asset／delivery_artifact／render／voice_profile），沒有角色卡／場景卡／檢查點 CRUD、上傳、編輯與烘焙端點。">
-            <div className="asset-grid">
-              {mockAssets.map((asset) => (
-                <div className="asset-card" key={asset.id}>
-                  <div className="asset-swatch" style={{ background: `linear-gradient(135deg, ${asset.swatch}, color-mix(in srgb, ${asset.swatch} 55%, #111))` }}>
-                    <span className="asset-kind">{asset.kind}</span>
-                    <Badge tone="muted">後端待接</Badge>
-                  </div>
-                  <div className="asset-body">
-                    <div className="asset-head">
-                      <div className="asset-name">{asset.name}</div>
-                      <StateBadge state={asset.state} />
-                    </div>
-                    <div className="asset-desc">{asset.description}</div>
-                    <div className="asset-meta mono">{asset.meta}</div>
-                    <div className="inline-tags">
-                      {asset.tags.map((tag) => (
-                        <Badge key={tag} tone="neutral">
-                          #{tag}
-                        </Badge>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-            <ActionRow>
-              <button type="button" className="btn btn-sm" disabled onClick={() => undefined} title="後端尚無上傳端點">
-                ⬆ 上傳資產（後端待接）
-              </button>
-              <button type="button" className="btn btn-sm" onClick={() => pushNotice('磁碟空間／C: 守衛無查詢端點：規劃值 P: 剩 1.86 TB、C: 禁止寫入（mock）')}>
-                檢查磁碟空間（mock）
-              </button>
-              <button type="button" className="btn btn-sm" onClick={() => onNavigate('settings')}>
-                設定（路徑規劃）→
-              </button>
-            </ActionRow>
-            <div className="kv-grid">
-              <Kv k="角色卡" v={`${mockAssets.filter((asset) => asset.kind === '角色卡').length} 張（mock）`} />
-              <Kv k="場景卡" v={`${mockAssets.filter((asset) => asset.kind === '場景卡').length} 張（mock）`} />
-              <Kv k="檢查點" v={`${mockAssets.filter((asset) => asset.kind === '檢查點').length} 個（mock）`} />
-              <Kv k="磁碟" v="D:/D:/B: 規劃值；C: 禁止寫入（後端無 /system/disk 端點）" mono />
-            </div>
-          </Panel>
-          <Panel title="其他後端待接的資產端點" subtitle="以下端點目前不存在於 integration branch。">
-            <div className="stack">
-              <BackendPendingNote>角色卡／場景卡 CRUD、參考圖上傳、角色 embedding 相似度（P1）、tela 檢查點清單與 quantize --lora 烘焙端點（目前僅 training 的 fake baker）；/assets 不包含 training skill（在「訓練 Skill」分頁用 GET /training/skills）。</BackendPendingNote>
-              <BackendPendingNote>磁碟空間檢查與保留策略、C: 零寫入掃描結果：尚無查詢端點（規劃值只顯示在設定頁）。</BackendPendingNote>
-            </div>
-          </Panel>
-        </>
-      )}
-
       <Panel title="資產總覽（後端真實資料）" subtitle="以上列表皆來自 GET /assets、GET /episodes/{ep}/artifacts、/library/music、/training/skills、/voices；快速跳轉各管理頁。">
         <div className="kv-grid">
           <Kv k="/assets 全部" v={assetsRes.data ? `${assetsRes.data.total ?? assets.length} 筆（目前頁 ${assets.length} 筆）` : '—'} mono />
@@ -832,7 +792,7 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
           <Kv k="music library" v={musicRes.data ? `${musicRes.data.length} 筆` : '—'} mono />
           <Kv k="training skills" v={skillsRes.data ? `${skillsRes.data.length} 筆` : '—'} mono />
           <Kv k="voices" v={voicesRes.data ? `${voicesRes.data.length} 張` : '—'} mono />
-          <Kv k="mock 其他" v={`${mockAssets.length} 筆（角色卡／場景卡／檢查點）`} mono />
+          <Kv k="library 端點" v="角色卡／場景卡／模型註冊／uploads／assets／license 已接（見上方分頁）" mono />
         </div>
         <ActionRow>
           <button type="button" className="btn btn-sm" onClick={() => onNavigate('timeline')}>

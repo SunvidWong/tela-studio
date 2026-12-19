@@ -24,9 +24,10 @@ import type {
   DubbingJobBody,
   DubbingJobOut,
   DubbingLineInput,
+  VoiceConsentUpdateOut,
   VoiceOut,
 } from '../../lib/backendTypes';
-import { formatTimestamp, prettyJson } from '../../lib/format';
+import { formatTimestamp, parseCommaList, prettyJson } from '../../lib/format';
 import type { PageProps } from '../../lib/nav';
 import { getSelectedEpisodeId, setSelectedEpisodeId } from '../../lib/selection';
 import { pickEpisodeId, useEpisodeOptions } from '../../lib/useEpisodes';
@@ -78,6 +79,15 @@ function consentTone(voice: VoiceOut): 'ok' | 'warn' | 'danger' | 'muted' {
   if (!voice.consent.hash) return 'warn';
   if (!voice.consent_valid.dubbing.valid || !voice.consent_valid.clone.valid) return 'warn';
   return 'ok';
+}
+
+/** 同意到期判斷：date-only 以 UTC 當日 23:59:59 計（與後端 parse_expiry 一致）。 */
+function consentExpired(voice: VoiceOut): boolean {
+  const raw = voice.consent.expires_at;
+  if (!raw) return false;
+  const normalized = raw.length === 10 ? `${raw}T23:59:59.999Z` : raw;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) && parsed <= Date.now();
 }
 
 export function LiveVoicePage({ onNavigate }: PageProps) {
@@ -170,6 +180,31 @@ export function LiveVoicePage({ onNavigate }: PageProps) {
     cascade: { dubbing_jobs: string[]; audio_assets: string[]; rejected_approvals: string[] };
   } | null>(null);
   const [voiceDetail, setVoiceDetail] = useState<VoiceOut | null>(null);
+
+  /* ── 聲音卡 PATCH／同意 metadata 更新（W4） ─────────────── */
+  const [editingVoiceId, setEditingVoiceId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editRole, setEditRole] = useState('');
+  const [editLanguage, setEditLanguage] = useState('en');
+  const [editDescription, setEditDescription] = useState('');
+  const [editStyle, setEditStyle] = useState('');
+  const [editTags, setEditTags] = useState('');
+  const [editExpectedVersion, setEditExpectedVersion] = useState<number | null>(null);
+
+  const [consentTargetId, setConsentTargetId] = useState<string | null>(null);
+  const [consentExpectedVersion, setConsentExpectedVersion] = useState<number | null>(null);
+  const [consentUpdateHash, setConsentUpdateHash] = useState('');
+  const [consentUpdateScope, setConsentUpdateScope] = useState<string[]>(['dubbing', 'clone']);
+  const [consentUpdatePurpose, setConsentUpdatePurpose] = useState('');
+  const [consentUpdateExpiresAt, setConsentUpdateExpiresAt] = useState('');
+  const [consentUpdateSignedAt, setConsentUpdateSignedAt] = useState('');
+  const [consentAttachFilename, setConsentAttachFilename] = useState('');
+  const [consentAttachPath, setConsentAttachPath] = useState('');
+  const [consentAttachSha, setConsentAttachSha] = useState('');
+  const [consentAttachType, setConsentAttachType] = useState('');
+  const [consentAttachSignedBy, setConsentAttachSignedBy] = useState('');
+  const [consentAttachNotes, setConsentAttachNotes] = useState('');
+  const [consentUpdateResult, setConsentUpdateResult] = useState<VoiceConsentUpdateOut | null>(null);
 
   /* ── 配音工單 ─────────────────────────────────────────── */
   const [scriptVersion, setScriptVersion] = useState('1');
@@ -286,6 +321,129 @@ export function LiveVoicePage({ onNavigate }: PageProps) {
     if (result) {
       setVoiceDetail(result);
       setLastOp(`GET /voices/${voiceId}（status ${result.status}）`);
+    }
+  };
+
+  const beginVoiceEdit = (voice: VoiceOut) => {
+    setEditingVoiceId(voice.id);
+    setEditName(voice.name);
+    setEditRole(voice.role ?? '');
+    setEditLanguage(voice.language);
+    setEditDescription(voice.description ?? '');
+    setEditStyle(voice.style ?? '');
+    setEditTags(voice.tags.join(', '));
+    setEditExpectedVersion(voice.version);
+    setVoiceDetail(null);
+  };
+
+  const submitVoicePatch = async () => {
+    if (!editingVoiceId) return;
+    if (!editName.trim()) {
+      pushNotice('聲音卡 name 不可為空');
+      return;
+    }
+    if (editLanguage.trim().length < 2) {
+      pushNotice('language 至少 2 個字元（例 en）');
+      return;
+    }
+    const result = await action.run(() =>
+      api.patchVoice(editingVoiceId, {
+        name: editName.trim(),
+        role: editRole.trim() || null,
+        language: editLanguage.trim(),
+        description: editDescription.trim() || null,
+        style: editStyle.trim() || null,
+        tags: parseCommaList(editTags),
+        expected_version: editExpectedVersion ?? undefined,
+      }),
+    );
+    if (result) {
+      setLastOp(`PATCH /voices/${result.id} → v${result.version}（${result.name}）`);
+      pushNotice(`已更新聲音卡 ${result.id}：${result.name}（v${result.version}；同意欄位不可由 PATCH 修改）`);
+      setEditingVoiceId(null);
+      setVoiceDetail(result);
+      voicesRes.reload();
+    }
+  };
+
+  const beginConsentUpdate = (voice: VoiceOut) => {
+    setConsentTargetId(voice.id);
+    setConsentExpectedVersion(voice.version);
+    setConsentUpdateHash('');
+    setConsentUpdateScope(voice.consent.scope.length > 0 ? [...voice.consent.scope] : ['dubbing', 'clone']);
+    setConsentUpdatePurpose('');
+    setConsentUpdateExpiresAt(voice.consent.expires_at ?? '');
+    setConsentUpdateSignedAt('');
+    setConsentAttachFilename('');
+    setConsentAttachPath('');
+    setConsentAttachSha('');
+    setConsentAttachType('');
+    setConsentAttachSignedBy('');
+    setConsentAttachNotes('');
+    setConsentUpdateResult(null);
+    setVoiceDetail(null);
+  };
+
+  const submitVoiceConsent = async () => {
+    if (!consentTargetId) return;
+    const hash = consentUpdateHash.trim();
+    if (!/^[A-Za-z0-9+/=_-]{8,256}$/.test(hash)) {
+      pushNotice('consent_hash 需 8–256 字元（只允許 A-Za-z0-9+/=_-）');
+      return;
+    }
+    if (consentUpdateScope.length === 0) {
+      pushNotice('consent_scope 至少選一個用途（dubbing／clone／training／marketing／all）');
+      return;
+    }
+    if (!consentUpdateExpiresAt.trim()) {
+      pushNotice('expires_at 為必填（ISO 日期或日期時間，例 2027-12-31）');
+      return;
+    }
+    const sha = consentAttachSha.trim();
+    if (sha && !/^[0-9a-fA-F]{64}$/.test(sha)) {
+      pushNotice('attachment.sha256 需 64 個 hex 字元');
+      return;
+    }
+    const hasAttachment = Boolean(
+      consentAttachFilename.trim() ||
+        consentAttachPath.trim() ||
+        sha ||
+        consentAttachType.trim() ||
+        consentAttachSignedBy.trim() ||
+        consentAttachNotes.trim(),
+    );
+    const attachment = hasAttachment
+      ? {
+          filename: consentAttachFilename.trim() || null,
+          path: consentAttachPath.trim() || null,
+          sha256: sha || null,
+          content_type: consentAttachType.trim() || null,
+          signed_by: consentAttachSignedBy.trim() || null,
+          notes: consentAttachNotes.trim() || null,
+        }
+      : null;
+    // 只送同意 metadata（hash／scope／到期／附件 metadata）；不送也不記錄同意文件內容或密鑰。
+    const result = await action.run(() =>
+      api.updateVoiceConsent(consentTargetId, {
+        consent_hash: hash,
+        consent_scope: consentUpdateScope,
+        purpose: consentUpdatePurpose.trim() || null,
+        expires_at: consentUpdateExpiresAt.trim(),
+        consent_signed_at: consentUpdateSignedAt.trim() || null,
+        attachment,
+        expected_version: consentExpectedVersion ?? undefined,
+      }),
+    );
+    if (result) {
+      setConsentUpdateResult(result);
+      setLastOp(`POST /voices/${result.voice.id}/consent → ${result.consent.id}（scope ${result.consent.consent_scope.join('、')}；expires ${result.consent.expires_at ?? '—'}）`);
+      pushNotice(
+        `已更新聲音同意 metadata：consent ${result.consent.id}（scope ${result.consent.consent_scope.join('、')}；到期 ${result.consent.expires_at ?? '—'}；voice v${result.voice.version}）`,
+      );
+      setConsentUpdateHash('');
+      setVoiceDetail(result.voice);
+      voicesRes.reload();
+      approvalsRes.reload();
     }
   };
 
@@ -721,8 +879,23 @@ export function LiveVoicePage({ onNavigate }: PageProps) {
                         </div>
                         <div className="inline-tags">
                           <Badge tone={consentTone(voice)}>{voice.status ?? '—'}</Badge>
+                          {(voice.consent.revoked_at || voice.status === 'revoked') && <Badge tone="danger">revoked</Badge>}
+                          {consentExpired(voice) && <Badge tone="danger">expired</Badge>}
+                          {voice.status === 'stale' && <Badge tone="warn">stale</Badge>}
                           {voice.clone_status && <Badge tone="info">clone：{voice.clone_status}</Badge>}
                           <FakeAdapterBadge name={voice.provider} version={voice.model} />
+                          {(approvalsRes.data ?? [])
+                            .filter((approval) => approval.target === voice.id)
+                            .slice(0, 3)
+                            .map((approval) => (
+                              <Badge
+                                key={approval.id}
+                                tone={approval.status === 'approved' ? 'ok' : approval.status === 'rejected' ? 'danger' : 'warn'}
+                                title={`approval ${approval.id}（${approval.type}）`}
+                              >
+                                approval {approval.type}: {approval.status}
+                              </Badge>
+                            ))}
                         </div>
                       </div>
                       <div className="voice-desc">{voice.description ?? '（無描述）'}</div>
@@ -731,6 +904,28 @@ export function LiveVoicePage({ onNavigate }: PageProps) {
                         <Kv k="用途範圍" v={voice.consent.scope.length > 0 ? voice.consent.scope.join('、') : '—'} />
                         <Kv k="簽署／到期" v={`${voice.consent.signed_at ?? '—'} → ${voice.consent.expires_at ?? '—'}`} mono />
                         <Kv k="撤銷時間" v={voice.consent.revoked_at ?? '—'} mono tone={voice.consent.revoked_at ? 'danger' : undefined} />
+                        <Kv k="版本" v={`v${voice.version}`} mono />
+                        <Kv
+                          k="同意狀態"
+                          v={
+                            voice.consent.revoked_at || voice.status === 'revoked'
+                              ? 'revoked（同意已撤銷）'
+                              : consentExpired(voice)
+                                ? 'expired（同意已到期）'
+                                : voice.status === 'stale'
+                                  ? 'stale'
+                                  : voice.consent_valid.dubbing.valid && voice.consent_valid.clone.valid
+                                    ? '有效'
+                                    : '需更新同意'
+                          }
+                          tone={
+                            voice.consent.revoked_at || voice.status === 'revoked' || consentExpired(voice)
+                              ? 'danger'
+                              : voice.status === 'stale' || !voice.consent.hash
+                                ? 'warn'
+                                : 'ok'
+                          }
+                        />
                         <Kv
                           k="dubbing 同意"
                           v={voice.consent_valid.dubbing.valid ? '有效' : voice.consent_valid.dubbing.reasons.join('、')}
@@ -747,6 +942,22 @@ export function LiveVoicePage({ onNavigate }: PageProps) {
                       <div className="voice-actions">
                         <button type="button" className="btn btn-sm" disabled={busy} onClick={() => loadVoiceDetail(voice.id)}>
                           詳細（GET）
+                        </button>
+                        <button type="button" className="btn btn-sm" disabled={busy} onClick={() => beginVoiceEdit(voice)}>
+                          編輯聲音卡
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy || voice.status === 'revoked' || Boolean(voice.consent.revoked_at)}
+                          title={
+                            voice.status === 'revoked' || voice.consent.revoked_at
+                              ? '同意已撤銷：後端會回 409 voice_consent_revoked'
+                              : '更新同意 metadata（POST /voices/{id}/consent）'
+                          }
+                          onClick={() => beginConsentUpdate(voice)}
+                        >
+                          更新同意
                         </button>
                         <button
                           type="button"
@@ -769,6 +980,185 @@ export function LiveVoicePage({ onNavigate }: PageProps) {
                     </div>
                   ))}
                 </div>
+
+                {editingVoiceId && (
+                  <Panel
+                    title={`編輯聲音卡 ${editingVoiceId}（PATCH /voices/{id}）`}
+                    subtitle="只改非同意欄位（name／role／language／description／style／tags）；同意 hash／scope／到期只能走「更新同意」。帶 expected_version（409 stale_version）；需要 voice 或 train scope。"
+                    actions={
+                      <button type="button" className="btn btn-sm" onClick={() => setEditingVoiceId(null)}>
+                        收合
+                      </button>
+                    }
+                  >
+                    <div className="live-form-grid">
+                      <label className="live-form-field">
+                        <span>name（必填）</span>
+                        <input className="input" value={editName} onChange={(event) => setEditName(event.target.value)} />
+                      </label>
+                      <label className="live-form-field">
+                        <span>role</span>
+                        <input className="input" value={editRole} onChange={(event) => setEditRole(event.target.value)} />
+                      </label>
+                      <label className="live-form-field">
+                        <span>language（至少 2 字元）</span>
+                        <input className="input" value={editLanguage} onChange={(event) => setEditLanguage(event.target.value)} />
+                      </label>
+                      <label className="live-form-field">
+                        <span>tags（逗號分隔）</span>
+                        <input className="input" value={editTags} onChange={(event) => setEditTags(event.target.value)} />
+                      </label>
+                      <label className="live-form-field">
+                        <span>style</span>
+                        <input className="input" value={editStyle} onChange={(event) => setEditStyle(event.target.value)} />
+                      </label>
+                      <label className="live-form-field live-form-wide">
+                        <span>description</span>
+                        <textarea className="editor-area" rows={2} value={editDescription} onChange={(event) => setEditDescription(event.target.value)} />
+                      </label>
+                    </div>
+                    <ActionRow>
+                      <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void submitVoicePatch()}>
+                        {busy ? '送出中…' : `儲存（expected_version ${editExpectedVersion ?? '—'}）`}
+                      </button>
+                      <button type="button" className="btn" onClick={() => setEditingVoiceId(null)}>
+                        取消
+                      </button>
+                      <span className="cell-sub">敏感欄位（consent_hash／consent_scope／expires_at／revoked_at）不在 PATCH schema 內，後端會以 422 拒絕偷渡。</span>
+                    </ActionRow>
+                  </Panel>
+                )}
+
+                {consentTargetId && (
+                  <Panel
+                    title={`更新同意 metadata ${consentTargetId}（POST /voices/{id}/consent）`}
+                    subtitle="只送同意 hash、scope、purpose、到期／簽署時間與附件 metadata；不可送同意文件內容。scope 限 dubbing／clone／training／marketing／all；expires_at 必填。已撤銷回 409 voice_consent_revoked、版本衝突回 409 stale_version。"
+                    actions={
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          setConsentTargetId(null);
+                          setConsentUpdateResult(null);
+                        }}
+                      >
+                        收合
+                      </button>
+                    }
+                  >
+                    <div className="live-form-grid">
+                      <label className="live-form-field">
+                        <span>consent_hash（必填；8–256 字元）</span>
+                        <input
+                          className="input mono"
+                          value={consentUpdateHash}
+                          onChange={(event) => setConsentUpdateHash(event.target.value)}
+                          placeholder="簽署文件 hash（非文件內容）"
+                          autoComplete="off"
+                        />
+                      </label>
+                      <label className="live-form-field">
+                        <span>expires_at（必填；ISO 日期）</span>
+                        <input
+                          className="input mono"
+                          value={consentUpdateExpiresAt}
+                          onChange={(event) => setConsentUpdateExpiresAt(event.target.value)}
+                          placeholder="2027-12-31"
+                        />
+                      </label>
+                      <label className="live-form-field">
+                        <span>consent_signed_at（選填 ISO）</span>
+                        <input
+                          className="input mono"
+                          value={consentUpdateSignedAt}
+                          onChange={(event) => setConsentUpdateSignedAt(event.target.value)}
+                          placeholder="2026-12-19"
+                        />
+                      </label>
+                      <label className="live-form-field">
+                        <span>purpose（選填）</span>
+                        <input className="input" value={consentUpdatePurpose} onChange={(event) => setConsentUpdatePurpose(event.target.value)} />
+                      </label>
+                    </div>
+                    <div className="inline-tags">
+                      {CONSENT_SCOPES.map((scope) => (
+                        <label key={scope} className="live-form-field field-check">
+                          <input
+                            type="checkbox"
+                            checked={consentUpdateScope.includes(scope)}
+                            onChange={(event) =>
+                              setConsentUpdateScope((list) =>
+                                event.target.checked ? [...list, scope] : list.filter((item) => item !== scope),
+                              )
+                            }
+                          />
+                          <span>{scope}</span>
+                        </label>
+                      ))}
+                    </div>
+                    <div className="cell-strong">附件 metadata（選填；不送文件內容）</div>
+                    <div className="live-form-grid">
+                      <label className="live-form-field">
+                        <span>attachment.filename</span>
+                        <input className="input" value={consentAttachFilename} onChange={(event) => setConsentAttachFilename(event.target.value)} placeholder="consent_ollie_signed.pdf" />
+                      </label>
+                      <label className="live-form-field">
+                        <span>attachment.path（data_root 相對路徑）</span>
+                        <input className="input mono" value={consentAttachPath} onChange={(event) => setConsentAttachPath(event.target.value)} placeholder="library/voices/consent/ollie.pdf" />
+                      </label>
+                      <label className="live-form-field">
+                        <span>attachment.sha256（64 hex）</span>
+                        <input className="input mono" value={consentAttachSha} onChange={(event) => setConsentAttachSha(event.target.value)} />
+                      </label>
+                      <label className="live-form-field">
+                        <span>attachment.content_type</span>
+                        <input className="input mono" value={consentAttachType} onChange={(event) => setConsentAttachType(event.target.value)} placeholder="application/pdf" />
+                      </label>
+                      <label className="live-form-field">
+                        <span>attachment.signed_by</span>
+                        <input className="input" value={consentAttachSignedBy} onChange={(event) => setConsentAttachSignedBy(event.target.value)} />
+                      </label>
+                      <label className="live-form-field live-form-wide">
+                        <span>attachment.notes</span>
+                        <input className="input" value={consentAttachNotes} onChange={(event) => setConsentAttachNotes(event.target.value)} />
+                      </label>
+                    </div>
+                    <ActionRow>
+                      <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void submitVoiceConsent()}>
+                        {busy ? '送出中…' : `更新同意（expected_version ${consentExpectedVersion ?? '—'}）`}
+                      </button>
+                      <button type="button" className="btn" onClick={() => setConsentTargetId(null)}>
+                        取消
+                      </button>
+                      <span className="cell-sub">同意文件內容與密鑰不會寫入表單、console 或 log；只顯示後端回傳的 metadata。</span>
+                    </ActionRow>
+                    {consentUpdateResult && (
+                      <div className="result-box">
+                        <div className="inline-tags">
+                          <Badge tone="ok">同意已更新</Badge>
+                          <span className="mono small">consent {consentUpdateResult.consent.id}</span>
+                          <Badge tone="neutral">scope {consentUpdateResult.consent.consent_scope.join('、')}</Badge>
+                        </div>
+                        <div className="kv-grid">
+                          <Kv k="purpose" v={consentUpdateResult.consent.purpose ?? '—'} />
+                          <Kv k="signed_at / expires_at" v={`${consentUpdateResult.consent.signed_at ?? '—'} → ${consentUpdateResult.consent.expires_at ?? '—'}`} mono />
+                          <Kv k="document_path" v={consentUpdateResult.consent.document_path ?? '—'} mono />
+                          <Kv k="granted_by" v={consentUpdateResult.consent.granted_by ?? '—'} />
+                          <Kv
+                            k="attachment"
+                            v={
+                              consentUpdateResult.consent.attachment
+                                ? `${consentUpdateResult.consent.attachment.filename ?? '—'} · ${consentUpdateResult.consent.attachment.content_type ?? '—'} · signed_by ${consentUpdateResult.consent.attachment.signed_by ?? '—'}`
+                                : '—'
+                            }
+                          />
+                          <Kv k="voice version" v={`v${consentUpdateResult.voice.version} · status ${consentUpdateResult.voice.status ?? '—'}`} mono />
+                          <Kv k="event" v={consentUpdateResult.event} mono />
+                        </div>
+                      </div>
+                    )}
+                  </Panel>
+                )}
               </>
             )}
             <InfoNote tone="info">

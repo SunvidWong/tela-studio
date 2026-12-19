@@ -11,6 +11,7 @@ import {
   type Column,
 } from '../../components/ui';
 import { BackendPendingNote, ErrorBlock, LoadingBlock } from '../../components/LiveStates';
+import { LiveOperationsPanel } from '../../components/LiveOperations';
 import { api, describeApiError } from '../../lib/api';
 import type {
   AgentConnectionOut,
@@ -25,7 +26,6 @@ import type {
   RouteOut,
   UsageResponse,
 } from '../../lib/backendTypes';
-import { C_GUARD, GPU_LEASES, GPU_LIST } from '../../lib/mock';
 import { formatMicroUsd, formatTimestamp, truncateText } from '../../lib/format';
 import type { PageProps } from '../../lib/nav';
 import { useAction, useApiTokenSummary, useLiveResource } from '../../lib/useLive';
@@ -266,7 +266,7 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
         index={1}
         title="總覽（Live）"
         priorities={['P0-MVP']}
-        subtitle="即時讀取後端 /health、/system/host、/engines、/jobs、/reviews/queue、/approvals、/model-routes 與 /usage。"
+        subtitle="即時讀取後端 /health、/system/host、/engines、/jobs、/reviews/queue、/approvals、/model-routes、/usage，以及 W4 唯讀 Operations：/system/disk、/system/c-scan、/system/backups、/gpu/leases。"
         actions={
           <>
             <button
@@ -582,50 +582,18 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
             </div>
           </Panel>
 
-          <Panel
-            title="模擬／待接：GPU lease、C: 掃描與磁碟用量（無後端 API）"
-            subtitle="以下為 mock.ts 展示值，明確標示「模擬／待接」；GET /system/host 目前只回 system／machine／python，尚無 GPU 欄位、gpu_lease 查詢或磁碟掃描端點。"
-          >
-            <div className="inline-tags">
-              <Badge tone="muted">模擬／待接</Badge>
-              <span className="cell-sub">不假裝來自後端；實際 GPU 狀態請看引擎 health／probe，租約與磁碟規劃見設定頁。</span>
-            </div>
-            <div className="kv-grid">
-              <div className="kv">
-                <span className="kv-key">GPU（模擬）</span>
-                <span className="kv-val mono small">
-                  {GPU_LIST.map((gpu) => `${gpu.name} · ${(gpu.vramUsedMiB / 1024).toFixed(1)}/${(gpu.vramTotalMiB / 1024).toFixed(1)} GiB · util ${gpu.utilPct}% · ${gpu.temperatureC}°C`).join('；')}
-                </span>
-              </div>
-              <div className="kv">
-                <span className="kv-key">gpu_lease（模擬）</span>
-                <span className="kv-val mono small">
-                  {GPU_LEASES.map((lease) => `${lease.owner}·${lease.jobId} ${lease.mode} ${lease.vramMb}MB ${lease.state}`).join('；')}
-                </span>
-              </div>
-              <div className="kv">
-                <span className="kv-key">C: 掃描（模擬）</span>
-                <span className="kv-val mono small">
-                  {C_GUARD.state} · lastScan {C_GUARD.lastScanAt} · newFiles24h {C_GUARD.newFiles24h} · {C_GUARD.jobObject}
-                </span>
-              </div>
-              <div className="kv">
-                <span className="kv-key">磁碟用量（模擬）</span>
-                <span className="kv-val mono small">P: 剩 1.86 TB／2.0 TB · R: 剩 14.5 TB · B: 剩 11.2 TB · C: 禁止寫入（規劃值）</span>
-              </div>
-            </div>
-          </Panel>
+          <LiveOperationsPanel />
 
           <Panel title="仍無後端端點／後端待接" subtitle="總覽中屬於 mock 展示的區塊在 live 模式不偽造資料；已接通的頁面不再列於此。">
             <div className="stack">
               <BackendPendingNote>
-                GPU 使用率／顯存、gpu_lease 租約表、C: 零寫入掃描、磁碟空間與備份狀態：後端尚無查詢端點，維持上方「模擬／待接」展示與設定頁靜態規劃。
+                GPU 即時使用率／顯存、C: 掃描執行（後端只讀 baseline 摘要）、備份執行／還原驗證、GPU 租約申請／釋放：尚無端點，維持 unknown／唯讀；磁碟用量、C: 掃描 baseline 摘要、備份摘要與 gpu_lease 列表已由上方 Operations 區塊接上。
               </BackendPendingNote>
               <BackendPendingNote>
-                角色卡／場景卡／檢查點 CRUD 與上傳仍待接；<span className="mono">GET /assets</span> 已接通（audio_asset／delivery_artifact／render／voice_profile，含 thumb／content），資產數與預覽見「資產庫」頁。
+                Webhook、MCP server 狀態查詢、多語言配音、A/B 盲審提交、Resolve Bridge 腳本列 P1／上線版；<span className="mono">GET /assets</span> 與 Library 角色卡／場景卡／模型註冊／uploads／assets／license 已接通，見「資產庫」頁。
               </BackendPendingNote>
               <BackendPendingNote>
-                Skill PATCH、聲音卡 PATCH、license_status 驗證端點尚無；其餘 cuts／tracks／assemble／subtitles／dialogue-check／deliver／resolve-export／artifacts、音樂／音效、配音／聲音／審批、訓練 Skill、api-keys／agents／audit 端點已接通，見各 live 頁面。
+                Skill PATCH、聲音卡 PATCH／同意更新、license_status 驗證已於 W4 接通（見「訓練 Skill 工坊」、「配音與聲音」、「資產庫」頁）；其餘 cuts／tracks／assemble／subtitles／dialogue-check／deliver／resolve-export／artifacts、音樂／音效、配音／聲音／審批、訓練 Skill、api-keys／agents／audit 端點見各 live 頁面。
               </BackendPendingNote>
             </div>
           </Panel>
