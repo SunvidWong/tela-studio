@@ -42,6 +42,6 @@ python -m pytest -q
 ## 已知限制
 
 - 既有約 154 個 ruff／風格問題尚未清零，CI 刻意不跑 gating lint（未安裝 ruff、無 lint job）；待風格債處理後再以非阻塞或獨立 job 加入。
-- `scripts/windows/**` 尚未進 `SunvidWong/w1-integration`，因此 `windows-scripts` 目前在 PR 上會被跳過（`detect-windows-scripts` 回報 `has_scripts=false`）；等 Windows 腳本整合後會自動啟用。
+- `scripts/windows/**` 已隨 M0 腳本整合進 `SunvidWong/w2-integration`，因此此分支的 PR 上 `detect-windows-scripts` 會回報 `has_scripts=true` 並實際執行 `windows-scripts`（PowerShell 語法＋YAML）；若分支未含 `scripts/windows` 則自動跳過該 job。
 - YAML 檢查用 PyYAML `safe_load`；PyYAML 為 YAML 1.1，workflow 的裸 `on:` 鍵會被解析成布林 `True`，這是預期行為（GitHub 以 YAML 1.2 解析為字串 `on`）。
 - 目前不上傳 build artifact、不產生 coverage 報告，也不跑 Windows backend／frontend 測試（僅 Linux jobs）。
