@@ -14,7 +14,7 @@ from app.providers.ollama import OllamaProvider
 from app.providers.openai_compatible import OpenAICompatibleProvider
 from app.providers.secrets import SecretRef
 
-MSG = [dict(role="user", content="描述")]
+MSG = [{"role": "user", "content": "描述"}]
 FMT = {
     "type": "json_schema",
     "json_schema": {"name": "reply", "schema": {"type": "object"}},
@@ -54,9 +54,9 @@ def test_ollama(tmp_path):
         assert len(data["messages"][0]["images"]) == 2
         return httpx.Response(
             200,
-            json=dict(
-                message={"content": "ok"}, model="v", prompt_eval_count=4, eval_count=3
-            ),
+            json={
+                "message": {"content": "ok"}, "model": "v", "prompt_eval_count": 4, "eval_count": 3
+            },
         )
 
     p = OllamaProvider(
@@ -99,12 +99,12 @@ def test_online(monkeypatch, tmp_path):
         )
         return httpx.Response(
             200,
-            json=dict(
-                model="v-1",
-                id="rid",
-                usage=dict(prompt_tokens=1, completion_tokens=4),
-                choices=[dict(message=dict(content="ok"))],
-            ),
+            json={
+                "model": "v-1",
+                "id": "rid",
+                "usage": {"prompt_tokens": 1, "completion_tokens": 4},
+                "choices": [{"message": {"content": "ok"}}],
+            },
         )
 
     frame = tmp_path / "畫面 一.png"
@@ -149,7 +149,7 @@ def test_missing_usage_retains_hold(monkeypatch):
     p = online(
         monkeypatch,
         lambda req: httpx.Response(
-            200, json=dict(model="v", choices=[dict(message=dict(content="ok"))])
+            200, json={"model": "v", "choices": [{"message": {"content": "ok"}}]}
         ),
     )
     target = Target(p.provider_id, "v", price=Price(input_token=2))

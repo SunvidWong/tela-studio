@@ -5,7 +5,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from threading import RLock
 from typing import Protocol
 from uuid import uuid4
@@ -130,7 +130,7 @@ class SqliteLedger:
             raise ValueError("episode required")
         call_id = uuid4().hex
         with self._write():
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             day = now.date().isoformat()
             for limit, filters in [
                 (budget.per_call, None),
@@ -200,7 +200,7 @@ class SqliteLedger:
         with self.lock:
             rows = self.db.execute("SELECT * FROM provider_call_ledger ORDER BY rowid")
             names = [col[0] for col in rows.description]
-            return [dict(zip(names, row)) for row in rows]
+            return [dict(zip(names, row, strict=False)) for row in rows]
 
 
 class InMemoryLedger(SqliteLedger):

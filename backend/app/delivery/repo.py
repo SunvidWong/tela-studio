@@ -36,7 +36,7 @@ def has_col(row, name: str) -> bool:
     if row is None:
         return False
     try:
-        return name in row.keys()  # noqa: SIM118
+        return name in row.keys()
     except AttributeError:
         return isinstance(row, Mapping) and name in row
 

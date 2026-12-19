@@ -4,18 +4,19 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from app.engine.base import CancelToken, EngineAdapter, EngineError, RenderResult, RenderSpec
 
-from .gpu import FakeGpuLeaseClient, GpuLease, GpuLeaseClient, LeaseRequest, RENDER_TAG  # noqa: F401 (re-export)
+from .gpu import RENDER_TAG, FakeGpuLeaseClient, GpuLease, GpuLeaseClient, LeaseRequest
 from .memory_store import InMemoryJobStore  # noqa: F401
 from .models import Job, JobState, JobStore, LeaseError, NotFound, VersionConflict
 from .queue import JobFilter, JobQueue, QueuePolicy
 
-__all__ = ["Scheduler", "SchedulerConfig", "RunOutcome", "ReconcileReport", "reconcile_orphans", "GpuLeaseClient", "FakeGpuLeaseClient"]
+__all__ = ["FakeGpuLeaseClient", "GpuLeaseClient", "ReconcileReport", "RunOutcome", "Scheduler", "SchedulerConfig", "reconcile_orphans"]
 
 # Recognised output/sidecar suffixes for orphan reconciliation. Image outputs
 # (first frames) are PNG; JPEG/WebP are accepted defensively as still formats.
@@ -190,7 +191,7 @@ class Scheduler:
         def target() -> None:
             try:
                 box["result"] = engine.render(spec, cancel=cancel)
-            except Exception as exc:  # noqa: BLE001 - engine boundary
+            except Exception as exc:
                 box["error"] = exc
             finally:
                 done.set()
@@ -248,7 +249,7 @@ class Scheduler:
         if self.before_complete is not None:
             try:
                 prepared = self.before_complete(job, result)
-            except Exception as exc:  # noqa: BLE001 - completion hook boundary
+            except Exception as exc:
                 # The sidecar/artifact was not durably produced: never mark
                 # succeeded and never emit a success event.
                 return self._finish_failure(
@@ -269,7 +270,7 @@ class Scheduler:
             if callable(rollback):
                 try:
                     rollback()
-                except Exception:  # noqa: BLE001 - best effort compensation
+                except Exception:
                     pass
             raise
         self._last_group = job.group_key or spec.group_key
@@ -284,7 +285,7 @@ class Scheduler:
         if self.config.free_on_abort:
             try:
                 engine.free()
-            except Exception:  # noqa: BLE001 - best effort, VRAM cleanup must not mask the real outcome
+            except Exception:
                 pass
 
 

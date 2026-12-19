@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Iterable, Sequence
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 from ..providers.base import ModelResponse, Usage
 from ..providers.ledger import InMemoryLedger
@@ -148,7 +149,7 @@ class ProviderStoryboardGenerator:
                 episode=str(request.episode_id or "episode"),
                 response_format={"type": "json_object"},
             )
-        except Exception as exc:  # noqa: BLE001 - retry loop turns it into feedback
+        except Exception as exc:
             raise GeneratorError(
                 f"provider call failed: {type(exc).__name__}: {str(exc)[:200]}"
             ) from exc
@@ -191,7 +192,7 @@ def build_provider_generator(request) -> StoryboardGenerator | None:
         return None
     try:
         routes = providers.routes_map()
-    except Exception:  # noqa: BLE001 - missing schema / broken runtime -> fallback
+    except Exception:
         return None
     for task in TASK_CANDIDATES:
         route = routes.get(task)
@@ -201,7 +202,7 @@ def build_provider_generator(request) -> StoryboardGenerator | None:
         for target in route.targets:
             try:
                 provider = providers.provider(target.provider)
-            except Exception:  # noqa: BLE001 - unregistered provider target
+            except Exception:
                 continue
             if bool(getattr(provider, "local", False)):
                 local_target = True
@@ -210,7 +211,7 @@ def build_provider_generator(request) -> StoryboardGenerator | None:
             continue
         try:
             provider_router = providers.build_router()
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
         # Avoid holding a second SQLite writer while the pipeline route's
         # write transaction is open; usage is flushed after commit.
@@ -225,8 +226,8 @@ def build_provider_generator(request) -> StoryboardGenerator | None:
 
 
 __all__ = [
-    "ProviderStoryboardGenerator",
     "TASK_CANDIDATES",
+    "ProviderStoryboardGenerator",
     "build_provider_generator",
     "build_provider_messages",
     "parse_provider_json",

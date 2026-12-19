@@ -7,9 +7,6 @@ from __future__ import annotations
 import json
 
 import pytest
-
-from app.audio.timeline import sentence_windows
-from app.pipeline.models import Beat
 from test_agent_e2e_support import (
     GOOD_PROMPT,
     INVALID_PROMPT,
@@ -20,6 +17,9 @@ from test_agent_e2e_support import (
     submit_prompt,
     write_valid_script,
 )
+
+from app.audio.timeline import sentence_windows
+from app.pipeline.models import Beat
 
 
 def _code(response):

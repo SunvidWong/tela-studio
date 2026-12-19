@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 
 from .models import (
     DEFAULT_RULE_SET_VERSION,
-    Beat,
     Problem,
     RuleSet,
     Storyboard,

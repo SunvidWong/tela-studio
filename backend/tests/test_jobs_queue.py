@@ -43,7 +43,7 @@ def test_aging_lets_old_low_priority_overtake(store):
     q, clock = make(store, aging_interval=10, aging_step=1, aging_cap=100)
     old, _ = q.submit({}, priority=0)
     clock.advance(100)  # +10 aging
-    new, _ = q.submit({}, priority=5)
+    _new, _ = q.submit({}, priority=5)
     assert q.ranked()[0].id == old.id
     q2, c2 = make(InMemoryJobStore(), aging_interval=10, aging_cap=3)
     o, _ = q2.submit({}, priority=0)
@@ -52,7 +52,7 @@ def test_aging_lets_old_low_priority_overtake(store):
 
 
 def test_redo_priority_and_group_hook(store):
-    q, clock = make(store, aging_interval=0, redo_bonus=100, group_bonus=5)
+    q, _clock = make(store, aging_interval=0, redo_bonus=100, group_bonus=5)
     normal, _ = q.submit({}, priority=50, group_key="ckptA")
     other, _ = q.submit({}, priority=52, group_key="ckptB")
     redo, _ = q.submit({}, priority=0, is_redo=True)
@@ -78,7 +78,7 @@ def test_idempotency_key(store):
 
 def test_claim_sets_lease_and_counts_attempt(store):
     q, clock = make(store, lease_ttl=30)
-    j, _ = q.submit({})
+    _j, _ = q.submit({})
     c = q.claim_next("w1")
     assert c.state is JobState.RUNNING and c.attempts == 1 and c.lease_token and c.lease_expires_at == clock() + 30
     assert q.claim_next("w2") is None
@@ -181,11 +181,11 @@ def test_cancel_queued_and_running_and_defer(store):
     q, clock = make(store)
     a, _ = q.submit({})
     assert q.cancel(a.id).state is JobState.CANCELLED
-    b, _ = q.submit({})
+    _b, _ = q.submit({})
     c = q.claim_next("w")
     assert q.cancel(c.id).cancel_requested is True and store.get(c.id).state is JobState.RUNNING
     assert q.mark_cancelled(c.id, c.lease_token).state is JobState.CANCELLED
-    d, _ = q.submit({})
+    _d, _ = q.submit({})
     c2 = q.claim_next("w")
     deferred = q.defer(c2.id, c2.lease_token, 5)
     assert deferred.state is JobState.QUEUED and deferred.attempts == 0 and deferred.available_at == clock() + 5

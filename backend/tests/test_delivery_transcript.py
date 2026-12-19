@@ -11,7 +11,6 @@ from test_delivery_support import (
     BASE,
     EP,
     SHOT,
-    add_review,
     create_approved_cut,
     make_delivery_client,
     seed_render,

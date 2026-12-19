@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
-
 from test_agent_e2e_support import (
     BASE,
     TARGET_SENTENCE,

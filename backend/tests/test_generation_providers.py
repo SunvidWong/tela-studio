@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import pytest
+from test_generation_support import admin_env, env  # noqa: F401 (fixtures)
 
 from app.providers.base import ProviderError, Usage
 from app.providers.fake import FakeProvider
 from app.providers.routing import SeriesPolicy
-from test_generation_support import admin_env, env  # noqa: F401 (fixtures)
 
 SECRET = "sk-abcdefgh12345"
 ROUTE = {

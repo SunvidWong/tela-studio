@@ -9,7 +9,7 @@ core ``gpu_lease`` table so audit/UI queries see the same state.
 from __future__ import annotations
 
 import time
-from typing import Callable
+from collections.abc import Callable
 
 from app.core.db import Database
 from app.core.errors import Error

@@ -19,7 +19,8 @@ Mount with ``include_production_router(app)`` from ``app.main.create_app``.
 
 from __future__ import annotations
 
-from .migrations import SCHEMA_NAME, apply as apply_production_migrations
+from .migrations import SCHEMA_NAME
+from .migrations import apply as apply_production_migrations
 from .router import router
 
 

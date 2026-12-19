@@ -4,9 +4,6 @@ from __future__ import annotations
 import time
 
 from fastapi.testclient import TestClient
-
-from app.core.config import Settings
-from app.main import create_app
 from test_generation_support import (  # noqa: F401 (fixtures)
     BASE,
     Env,
@@ -14,6 +11,9 @@ from test_generation_support import (  # noqa: F401 (fixtures)
     env,
     mint,
 )
+
+from app.core.config import Settings
+from app.main import create_app
 
 VIDEO = {"type": "video", "prompt": "worker fox", "seed": 21}
 

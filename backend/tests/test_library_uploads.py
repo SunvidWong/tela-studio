@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
-from pathlib import Path
 
 from test_library_support import (
     BASE,
     auth,
     b64,
-    events_of,
     event_types,
+    events_of,
     headers,
     lib,  # noqa: F401 (pytest fixture)
     write,
@@ -20,7 +18,7 @@ from test_library_support import (
 PNG_BYTES = b"\x89PNG\r\n\x1a\nLIBRARY-IMAGE"
 AUDIO_BYTES = b"RIFF\x24\x00\x00\x00WAVEfmt LIBRARY-AUDIO"
 VIDEO_BYTES = b"\x00\x00\x00\x18ftypmp42LIBRARY-VIDEO"
-TEXT_BYTES = "1\n00:00:00,000 --> 00:00:01,000\nHello Ollie\n".encode("utf8")
+TEXT_BYTES = b"1\n00:00:00,000 --> 00:00:01,000\nHello Ollie\n"
 
 
 def _upload(ctx, filename, data, *, content_type="image/png", role="producer", **extra):

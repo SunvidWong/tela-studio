@@ -10,7 +10,8 @@ overwriting the whole document with ``{"challenge": true}``.
 from __future__ import annotations
 
 import json
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 
 def load_json_dict(value: Any) -> dict[str, Any] | None:

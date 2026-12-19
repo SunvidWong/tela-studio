@@ -25,13 +25,10 @@ from app.engine.mock import MockEngine
 from app.engine.registry import EngineRegistry
 from app.engine.tela import (
     DEFAULT_URL,
-    CancelResult,
-    ImageResult,
     SSEParser,
     TelaAdapter,
     TelaCliAdapter,
     TelaError,
-    VideoJob,
     build_image_payload,
     build_render_payload,
     build_video_payload,
@@ -330,7 +327,9 @@ def test_probe_doctor_exit_1_parses_stdout_json_and_reports_missing():
         ("GET", "/health"): httpx.Response(200, json=HEALTH_READY),
         ("GET", "/v1/models/tela"): httpx.Response(200, json=MODEL_TELA),
     }
-    runner = lambda t: (1, json.dumps(DOCTOR_MISSING), "checkpoint missing")
+    def runner(t):
+        return (1, json.dumps(DOCTOR_MISSING), "checkpoint missing")
+
     cap = adapter(router(routes), doctor_runner=runner).probe()
     assert cap.version == "0.5.20" and cap.abi_version == "5"
     assert cap.doctor["ok"] is False
@@ -1048,7 +1047,7 @@ def test_cli_video_command_audio_lora_window_sampling_quant_and_output(tmp_path)
 
 
 def test_cli_audio_modes_and_lora_validation():
-    base = dict(prompt="x", frames=294)
+    base = {"prompt": "x", "frames": 294}
     assert "forced" in TelaCliAdapter().build_command(RenderSpec(**base, audio=AudioMode.FORCED))
     assert "generate" in TelaCliAdapter().build_command(RenderSpec(**base, audio=AudioMode.GENERATE))
     cmd = TelaCliAdapter().build_command(RenderSpec(**base, audio=AudioMode.PATH, audio_path="D:/a.wav"))

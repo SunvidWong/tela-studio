@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from ..core import events
@@ -29,7 +29,7 @@ RATIO_TOLERANCE = 0.03
 
 
 def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def new_id(prefix: str) -> str:
@@ -283,7 +283,7 @@ def apply_series_update(
         return row
     old_policy = row["audio_policy"]
     assignments = ", ".join(f"{column}=?" for column in column_values)
-    params = list(column_values.values()) + [current_version + 1, now_iso(), row["id"]]
+    params = [*column_values.values(), current_version + 1, now_iso(), row["id"]]
     conn.execute(
         f"UPDATE series SET {assignments}, version=?, updated_at=? WHERE id=?",
         params,

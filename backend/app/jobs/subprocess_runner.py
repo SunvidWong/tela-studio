@@ -11,9 +11,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
 
 from app.engine.base import CancelToken
 
@@ -102,7 +102,7 @@ def run_process(
     else:
         popen_kwargs["start_new_session"] = True
     started = time.monotonic()
-    proc = subprocess.Popen(  # noqa: S603 - list args, shell=False
+    proc = subprocess.Popen(
         argv, env=full_env, cwd=cwd, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, **popen_kwargs,
     )

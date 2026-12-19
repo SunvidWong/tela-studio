@@ -8,12 +8,6 @@ import time
 from pathlib import Path
 
 import pytest
-
-from app.providers.base import ProviderError, Usage
-from app.providers.fake import FakeProvider
-from app.reviews.models import VlmCheckResult, VlmReviewResult
-from app.reviews.q0 import run_q0_gate
-from app.reviews.q1a import run_q1a_check
 from test_agent_e2e_support import (
     BASE,
     GOOD_PROMPT,
@@ -29,6 +23,12 @@ from test_agent_e2e_support import (
     submit_prompt,
     write_valid_script,
 )
+
+from app.providers.base import ProviderError, Usage
+from app.providers.fake import FakeProvider
+from app.reviews.models import VlmCheckResult, VlmReviewResult
+from app.reviews.q0 import run_q0_gate
+from app.reviews.q1a import run_q1a_check
 
 
 def _sha256(path: str) -> str:

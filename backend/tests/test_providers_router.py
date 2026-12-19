@@ -18,7 +18,7 @@ from app.providers.ledger import Budget, InMemoryLedger, Price, SqliteLedger
 from app.providers.router import ProviderRouter
 from app.providers.routing import SeriesPolicy, Target, TaskRoute
 
-MSG = [dict(role="user", content="hi")]
+MSG = [{"role": "user", "content": "hi"}]
 TASK = "review.vlm"
 OK = SeriesPolicy({"remote"}, {"text"})
 REMOTE = Target("remote", "m", price=Price(1, 2))

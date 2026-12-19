@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from app.core import events as core_events
 from test_agent_e2e_support import create_series_episode, rest_env
+
+from app.core import events as core_events
 
 
 def _code(response):

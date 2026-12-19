@@ -9,7 +9,7 @@ requires-python = ">=3.12"
 dependencies = ["fastapi>=0.115", "uvicorn", "pydantic>=2", "httpx", "pyyaml"]
 
 [project.optional-dependencies]
-test = ["pytest", "pytest-asyncio", "pytest-cov"]
+test = ["pytest", "pytest-asyncio", "pytest-cov", "ruff==0.17.8"]
 mcp = ["mcp>=2,<3"]
 mcp-v1 = ["mcp>=1,<2"]
 
@@ -27,3 +27,40 @@ pythonpath = ["."]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+# Quality gate for the backend: pycodestyle errors (E), pyflakes (F), import
+# sorting (I), pyupgrade (UP), bugbear (B), ruff-specific (RUF) and
+# flake8-comprehensions (C4). Stylistic-only rule families (SIM/PL/etc.) are
+# intentionally left out to avoid noise on legacy code.
+select = ["E", "F", "I", "UP", "B", "RUF", "C4"]
+ignore = [
+  # No auto-formatter is enforced; long legacy lines are kept as-is to avoid
+  # a huge whitespace-only diff. New code should still stay around 120 cols.
+  "E501",
+  # FastAPI's Depends()/Query() in defaults (and lightweight frozen defaults)
+  # are idiomatic and intentional.
+  "B008",
+  # Full-width Chinese punctuation in user-facing strings/docstrings is
+  # intentional, not an accidental homoglyph.
+  "RUF001",
+  "RUF002",
+  "RUF003",
+  # Keep `class X(str, Enum)` instead of StrEnum so str(member) and any
+  # serialized/logged enum representations stay unchanged.
+  "UP042",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+  # pytest fixtures imported into a test module (e.g. `ctx`) are naturally
+  # shadowed by test-function parameters of the same name.
+  "F811",
+  # Tests intentionally assert that the MCP SDK raises some validation error
+  # without depending on its internal exception class.
+  "B017",
+]

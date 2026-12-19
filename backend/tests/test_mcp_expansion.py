@@ -17,6 +17,8 @@ from typing import Any
 
 import httpx
 import pytest
+from test_agent_e2e_support import async_env, storyboard_payload
+
 from app.core.config import Settings
 from app.main import create_app
 from app.mcp_server import server as server_mod
@@ -30,7 +32,6 @@ from app.mcp_server.tool_specs import (
     TOOL_SCHEMAS,
     validate_arguments,
 )
-from test_agent_e2e_support import async_env, storyboard_payload
 
 EXPANDED_NAMES = tuple(REST_TOOLS)
 MVP_NAMES = (

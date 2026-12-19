@@ -5,12 +5,12 @@ import json
 import os
 
 import httpx
+from test_generation_support import admin_env, env  # noqa: F401 (fixtures)
 
 from app.engine.base import HealthReport
 from app.engine.mock import MockEngine
 from app.engine.tela import TelaAdapter
 from app.generation.engines import EngineManager
-from test_generation_support import admin_env, env  # noqa: F401 (fixtures)
 
 SECRET = "sk-secret123456789"
 TELA_SECRET = "sk-tela-super-secret-987654321"

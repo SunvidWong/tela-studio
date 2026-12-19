@@ -6,11 +6,11 @@ import json
 from pathlib import Path
 
 import pytest
+from test_agent_e2e_support import rest_env
 
 from app.admin_api.migrations import apply as apply_admin_migrations
 from app.audio_api.migrations import apply as apply_audio_migrations
 from app.delivery.migrations import ensure_schema as ensure_delivery_schema
-from test_agent_e2e_support import rest_env
 
 PNG_SHEET = b"\x89PNG\r\n\x1a\nSHEET-IMAGE-BYTES"
 PNG_FRAME = b"\x89PNG\r\n\x1a\nFRAME-IMAGE-BYTES"

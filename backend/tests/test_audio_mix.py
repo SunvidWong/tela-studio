@@ -100,7 +100,7 @@ def test_build_mix_plan_windows_paths_and_commands():
     # One stem command per lane, each loudnormed to lane target (TP -1.5).
     stem_commands = plan.stem_commands()
     assert len(stem_commands) == 4
-    for cmd, lane in zip(stem_commands, plan.lanes):
+    for cmd, lane in zip(stem_commands, plan.lanes, strict=False):
         assert isinstance(cmd, list)
         assert cmd[0] == "ffmpeg"
         assert cmd[-1] == plan.stem_path(lane.track_type)

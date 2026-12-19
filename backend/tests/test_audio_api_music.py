@@ -6,21 +6,20 @@ import hashlib
 import json
 from pathlib import Path
 
-from app.audio_api import AudioAdapters, FakeMusicProvider
-from app.providers.base import ProviderError
-from app.providers.ledger import Budget, InMemoryLedger, Price
 from test_audio_api_support import (
     BASE,
-    FUTURE,
     add_token,
     auth,
-    create_voice,
     ctx,  # noqa: F401 (pytest fixture)
     event_types,
     events_of,
     headers,
     set_adapters,
 )
+
+from app.audio_api import AudioAdapters, FakeMusicProvider
+from app.providers.base import ProviderError
+from app.providers.ledger import Budget, InMemoryLedger, Price
 
 MUSIC_BODY = {
     "prompt": "cheerful ukulele children's theme",

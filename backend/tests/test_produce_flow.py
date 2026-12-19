@@ -5,9 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from app.core.db import Database
-from app.pipeline import migrations as pipeline_migrations
-from app.production import migrations as production_migrations
 from test_agent_e2e_support import (
     GOOD_PROMPT,
     INVALID_PROMPT,
@@ -17,6 +14,10 @@ from test_agent_e2e_support import (
     submit_prompt,
     write_valid_script,
 )
+
+from app.core.db import Database
+from app.pipeline import migrations as pipeline_migrations
+from app.production import migrations as production_migrations
 
 
 def _counts(env, shots):

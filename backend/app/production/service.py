@@ -44,8 +44,9 @@ import json
 import sqlite3
 import time
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Mapping
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
 
 from ..core import events
 from ..core.errors import Error
@@ -62,7 +63,7 @@ from ..pipeline.service import build_validation_context
 from ..reviews import migrations as review_migrations
 from ..reviews import q0 as q0_module
 from ..reviews import repository as review_repository
-from . import delivery_bridge, migrations, prompt_writer, reviews_hook
+from . import delivery_bridge, prompt_writer, reviews_hook
 
 STAGE_NAMES = (
     "validate",
@@ -108,7 +109,7 @@ TERMINAL_JOB_STATES = ("succeeded", "failed", "parked", "cancelled")
 
 
 def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def new_production_id() -> str:
@@ -531,7 +532,7 @@ def _draft_prompt_attempts(
             raw = _invoke_writer(writer, write_request)
             draft = prompt_writer.coerce_draft(raw)
             problems = _validate_prompt_for_task(draft.prompt, row)
-        except Exception as exc:  # noqa: BLE001 - writer failure becomes retry feedback
+        except Exception as exc:
             problems = [f"writer_error: {type(exc).__name__}: {str(exc)[:200]}"]
         entry: dict[str, Any] = {
             "attempt": attempt,
@@ -651,7 +652,7 @@ def _prompt_claim_and_submit(
                 "claimed_here": claimed_here,
                 "error": {"code": exc.code, "status": exc.status, "details": dict(exc.details or {})},
             }
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return {
                 "status": "failed",
                 "reason": "heartbeat_failed",
@@ -701,7 +702,7 @@ def _prompt_claim_and_submit(
                 "claimed_here": claimed_here,
                 "error": {"code": exc.code, "status": exc.status, "details": dict(exc.details or {})},
             }
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return {
                 "status": "failed",
                 "reason": "submit_failed",
@@ -841,7 +842,7 @@ def _auto_write_prompt_for_shot(
         }
     try:
         result = _prompt_claim_and_submit(database, request, user, production_id, task_id, draft)
-    except Exception as exc:  # noqa: BLE001 - direct core transition failure
+    except Exception as exc:
         result = {
             "status": "failed",
             "reason": "submit_failed",
@@ -870,7 +871,7 @@ def _auto_write_prompt_for_shot(
                 "problems": _q0_problems(report),
             }
             result["status"] = "submitted" if report.passed else "submitted_q0_blocked"
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             result["q0"] = {"passed": False, "error": type(exc).__name__}
     return result
 
@@ -1314,7 +1315,7 @@ def _run_render_stage(
             )
             details["failed"] += 1
             continue
-        except Exception as exc:  # noqa: BLE001 - per-shot degradation
+        except Exception as exc:
             details["shots"].append(
                 {
                     "shot_id": shot_id,
@@ -1352,7 +1353,7 @@ def _run_render_stage(
                         if _all_terminal(db, our_job_ids):
                             break
             details["auto_executed"] = True
-        except Exception as exc:  # noqa: BLE001 - report, do not fake success
+        except Exception as exc:
             details["auto_execute_error"] = _safe_error(exc)
 
     with database.connect() as db:
@@ -2201,7 +2202,6 @@ def produce(
         stage_docs["prompt_tasks"] = prompt_details
         prompt_stage_status = "skipped"
     elif auto_prompt:
-        pw_started = now_iso()
         try:
             prompt_writing = _run_prompt_writing(
                 database,
@@ -2211,7 +2211,7 @@ def produce(
                 production_id,
                 prompt_summary,
             )
-        except Exception as exc:  # noqa: BLE001 - never 500 produce
+        except Exception as exc:
             prompt_writing = {
                 "status": "failed",
                 "auto_prompt": True,
@@ -2305,7 +2305,7 @@ def produce(
             render_summary = _run_render_stage(
                 database, request, user, ctx, production_id, payload
             )
-        except Exception as exc:  # noqa: BLE001 - never leave a fake success
+        except Exception as exc:
             render_summary = {
                 "status": "failed",
                 "error": _safe_error(exc),
@@ -2371,7 +2371,7 @@ def produce(
             review_summary = _run_review_stage(
                 database, request, ctx, production_id, render_summary, payload
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             review_summary = {
                 "status": "failed",
                 "error": _safe_error(exc),
@@ -2456,7 +2456,7 @@ def produce(
                 production_id,
                 render_summary=render_summary,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             cut_summary = {
                 "status": "failed",
                 "reason": "cut_draft_failed",
@@ -2529,7 +2529,7 @@ def produce(
                 execute=execute_assemble,
                 priority=int(payload.get("priority") or 0),
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             error = _safe_error(exc)
             assemble_summary = {
                 "status": "failed",
@@ -2604,7 +2604,7 @@ def produce(
                 cut_summary,
                 retime=retime,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             error = _safe_error(exc)
             subtitles_summary = {
                 "status": "failed",
@@ -2673,7 +2673,7 @@ def produce(
                 cut_summary,
                 retime=retime,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             error = _safe_error(exc)
             dialogue_summary = {
                 "status": "failed",

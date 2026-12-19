@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from app.pipeline.models import Beat, Segment, Storyboard
 from app.pipeline.generator import DeterministicStoryboardGenerator
+from app.pipeline.models import Beat, Segment, Storyboard
 
 
 def spread_slots(needed: int, total: int) -> list[int]:
@@ -33,7 +33,7 @@ def make_valid_storyboard(
         needed.extend(targets)
     total_beats = len(shot_ids) * beats_per_segment
     slots = spread_slots(len(needed), total_beats)
-    dialogue_by_slot = dict(zip(slots, needed))
+    dialogue_by_slot = dict(zip(slots, needed, strict=False))
     segments: list[Segment] = []
     flat = 0
     for position, shot_id in enumerate(shot_ids, start=1):

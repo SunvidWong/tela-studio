@@ -56,21 +56,21 @@ def seed_prompt(
     expected_version=1,
 ):
     ensure(client)
-    values = dict(
-        shot_id="s",
-        type="video",
-        status="submitted",
-        prompt=GOOD_PROMPT,
-        source="h3-prompt-writing",
-        skill_version="2026-11",
-        nonce=f"nonce-{prompt_id}",
-        signature=f"sig-{prompt_id}",
-        author_agent=author_agent,
-        model=author_model,
-        provider="ollama",
-        request_id=f"req-{prompt_id}",
-        expected_version=expected_version,
-    )
+    values = {
+        "shot_id": "s",
+        "type": "video",
+        "status": "submitted",
+        "prompt": GOOD_PROMPT,
+        "source": "h3-prompt-writing",
+        "skill_version": "2026-11",
+        "nonce": f"nonce-{prompt_id}",
+        "signature": f"sig-{prompt_id}",
+        "author_agent": author_agent,
+        "model": author_model,
+        "provider": "ollama",
+        "request_id": f"req-{prompt_id}",
+        "expected_version": expected_version,
+    }
     with client.app.state.db.write() as db:
         exists = db.execute(
             "SELECT 1 FROM prompt_task WHERE id=?", (prompt_id,)
@@ -226,11 +226,11 @@ class FakeRunner:
 
 
 def shadow_result(**overrides):
-    values = dict(
-        provider="ollama",
-        model="llama3.2:11b",
-        request_id="vlm-req-1",
-        checks=[
+    values = {
+        "provider": "ollama",
+        "model": "llama3.2:11b",
+        "request_id": "vlm-req-1",
+        "checks": [
             VlmCheckResult(
                 name="character_count",
                 verdict="pass",
@@ -254,9 +254,9 @@ def shadow_result(**overrides):
                 confidence=0.4,
             ),
         ],
-        summary="action missing",
-        confidence=0.7,
-    )
+        "summary": "action missing",
+        "confidence": 0.7,
+    }
     values.update(overrides)
     return VlmReviewResult(**values)
 

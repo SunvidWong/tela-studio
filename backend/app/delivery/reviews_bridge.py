@@ -92,7 +92,7 @@ def _row_to_record(row, columns: set[str]) -> dict[str, Any]:
 
 def has_col(row, name: str) -> bool:
     try:
-        return name in row.keys()  # noqa: SIM118
+        return name in row.keys()
     except AttributeError:
         return isinstance(row, Mapping) and name in row
 

@@ -14,7 +14,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 
 class GenerationWorker:
-    def __init__(self, runtime: "GenerationRuntime", *, interval: float = 0.1) -> None:
+    def __init__(self, runtime: GenerationRuntime, *, interval: float = 0.1) -> None:
         self.runtime = runtime
         self.interval = max(float(interval), 0.0)
         self.processed = 0
@@ -52,6 +52,6 @@ class GenerationWorker:
                 if outcome is not None:
                     self.processed += 1
                     continue
-            except Exception:  # noqa: BLE001 - the loop must survive a bad job
+            except Exception:
                 self.errors += 1
             self._stop.wait(self.interval)

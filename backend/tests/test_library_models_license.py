@@ -5,18 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 
-from app.audio.contracts import EpisodeTracks
-from app.delivery.licensing import evaluate_license_gate
 from test_library_support import (
     BASE,
     auth,
     b64,
-    events_of,
     event_types,
+    events_of,
     headers,
     lib,  # noqa: F401 (pytest fixture)
     write,
 )
+
+from app.audio.contracts import EpisodeTracks
+from app.delivery.licensing import evaluate_license_gate
 
 MODEL_BYTES = b"MODEL-WEIGHTS-H3-INT4"
 LORA_BYTES = b"LORA-WEIGHTS-3DSRX"

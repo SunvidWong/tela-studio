@@ -7,7 +7,6 @@ import json
 from test_audio_api_support import (
     BASE,
     CONSENT_HASH,
-    FUTURE,
     PAST,
     auth,
     create_voice,

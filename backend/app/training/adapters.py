@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
-from ..core.errors import Error
 from .common import canonical_hash
 
 ALLOWED_SOURCE_TYPES = frozenset({"render", "ff", "character", "asset"})
@@ -357,7 +357,7 @@ class FakeTrainer:
                     },
                 )
         model_sha256 = hashlib.sha256(
-            f"{job_id}:{manifest_hash}:{config_hash}".encode("utf8")
+            f"{job_id}:{manifest_hash}:{config_hash}".encode()
         ).hexdigest()
         artifact = {
             "kind": "lora",
@@ -455,7 +455,7 @@ class FakeBaker:
         lora_sha = str(skill.get("model_sha256") or "")
         base_checkpoint = request.get("base_checkpoint") or skill.get("base_model") or "unknown-base"
         baked_sha = hashlib.sha256(
-            f"baked:{skill.get('id')}:{lora_sha}:{quant}:{base_checkpoint}".encode("utf8")
+            f"baked:{skill.get('id')}:{lora_sha}:{quant}:{base_checkpoint}".encode()
         ).hexdigest()
         skill_id = str(skill.get("id"))
         path = f"models/loras/baked/{skill_id}/{quant}.safetensors"
@@ -503,9 +503,9 @@ class FakeGpuLeaseClient:
     def acquire(self, job_id: str, *, vram_mb: int = 80000, mode: str = "exclusive") -> dict[str, Any]:
         if self.busy:
             raise RuntimeError("gpu_busy")
-        token = "gpu_" + hashlib.sha256(f"lease:{job_id}".encode("utf8")).hexdigest()[:24]
+        token = "gpu_" + hashlib.sha256(f"lease:{job_id}".encode()).hexdigest()[:24]
         record = {
-            "id": "glease_" + hashlib.sha256(f"gl:{job_id}".encode("utf8")).hexdigest()[:16],
+            "id": "glease_" + hashlib.sha256(f"gl:{job_id}".encode()).hexdigest()[:16],
             "lease_token": token,
             "job_id": job_id,
             "vram_mb": int(vram_mb),

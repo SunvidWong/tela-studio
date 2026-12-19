@@ -1,17 +1,17 @@
 from __future__ import annotations
 
-import copy
+import itertools
 import json
 
 import pytest
-
-from app.core.auth import provision
 from test_pipeline_support import (
     ScriptedGenerator,
     broken_timeline_candidate,
     good_candidate,
     make_valid_storyboard,
 )
+
+from app.core.auth import provision
 
 BASE = "/api/v1"
 
@@ -328,7 +328,7 @@ def test_episode_creation_initial_shots_and_listing(writer):
         assert beats[0]["start_frame"] == 0
         assert beats[-1]["end_frame"] == 294
         assert [beat["order"] for beat in beats] == [1, 2, 3]
-        for previous, current in zip(beats, beats[1:]):
+        for previous, current in itertools.pairwise(beats):
             assert previous["end_frame"] == current["start_frame"]
 
     listing = client.get(BASE + "/series/s1/episodes")

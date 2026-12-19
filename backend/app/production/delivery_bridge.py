@@ -9,8 +9,9 @@ production stops at ``awaiting_human_review``.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from ..core.errors import Error
 
@@ -29,7 +30,7 @@ def ensure_delivery_schema(database) -> bool:
         from ..delivery import ensure_schema as delivery_ensure_schema
 
         return bool(delivery_ensure_schema(database))
-    except Exception:  # noqa: BLE001 - schema may already exist / be unavailable
+    except Exception:
         return False
 
 
@@ -218,7 +219,7 @@ def run_cut_draft_stage(
             },
             **base,
         }
-    except Exception as exc:  # noqa: BLE001 - stage must not 500 produce
+    except Exception as exc:
         error = _safe_error(exc)
         return {
             "status": "failed",
@@ -417,7 +418,7 @@ def run_assemble_stage(
         if exc.code == "cut_not_frozen":
             doc["strict_failure"]["status"] = 409
         return doc
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         error = _safe_error(exc)
         return {
             "status": "failed",
@@ -609,7 +610,7 @@ def run_subtitles_stage(
             "details": dict(exc.details or {}),
         }
         return doc
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         error = _safe_error(exc)
         return {
             "status": "failed",
@@ -781,7 +782,7 @@ def run_dialogue_stage(
             "details": dict(exc.details or {}),
         }
         return doc
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         error = _safe_error(exc)
         return {
             "status": "failed",

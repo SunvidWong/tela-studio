@@ -22,7 +22,6 @@ from backend.app.audio.contracts import (  # noqa: E402
     TrackType,
 )
 
-
 # ---------------------------------------------------------------------------
 # Enums
 # ---------------------------------------------------------------------------
@@ -104,17 +103,17 @@ def test_track_ref_accepts_track_type_alias_and_pathlib_path(tmp_path):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        dict(type="music", asset_id="", version=1),
-        dict(type="music", asset_id="   ", version=1),
-        dict(type="music", asset_id="id\x00bad", version=1),
-        dict(type="music", asset_id="a", version=0),
-        dict(type="music", asset_id="a", version=-2),
-        dict(type="music", asset_id="a", version=True),
-        dict(type="music", asset_id="a", version=""),
-        dict(type="bass", asset_id="a", version=1),
-        dict(type="music", asset_id="a", version=1, path="bad\npath.wav"),
-        dict(type="music", asset_id="a", version=1, meta="not-a-mapping"),
-        dict(type="music", asset_id="a", version=1, meta={"x": object()}),
+        {"type": "music", "asset_id": "", "version": 1},
+        {"type": "music", "asset_id": "   ", "version": 1},
+        {"type": "music", "asset_id": "id\x00bad", "version": 1},
+        {"type": "music", "asset_id": "a", "version": 0},
+        {"type": "music", "asset_id": "a", "version": -2},
+        {"type": "music", "asset_id": "a", "version": True},
+        {"type": "music", "asset_id": "a", "version": ""},
+        {"type": "bass", "asset_id": "a", "version": 1},
+        {"type": "music", "asset_id": "a", "version": 1, "path": "bad\npath.wav"},
+        {"type": "music", "asset_id": "a", "version": 1, "meta": "not-a-mapping"},
+        {"type": "music", "asset_id": "a", "version": 1, "meta": {"x": object()}},
     ],
 )
 def test_track_ref_validation_errors(kwargs):

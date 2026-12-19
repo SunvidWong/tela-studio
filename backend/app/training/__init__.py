@@ -24,10 +24,10 @@ from .adapters import (
     FakeTrainer,
     SourceLookup,
     SourceRecord,
-    TrainResult,
     TrainingAdapters,
     TrainingCancelled,
     TrainingFailed,
+    TrainResult,
     normalize_source,
 )
 from .migrations import apply as apply_training_migrations

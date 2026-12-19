@@ -11,7 +11,7 @@ import json
 import os
 import shutil
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +49,7 @@ LATEST_TIME_KEYS = ("scanned_at", "created_at", "timestamp", "generated_at", "up
 
 
 def _iso_from_epoch(value: float) -> str:
-    return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="seconds")
+    return datetime.fromtimestamp(value, UTC).isoformat(timespec="seconds")
 
 
 def _min_free_bytes(state=None) -> int:

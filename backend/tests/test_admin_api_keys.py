@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 
+from test_agent_e2e_support import ROLE_SPECS, rest_env
+
 from app.admin_api.keys import connection_views
 from app.admin_api.migrations import apply as apply_admin_migrations
 from app.core.auth import key_hash
 from app.core.db import Database
-from test_agent_e2e_support import ROLE_SPECS, rest_env
 
 
 def _code(response):

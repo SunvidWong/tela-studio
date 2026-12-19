@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_generation_support import env  # noqa: F401 (fixture)
 
 from app.audio.qa import AudioMeasurements
 from app.core.auth import provision
@@ -15,10 +16,8 @@ from app.reviews import automation, migrations, repository
 from app.reviews.models import (
     VlmCheckResult,
     VlmReviewResult,
-    ReviewStatus,
 )
 from app.reviews.q1 import VideoMeasurements
-from test_generation_support import env  # noqa: F401 (fixture)
 
 BASE = "/api/v1"
 
@@ -57,12 +56,12 @@ class FakeAudioProbe:
 
 class FakeShadowRunner:
     def __init__(self, checks=None, **overrides):
-        values = dict(
-            provider="ollama",
-            model="qwen3-vl:8b",
-            request_id="vlm-auto-1",
-            model_snapshot="qwen3-vl:8b@snap",
-            checks=checks
+        values = {
+            "provider": "ollama",
+            "model": "qwen3-vl:8b",
+            "request_id": "vlm-auto-1",
+            "model_snapshot": "qwen3-vl:8b@snap",
+            "checks": checks
             or [
                 VlmCheckResult(
                     name="character_count",
@@ -78,9 +77,9 @@ class FakeShadowRunner:
                     confidence=0.8,
                 ),
             ],
-            summary="shadow says ok",
-            confidence=0.85,
-        )
+            "summary": "shadow says ok",
+            "confidence": 0.85,
+        }
         values.update(overrides)
         self.result = VlmReviewResult(**values)
         self.calls = []
@@ -91,38 +90,38 @@ class FakeShadowRunner:
 
 
 def good_video(path="clip.mp4", **overrides):
-    values = dict(
-        path=path,
-        decodable=True,
-        width=1376,
-        height=768,
-        frame_count=294,
-        duration_sec=12.25,
-        fps=24.0,
-        has_audio_stream=True,
-        black_frames=0,
-        frozen_frames=0,
-        errors=(),
-    )
+    values = {
+        "path": path,
+        "decodable": True,
+        "width": 1376,
+        "height": 768,
+        "frame_count": 294,
+        "duration_sec": 12.25,
+        "fps": 24.0,
+        "has_audio_stream": True,
+        "black_frames": 0,
+        "frozen_frames": 0,
+        "errors": (),
+    }
     values.update(overrides)
     return VideoMeasurements(**values)
 
 
 def good_audio(path="clip.mp4", **overrides):
-    values = dict(
-        path=path,
-        duration_sec=12.2,
-        integrated_lufs=-16.0,
-        true_peak_db=-1.5,
-        max_volume_db=-2.0,
-        mean_volume_db=-20.0,
-        silence_segments=(),
-        silence_available=True,
-        clipping_samples=0,
-        has_audio_stream=True,
-        sample_rate=48000,
-        channels=2,
-    )
+    values = {
+        "path": path,
+        "duration_sec": 12.2,
+        "integrated_lufs": -16.0,
+        "true_peak_db": -1.5,
+        "max_volume_db": -2.0,
+        "mean_volume_db": -20.0,
+        "silence_segments": (),
+        "silence_available": True,
+        "clipping_samples": 0,
+        "has_audio_stream": True,
+        "sample_rate": 48000,
+        "channels": 2,
+    }
     values.update(overrides)
     return AudioMeasurements(**values)
 
@@ -170,22 +169,22 @@ def _seed_prompt_row(
     validation=None,
 ):
     _ensure_client(client)
-    values = dict(
-        shot_id="s",
-        type="video",
-        status="submitted",
-        prompt=GOOD_PROMPT,
-        source="h3-prompt-writing",
-        skill_version="2026-11",
-        nonce=f"nonce-{prompt_id}",
-        signature=f"sig-{prompt_id}",
-        author_agent="writer-bot",
-        model="qwen3-vl:8b",
-        provider="ollama",
-        request_id="req-1",
-        expected_version=1,
-        validation_json=json.dumps(validation) if validation is not None else None,
-    )
+    values = {
+        "shot_id": "s",
+        "type": "video",
+        "status": "submitted",
+        "prompt": GOOD_PROMPT,
+        "source": "h3-prompt-writing",
+        "skill_version": "2026-11",
+        "nonce": f"nonce-{prompt_id}",
+        "signature": f"sig-{prompt_id}",
+        "author_agent": "writer-bot",
+        "model": "qwen3-vl:8b",
+        "provider": "ollama",
+        "request_id": "req-1",
+        "expected_version": 1,
+        "validation_json": json.dumps(validation) if validation is not None else None,
+    }
     values.update(overrides or {})
     with client.app.state.db.write() as db:
         exists = db.execute(

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from .models import (
     Job,
@@ -179,7 +180,7 @@ class JobQueue:
     def record_failure(self, job: Job, error: str, retryable: bool) -> Job:
         now = self.clock()
         failures = job.consecutive_failures + 1
-        base = dict(last_error=error, consecutive_failures=failures, lease_token=None, lease_expires_at=None, worker_id=None)
+        base = {"last_error": error, "consecutive_failures": failures, "lease_token": None, "lease_expires_at": None, "worker_id": None}
         if not retryable:
             nxt = job.evolve(state=JobState.FAILED, finished_at=now, **base)
         elif failures >= job.max_attempts:

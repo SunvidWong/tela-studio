@@ -6,10 +6,11 @@ import json
 import os
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from .base import (
+    AudioMode,
     CancelToken,
     CapabilityReport,
     FreeResult,
@@ -18,7 +19,6 @@ from .base import (
     RenderResult,
     RenderSpec,
     Tri,
-    AudioMode,
 )
 
 # fail_on(spec, attempt_number) -> error message or None

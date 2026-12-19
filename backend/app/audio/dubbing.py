@@ -15,9 +15,10 @@ The module is pure: no network, no subprocess, no file writes.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 from .contracts import AudioContractError, AudioPolicy
 from .timeline import TimelineError, validate_path_arg
@@ -246,15 +247,15 @@ def fit_dubbing_line(
     effective = min(window_raw, hard_limit)
     required_ratio = effective / tts  # duration multiplier needed to fit
 
-    base_kwargs = dict(
-        text=text,
-        image_window_sec=window_raw,
-        effective_window_sec=effective,
-        hard_limit_sec=hard_limit,
-        window_clamped=window_clamped,
-        tts_duration_sec=tts,
-        required_stretch_ratio=required_ratio,
-    )
+    base_kwargs = {
+        "text": text,
+        "image_window_sec": window_raw,
+        "effective_window_sec": effective,
+        "hard_limit_sec": hard_limit,
+        "window_clamped": window_clamped,
+        "tts_duration_sec": tts,
+        "required_stretch_ratio": required_ratio,
+    }
     clamp_note = (
         f"window {window_raw:.3f}s clamped to hard limit {hard_limit:.3f}s"
         if window_clamped
@@ -507,14 +508,14 @@ def _allocate_lengths(
     if total_min <= span + _EPS:
         alloc = mins[:]
         leftover = span - total_min
-        extra = [duration - minimum for duration, minimum in zip(durations, mins)]
+        extra = [duration - minimum for duration, minimum in zip(durations, mins, strict=False)]
         total_extra = sum(extra)
         if leftover > _EPS and total_extra > _EPS:
             if leftover >= total_extra - _EPS:
-                alloc = [a + e for a, e in zip(alloc, extra)]
+                alloc = [a + e for a, e in zip(alloc, extra, strict=False)]
             else:
                 alloc = [
-                    a + leftover * e / total_extra for a, e in zip(alloc, extra)
+                    a + leftover * e / total_extra for a, e in zip(alloc, extra, strict=False)
                 ]
         return alloc, mins
     alloc = [span * minimum / total_min for minimum in mins]
@@ -577,7 +578,7 @@ def allocate_sentence_windows(
         group_durations = [durations[i] for i in line_indices]
         allocs, mins = _allocate_lengths(group_durations, span, stretch_cap)
         cursor_sec = w_start
-        for i, alloc, minimum in zip(line_indices, allocs, mins):
+        for i, alloc, minimum in zip(line_indices, allocs, mins, strict=False):
             start = cursor_sec
             end = min(cursor_sec + alloc, w_end)
             if end < start:
@@ -669,7 +670,7 @@ TELA_AUDIO_FLAG = "--audio"
 TELA_AUDIO_MODES = ("generate", "none", "forced")
 
 
-def external_audio_arg(audio_policy: "AudioPolicy | str", path: str | None = None) -> list[str]:
+def external_audio_arg(audio_policy: AudioPolicy | str, path: str | None = None) -> list[str]:
     """Map ``audio_policy`` to tela ``--audio`` CLI arguments.
 
     Mapping:

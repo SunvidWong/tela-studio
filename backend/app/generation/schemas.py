@@ -92,7 +92,7 @@ class JobPatchRequest(BaseModel):
     expected_version: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
-    def _require_change(self) -> "JobPatchRequest":
+    def _require_change(self) -> JobPatchRequest:
         if self.priority is None:
             raise ValueError("priority is required")
         return self

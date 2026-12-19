@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import sys
 from pathlib import Path
 
@@ -21,7 +22,6 @@ from backend.app.audio.dubbing import (  # noqa: E402
     should_replace_audio,
 )
 from backend.app.audio.timeline import sentence_windows  # noqa: E402
-
 
 # ---------------------------------------------------------------------------
 # fit_dubbing_line: within window
@@ -169,8 +169,9 @@ def test_fit_llm_shorten_still_too_long_requires_human():
 
 
 def test_fit_llm_returns_none_or_no_shortening_marks_human():
+    calls: list[float] = []
     for retval in (None, "", "   ", "Same text unchanged"):
-        calls = []
+        calls.clear()
 
         def llm_shorten(original, target, _ret=retval):
             calls.append(target)
@@ -337,7 +338,7 @@ def test_allocate_one_line_per_window_non_overlapping():
         assert slot.overflow_sec == 0.0
         assert slot.needed_stretch_ratio == 1.0
     assert [slot.window_index for slot in slots] == [0, 1, 2]
-    for previous, current in zip(slots, slots[1:]):
+    for previous, current in itertools.pairwise(slots):
         assert current.start_sec >= previous.end_sec - 1e-9
     assert slots[-1].end_sec <= 6.0 + 1e-9
 
@@ -384,7 +385,7 @@ def test_allocate_more_lines_than_windows_groups_in_order():
     assert slots[1].end_sec == pytest.approx(4.0)
     assert slots[2].start_sec == pytest.approx(4.0)
     assert slots[2].fits_without_stretch is True
-    for prev, cur in zip(slots, slots[1:]):
+    for prev, cur in itertools.pairwise(slots):
         assert cur.start_sec >= prev.end_sec - 1e-9
 
 

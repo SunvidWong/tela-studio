@@ -9,8 +9,8 @@ from pydantic import ValidationError
 
 from .models import (
     Beat,
-    GenerationRequest,
     GenerateAttempt,
+    GenerationRequest,
     Problem,
     RuleSet,
     Segment,
@@ -100,7 +100,7 @@ class DeterministicStoryboardGenerator:
         for _ in range(max(1, request.min_target_occurrences)):
             needed.extend(targets)
         slots = _spread_slots(len(needed), total_beats)
-        dialogue_by_slot = dict(zip(slots, needed))
+        dialogue_by_slot = dict(zip(slots, needed, strict=False))
 
         segments: list[Segment] = []
         flat_index = 0

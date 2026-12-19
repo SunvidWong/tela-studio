@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timezone
-from typing import Any, Mapping
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
 
 from app.core import events
 from app.core.db import Database
@@ -108,7 +109,7 @@ def iso_ts(ts: float | None) -> str | None:
     """SQLite CURRENT_TIMESTAMP-compatible UTC timestamp."""
     if ts is None:
         return None
-    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def now_iso() -> str:

@@ -24,8 +24,9 @@ import math
 import ntpath
 import os
 import re
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 from .contracts import AudioContractError, TrackType
 
@@ -280,11 +281,11 @@ class LoudnormSettings:
         )
 
     @classmethod
-    def master_default(cls) -> "LoudnormSettings":
+    def master_default(cls) -> LoudnormSettings:
         return cls(target_lufs=-16.0, true_peak_db=-1.0, lra=11.0, sample_rate=48000)
 
     @classmethod
-    def lane_default(cls) -> "LoudnormSettings":
+    def lane_default(cls) -> LoudnormSettings:
         # Slightly lower true peak on individual lanes leaves headroom for
         # the final -16 LUFS / <= -1 dBTP master loudnorm pass.
         return cls(target_lufs=-16.0, true_peak_db=-1.5, lra=11.0, sample_rate=48000)
@@ -438,7 +439,7 @@ class Clip:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Clip":
+    def from_dict(cls, data: Mapping[str, Any]) -> Clip:
         if not isinstance(data, Mapping):
             raise TimelineError("Clip.from_dict expects a mapping")
         allowed = {
@@ -502,7 +503,7 @@ class BookendTemplate:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "BookendTemplate":
+    def from_dict(cls, data: Mapping[str, Any]) -> BookendTemplate:
         if not isinstance(data, Mapping):
             raise TimelineError("BookendTemplate.from_dict expects a mapping")
         allowed = {"kind", "path", "duration_sec", "has_audio", "fade_in_sec", "fade_out_sec"}
@@ -628,7 +629,7 @@ class Timeline:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Timeline":
+    def from_dict(cls, data: Mapping[str, Any]) -> Timeline:
         if not isinstance(data, Mapping):
             raise TimelineError("Timeline.from_dict expects a mapping")
         allowed = {"fps", "clips", "intro", "outro"}
@@ -932,7 +933,7 @@ class JoinPreviewPlan:
         audio_codec: str = "aac",
         audio_bitrate: str = "192k",
         sample_rate: int = 48000,
-    ) -> "JoinPreviewPlan":
+    ) -> JoinPreviewPlan:
         """Return a copy of this plan with a validated output argv."""
 
         argv = _build_preview_argv(
@@ -1171,7 +1172,7 @@ class AudioLaneInput:
         }
 
 
-def _normalize_ducking(ducking: "DuckingSettings | bool | None") -> DuckingSettings:
+def _normalize_ducking(ducking: DuckingSettings | bool | None) -> DuckingSettings:
     if ducking is None:
         return DuckingSettings(enabled=False)
     if isinstance(ducking, bool):
@@ -1192,7 +1193,7 @@ def _lane_filter(
     if lane.gain_db != 0.0:
         chain.append(f"volume={_fmt(lane.gain_db)}dB")
     if lane.start_sec > 0:
-        delay_ms = int(round(lane.start_sec * 1000))
+        delay_ms = round(lane.start_sec * 1000)
         if delay_ms > 0:
             chain.append(f"adelay=delays={delay_ms}:all=1")
     return f"[{index}:a]{','.join(chain)}[l{index}]"
@@ -1307,7 +1308,7 @@ def build_lane_loudnorm_command(
     if gain != 0.0:
         chain.append(f"volume={_fmt(gain)}dB")
     if start > 0:
-        delay_ms = int(round(start * 1000))
+        delay_ms = round(start * 1000)
         if delay_ms > 0:
             chain.append(f"adelay=delays={delay_ms}:all=1")
     argv: list[str] = [
@@ -1609,7 +1610,7 @@ class SubtitleCue:
         return payload
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "SubtitleCue":
+    def from_dict(cls, data: Mapping[str, Any]) -> SubtitleCue:
         if not isinstance(data, Mapping):
             raise TimelineError("SubtitleCue.from_dict expects a mapping")
         allowed = {"index", "start_sec", "end_sec", "text", "segment_id", "speaker", "meta"}
@@ -1624,7 +1625,7 @@ class SubtitleCue:
 
 def retime_subtitles(
     cues: Sequence[SubtitleCue],
-    timeline: "Timeline | Sequence[Clip]",
+    timeline: Timeline | Sequence[Clip],
     *,
     fps: float | None = None,
     drop_unmatched: bool = True,

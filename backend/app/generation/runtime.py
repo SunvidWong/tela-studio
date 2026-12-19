@@ -60,7 +60,7 @@ def _tela_config_values(settings: Settings) -> dict[str, object]:
             import yaml
 
             data = yaml.safe_load(Path(path).read_text(encoding="utf8")) or {}
-        except Exception:  # noqa: BLE001 - optional config must not break startup
+        except Exception:
             data = {}
         if isinstance(data, dict):
             for key in _TELA_CONFIG_KEYS:

@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import time
 
+from test_generation_support import admin_env, env  # noqa: F401 (fixtures)
+
 from app.jobs.gpu import LeaseRequest
 from app.jobs.models import JobState
-from test_generation_support import admin_env, env  # noqa: F401 (fixtures)
 
 VIDEO = {
     "type": "video",

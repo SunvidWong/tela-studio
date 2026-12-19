@@ -5,15 +5,15 @@ from __future__ import annotations
 import logging
 
 import pytest
-
-from app.providers.base import DataEgressBlocked, ProviderError, Usage
-from app.providers.fake import FakeProvider
-from app.providers.routing import SeriesPolicy
 from test_agent_e2e_support import (
     create_series_episode,
     rest_env,
     write_valid_script,
 )
+
+from app.providers.base import DataEgressBlocked, ProviderError, Usage
+from app.providers.fake import FakeProvider
+from app.providers.routing import SeriesPolicy
 
 
 def _route_body(*, local_only: bool, target_provider: str = "online"):

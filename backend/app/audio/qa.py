@@ -18,9 +18,10 @@ import math
 import os
 import re
 import subprocess
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Protocol, Sequence, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from .timeline import LoudnormSettings, TimelineError, validate_binary, validate_path_arg
 

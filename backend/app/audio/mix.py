@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 from .contracts import AudioPolicy, EpisodeTracks, TrackRef, TrackType
 from .timeline import (
@@ -93,7 +94,7 @@ class MixLane:
         path: str | None = None,
         gain_db: float = 0.0,
         start_sec: float = 0.0,
-    ) -> "MixLane":
+    ) -> MixLane:
         resolved = path if path is not None else ref.path
         if resolved is None:
             raise MixError(
@@ -163,14 +164,14 @@ class MixPlan:
     allowed_roots: tuple[str, ...] | None = None
     warnings: tuple[str, ...] = ()
 
-    def lane_for(self, track_type: "TrackType | str") -> MixLane | None:
+    def lane_for(self, track_type: TrackType | str) -> MixLane | None:
         wanted = TrackType.parse(track_type)
         for lane in self.lanes:
             if lane.track_type is wanted:
                 return lane
         return None
 
-    def stem_path(self, track_type: "TrackType | str") -> str | None:
+    def stem_path(self, track_type: TrackType | str) -> str | None:
         if not self.preserve_stems or self.stems_dir is None:
             return None
         wanted = TrackType.parse(track_type)
@@ -258,15 +259,15 @@ class MixPlan:
 
 
 def build_mix_plan(
-    tracks: "EpisodeTracks | Sequence[Any]",
+    tracks: EpisodeTracks | Sequence[Any],
     output_path: str,
     *,
     stems_dir: str | None = None,
-    audio_policy: "AudioPolicy | str | None" = None,
+    audio_policy: AudioPolicy | str | None = None,
     allowed_roots: Sequence[str] | None = None,
     lane_loudnorm: LoudnormSettings | None = None,
     master_loudnorm: LoudnormSettings | None = None,
-    ducking: "DuckingSettings | bool | None" = None,
+    ducking: DuckingSettings | bool | None = None,
     sample_rate: int = 48000,
     audio_codec: str = "aac",
     audio_bitrate: str = "192k",

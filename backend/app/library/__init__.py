@@ -11,7 +11,8 @@ The module owns its own idempotent schema additions
 
 from __future__ import annotations
 
-from .migrations import SCHEMA_VERSION, apply as apply_library_migrations, ensure_schema
+from .migrations import SCHEMA_VERSION, ensure_schema
+from .migrations import apply as apply_library_migrations
 from .router import router
 
 

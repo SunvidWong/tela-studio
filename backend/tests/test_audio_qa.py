@@ -53,22 +53,22 @@ class RaisingProbe:
 
 
 def _passing(**overrides) -> AudioMeasurements:
-    values = dict(
-        path="<tela-root>\\audio\\mix.wav",
-        duration_sec=12.0,
-        integrated_lufs=-16.0,
-        true_peak_db=-1.5,
-        loudness_range_lu=5.0,
-        max_volume_db=-2.0,
-        mean_volume_db=-20.0,
-        silence_segments=(),
-        silence_available=True,
-        clipping_samples=0,
-        has_audio_stream=True,
-        sample_rate=48000,
-        channels=2,
-        errors=(),
-    )
+    values = {
+        "path": "<tela-root>\\audio\\mix.wav",
+        "duration_sec": 12.0,
+        "integrated_lufs": -16.0,
+        "true_peak_db": -1.5,
+        "loudness_range_lu": 5.0,
+        "max_volume_db": -2.0,
+        "mean_volume_db": -20.0,
+        "silence_segments": (),
+        "silence_available": True,
+        "clipping_samples": 0,
+        "has_audio_stream": True,
+        "sample_rate": 48000,
+        "channels": 2,
+        "errors": (),
+    }
     values.update(overrides)
     return AudioMeasurements(**values)
 

@@ -23,9 +23,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any
 
 
 class AudioContractError(ValueError):
@@ -45,7 +46,7 @@ class AudioPolicy(str, Enum):
     EXTERNAL_DUB = "external_dub"
 
     @classmethod
-    def parse(cls, value: "AudioPolicy | str") -> "AudioPolicy":
+    def parse(cls, value: AudioPolicy | str) -> AudioPolicy:
         if isinstance(value, cls):
             return value
         if not isinstance(value, str):
@@ -71,7 +72,7 @@ class TrackType(str, Enum):
     SFX = "sfx"
 
     @classmethod
-    def parse(cls, value: "TrackType | str") -> "TrackType":
+    def parse(cls, value: TrackType | str) -> TrackType:
         if isinstance(value, cls):
             return value
         if not isinstance(value, str):
@@ -109,7 +110,7 @@ def _check_text(value: Any, field_name: str, *, max_length: int = 512) -> str:
     return value
 
 
-def _normalize_version(value: Any) -> "int | str":
+def _normalize_version(value: Any) -> int | str:
     """Normalize a track version.
 
     Positive integers and numeric strings become ``int`` so that JSON
@@ -142,7 +143,7 @@ def _normalize_version(value: Any) -> "int | str":
     )
 
 
-def _normalize_path(value: Any) -> "str | None":
+def _normalize_path(value: Any) -> str | None:
     if value is None:
         return None
     if not isinstance(value, (str, bytes)) and hasattr(value, "__fspath__"):
@@ -220,7 +221,7 @@ class TrackRef:
         return payload
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "TrackRef":
+    def from_dict(cls, data: Mapping[str, Any]) -> TrackRef:
         if not isinstance(data, Mapping):
             raise AudioContractError(
                 f"TrackRef must be a mapping, got {type(data).__name__}"
@@ -377,27 +378,27 @@ class EpisodeTracks:
     def __bool__(self) -> bool:
         return bool(self.tracks)
 
-    def __getitem__(self, track_type: "TrackType | str") -> TrackRef:
+    def __getitem__(self, track_type: TrackType | str) -> TrackRef:
         found = self.get(track_type)
         if found is None:
             raise KeyError(TrackType.parse(track_type).value)
         return found
 
-    def get(self, track_type: "TrackType | str") -> TrackRef | None:
+    def get(self, track_type: TrackType | str) -> TrackRef | None:
         wanted = TrackType.parse(track_type)
         for ref in self.tracks:
             if ref.type is wanted:
                 return ref
         return None
 
-    def require(self, track_type: "TrackType | str") -> TrackRef:
+    def require(self, track_type: TrackType | str) -> TrackRef:
         wanted = TrackType.parse(track_type)
         found = self.get(wanted)
         if found is None:
             raise AudioContractError(f"track type {wanted.value!r} is required but missing")
         return found
 
-    def has(self, track_type: "TrackType | str") -> bool:
+    def has(self, track_type: TrackType | str) -> bool:
         return self.get(track_type) is not None
 
     @property
@@ -424,13 +425,13 @@ class EpisodeTracks:
         return json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True)
 
     @classmethod
-    def from_list(cls, tracks: Sequence[Any]) -> "EpisodeTracks":
+    def from_list(cls, tracks: Sequence[Any]) -> EpisodeTracks:
         if isinstance(tracks, (str, bytes)) or not isinstance(tracks, Iterable):
             raise AudioContractError("tracks must be a list")
         return cls(tuple(tracks))
 
     @classmethod
-    def from_mapping(cls, mapping: Mapping[str, Any]) -> "EpisodeTracks":
+    def from_mapping(cls, mapping: Mapping[str, Any]) -> EpisodeTracks:
         """Build from ``{type: TrackRef | dict}``."""
 
         if not isinstance(mapping, Mapping):
@@ -460,7 +461,7 @@ class EpisodeTracks:
         return cls(tuple(entries))
 
     @classmethod
-    def from_dict(cls, data: Any) -> "EpisodeTracks":
+    def from_dict(cls, data: Any) -> EpisodeTracks:
         if isinstance(data, EpisodeTracks):
             return data
         if isinstance(data, Mapping):
@@ -489,7 +490,7 @@ class EpisodeTracks:
         )
 
     @classmethod
-    def from_json(cls, payload: str) -> "EpisodeTracks":
+    def from_json(cls, payload: str) -> EpisodeTracks:
         try:
             data = json.loads(payload)
         except (TypeError, ValueError) as exc:
@@ -497,7 +498,7 @@ class EpisodeTracks:
         return cls.from_dict(data)
 
     @classmethod
-    def coerce(cls, value: Any) -> "EpisodeTracks | None":
+    def coerce(cls, value: Any) -> EpisodeTracks | None:
         """Best-effort conversion of persisted/API data to EpisodeTracks."""
 
         if value is None:
@@ -508,7 +509,7 @@ class EpisodeTracks:
 
     # -- change detection ----------------------------------------------------
 
-    def diff_tracks(self, against: "EpisodeTracks | None") -> list[TrackDiff]:
+    def diff_tracks(self, against: EpisodeTracks | None) -> list[TrackDiff]:
         """Return changes from ``against`` (baseline) to ``self`` (current)."""
 
         baseline = self.coerce(against)
@@ -535,7 +536,7 @@ class EpisodeTracks:
                     )
         return diffs
 
-    def is_stale(self, against: "EpisodeTracks | None") -> bool:
+    def is_stale(self, against: EpisodeTracks | None) -> bool:
         """True when the current tracks differ from the approved baseline.
 
         ``against=None`` means there is no frozen/approved snapshot yet, which
@@ -561,13 +562,13 @@ class EpisodeTracks:
 
     # -- convenience builders ------------------------------------------------
 
-    def with_track(self, track: "TrackRef | Mapping[str, Any]") -> "EpisodeTracks":
+    def with_track(self, track: TrackRef | Mapping[str, Any]) -> EpisodeTracks:
         ref = track if isinstance(track, TrackRef) else TrackRef.from_dict(track)
         replaced = [existing for existing in self.tracks if existing.type is not ref.type]
         replaced.append(ref)
         return EpisodeTracks(tuple(replaced))
 
-    def without_track(self, track_type: "TrackType | str") -> "EpisodeTracks":
+    def without_track(self, track_type: TrackType | str) -> EpisodeTracks:
         wanted = TrackType.parse(track_type)
         return EpisodeTracks(
             tuple(ref for ref in self.tracks if ref.type is not wanted)

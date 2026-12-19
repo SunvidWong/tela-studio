@@ -10,7 +10,6 @@ from app.core.errors import Error
 from app.reviews import migrations, repository
 from app.reviews.models import (
     ReviewCreate,
-    ReviewGate,
     ReviewMode,
     ReviewRecord,
     ReviewStatus,

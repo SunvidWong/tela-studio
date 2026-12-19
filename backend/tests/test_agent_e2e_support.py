@@ -15,12 +15,12 @@ from typing import Any
 
 import httpx
 from fastapi.testclient import TestClient
+from test_pipeline_support import make_valid_storyboard
 
 from app.audio.qa import AudioMeasurements
 from app.core.auth import provision
 from app.core.config import Settings
 from app.main import create_app
-from test_pipeline_support import make_valid_storyboard
 
 BASE = "/api/v1"
 TARGET_SENTENCE = "Hello, Ollie!"
@@ -321,19 +321,19 @@ class FakeAudioProbe:
     """Deterministic probe returning passing Q1a measurements."""
 
     def __init__(self, **overrides):
-        values = dict(
-            duration_sec=12.2,
-            integrated_lufs=-16.0,
-            true_peak_db=-1.5,
-            max_volume_db=-2.0,
-            mean_volume_db=-20.0,
-            silence_segments=(),
-            silence_available=True,
-            clipping_samples=0,
-            has_audio_stream=True,
-            sample_rate=48000,
-            channels=2,
-        )
+        values = {
+            "duration_sec": 12.2,
+            "integrated_lufs": -16.0,
+            "true_peak_db": -1.5,
+            "max_volume_db": -2.0,
+            "mean_volume_db": -20.0,
+            "silence_segments": (),
+            "silence_available": True,
+            "clipping_samples": 0,
+            "has_audio_stream": True,
+            "sample_rate": 48000,
+            "channels": 2,
+        }
         values.update(overrides)
         self.values = values
 

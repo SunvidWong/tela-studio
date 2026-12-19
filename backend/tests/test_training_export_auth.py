@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import json
 
-from app.core.db import Database
-from app.training import include_training_router
-from app.training.migrations import SCHEMA_VERSION, apply, ensure_schema
 from test_training_support import (  # noqa: F401
     BASE,
     add_item,
@@ -22,6 +19,10 @@ from test_training_support import (  # noqa: F401
     register_approved,
     register_rejected,
 )
+
+from app.core.db import Database
+from app.training import include_training_router
+from app.training.migrations import SCHEMA_VERSION, apply, ensure_schema
 
 
 def _skill_body(**overrides):
@@ -235,7 +236,7 @@ def test_export_gate_and_no_secrets(ctx):
 
     # Second promoted skill (admin bypass) has only a pending training approval:
     # export is blocked until an approved external_export request exists.
-    frozen2, job2 = make_succeeded_job(ctx)
+    _frozen2, job2 = make_succeeded_job(ctx)
     assert _eval_job(ctx, job2["id"]).status_code == 200
     skill2 = _create_skill(
         ctx,
@@ -303,7 +304,7 @@ def test_export_blocks_unlicensed_or_revoked_consent_material(ctx):
         ("unlicensed", {"allow_training": True}, "license_not_exportable"),
         ("internal", {"revoked": True}, "consent_not_exportable"),
     )):
-        frozen, job = make_succeeded_job(
+        _frozen, job = make_succeeded_job(
             ctx,
             dataset_overrides={
                 "name": f"Blocked {expected_code} {index}",
