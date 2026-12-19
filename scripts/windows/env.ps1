@@ -59,6 +59,7 @@ $map = [ordered]@{
     'PYTHONPYCACHEPREFIX' = (Join-Root $Root 'cache\pycache')
     'PIP_CACHE_DIR'       = (Join-Root $Root 'cache\pip')
     'npm_config_cache'    = (Join-Root $Root 'cache\npm')
+    'NODE_COMPILE_CACHE'  = (Join-Root $Root 'cache\node-compile-cache')
     'OLLAMA_MODELS'       = (Join-Root $Root 'models\ollama')
     'H3_MODELS'           = (Join-Root $Root 'models\h3')
     'H3_CACHE'            = (Join-Root $Root 'cache\h3')
