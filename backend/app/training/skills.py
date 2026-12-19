@@ -545,6 +545,85 @@ def create_skill(db, user: Principal, body) -> dict[str, Any]:
     return _skill_view(db, row)
 
 
+def patch_skill(db, user: Principal, skill_id: str, body) -> dict[str, Any]:
+    """Update skill metadata without touching status/eval/promote fields."""
+
+    skill = fetch_skill(db, skill_id, user)
+    current_version = int(skill["version"] or 1)
+    if body.expected_version is not None and body.expected_version != current_version:
+        raise Error("stale_version", 409, current_version=current_version)
+    fields = set(body.model_fields_set) - {"expected_version"}
+    assignments: list[str] = []
+    params: list[Any] = []
+    changed: list[str] = []
+    if "trigger_word" in fields:
+        conflict = _trigger_conflict(
+            db, body.trigger_word, exclude_skill_id=skill_id
+        )
+        if conflict is not None:
+            raise Error(
+                "trigger_word_conflict",
+                409,
+                skill_id=skill_id,
+                trigger_word=body.trigger_word,
+                conflict=conflict,
+            )
+        assignments.append("trigger_word=?")
+        params.append(body.trigger_word)
+        changed.append("trigger_word")
+    if "recommended_strength" in fields:
+        assignments.append("recommended_strength=?")
+        params.append(float(body.recommended_strength))
+        changed.append("recommended_strength")
+    if "compatible_engine_versions" in fields:
+        encoded = dumps(list(body.compatible_engine_versions or []))
+        assignments.extend(
+            ["compatible_engine_versions=?", "compatible_engine_versions_json=?"]
+        )
+        params.extend([encoded, encoded])
+        changed.append("compatible_engine_versions")
+    if "known_failures" in fields:
+        assignments.append("known_failures_json=?")
+        params.append(dumps(list(body.known_failures or [])))
+        changed.append("known_failures")
+    if "prohibited_uses" in fields:
+        assignments.append("prohibited_uses_json=?")
+        params.append(dumps(list(body.prohibited_uses or [])))
+        changed.append("prohibited_uses")
+    if "notes" in fields:
+        assignments.append("notes=?")
+        params.append(body.notes)
+        changed.append("notes")
+    if "tags" in fields:
+        assignments.append("tags_json=?")
+        params.append(dumps(list(body.tags or [])))
+        changed.append("tags")
+    if "license" in fields:
+        assignments.append("license=?")
+        params.append(body.license)
+        changed.append("license")
+    now = now_iso()
+    assignments.extend(["updated_at=?", "version=COALESCE(version,1)+1"])
+    params.extend([now, skill_id])
+    db.execute(
+        f"UPDATE skill SET {', '.join(assignments)} WHERE id=?", params
+    )
+    events.append(
+        db,
+        "skill.updated",
+        skill_id,
+        {
+            "skill_id": skill_id,
+            "changed": sorted(changed),
+            "trigger_word": body.trigger_word if "trigger_word" in fields else None,
+            "updated_by": user.agent,
+            "agent": user.agent,
+        },
+        skill["series_id"],
+    )
+    return _skill_view(db, fetch_skill_row(db, skill_id))
+
+
 def promote(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]:
     skill = fetch_skill(db, skill_id, user)
     expected = body.expected_version if body is not None else None

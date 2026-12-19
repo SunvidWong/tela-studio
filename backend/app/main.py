@@ -8,6 +8,7 @@ from .admin_api import cors_origins, include_admin_router
 from .api.routes import router
 from .audio_api import include_audio_router
 from .delivery import include_delivery_router
+from .library import include_library_router
 from .reviews.routes import router as reviews_router
 from .reviews.vlm_runner import LazyVlmRunner
 from .training import include_training_router
@@ -78,6 +79,7 @@ def create_app(settings: Settings | None = None):
     include_delivery_router(app)
     include_audio_router(app)
     include_training_router(app)
+    include_library_router(app)
     include_admin_router(app)
     include_production_router(app)
     return app

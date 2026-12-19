@@ -22,6 +22,7 @@ from .schemas import (
     RetireRequest,
     SkillCreate,
     SkillKind,
+    SkillPatch,
     SkillStatus,
     SnapshotRequest,
     TrainingJobCreate,
@@ -268,6 +269,24 @@ def create_skill(
 def get_skill(request: Request, skill_id: str, user: Reader):
     with request.app.state.db.connect() as db:
         return skills.get_skill(db, user, skill_id)
+
+
+@router.patch("/training/skills/{skill_id}")
+def patch_skill(
+    request: Request,
+    skill_id: str,
+    user: Trainer,
+    body: SkillPatch,
+    key: OptionalKey = None,
+):
+    content = _content(request, body)
+    return run_write(
+        request,
+        user,
+        key,
+        content,
+        lambda db: (skills.patch_skill(db, user, skill_id, body), 200),
+    )
 
 
 @router.post("/training/skills/{skill_id}/promote")

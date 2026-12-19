@@ -96,9 +96,15 @@ EXTRA_COLUMNS: Mapping[str, Mapping[str, str]] = {
         "voice_design_json": "TEXT",
         "metadata_json": "TEXT",
         "consent_signed_at": "TEXT",
+        "tags_json": "TEXT",
+        "version": "INTEGER DEFAULT 1",
         "created_by": "TEXT",
         "created_at": "TEXT",
         "updated_at": "TEXT",
+    },
+    "voice_consent": {
+        "purpose": "TEXT",
+        "attachment_json": "TEXT",
     },
     "audio_asset": {
         "series_id": "TEXT",
