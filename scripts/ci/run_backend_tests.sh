@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Reproduce the CI "backend" job locally:
+#   editable install with mcp + test extras -> compileall -> pytest -q
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+BACKEND_DIR="$REPO_ROOT/backend"
+VENV_DIR="${VENV_DIR:-$REPO_ROOT/.venv}"
+
+if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+  PYTHON_BIN="${PYTHON_BIN:-}"
+  if [[ -z "$PYTHON_BIN" ]]; then
+    if command -v python3.12 >/dev/null 2>&1; then
+      PYTHON_BIN="python3.12"
+    elif command -v uv >/dev/null 2>&1; then
+      echo "==> Creating $VENV_DIR with uv (Python 3.12)"
+      uv venv --python 3.12 --seed "$VENV_DIR"
+    else
+      PYTHON_BIN="python3"
+    fi
+  fi
+  if [[ -n "${PYTHON_BIN:-}" ]]; then
+    echo "==> Creating $VENV_DIR with $PYTHON_BIN"
+    "$PYTHON_BIN" -m venv "$VENV_DIR"
+  fi
+fi
+
+PY="$VENV_DIR/bin/python"
+if [[ ! -x "$PY" ]]; then
+  echo "error: failed to create virtualenv at $VENV_DIR" >&2
+  exit 1
+fi
+
+echo "==> Python: $("$PY" --version)"
+cd "$BACKEND_DIR"
+"$PY" -m pip install -e ".[mcp,test]"
+"$PY" -m compileall -q app tests
+"$PY" -m pytest -q
