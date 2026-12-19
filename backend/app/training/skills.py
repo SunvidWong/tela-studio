@@ -13,7 +13,12 @@ from ..core import events
 from ..core.auth import Principal
 from ..core.errors import Error
 from . import approvals, datasets, jobs
-from .adapters import DEFAULT_EVAL_SEED, DEFAULT_HOLDOUT_PROMPTS
+from .adapters import (
+    DEFAULT_EVAL_SEED,
+    DEFAULT_HOLDOUT_PROMPTS,
+    TrainingCancelled,
+    TrainingFailed,
+)
 from .common import (
     atomic_write_text,
     canonical_hash,
@@ -156,7 +161,7 @@ def _evaluator_info(adapters, raw: Any) -> dict[str, Any]:
     evaluator = getattr(adapters, "evaluator", None)
     info = {"name": "fake-independent-evaluator", "version": "0.1.0-fake"}
     if isinstance(raw, Mapping):
-        for key in ("name", "version", "independent", "self_evaluated"):
+        for key in ("name", "version", "independent", "self_evaluated", "command"):
             if key in raw:
                 info[key] = raw[key]
     info["name"] = str(
@@ -242,12 +247,18 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
         "skill_id": body.skill_id,
     }
     job_view = dict(job_row)
-    if callable(evaluator) and not hasattr(evaluator, "evaluate"):
-        raw_result = jobs._maybe_await(evaluator(job_view, context))
-    elif hasattr(evaluator, "evaluate"):
-        raw_result = jobs._maybe_await(evaluator.evaluate(job_view, context))
-    else:
-        raise Error("evaluator_unavailable", 503)
+    try:
+        if callable(evaluator) and not hasattr(evaluator, "evaluate"):
+            raw_result = jobs._maybe_await(evaluator(job_view, context))
+        elif hasattr(evaluator, "evaluate"):
+            raw_result = jobs._maybe_await(evaluator.evaluate(job_view, context))
+        else:
+            raise Error("evaluator_unavailable", 503)
+    except TrainingCancelled as exc:
+        raise Error("evaluator_cancelled", 409, detail=exc.detail[:300]) from exc
+    except TrainingFailed as exc:
+        status = 503 if exc.code.endswith(("not_configured", "unavailable")) else 502
+        raise Error(exc.code, status, detail=exc.detail[:300]) from exc
     metrics, evaluator_raw = _normalize_eval_payload(raw_result)
     metrics["seed"] = seed
     metrics["sample_count"] = len(eval_set)
@@ -766,21 +777,30 @@ def bake(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]:
         "skill_id": skill_id,
     }
     skill_view = dict(skill)
-    if callable(baker) and not hasattr(baker, "bake"):
-        raw_result = jobs._maybe_await(baker(skill_view, context))
-    elif hasattr(baker, "bake"):
-        raw_result = jobs._maybe_await(baker.bake(skill_view, context))
-    else:
-        raise Error("baker_unavailable", 503)
+    try:
+        if callable(baker) and not hasattr(baker, "bake"):
+            raw_result = jobs._maybe_await(baker(skill_view, context))
+        elif hasattr(baker, "bake"):
+            raw_result = jobs._maybe_await(baker.bake(skill_view, context))
+        else:
+            raise Error("baker_unavailable", 503)
+    except TrainingCancelled as exc:
+        raise Error("bake_cancelled", 409, detail=exc.detail[:300]) from exc
+    except TrainingFailed as exc:
+        status = 503 if exc.code.endswith(("not_configured", "unavailable")) else 409
+        raise Error(exc.code, status, detail=exc.detail[:300]) from exc
     data = dict(raw_result) if isinstance(raw_result, Mapping) else {}
     lora_sha = str(data.get("lora_sha256") or skill["model_sha256"] or "")
     base = str(data.get("base_checkpoint") or context["base_checkpoint"])
-    model_sha = str(
-        data.get("model_sha256")
-        or hashlib.sha256(
+    planned = bool(data.get("planned", False))
+    placeholder_flag = bool(data.get("placeholder", True))
+    raw_model_sha = data.get("model_sha256")
+    if raw_model_sha is None and not planned:
+        model_sha: str | None = hashlib.sha256(
             f"baked:{skill_id}:{lora_sha}:{quant}:{base}".encode()
         ).hexdigest()
-    )
+    else:
+        model_sha = str(raw_model_sha) if raw_model_sha is not None else None
     path = str(
         data.get("checkpoint_path")
         or data.get("path")
@@ -814,7 +834,7 @@ def bake(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]:
             path,
             dumps(command),
             dumps(dict(metadata)),
-            1,
+            int(placeholder_flag),
             user.agent,
             now,
         ),
@@ -835,7 +855,8 @@ def bake(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]:
             "quant": quant,
             "path": path,
             "model_sha256": model_sha,
-            "placeholder": True,
+            "placeholder": placeholder_flag,
+            "planned": planned,
             "baked_by": user.agent,
         },
         skill["series_id"],
@@ -1066,7 +1087,8 @@ def export_skill(
                 "model_sha256": baked.get("model_sha256"),
                 "quant": baked.get("quant"),
                 "base_checkpoint": baked.get("base_checkpoint"),
-                "placeholder": True,
+                "placeholder": bool(baked.get("placeholder", True)),
+                "planned": bool(baked.get("planned", False)),
                 "metadata": redact(baked.get("metadata") or {}),
             }
         )

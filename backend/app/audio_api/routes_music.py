@@ -26,6 +26,7 @@ from ..core.auth import Principal, require
 from ..core.errors import Error
 from ..providers.base import Usage
 from .adapters import MusicRequest
+from .audio_probe import extension_for_format
 from .common import (
     OptionalKey,
     atomic_write_bytes,
@@ -37,6 +38,7 @@ from .common import (
     run_write,
     safe_component,
 )
+from .errors import AdapterError
 from .gate import verify_assets_for_delivery
 from .serializers import serialize_asset, serialize_generation, voices_map
 from .usage import content_hash, record_provider_call, run_provider_call
@@ -140,7 +142,11 @@ def _generate_action(request: Request, db, user: Principal, kind: str, body, pay
         series_id = episode["series_id"]
     prefix = "music" if kind == "music" else "sfx"
     adapters = request.app.state.audio_adapters
-    adapter = adapters.music
+    adapter = (
+        adapters.sfx
+        if kind == "sfx" and getattr(adapters, "sfx", None) is not None
+        else adapters.music
+    )
     gen_id = f"{prefix}gen_" + uuid4().hex
     now = now_iso()
     route = body.route or (
@@ -223,6 +229,13 @@ def _generate_action(request: Request, db, user: Principal, kind: str, body, pay
             call=lambda: adapter.generate(adapter_request),
         )
     except Exception as exc:
+        if isinstance(exc, AdapterError) and exc.fatal:
+            raise Error(
+                exc.code,
+                exc.status,
+                adapter=provider_name,
+                detail=exc.detail[:300],
+            ) from exc
         error = f"{type(exc).__name__}: {exc}"[:500]
         db.execute(
             "UPDATE audio_generation SET status='failed', error=?, updated_at=?, finished_at=? "
@@ -249,8 +262,10 @@ def _generate_action(request: Request, db, user: Principal, kind: str, body, pay
         return serialize_generation(db, row), 201
 
     asset_id = f"{kind}_" + uuid4().hex
+    result_metadata = dict(getattr(result, "metadata", {}) or {})
+    is_placeholder = bool(result_metadata.get("placeholder"))
     raw = result.audio if isinstance(result.audio, (bytes, bytearray)) else b""
-    if not raw or len(raw) > 262_144:
+    if is_placeholder and (not raw or len(raw) > 262_144):
         raw = json.dumps(
             {
                 "placeholder": True,
@@ -261,10 +276,23 @@ def _generate_action(request: Request, db, user: Principal, kind: str, body, pay
             },
             sort_keys=True,
         ).encode("utf8")
+    if not raw:
+        raise Error(
+            "adapter_invalid_output",
+            502,
+            adapter=provider_name,
+            detail="adapter returned empty audio",
+        )
     payload_bytes = bytes(raw)
     sha256 = hashlib.sha256(payload_bytes).hexdigest()
     root = request.app.state.settings.data_root
-    path = root / "library" / "music" / f"{safe_component(asset_id, 'asset_id')}.json"
+    if is_placeholder:
+        extension = ".json"
+    else:
+        extension = extension_for_format(
+            str(result_metadata.get("audio_format") or "bin")
+        )
+    path = root / "library" / "music" / f"{safe_component(asset_id, 'asset_id')}{extension}"
     atomic_write_bytes(root, path, payload_bytes)
     duration_sec = float(getattr(result, "duration_sec", None) or body.duration_sec)
     metadata = {
@@ -275,10 +303,13 @@ def _generate_action(request: Request, db, user: Principal, kind: str, body, pay
         "route": route,
         "title": body.title,
         "language": body.language,
-        "placeholder": True,
+        "placeholder": is_placeholder,
+        "adapter_mode": result_metadata.get("adapter_mode")
+        or ("mock" if is_placeholder else "unknown"),
+        "real": bool(result_metadata.get("real", not is_placeholder)),
         "generation_id": gen_id,
         "local": bool(getattr(adapter, "local", True)),
-        "adapter_metadata": getattr(result, "metadata", {}) or {},
+        "adapter_metadata": result_metadata,
     }
     db.execute(
         "INSERT INTO audio_asset(id,type,version,path,voice_id,license_status,status,"

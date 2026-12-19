@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Annotated, Any
 from uuid import uuid4
@@ -12,8 +13,10 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from ..core.auth import Principal, require
 from ..core.errors import Error
 from ..providers.base import Usage
+from .audio_probe import extension_for_format
 from .common import (
     OptionalKey,
+    atomic_write_bytes,
     dumps,
     ensure_ready,
     fetch_voice,
@@ -21,6 +24,7 @@ from .common import (
     now_iso,
     require_any,
     run_write,
+    safe_component,
     validate_optional_path,
 )
 from .consent import (
@@ -29,6 +33,7 @@ from .consent import (
     require_consent,
     validate_consent_scope,
 )
+from .errors import AdapterError
 from .serializers import serialize_approval, serialize_voice, serialize_voice_consent
 from .usage import content_hash, record_provider_call, run_provider_call
 
@@ -364,6 +369,13 @@ def design_voice(
                 call=lambda: designer.design(adapter_request),
             )
         except Exception as exc:
+            if isinstance(exc, AdapterError):
+                raise Error(
+                    exc.code,
+                    exc.status,
+                    provider=provider,
+                    detail=exc.detail[:300],
+                ) from exc
             raise Error(
                 "provider_failed",
                 502,
@@ -373,6 +385,23 @@ def design_voice(
         now = now_iso()
         voice_id = "voice_" + uuid4().hex
         design_payload = dict(result.metadata or {})
+        design_audio_path = None
+        result_audio = getattr(result, "audio", None)
+        if isinstance(result_audio, (bytes, bytearray)) and result_audio:
+            extension = extension_for_format(
+                str(design_payload.get("audio_format") or "bin")
+            )
+            root = request.app.state.settings.data_root
+            audio_path = (
+                root
+                / "library"
+                / "voices"
+                / f"{safe_component(voice_id, 'voice_id')}_design{extension}"
+            )
+            atomic_write_bytes(root, audio_path, bytes(result_audio))
+            design_audio_path = str(audio_path)
+            design_payload["audio_path"] = design_audio_path
+            design_payload["audio_sha256"] = hashlib.sha256(bytes(result_audio)).hexdigest()
         design_payload.setdefault("request", payload)
         design_payload.update(
             provider=result.provider,
@@ -384,7 +413,7 @@ def design_voice(
             "INSERT INTO voice_profile(id,name,provider,consent_hash,consent_scope,expires_at,"
             "revoked_at,status,role,language,description,style,ref_audio_path,model,model_snapshot,"
             "clone_status,voice_design_json,metadata_json,consent_signed_at,created_by,created_at,updated_at) "
-            "VALUES(?,?,?,NULL,'[]',NULL,NULL,'designed',?,?,?,?,NULL,?,?,NULL,?,?,NULL,?,?,?)",
+            "VALUES(?,?,?,NULL,'[]',NULL,NULL,'designed',?,?,?,?,?,?,?,NULL,?,?,NULL,?,?,?)",
             (
                 voice_id,
                 body.name,
@@ -393,6 +422,7 @@ def design_voice(
                 body.language,
                 body.description,
                 result.metadata.get("style", body.style) if result.metadata else body.style,
+                design_audio_path,
                 result.model,
                 result.model_snapshot,
                 dumps(design_payload),

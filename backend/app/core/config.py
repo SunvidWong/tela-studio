@@ -1,5 +1,7 @@
 import os
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
@@ -16,6 +18,22 @@ class Settings(BaseModel):
     provider: str = "ollama"
     model: str = "qwen4:35b-a3b"
     audio_policy: AudioPolicy = AudioPolicy.NATIVE
+    # Optional adapter switches (env ``TELA_AUDIO_ADAPTER_MODE`` /
+    # ``TELA_TRAINING_ADAPTER`` etc. still work when these stay ``None``).
+    audio_adapter_mode: str | None = None
+    music_adapter_mode: str | None = None
+    sfx_adapter_mode: str | None = None
+    tts_adapter_mode: str | None = None
+    voice_design_adapter_mode: str | None = None
+    voice_clone_adapter_mode: str | None = None
+    training_adapter: str | None = None
+    trainer_adapter: str | None = None
+    evaluator_adapter: str | None = None
+    baker_adapter: str | None = None
+    training_gpu_lease: str | None = None
+    # Free-form per-adapter settings loaded from YAML (``adapters:`` mapping);
+    # environment variables of the same name take precedence.
+    adapter_config: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("data_root")
     @classmethod
@@ -33,7 +51,105 @@ class Settings(BaseModel):
 def load_settings(path=None):
     path = path or os.getenv("TELA_CONFIG")
     data = (yaml.safe_load(Path(path).read_text(encoding="utf8")) or {}) if path else {}
+    if isinstance(data, dict):
+        adapters = data.pop("adapters", None)
+        if isinstance(adapters, Mapping):
+            data["adapter_config"] = dict(adapters)
     for name in Settings.model_fields:
         if (value := os.getenv("TELA_" + name.upper())) is not None:
             data[name] = value
     return Settings.model_validate(data)
+
+
+def adapter_setting(
+    settings: Settings | None,
+    env_name: str,
+    default: str | None = None,
+) -> str | None:
+    """Resolve an adapter env var with YAML ``adapters:`` fallback.
+
+    Environment variables win over ``Settings.adapter_config`` so operators can
+    override a YAML file per process without editing it.
+    """
+
+    value = os.getenv(env_name)
+    if value is not None and value.strip() != "":
+        return value.strip()
+    if settings is not None:
+        config = getattr(settings, "adapter_config", None)
+        if isinstance(config, Mapping) and env_name in config and config[env_name] is not None:
+            return str(config[env_name]).strip()
+    return default
+
+
+def adapter_mode(
+    settings: Settings | None,
+    field: str,
+    env_name: str,
+    default: str = "mock",
+) -> str:
+    """Resolve a mode field (explicit Settings value wins, then env/YAML)."""
+
+    if settings is not None:
+        value = getattr(settings, field, None)
+        if value is not None and str(value).strip():
+            return str(value).strip().lower()
+    resolved = adapter_setting(settings, env_name, default)
+    return (resolved or default).strip().lower()
+
+
+def adapter_flag(
+    settings: Settings | None,
+    env_name: str,
+    default: bool = False,
+) -> bool:
+    value = adapter_setting(settings, env_name, None)
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def adapter_float(
+    settings: Settings | None,
+    env_name: str,
+    default: float,
+    *,
+    minimum: float = 0.0,
+    maximum: float | None = None,
+) -> float:
+    value = adapter_setting(settings, env_name, None)
+    if value is None:
+        return default
+    try:
+        number = float(value)
+    except ValueError:
+        return default
+    if number != number or number in (float("inf"), float("-inf")):
+        return default
+    if number < minimum:
+        return minimum
+    if maximum is not None and number > maximum:
+        return maximum
+    return number
+
+
+def adapter_int(
+    settings: Settings | None,
+    env_name: str,
+    default: int,
+    *,
+    minimum: int = 0,
+    maximum: int | None = None,
+) -> int:
+    value = adapter_setting(settings, env_name, None)
+    if value is None:
+        return default
+    try:
+        number = int(value)
+    except ValueError:
+        return default
+    if number < minimum:
+        return minimum
+    if maximum is not None and number > maximum:
+        return maximum
+    return number
