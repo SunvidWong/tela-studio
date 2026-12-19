@@ -1,5 +1,7 @@
+import asyncio
+import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .admin_api import cors_origins, include_admin_router
 from .api.routes import router
 from .audio_api import include_audio_router
+from .core import events as core_events
 from .core.config import Settings, load_settings
 from .core.db import Database
 from .core.errors import install
@@ -20,12 +23,67 @@ from .reviews.routes import router as reviews_router
 from .reviews.vlm_runner import LazyVlmRunner
 from .training import include_training_router
 
+DEFAULT_EVENT_CLEANUP_INTERVAL_SEC = 3600.0
+logger = logging.getLogger("tela.events")
+
 
 def _env_flag(name: str, default: bool = False) -> bool:
     value = os.getenv(name)
     if value is None:
         return default
     return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return default
+    if value != value or value in (float("inf"), float("-inf")) or value < minimum:
+        return default
+    return value
+
+
+def _cleanup_events(db, retention_days: int) -> int:
+    """Delete expired events in a worker thread; failures never break the app."""
+    try:
+        with db.write() as conn:
+            removed = core_events.cleanup(conn, retention_days=retention_days)
+        if removed:
+            logger.info("event cleanup removed %s expired event(s)", removed)
+        return removed
+    except Exception:
+        logger.exception("event cleanup failed")
+        return 0
+
+
+async def _run_event_cleanup(db, retention_days: int) -> None:
+    try:
+        await asyncio.to_thread(_cleanup_events, db, retention_days)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # pragma: no cover - defensive; _cleanup_events catches
+        logger.exception("event cleanup task failed")
+
+
+async def _event_cleanup_loop(db, retention_days: int, interval: float) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        await _run_event_cleanup(db, retention_days)
 
 
 def create_app(settings: Settings | None = None):
@@ -39,9 +97,36 @@ def create_app(settings: Settings | None = None):
         generation.init()
         if generation.worker_enabled:
             generation.start_worker()
+        retention_days = _env_int(
+            "TELA_EVENT_RETENTION_DAYS",
+            core_events.RETENTION_DAYS,
+            minimum=core_events.MIN_RETENTION_DAYS,
+        )
+        cleanup_interval = _env_float(
+            "TELA_EVENT_CLEANUP_INTERVAL_SEC",
+            DEFAULT_EVENT_CLEANUP_INTERVAL_SEC,
+            minimum=0.0,
+        )
+        app.state.event_cleanup_retention_days = retention_days
+        app.state.event_cleanup_interval = cleanup_interval
+        app.state.event_cleanup_task = None
         try:
+            # Run once at startup (off the event loop), then periodically while
+            # the app is alive; interval=0 disables only the periodic task.
+            await _run_event_cleanup(app.state.db, retention_days)
+            if cleanup_interval > 0:
+                app.state.event_cleanup_task = asyncio.create_task(
+                    _event_cleanup_loop(app.state.db, retention_days, cleanup_interval),
+                    name="tela-event-cleanup",
+                )
             yield
         finally:
+            task = app.state.event_cleanup_task
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+                app.state.event_cleanup_task = None
             generation.drain_and_stop()
 
     app = FastAPI(title="Tela Studio", lifespan=lifespan)

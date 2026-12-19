@@ -645,7 +645,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--base-url",
         default=None,
-        help="Studio REST base URL (default env TELA_STUDIO_API_URL or http://127.0.0.1:7860/api/v1).",
+        help="Studio REST base URL (default env TELA_STUDIO_API_URL or http://127.0.0.1:8000/api/v1).",
     )
     return parser
 

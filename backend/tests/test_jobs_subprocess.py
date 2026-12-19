@@ -1,10 +1,14 @@
+import io
 import json
 import sys
 import threading
 
 import pytest
 
+from app.core import jobobject
+from app.core.jobobject import WindowsJobObject
 from app.engine.base import CancelToken
+from app.jobs import subprocess_runner as runner
 from app.jobs.subprocess_runner import SubprocessError, run_process
 
 PY = sys.executable
@@ -62,3 +66,279 @@ def test_output_truncation_does_not_block():
 def test_cwd(tmp_path):
     r = run_process([PY, "-c", "import os; print(os.getcwd())"], cwd=tmp_path)
     assert r.stdout.strip().endswith(tmp_path.name)
+
+
+# ---------------------------------------------------------------- Job Object
+
+
+class _FakeApi:
+    def __init__(self):
+        self.calls = []
+        self.terminate_result = True
+
+    def create_job(self):
+        self.calls.append(("create",))
+        return 123
+
+    def assign(self, job, process_handle):
+        self.calls.append(("assign", job, process_handle))
+        return True
+
+    def resume(self, process_handle):
+        self.calls.append(("resume", process_handle))
+        return 0
+
+    def terminate(self, job, exit_code):
+        self.calls.append(("terminate", job, exit_code))
+        return self.terminate_result
+
+    def close(self, job):
+        self.calls.append(("close", job))
+        return True
+
+
+class _FakeProcess:
+    def __init__(self, *, pid=4242, handle=77, immediate_exit=False):
+        self.pid = pid
+        self._handle = handle
+        self.returncode = 0 if immediate_exit else None
+        self.stdout = io.BytesIO(b"")
+        self.stderr = io.BytesIO(b"")
+        self.killed = False
+        self.waited = False
+        self.wait_timeouts = []
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.waited = True
+        self.wait_timeouts.append(timeout)
+        if self.returncode is None:
+            self.returncode = -9
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+
+class _FakeJob:
+    def __init__(self, *, processes=(), fail_assign=False, fail_terminate=False):
+        self.processes = list(processes)
+        self.fail_assign = fail_assign
+        self.fail_terminate = fail_terminate
+        self.assign_calls = []
+        self.resume_calls = []
+        self.terminate_calls = []
+        self.closed = False
+        self.terminated = False
+
+    def assign(self, handle):
+        self.assign_calls.append(handle)
+        if self.fail_assign:
+            raise OSError("assign failed")
+
+    def resume(self, handle):
+        self.resume_calls.append(handle)
+
+    def terminate(self, exit_code=1):
+        self.terminate_calls.append(exit_code)
+        if self.fail_terminate:
+            raise OSError("terminate failed")
+        self.terminated = True
+        for proc in self.processes:
+            if proc.returncode is None:
+                proc.returncode = -1
+        return True
+
+    def close(self):
+        self.closed = True
+
+
+def test_windows_job_object_wrapper_lifecycle_is_idempotent():
+    api = _FakeApi()
+    job = WindowsJobObject(api)
+    assert job.handle == 123
+    job.assign(10)
+    job.resume(10)
+    assert job.terminate(7) is True
+    assert job.terminated is True
+    job.close()
+    job.close()
+    assert api.calls == [
+        ("create",),
+        ("assign", 123, 10),
+        ("resume", 10),
+        ("terminate", 123, 7),
+        ("close", 123),
+    ]
+    with pytest.raises(OSError):
+        job.terminate()
+
+
+def test_create_job_object_never_touches_win32_off_windows(monkeypatch):
+    if sys.platform == "win32":  # pragma: no cover - Linux/macOS CI
+        pytest.skip("non-Windows guard test")
+    with pytest.raises(OSError):
+        jobobject.create_job_object()
+
+
+def test_windows_runner_uses_job_object_for_timeout(monkeypatch):
+    proc = _FakeProcess()
+    job = _FakeJob(processes=[proc])
+    popen_calls = []
+
+    def fake_popen(args, **kwargs):
+        popen_calls.append((args, kwargs))
+        return proc
+
+    taskkill_calls = []
+    monkeypatch.setattr(runner, "_is_windows", lambda: True)
+    monkeypatch.setattr(runner, "_create_job_object", lambda: job)
+    monkeypatch.setattr(runner.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda *args, **kwargs: taskkill_calls.append((args, kwargs)),
+    )
+
+    result = run_process(["tool", "--flag"], timeout=0.05)
+    assert result.timed_out is True
+    assert job.assign_calls == [77]
+    assert job.resume_calls == [77]
+    assert job.terminate_calls == [1]
+    assert job.closed is True
+    assert taskkill_calls == []
+    assert len(popen_calls) == 1
+    flags = popen_calls[0][1]["creationflags"]
+    assert flags & runner.CREATE_NEW_PROCESS_GROUP
+    assert flags & runner.CREATE_SUSPENDED
+
+
+def test_windows_runner_uses_job_object_for_cancel(monkeypatch):
+    proc = _FakeProcess()
+    job = _FakeJob(processes=[proc])
+    monkeypatch.setattr(runner, "_is_windows", lambda: True)
+    monkeypatch.setattr(runner, "_create_job_object", lambda: job)
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda *a, **k: pytest.fail("taskkill must not be used when the job killed the tree"),
+    )
+    token = CancelToken()
+    token.cancel()
+    result = run_process(["tool"], cancel=token, timeout=5)
+    assert result.cancelled is True
+    assert job.terminate_calls
+    assert job.closed is True
+
+
+def test_windows_runner_normal_exit_cleans_up_job(monkeypatch):
+    proc = _FakeProcess(immediate_exit=True)
+    job = _FakeJob(processes=[proc])
+    monkeypatch.setattr(runner, "_is_windows", lambda: True)
+    monkeypatch.setattr(runner, "_create_job_object", lambda: job)
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **k: proc)
+    result = run_process(["tool"])
+    assert result.ok is True
+    assert job.assign_calls == [77] and job.resume_calls == [77]
+    assert job.closed is True
+    assert job.terminate_calls == [1]
+
+
+def test_windows_runner_falls_back_to_taskkill_when_job_unavailable(monkeypatch):
+    proc = _FakeProcess()
+    popen_calls = []
+
+    def fake_popen(args, **kwargs):
+        popen_calls.append((args, kwargs))
+        return proc
+
+    taskkill_calls = []
+
+    def fake_run(args, **kwargs):
+        taskkill_calls.append(args)
+        proc.returncode = -9
+
+    monkeypatch.setattr(runner, "_is_windows", lambda: True)
+
+    def no_job():
+        raise OSError("no job object")
+
+    monkeypatch.setattr(runner, "_create_job_object", no_job)
+    monkeypatch.setattr(runner.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+    result = run_process(["tool"], timeout=0.05)
+    assert result.timed_out is True
+    assert taskkill_calls == [["taskkill", "/F", "/T", "/PID", str(proc.pid)]]
+    assert len(popen_calls) == 1
+    flags = popen_calls[0][1]["creationflags"]
+    assert flags == runner.CREATE_NEW_PROCESS_GROUP
+    assert not flags & runner.CREATE_SUSPENDED
+
+
+def test_windows_runner_falls_back_when_job_assignment_fails(monkeypatch):
+    first = _FakeProcess(pid=111, handle=1)
+    second = _FakeProcess(pid=222, handle=2)
+    procs = [first, second]
+    job = _FakeJob(fail_assign=True)
+    popen_calls = []
+
+    def fake_popen(args, **kwargs):
+        popen_calls.append(kwargs)
+        return procs.pop(0)
+
+    taskkill_calls = []
+
+    def fake_run(args, **kwargs):
+        taskkill_calls.append(args)
+        second.returncode = -9
+
+    monkeypatch.setattr(runner, "_is_windows", lambda: True)
+    monkeypatch.setattr(runner, "_create_job_object", lambda: job)
+    monkeypatch.setattr(runner.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+    result = run_process(["tool"], timeout=0.05)
+    assert result.timed_out is True
+    assert len(popen_calls) == 2
+    assert popen_calls[0]["creationflags"] & runner.CREATE_SUSPENDED
+    assert popen_calls[1]["creationflags"] == runner.CREATE_NEW_PROCESS_GROUP
+    assert first.killed is True
+    assert job.closed is True
+    assert taskkill_calls == [["taskkill", "/F", "/T", "/PID", "222"]]
+
+
+def test_windows_runner_falls_back_to_taskkill_if_job_terminate_fails(monkeypatch):
+    proc = _FakeProcess()
+    job = _FakeJob(processes=[proc], fail_terminate=True)
+    taskkill_calls = []
+
+    def fake_run(args, **kwargs):
+        taskkill_calls.append(args)
+        proc.returncode = -9
+
+    monkeypatch.setattr(runner, "_is_windows", lambda: True)
+    monkeypatch.setattr(runner, "_create_job_object", lambda: job)
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+    result = run_process(["tool"], timeout=0.05)
+    assert result.timed_out is True
+    assert taskkill_calls == [["taskkill", "/F", "/T", "/PID", "4242"]]
+    assert job.closed is True
+
+
+def test_posix_runner_does_not_create_job_objects(monkeypatch):
+    if sys.platform == "win32":  # pragma: no cover - Linux/macOS CI
+        pytest.skip("POSIX process-group test")
+
+    def explode():
+        raise AssertionError("Job Object must not be created on POSIX")
+
+    monkeypatch.setattr(runner, "_create_job_object", explode)
+    result = run_process([PY, "-c", "print('ok')"])
+    assert result.ok and result.stdout.strip() == "ok"

@@ -1,7 +1,15 @@
 """Safe subprocess execution: list args only (never a shell), env hook, timeout, cancel, bounded capture.
 
-Windows Job Object process-tree binding is NOT done here (needs pywin32/ctypes; M0/core worker).
-On POSIX the child gets its own process group and the whole group is killed.
+Process-tree termination:
+- Windows: try ``app.core.jobobject`` (Win32 Job Object). The child is spawned
+  suspended, assigned to the Job Object and resumed; timeout/cancel terminates
+  the whole tree via ``TerminateJobObject``. If the Job Object is unavailable
+  or cannot be attached, fall back to ``taskkill /F /T /PID``.
+- POSIX: the child gets its own process group/session and the whole group is
+  killed with ``os.killpg``.
+
+The platform check and Job Object factory are module-level hooks so tests can
+exercise the Windows selection/fallback paths without calling Win32 APIs.
 """
 from __future__ import annotations
 
@@ -15,6 +23,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.core import jobobject
+from app.core.jobobject import CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED
 from app.engine.base import CancelToken
 
 EnvHook = Callable[[dict], "dict | None"]
@@ -71,14 +81,95 @@ def _pump(stream, sink: list[bytes], limit: int, flag: list[bool]) -> None:
             flag[0] = True  # keep draining so the child never blocks on a full pipe
 
 
-def _kill_tree(proc: subprocess.Popen) -> None:
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+def _create_job_object():
+    """Create a Windows Job Object (injectable for tests; raises off Windows)."""
+    return jobobject.create_job_object()
+
+
+def _close_job(job) -> None:
+    """Best-effort cleanup: terminate any survivors, then close the job handle."""
+    if job is None:
+        return
     try:
-        if sys.platform == "win32":
+        if not getattr(job, "terminated", False):
+            try:
+                job.terminate()
+            except Exception:
+                pass
+    finally:
+        try:
+            job.close()
+        except Exception:
+            pass
+
+
+def _kill_tree(proc: subprocess.Popen, job=None) -> bool:
+    """Kill the whole child tree; returns True when a Job Object handled it."""
+    if job is not None:
+        try:
+            if job.terminate():
+                return True
+        except Exception:
+            pass
+    try:
+        if _is_windows():
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
         else:
             os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
-        proc.kill()
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    return False
+
+
+def _spawn_windows(argv: list[str], popen_kwargs: dict, job_factory=None):
+    """Spawn with a Job Object when possible; return ``(proc, job_or_None)``."""
+    factory = job_factory or _create_job_object
+    job = None
+    try:
+        job = factory()
+    except Exception:
+        job = None
+    if job is None:
+        proc = subprocess.Popen(
+            argv, creationflags=CREATE_NEW_PROCESS_GROUP, **popen_kwargs
+        )
+        return proc, None
+    try:
+        proc = subprocess.Popen(
+            argv,
+            creationflags=CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED,
+            **popen_kwargs,
+        )
+    except Exception:
+        _close_job(job)
+        raise
+    try:
+        job.assign(int(proc._handle))
+        job.resume(int(proc._handle))
+    except Exception:
+        # The suspended child was never attached: clean it up and fall back to
+        # a normal spawn whose timeout/cancel path uses taskkill /F /T.
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        _close_job(job)
+        proc = subprocess.Popen(
+            argv, creationflags=CREATE_NEW_PROCESS_GROUP, **popen_kwargs
+        )
+        return proc, None
+    return proc, job
 
 
 def run_process(
@@ -93,49 +184,57 @@ def run_process(
     cancel: CancelToken | None = None,
     max_output: int = DEFAULT_MAX_OUTPUT,
     poll_interval: float = 0.02,
+    job_object_factory: Callable[[], object] | None = None,
 ) -> ProcessResult:
     argv = _validate(args)
     full_env = _build_env(base_env, env, env_hook, inherit_env)
-    popen_kwargs: dict = {}
-    if sys.platform == "win32":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kwargs["start_new_session"] = True
+    popen_kwargs: dict = {
+        "env": full_env,
+        "cwd": cwd,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "shell": False,
+    }
     started = time.monotonic()
-    proc = subprocess.Popen(
-        argv, env=full_env, cwd=cwd, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, **popen_kwargs,
-    )
-    out_buf: list[bytes] = []
-    err_buf: list[bytes] = []
-    truncated = [False]
-    threads = [
-        threading.Thread(target=_pump, args=(proc.stdout, out_buf, max_output, truncated), daemon=True),
-        threading.Thread(target=_pump, args=(proc.stderr, err_buf, max_output, truncated), daemon=True),
-    ]
-    for t in threads:
-        t.start()
+    if _is_windows():
+        proc, job = _spawn_windows(argv, popen_kwargs, job_object_factory)
+    else:
+        proc = subprocess.Popen(argv, start_new_session=True, **popen_kwargs)
+        job = None
+    try:
+        out_buf: list[bytes] = []
+        err_buf: list[bytes] = []
+        truncated = [False]
+        threads = [
+            threading.Thread(target=_pump, args=(proc.stdout, out_buf, max_output, truncated), daemon=True),
+            threading.Thread(target=_pump, args=(proc.stderr, err_buf, max_output, truncated), daemon=True),
+        ]
+        for t in threads:
+            t.start()
 
-    timed_out = cancelled = False
-    while proc.poll() is None:
-        if cancel is not None and cancel.cancelled:
-            cancelled = True
-        elif timeout is not None and time.monotonic() - started > timeout:
-            timed_out = True
-        if cancelled or timed_out:
-            _kill_tree(proc)
-            break
-        time.sleep(poll_interval)
-    proc.wait()
-    for t in threads:
-        t.join(timeout=2)
-    return ProcessResult(
-        args=tuple(argv),
-        returncode=proc.returncode,
-        stdout=b"".join(out_buf).decode("utf-8", "replace"),
-        stderr=b"".join(err_buf).decode("utf-8", "replace"),
-        duration=time.monotonic() - started,
-        timed_out=timed_out,
-        cancelled=cancelled,
-        truncated=truncated[0],
-    )
+        timed_out = cancelled = False
+        while proc.poll() is None:
+            if cancel is not None and cancel.cancelled:
+                cancelled = True
+            elif timeout is not None and time.monotonic() - started > timeout:
+                timed_out = True
+            if cancelled or timed_out:
+                _kill_tree(proc, job)
+                break
+            time.sleep(poll_interval)
+        proc.wait()
+        for t in threads:
+            t.join(timeout=2)
+        return ProcessResult(
+            args=tuple(argv),
+            returncode=proc.returncode,
+            stdout=b"".join(out_buf).decode("utf-8", "replace"),
+            stderr=b"".join(err_buf).decode("utf-8", "replace"),
+            duration=time.monotonic() - started,
+            timed_out=timed_out,
+            cancelled=cancelled,
+            truncated=truncated[0],
+        )
+    finally:
+        _close_job(job)

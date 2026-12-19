@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -266,6 +267,31 @@ def test_catalog_extends_mvp_without_renaming():
     # Public POST /reviews and POST /episodes/{ep}/produce now exist.
     assert "create_review" in TOOL_SCHEMAS
     assert "produce_episode" in TOOL_SCHEMAS
+
+
+def test_documented_tool_catalog_matches_registered_tools():
+    """README/API docs must record the real registered MCP catalog."""
+    assert len(MVP_NAMES) == 7
+    assert len(REST_TOOLS) == 83
+    assert len(TOOL_NAMES) == 90
+    assert len(set(TOOL_NAMES)) == len(TOOL_NAMES)
+    assert set(TOOL_SCHEMAS) == set(TOOL_NAMES)
+    assert set(REST_TOOLS) <= set(TOOL_NAMES)
+    for key_tool in ("produce_episode", "get_production", "create_review", "deliver_episode"):
+        assert key_tool in REST_TOOLS
+        assert key_tool in TOOL_SCHEMAS
+
+    repo_root = Path(__file__).resolve().parents[2]
+    readme = (repo_root / "backend" / "app" / "mcp_server" / "README.md").read_text(encoding="utf8")
+    api_doc = (repo_root / "docs" / "API_AND_MCP.md").read_text(encoding="utf8")
+    assert "共 **90 個工具**" in readme
+    assert "## 4. 工具目錄（90）" in readme
+    assert "### 4.2 W3 擴充 83 工具" in readme
+    assert "### 6.2 工具目錄（共 90 個＝7 MVP＋83 REST）" in api_doc
+    assert "**REST 對應 83 工具**" in api_doc
+    for name in TOOL_NAMES:
+        assert f"`{name}`" in readme, f"{name} missing from mcp_server/README.md"
+        assert f"`{name}`" in api_doc, f"{name} missing from docs/API_AND_MCP.md"
 
 
 def test_rest_specs_match_schemas_and_strictness():

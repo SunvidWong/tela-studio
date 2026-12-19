@@ -8,7 +8,8 @@ Security notes:
 - The bearer token is passed in the ``Authorization`` header only.
 - The token is never logged, never included in error messages/details and is
   hidden from ``repr()``.
-- The base URL defaults to ``http://127.0.0.1:7860/api/v1``.
+- The base URL defaults to ``http://127.0.0.1:8000/api/v1``, matching
+  ``Settings.port`` (overridable with ``TELA_STUDIO_API_URL``).
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from urllib.parse import quote
 
 import httpx
 
-DEFAULT_BASE_URL = "http://127.0.0.1:7860/api/v1"
+DEFAULT_BASE_URL = "http://127.0.0.1:8000/api/v1"
 DEFAULT_TIMEOUT_SECONDS = 10.0
 MAX_WAIT_SECONDS = 25.0
 MAX_PAGE_LIMIT = 100

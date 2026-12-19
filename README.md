@@ -80,7 +80,7 @@ tela-studio-mcp --transport stdio                             # 安裝後可用�
 ```
 
 環境變數：`TELA_STUDIO_API_URL`、`TELA_STUDIO_TOKEN`（只放 env／MCP client 秘密設定，不進 repo／log／CLI 參數）、`TELA_STUDIO_TIMEOUT`（預設 10s）。
-⚠️ MCP client 的預設 base URL 仍是計劃書舊值 `http://127.0.0.1:7860/api/v1`，而後端 `Settings.port` 實際預設 **8000**；連本機後端時請明確設 `TELA_STUDIO_API_URL=http://127.0.0.1:8000/api/v1`。
+ℹ️ MCP client 的預設 base URL 已對齊後端 `Settings.port`：`http://127.0.0.1:8000/api/v1`（計劃書舊值 7860 未採用）；若後端以 `TELA_PORT` 改 port，請同步設 `TELA_STUDIO_API_URL`（或 `TELA_STUDIO_BASE_URL`／`--base-url`）。
 
 ### 4. Windows `<tela-root>` 部署
 
@@ -162,7 +162,7 @@ docs/                  # 開發計劃書 v4.7、拓撲圖、本專案運維/API/
 - **VLM／Whisper**：VLM 僅影子模式、預設未配置（503 `vlm_not_configured`）；Whisper 需 `TELA_WHISPER_CMD` 或注入 provider，未配置時字幕／台詞核對明確回報「無 transcript 來源」。
 - **P1**：口型同步（`POST /audio/lipsync` 固定 501 `lipsync_planned`）、多語言翻譯配音、線上音樂／TTS 供應商、Webhook、MCP resources/prompts、多卡 GPU 等。
 - **Windows 維運**：`TelaOllama` 的 AtStartup 觸發尚未經實機 reboot 驗證；`<tela-root>` 其餘目錄 ACL 仍繼承寬鬆權限（僅 `secrets` 已收緊）；`C:\Users\user` 桌面程式背景寫入未停用、未加 allowlist；每日備份到 `B:` 與還原驗證尚未實作（Operations API 目前唯讀）。
-- **CI**：`backend`（Python 3.12：compileall＋pytest）、`frontend`（Node 22：npm ci＋build）、`detect-windows-scripts`＋`windows-scripts`（PowerShell 語法＋YAML）；**沒有** gating lint／ruff job、沒有 coverage 上傳、沒有 Windows backend/frontend 測試。
+- **CI**：`backend`（Python 3.12：`ruff check .` gating lint＋compileall＋pytest）、`frontend`（Node 22：npm ci＋build）、`detect-windows-scripts`＋`windows-scripts`（PowerShell 語法＋YAML）；沒有 coverage 上傳、沒有 Windows backend/frontend 測試。
 
 ## 注意事項
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import secrets
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import uuid4
 
@@ -92,6 +93,32 @@ def _parse_list(value) -> list | None:
     return parsed if isinstance(parsed, list) else []
 
 
+def iso_utc_from_epoch(value) -> str | None:
+    """Serialize SQLite ``last_used_at`` (REAL epoch seconds) as ISO 8601 UTC.
+
+    ``None`` stays ``None``. Already-serialized strings are preserved, and
+    numeric strings are converted defensively; invalid values become ``None``.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        timestamp = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            timestamp = float(text)
+        except ValueError:
+            return text
+    else:
+        return None
+    try:
+        return datetime.fromtimestamp(timestamp, UTC).isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def serialize_key(row) -> dict:
     data = dict(row)
     scopes = _parse_list(data.get("scopes")) or []
@@ -107,7 +134,7 @@ def serialize_key(row) -> dict:
         "series_scope": series,
         "rate_limit": data.get("rate_limit"),
         "daily_write_limit": data.get("daily_write_limit"),
-        "last_used_at": data.get("last_used_at"),
+        "last_used_at": iso_utc_from_epoch(data.get("last_used_at")),
         "status": data.get("status") or "active",
         "key_prefix": prefix,
         "key_hint": f"{prefix}…" if prefix else None,
@@ -304,4 +331,3 @@ def delete_api_key(
 def agent_connections(request: Request, user: ReaderOrAdmin):
     with request.app.state.db.connect() as db:
         return connection_views(db)
-

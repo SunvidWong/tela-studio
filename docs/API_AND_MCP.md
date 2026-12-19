@@ -2,13 +2,13 @@
 
 本文件以**實際程式碼**為準（`backend/app/main.py` 實際掛載的 routers 與各 `router.py`／`routes_*.py` 的路由定義），整理 REST `/api/v1` 端點、認證與 scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（`tela-studio`）與前端 live 模式。設計規格見 [`tela-h3-development-plan.md`](tela-h3-development-plan.md)；完成度與仍 mock 的範圍見 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md)。
 
-> 文件掃描基準：`main` @ `4cf1d92`（含 PR #35／#36／#37）。若之後新增路由，以 `backend/app/**` 與 `/openapi.json` 為準。
+> 文件掃描基準：`main` @ `80f139e`（含 PR #35–#39 與 W4 一致性補強）。若之後新增路由，以 `backend/app/**` 與 `/openapi.json` 為準。
 
 ## 1. 基本資訊
 
 | 項目 | 值 |
 | --- | --- |
-| Base URL | `http://127.0.0.1:8000/api/v1`（`backend/app/core/config.py` 的 `Settings.port` 預設 **8000**，`TELA_PORT` 可覆寫；計劃書舊值 7860 與 MCP 預設 base URL 仍是 7860，見 §6） |
+| Base URL | `http://127.0.0.1:8000/api/v1`（`backend/app/core/config.py` 的 `Settings.port` 預設 **8000**，`TELA_PORT` 可覆寫；MCP client 預設 base URL 已對齊 **8000**，見 §6；計劃書舊值 7860 未採用） |
 | 服務進入點 | `backend/app/main.py` `create_app()`；`uvicorn app.main:app`（需在 `backend/` 或設 `PYTHONPATH`） |
 | 資料根目錄 | `Settings.data_root`：Windows 預設 `<tela-root>`，其他 OS 預設 `~/.tela`；`TELA_DATA_ROOT` 覆寫；`C:` 會被 validator 拒絕；DB 為 `<data_root>/studio.db` |
 | OpenAPI | FastAPI 預設 `/docs`、`/openapi.json`（Windows smoke 實測 OpenAPI 3.1.0，title `Tela Studio`，version `0.1.0`） |
@@ -21,7 +21,7 @@
 - `Scopes`（`core/auth.py` `SCOPES`）：`read`、`produce`、`review`、`models`、`train`、`voice`、`admin`。
 - **admin 限制**：`require()` 對任何持有 `admin` scope 的 token 要求來源 IP 為 `127.0.0.1` 或 `::1`；計劃書規定 admin token 只走本機 REST，**不要**設定給 MCP client。
 - **系列 scope**：token 的 `series_scope`（`series`）為 `null` 表示不限；非 null 時存取其他系列的資源回 403。多數查詢以 `user.series` 過濾，`Principal.check(series_id)` 在資源層再檢查。
-- **流量限制**：per-token `rate_limit`（每分鐘請求數，預設 60）與 `daily_write_limit`（每日非 GET/HEAD 寫入數，預設 1000），超過回 429 `rate_limited`；每次驗證成功會更新 `last_ip`、`last_used_at` 與計數。
+- **流量限制**：per-token `rate_limit`（每分鐘請求數，預設 60）與 `daily_write_limit`（每日非 GET/HEAD 寫入數，預設 1000），超過回 429 `rate_limited`；每次驗證成功會更新 `last_ip`、`last_used_at` 與計數。DB 內 `last_used_at` 仍為 SQLite `REAL`（Unix epoch 秒），但 API（`GET /api-keys`、`GET /agents/connections`、建立／撤銷回應）序列化為 **ISO 8601 UTC 字串**（未使用時為 `null`）。
 - **狀態碼**：未帶／無效 token → 401 `unauthorized`；scope 不符或系列不符 → 403 `forbidden`；超過限制 → 429 `rate_limited`。
 
 ### 2.1 各路由的 scope 定義（實際程式碼）
@@ -34,7 +34,7 @@
 | reviews（`reviews/routes.py`） | `read` | `review`（`POST /reviews`、`POST /reviews/{id}/verdict`、`POST /renders/{id}/vlm-review`） |
 | delivery（`delivery/routes.py`） | `read`；`read\|produce`（dialogue-check、impact 為 `read`） | `produce`（cuts create/patch、tracks patch、assemble、subtitles、deliver）；`produce\|review`（cut approve） |
 | audio voices（`audio_api/routes_voices.py`） | `read` | `voice\|train`（create/design/clone）；`voice`（PATCH、consent、revoke） |
-| audio music/sfx（`audio_api/routes_music.py`） | `read`（含 `POST /audio/dialogue-strategy`、`GET /audio/delivery-gate`） | `produce`（music/sfx generate、music:select） |
+| audio music/sfx（`audio_api/routes_music.py`） | `read`（含唯讀規劃 `POST /audio/dialogue-strategy`、`GET /audio/delivery-gate`） | `produce`（music/sfx generate、music:select） |
 | audio dubbing（`audio_api/routes_dubbing.py`） | `read` | `produce`（`/dubbing/jobs`、cancel、`/episodes/{ep}/dub`、`/audio/lipsync`） |
 | audio approvals（`audio_api/routes_approvals.py`） | `read` | `produce\|voice\|train`（`POST /approvals`）；`admin`（approve／reject） |
 | training（`training/router.py`） | `read\|train\|admin` | `train\|admin`（建立／snapshot／jobs／skills／promote／bake／retire／export、manifest）；`train\|review\|admin`（eval） |
@@ -94,6 +94,7 @@
 
 - `GET /api/v1/events?since=<cursor>&timeout=<秒>`（`timeout` 0–25，預設 0；支援 `Last-Event-ID` header，優先於 `since`）。需 `read` scope（`Authorization: Bearer`；瀏覽器 `EventSource` 無法帶 header，前端改用 fetch stream）。
 - 回應 `text/event-stream`（`Cache-Control: no-cache`），先送 `retry: 2000`，再逐 event 送 `id: <cursor>`／`data: <JSON>`；每批有界，event 以單調 `cursor` 遞增，可用 `since`／`Last-Event-ID` 續接。實作在 `core/events.py`（事件由各模組在交易內 `events.append` 寫入 `event` 表；廣播事件依 token 的 series scope 過濾）。
+- **事件保留清理**：`core/events.cleanup(db, retention_days=30)` 刪除 `created_at < now - N days` 的舊事件。FastAPI lifespan 啟動時先清一次（於 worker thread 執行、失敗只記 log 不阻擋啟動），其後依 `TELA_EVENT_CLEANUP_INTERVAL_SEC`（預設 3600 秒）週期執行；設 `0` 可停用週期 task（啟動清理仍執行）。shutdown 時會 cancel 並 await 清理 task。保留天數由 `TELA_EVENT_RETENTION_DAYS`（預設 30，最小 1）控制。
 
 ## 4. REST `/api/v1` 端點總表
 
@@ -228,7 +229,7 @@
 | GET | `/library/music` | read | 音樂庫（`episode`／`license_status` 篩選） |
 | POST | `/episodes/{episode_id}/music:select` | produce | 選用音樂／音效套入 cut（回 cut_id／version／tracks／license_status／warnings／delivery_reasons；409 `asset_stale`；422 `invalid_asset_type`）(k) |
 | GET | `/audio/delivery-gate` | read | 音訊交付閘門（`episode_id`、`informative=true|false`；非 informative 且 blocked → 409 `delivery_blocked`） |
-| POST | `/audio/dialogue-strategy` | read（實際依 `require("read")`） | 對白策略查詢／規劃（預設原生 H3 音訊＋Whisper 核對，重試失敗才 TTS 替換） |
+| POST | `/audio/dialogue-strategy` | read（**純規劃、唯讀**） | 對白策略查詢／規劃：只依 `episode_id`（讀取 episode 的 `audio_policy`）或 body 計算 `should_replace`／`tela_audio_args`／`recommended_action`；**不寫 DB、不產生事件、不呼叫 provider**，因此維持 `read` scope（POST 僅為攜帶請求 body；若未來加入狀態變更或觸發工作才需改 `produce`）。預設原生 H3 音訊＋Whisper 核對，重試 ≥2 次且失敗才建議 TTS／外部配音替換。 |
 | GET | `/voices` | read | 聲音卡清單（`status`／`language`／`role` 篩選） |
 | GET | `/voices/{voice_id}` | read | 聲音卡詳情 |
 | POST | `/voices:design` | voice\|train | 聲音設計（設計一個新聲音卡）(k) |
@@ -325,7 +326,7 @@
 
 | Method | Path | Scope | 說明 |
 | --- | --- | --- | --- |
-| GET | `/api-keys` | admin | API key 清單（`status`、`agent`；只回 `key_prefix`／`key_hint`，不回 hash／明文；`last_used_at` 為 Unix epoch 秒數字） |
+| GET | `/api-keys` | admin | API key 清單（`status`、`agent`；只回 `key_prefix`／`key_hint`，不回 hash／明文；`last_used_at` 為 **ISO 8601 UTC 字串**或 `null`，DB 內仍是 SQLite REAL epoch 秒） |
 | POST | `/api-keys` | admin | 建立 key（201；body `agent`（別名 `agent_name`）、`scopes`、`series_scope`（別名 `series`）、`rate_limit`、`daily_write_limit`、`name`）；回應 `key`／`token` **只出現一次**；不寫 idempotency |
 | POST | `/api-keys/{key_id}/revoke` | admin | 撤銷（soft revoke；已撤銷者重播不變）(k) |
 | DELETE | `/api-keys/{key_id}` | admin | 同上（soft revoke；不硬刪）(k) |
@@ -351,7 +352,7 @@
 | 變數 | 預設 | 說明 |
 | --- | --- | --- |
 | `TELA_CONFIG` | 無 | YAML 設定檔路徑（`Settings` 欄位可被 `TELA_<FIELD>` 覆寫） |
-| `TELA_DATA_ROOT` | Windows `<tela-root>`；其他 `~/.tela` | 資料根；`C:` 會被拒絕；DB 在 `<root>/studio.db`；`core/guards.py` 依此建立／重導 `TMP`／`cache`／`outputs` 等子目錄 |
+| `TELA_DATA_ROOT` | Windows `<tela-root>`；其他 `~/.tela` | 資料根；`C:` 會被拒絕；DB 在 `<root>/studio.db`；`core/guards.py` 依此建立／重導與 `scripts/windows/env.ps1` 相同的 P: 子目錄（`temp`、`cache/*`、`models/ollama`、`models/h3`、`projects/tela-output`、`cache/tela[/spill]` 等，見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3） |
 | `TELA_PORT` | `8000` | 後端 port（注意不是計劃書舊值 7860） |
 | `TELA_PROVIDER`／`TELA_MODEL`／`TELA_AUDIO_POLICY` | `ollama`／`qwen4:35b-a3b`／`native` | Settings 預設值（`TELA_AUDIO_POLICY`：`native`／`native_music_off`／`external_dub`） |
 | `TELA_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 逗號分隔完整 origin；`*`／`null`／格式錯誤被忽略，全部無效時 fallback 預設 |
@@ -369,8 +370,10 @@
 | `TELA_DISK_MIN_FREE_BYTES` | `5 GiB` | `GET /system/disk` 的 `low_space` 門檻 |
 | `TELA_LIBRARY_UPLOAD_MAX_BYTES` | `25 MiB` | `POST /library/uploads` 大小上限（超過 413） |
 | `TELA_LIBRARY_MODEL_HASH_MAX_BYTES` | `32 MiB` | 模型註冊自動算 sha256 的檔案大小上限 |
-| `TELA_STUDIO_API_URL`／`TELA_STUDIO_TOKEN`／`TELA_STUDIO_TIMEOUT` | `http://127.0.0.1:7860/api/v1`／無／`10` | **MCP server** 的後端 base URL／agent token／逾時（見 §6） |
+| `TELA_STUDIO_API_URL`（別名 `TELA_STUDIO_BASE_URL`）／`TELA_STUDIO_TOKEN`／`TELA_STUDIO_TIMEOUT` | `http://127.0.0.1:8000/api/v1`／無／`10` | **MCP server** 的後端 base URL（預設對齊 `Settings.port` 8000）／agent token／逾時（見 §6） |
 | `TELA_OLLAMA_URL`／`OLLAMA_HOST` | 無／無 | VLM runner 預設本地 Ollama base URL（未設時用 Ollama 預設） |
+| `TELA_EVENT_RETENTION_DAYS` | `30` | `event` 表保留天數（最小 1；lifespan 啟動與週期清理使用） |
+| `TELA_EVENT_CLEANUP_INTERVAL_SEC` | `3600` | 事件清理週期秒數（可為小數）；`0` 停用週期 task（啟動仍先清一次） |
 
 > Windows 腳本層的 P: 變數（`TMP`、`HF_HOME`、`OLLAMA_MODELS`、`TELA_MODELS`、`TELA_CACHE`、`TELA_SPILL_DIR`、`NODE_COMPILE_CACHE` 等）見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md)。
 
@@ -390,12 +393,12 @@ tela-studio-mcp --transport stdio        # pyproject console script（安裝後�
 - 傳輸：stdio（token 由 `TELA_STUDIO_TOKEN` 讀取）與 Streamable HTTP（每個 MCP request 的 `Authorization: Bearer <token>` 傳給後端）。HTTP 模式只綁 `127.0.0.1`；MCP server 本身不驗證 token，由後端 scope 拒絕未授權請求。
 - 相依：`httpx`、`pydantic`；官方 `mcp` SDK（`mcp>=2,<3` 完整支援，測試 2.4.0；`mcp 1.x` 為盡力相容；無 SDK 時 stdio 用內建 JSON-RPC fallback，HTTP 模式會以 exit code 2 明確失敗）。
 - 環境變數：`TELA_STUDIO_API_URL`（或 `TELA_STUDIO_BASE_URL`）、`TELA_STUDIO_TOKEN`、`TELA_STUDIO_TIMEOUT`（預設 10s）。
-- **port 不一致（已知）**：MCP client 預設 base URL 是 `http://127.0.0.1:7860/api/v1`（`mcp_server/client.py` `DEFAULT_BASE_URL`），但後端 `Settings.port` 預設 8000；請明確設 `TELA_STUDIO_API_URL=http://127.0.0.1:8000/api/v1`。
+- **預設 base URL 已對齊**：`mcp_server/client.py` 的 `DEFAULT_BASE_URL` 為 `http://127.0.0.1:8000/api/v1`，與後端 `Settings.port` 預設 8000 一致；若後端用 `TELA_PORT` 改 port，請同步設 `TELA_STUDIO_API_URL`（或 `TELA_STUDIO_BASE_URL`）或 `--base-url`。
 
-### 6.2 工具目錄（共 90 個）
+### 6.2 工具目錄（共 90 個＝7 MVP＋83 REST）
 
 - **MVP 7 工具**：`studio_status`、`list_models`、`next_prompt_task`、`heartbeat_prompt_task`、`submit_prompt`、`get_job`、`wait_for_event`。
-- **REST 對應 83 工具**（`rest_specs.py`，本次以 AST 實數 83 個 `add(...)`；合計 90，與 `mcp_server/README.md` 第 4 節標題「90」一致；該 README §4.2 標題寫「82」為文件筆誤）：
+- **REST 對應 83 工具**（以 `rest_specs.py` 實際註冊的 `REST_TOOLS`／`tool_specs.TOOL_NAMES` 為準；7＋83＝**90**，與 `mcp_server/README.md` §4 一致；測試 `test_documented_tool_catalog_matches_registered_tools` 會檢查文件計數與全部工具名稱同步）：
 
 | 群組 | 工具（節錄；完整清單見 `mcp_server/README.md`／`rest_specs.py`） |
 | --- | --- |
