@@ -16,6 +16,7 @@ from .core.errors import install
 from .core.guards import build_env
 from .generation import GenerationRuntime, generation_router
 from .pipeline.router import router as pipeline_router
+from .production import include_production_router
 
 
 def create_app(settings: Settings | None = None):
@@ -62,6 +63,7 @@ def create_app(settings: Settings | None = None):
     include_audio_router(app)
     include_training_router(app)
     include_admin_router(app)
+    include_production_router(app)
     return app
 
 
