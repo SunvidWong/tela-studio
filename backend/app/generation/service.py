@@ -1,0 +1,1091 @@
+"""Generation business logic: render / retake submissions, jobs, renders, engines.
+
+All writes that touch job state go through ``CoreJobStore`` inside the core
+SQLite database so the job queue document, the core ``job`` row, the render
+record and the core event log stay in one transaction. Never hold a
+``Database.write()`` transaction open while calling ``Scheduler``.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Mapping
+
+from app.core import events
+from app.core.auth import Principal
+from app.core.errors import Error
+from app.engine.base import AudioMode, RenderResult, RenderSpec
+from app.jobs.gpu import RENDER_TAG, LeaseRequest
+from app.jobs.models import (
+    TERMINAL,
+    InvalidTransition,
+    Job,
+    NotFound,
+    VersionConflict,
+)
+from app.jobs.scheduler import RunOutcome
+
+from .schemas import (
+    FreeRenderRequest,
+    GpuSpec,
+    JobPatchRequest,
+    LoraSpec,
+    RetakeRequest,
+    ShotRenderRequest,
+)
+from .store import now_iso, render_dict
+from .util import redact
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .runtime import GenerationRuntime
+
+DEFAULT_FRAMES = {"video": 294, "first_frame": 1}
+DEFAULT_FPS = 24
+DEFAULT_VRAM_MB = {"video": 14336, "first_frame": 8192}
+
+
+def _digest(content: Any) -> str:
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
+class SidecarError(RuntimeError):
+    """The generation sidecar could not be durably written/verified."""
+
+
+class SidecarArtifact(str):
+    """Path string for a written sidecar, carrying its sha256/size metadata."""
+
+    def __new__(cls, path: str, sha256: str, size: int) -> "SidecarArtifact":
+        obj = super().__new__(cls, path)
+        obj.path = path
+        obj.sha256 = sha256
+        obj.size = size
+        return obj
+
+
+@dataclass
+class PreparedSidecar:
+    """A durably written sidecar awaiting the job completion transaction."""
+
+    path: str
+    sha256: str
+    size: int
+    previous: bytes | None
+    existed: bool
+    service: "GenerationService"
+
+    @property
+    def result_updates(self) -> dict[str, Any]:
+        return {
+            "render_sidecar_path": self.path,
+            "render_sidecar_sha256": self.sha256,
+        }
+
+    def rollback(self) -> None:
+        """Restore the pre-write sidecar when the DB completion fails."""
+        target = Path(self.path)
+        if self.existed and self.previous is not None:
+            self.service._atomic_write_bytes(target, self.previous)
+            return
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
+
+
+class GenerationService:
+    def __init__(self, runtime: "GenerationRuntime") -> None:
+        self.rt = runtime
+        self.db = runtime.db
+        self.store = runtime.store
+        self.queue = runtime.queue
+
+    # ------------------------------------------------------------------
+    # helpers
+    # ------------------------------------------------------------------
+    def _ready(self) -> None:
+        self.rt.init()
+
+    def _engine_entry(self, engine_id: str):
+        entry = self.rt.engines.entry(engine_id)
+        if not entry.enabled:
+            raise Error("engine_disabled", 409, engine=engine_id)
+        return entry
+
+    def _shot(self, shot_id: str) -> dict[str, Any]:
+        with self.db.connect() as db:
+            row = db.execute(
+                """SELECT s.id AS id, s.status AS status, e.id AS episode_id,
+                e.series_id AS series_id, sr.audio_policy AS audio_policy
+                FROM shot s JOIN episode e ON e.id = s.episode_id
+                JOIN series sr ON sr.id = e.series_id WHERE s.id=?""",
+                (shot_id,),
+            ).fetchone()
+        if row is None:
+            raise Error("not_found", 404, shot=shot_id)
+        return dict(row)
+
+    def _latest_prompt(self, shot_id: str) -> str | None:
+        with self.db.connect() as db:
+            row = db.execute(
+                """SELECT prompt FROM prompt_task WHERE shot_id=? AND prompt IS NOT NULL
+                AND prompt<>'' ORDER BY rowid DESC LIMIT 1""",
+                (shot_id,),
+            ).fetchone()
+        return row["prompt"] if row else None
+
+    def _render_row(self, db, render_id: str | None) -> dict[str, Any] | None:
+        if not render_id:
+            return None
+        row = db.execute("SELECT * FROM gen_render WHERE id=?", (render_id,)).fetchone()
+        return render_dict(row)
+
+    @staticmethod
+    def _mirror_render_status(db, render_ids: list[str], status: str) -> None:
+        for rid in render_ids:
+            db.execute("UPDATE render SET status=? WHERE id=?", (status, rid))
+
+    def _gpu_fields(
+        self, render_type: str, gpu: GpuSpec | None
+    ) -> tuple[int, str, bool]:
+        default_vram = DEFAULT_VRAM_MB.get(render_type, 14336)
+        if gpu is None:
+            return default_vram, "shared", False
+        return gpu.vram_mb or default_vram, gpu.mode, bool(gpu.preemptible)
+
+    def _audio_for(
+        self,
+        body,
+        shot: Mapping[str, Any] | None,
+        render_type: str,
+        base: Mapping[str, Any] | None = None,
+    ) -> tuple[str, str | None]:
+        if render_type == "first_frame":
+            return AudioMode.NONE.value, None
+        explicit = getattr(body, "audio", None)
+        audio_path = getattr(body, "audio_path", None)
+        if explicit is None:
+            if base is not None and base.get("audio_mode"):
+                inherited = base["audio_mode"]
+                if inherited == AudioMode.PATH.value:
+                    return inherited, base.get("audio_path")
+                return inherited, None
+            policy = shot["audio_policy"] if shot else "native"
+            if policy == "external_dub":
+                if audio_path:
+                    return AudioMode.PATH.value, audio_path
+                raise Error("audio_path_required", 422, audio_policy=policy)
+            return AudioMode.GENERATE.value, None
+        if explicit == "none":
+            return AudioMode.NONE.value, None
+        if explicit == "generate":
+            return AudioMode.GENERATE.value, None
+        if not audio_path:
+            raise Error("audio_path_required", 422)
+        return AudioMode.PATH.value, audio_path
+
+    # ------------------------------------------------------------------
+    # scheduling / execution
+    # ------------------------------------------------------------------
+    def run_once(self) -> RunOutcome | None:
+        self._ready()
+        outcome = self.rt.scheduler.run_once()
+        if outcome is not None:
+            self.finalize(outcome)
+        return outcome
+
+    def drain(self, max_jobs: int = 100) -> list[RunOutcome]:
+        self._ready()
+        outcomes: list[RunOutcome] = []
+        while len(outcomes) < max_jobs and (outcome := self.run_once()) is not None:
+            outcomes.append(outcome)
+        return outcomes
+
+    def finalize(self, outcome: RunOutcome) -> None:
+        """Compatibility repair for succeeded outcomes.
+
+        Normal job execution writes the sidecar in :meth:`prepare_sidecar`,
+        which the scheduler invokes *before* committing the succeeded state
+        and ``job.done`` event. This method now only fills in a missing or
+        corrupt sidecar for legacy/custom outcomes and is a no-op when the
+        sidecar is already complete.
+        """
+        job = outcome.job
+        render_id = job.payload.get("render_id")
+        if not render_id or outcome.state != "succeeded" or outcome.result is None:
+            return
+        with self.db.connect() as db:
+            render = self._render_row(db, render_id)
+        if render is None:
+            return
+        path = render.get("sidecar_path")
+        if not path:
+            return
+        if self._sidecar_ready(path, render_id, job.id):
+            return
+        doc = self._sidecar_doc(render, job, outcome.result)
+        self._write_sidecar(path, doc)
+
+    def prepare_sidecar(self, job: Job, result: RenderResult) -> PreparedSidecar | None:
+        """Durably write the generation sidecar while the job is still running.
+
+        Called by the scheduler as its pre-completion barrier: a failure here
+        propagates so the job is marked failed (never succeeded, no
+        ``job.done`` event). The returned object provides result metadata for
+        the completion transaction and a rollback if that transaction fails.
+        """
+        render_id = job.payload.get("render_id")
+        if not render_id:
+            return None
+        with self.db.connect() as db:
+            render = self._render_row(db, render_id)
+        if render is None:
+            raise SidecarError(f"render record missing for {job.id}: {render_id}")
+        path = render.get("sidecar_path")
+        if not path:
+            raise SidecarError(f"render {render_id} has no sidecar_path")
+        target = Path(path)
+        previous: bytes | None = None
+        existed = False
+        try:
+            if target.is_file():
+                existed = True
+                previous = target.read_bytes()
+        except OSError:
+            existed = False
+            previous = None
+        doc = self._sidecar_doc(render, job, result)
+        artifact = self._write_sidecar(path, doc)
+        if artifact is None:
+            raise SidecarError(f"sidecar writer returned no artifact for {path}")
+        if isinstance(artifact, SidecarArtifact):
+            digest, size = artifact.sha256, artifact.size
+        else:
+            artifact_path = Path(artifact)
+            try:
+                data = artifact_path.read_bytes()
+            except OSError as exc:
+                raise SidecarError(f"sidecar missing after write: {path}") from exc
+            if not data:
+                raise SidecarError(f"sidecar empty after write: {path}")
+            digest, size = hashlib.sha256(data).hexdigest(), len(data)
+        return PreparedSidecar(
+            path=str(path),
+            sha256=digest,
+            size=size,
+            previous=previous,
+            existed=existed,
+            service=self,
+        )
+
+    @staticmethod
+    def _sidecar_ready(path: str | os.PathLike, render_id: str, job_id: str) -> bool:
+        target = Path(path)
+        if not target.is_file():
+            return False
+        try:
+            doc = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return (
+            isinstance(doc, dict)
+            and doc.get("schema") == "tela.render.sidecar/1"
+            and doc.get("render_id") == render_id
+            and doc.get("job_id") == job_id
+            and doc.get("status") == "succeeded"
+        )
+
+    def _sidecar_doc(
+        self, render: Mapping[str, Any], job: Job, result: RenderResult
+    ) -> dict[str, Any]:
+        meta = dict(result.metadata or {})
+        entry = self.rt.engines.entries.get(render.get("engine") or "")
+        return {
+            "schema": "tela.render.sidecar/1",
+            "render_id": render["id"],
+            "version": render["version"],
+            "type": render["type"],
+            "shot_id": render["shot_id"],
+            "series_id": render["series_id"],
+            "job_id": job.id,
+            "status": "succeeded",
+            "stale": bool(render["stale"]),
+            "engine": {
+                "id": render["engine"],
+                "type": entry.type if entry else "unknown",
+                "version": render.get("engine_version") or meta.get("version"),
+            },
+            "checkpoint": render.get("checkpoint"),
+            "lora": render.get("lora") or [],
+            "sampling": render.get("sampling") or {},
+            "refs": render.get("refs") or [],
+            "seed": render.get("seed"),
+            "frames": result.frames or render.get("frames"),
+            "fps": render.get("fps"),
+            "duration": result.duration,
+            "audio_mode": render.get("audio_mode"),
+            "audio_present": result.audio_present,
+            "provider": render.get("provider"),
+            "model": render.get("model"),
+            "elapsed": result.elapsed,
+            "output": result.output_path,
+            "engine_sidecar": result.sidecar_path,
+            "spec_hash": meta.get("spec_hash"),
+            "prompt": render.get("prompt"),
+            "attempts": job.attempts,
+            "created_at": render.get("created_at"),
+            "completed_at": now_iso(),
+        }
+
+    @staticmethod
+    def _write_sidecar(
+        path: str | os.PathLike | None, doc: Mapping[str, Any]
+    ) -> SidecarArtifact | None:
+        if not path:
+            return None
+        target = Path(path)
+        data = json.dumps(
+            doc, ensure_ascii=False, sort_keys=True, indent=2
+        ).encode("utf-8")
+        GenerationService._atomic_write_bytes(target, data)
+        expected = hashlib.sha256(data).hexdigest()
+        try:
+            written = target.read_bytes()
+        except OSError as exc:
+            raise SidecarError(f"sidecar unreadable after write: {target}") from exc
+        actual = hashlib.sha256(written).hexdigest()
+        if len(written) != len(data) or actual != expected:
+            raise SidecarError(f"sidecar checksum mismatch after write: {target}")
+        return SidecarArtifact(str(target), actual, len(written))
+
+    @staticmethod
+    def _atomic_write_bytes(target: Path, data: bytes) -> None:
+        """Write, fsync and atomically rename; the old file survives failures."""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex}.part")
+        try:
+            with open(tmp, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target)
+            GenerationService._fsync_dir(target.parent)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _fsync_dir(directory: Path) -> None:
+        """Best-effort directory fsync (unsupported on Windows)."""
+        if os.name == "nt":
+            return
+        try:
+            fd = os.open(directory, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    # ------------------------------------------------------------------
+    # submissions
+    # ------------------------------------------------------------------
+    def _submit(
+        self,
+        request,
+        user: Principal,
+        key: str | None,
+        content: Any,
+        build: Callable[[Any], tuple[dict[str, Any], int]],
+    ) -> tuple[dict[str, Any], int]:
+        if key is not None and not key.strip():
+            raise Error("invalid_key", 422)
+        self._ready()
+        digest = _digest(content) if key is not None else None
+        if key is not None:
+            with self.db.connect() as db:
+                row = db.execute(
+                    "SELECT * FROM idempotency WHERE scope=? AND key=?",
+                    (user.id, key),
+                ).fetchone()
+            if row is not None:
+                if row["content_hash"] != digest:
+                    raise Error("idempotency_conflict")
+                return json.loads(row["response_json"]), row["status"]
+        with self.db.write() as db:
+            if key is not None:
+                row = db.execute(
+                    "SELECT * FROM idempotency WHERE scope=? AND key=?",
+                    (user.id, key),
+                ).fetchone()
+                if row is not None:
+                    if row["content_hash"] != digest:
+                        raise Error("idempotency_conflict")
+                    return json.loads(row["response_json"]), row["status"]
+            body, status = build(db)
+            if key is not None:
+                db.execute(
+                    """INSERT INTO idempotency(scope,key,content_hash,response_json,status)
+                    VALUES(?,?,?,?,?)""",
+                    (user.id, key, digest, json.dumps(body), status),
+                )
+        return body, status
+
+    def submit_shot_render(
+        self,
+        request,
+        user: Principal,
+        shot_id: str,
+        body: ShotRenderRequest,
+        key: str | None,
+    ) -> tuple[dict[str, Any], int]:
+        self._ready()
+        shot = self._shot(shot_id)
+        user.check(shot["series_id"])
+        prompt = body.prompt or self._latest_prompt(shot_id)
+        if not prompt:
+            raise Error("prompt_required", 422, shot=shot_id)
+        audio_mode, audio_path = self._audio_for(body, shot, body.type)
+        content = [request.method, request.url.path, body.model_dump(mode="json")]
+        job_key = f"{request.url.path}:{user.id}:{key}" if key else None
+
+        def build(db):
+            return self._create_render(
+                db,
+                render_type=body.type,
+                shot_id=shot_id,
+                series_id=shot["series_id"],
+                target=shot_id,
+                prompt=prompt,
+                seed=body.seed,
+                frames=body.frames,
+                fps=body.fps,
+                engine=body.engine,
+                checkpoint=body.checkpoint,
+                lora=body.lora,
+                sampling=body.sampling,
+                refs=body.refs,
+                audio_mode=audio_mode,
+                audio_path=audio_path,
+                provider=body.provider,
+                model=body.model,
+                priority=body.priority,
+                is_redo=False,
+                gpu=body.gpu,
+                job_key=job_key,
+            )
+
+        return self._submit(request, user, key, content, build)
+
+    def submit_free_render(
+        self,
+        request,
+        user: Principal,
+        body: FreeRenderRequest,
+        key: str | None,
+    ) -> tuple[dict[str, Any], int]:
+        self._ready()
+        audio_mode, audio_path = self._audio_for(body, None, body.type)
+        content = [request.method, request.url.path, body.model_dump(mode="json")]
+        job_key = f"{request.url.path}:{user.id}:{key}" if key else None
+
+        def build(db):
+            return self._create_render(
+                db,
+                render_type=body.type,
+                shot_id=None,
+                series_id=None,
+                target="free",
+                prompt=body.prompt,
+                seed=body.seed,
+                frames=body.frames,
+                fps=body.fps,
+                engine=body.engine,
+                checkpoint=body.checkpoint,
+                lora=body.lora,
+                sampling=body.sampling,
+                refs=body.refs,
+                audio_mode=audio_mode,
+                audio_path=audio_path,
+                provider=body.provider,
+                model=body.model,
+                priority=body.priority,
+                is_redo=False,
+                gpu=body.gpu,
+                job_key=job_key,
+            )
+
+        return self._submit(request, user, key, content, build)
+
+    def submit_retake(
+        self,
+        request,
+        user: Principal,
+        shot_id: str,
+        body: RetakeRequest,
+        key: str | None,
+    ) -> tuple[dict[str, Any], int]:
+        self._ready()
+        shot = self._shot(shot_id)
+        user.check(shot["series_id"])
+        content = [request.method, request.url.path, body.model_dump(mode="json")]
+        job_key = f"{request.url.path}:{user.id}:{key}" if key else None
+
+        def build(db):
+            base = self._retake_base(db, shot_id, body)
+            render_type = body.type or base["type"]
+            if render_type not in DEFAULT_FRAMES:
+                render_type = "video"
+            prompt = body.prompt or base.get("prompt")
+            if not prompt:
+                raise Error("prompt_required", 422, shot=shot_id)
+            seed = body.seed
+            if seed is None and base.get("seed") is not None:
+                seed = int(base["seed"]) + 1
+                # Never reuse a seed already issued for this shot.
+                used = {
+                    r["seed"]
+                    for r in db.execute(
+                        "SELECT seed FROM gen_render WHERE shot_id=?", (shot_id,)
+                    ).fetchall()
+                    if r["seed"] is not None
+                }
+                while seed in used:
+                    seed += 1
+            engine = body.engine or base.get("engine") or "mock"
+            checkpoint = (
+                body.checkpoint if body.checkpoint is not None else base.get("checkpoint")
+            )
+            if body.lora:
+                lora = body.lora
+            else:
+                lora = [LoraSpec(**item) for item in base.get("lora") or []]
+            sampling = body.sampling or base.get("sampling") or {}
+            refs = body.refs or base.get("refs") or []
+            audio_mode, audio_path = self._audio_for(body, shot, render_type, base)
+            return self._create_render(
+                db,
+                render_type=render_type,
+                shot_id=shot_id,
+                series_id=shot["series_id"],
+                target=shot_id,
+                prompt=prompt,
+                seed=seed,
+                frames=body.frames,
+                fps=body.fps,
+                engine=engine,
+                checkpoint=checkpoint,
+                lora=lora,
+                sampling=sampling,
+                refs=refs,
+                audio_mode=audio_mode,
+                audio_path=audio_path,
+                provider=body.provider if body.provider is not None else base.get("provider"),
+                model=body.model if body.model is not None else base.get("model"),
+                priority=body.priority,
+                is_redo=True,
+                gpu=body.gpu,
+                job_key=job_key,
+                retake_of=base["id"],
+            )
+
+        return self._submit(request, user, key, content, build)
+
+    def _retake_base(self, db, shot_id: str, body: RetakeRequest) -> dict[str, Any]:
+        if body.base_render_id:
+            row = db.execute(
+                "SELECT * FROM gen_render WHERE id=?", (body.base_render_id,)
+            ).fetchone()
+            if row is None:
+                raise Error("not_found", 404, render=body.base_render_id)
+            base = render_dict(row)
+            if base["shot_id"] != shot_id:
+                raise Error(
+                    "render_shot_mismatch",
+                    409,
+                    render=base["id"],
+                    shot_id=shot_id,
+                )
+            return base
+        query = "SELECT * FROM gen_render WHERE shot_id=?"
+        params: list[Any] = [shot_id]
+        if body.type is not None:
+            query += " AND type=?"
+            params.append(body.type)
+        query += " ORDER BY rowid DESC LIMIT 1"
+        row = db.execute(query, params).fetchone()
+        if row is None:
+            raise Error("retake_no_base", 409, shot=shot_id)
+        return render_dict(row)
+
+    def _create_render(
+        self,
+        db,
+        *,
+        render_type: str,
+        shot_id: str | None,
+        series_id: str | None,
+        target: str,
+        prompt: str,
+        seed: int | None,
+        frames: int | None,
+        fps: float | None,
+        engine: str,
+        checkpoint: str | None,
+        lora: list[LoraSpec],
+        sampling: Mapping[str, Any],
+        refs: list[str],
+        audio_mode: str,
+        audio_path: str | None,
+        provider: str | None,
+        model: str | None,
+        priority: int,
+        is_redo: bool,
+        gpu: GpuSpec | None,
+        job_key: str | None,
+        retake_of: str | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        if job_key:
+            row = db.execute(
+                "SELECT data_json FROM gen_job WHERE idempotency_key=?", (job_key,)
+            ).fetchone()
+            if row is not None:
+                job = Job.from_dict(json.loads(row["data_json"]))
+                return self._response_from_job(db, job), 202
+        entry = self._engine_entry(engine)
+        frames = frames or DEFAULT_FRAMES.get(render_type, 294)
+        fps = float(fps or DEFAULT_FPS)
+        if shot_id is None:
+            version = 1
+        else:
+            version = db.execute(
+                "SELECT COALESCE(MAX(version),0)+1 FROM gen_render WHERE shot_id=? AND type=?",
+                (shot_id, render_type),
+            ).fetchone()[0]
+        render_id = "r_" + uuid.uuid4().hex[:12]
+        job_id = "job_" + uuid.uuid4().hex[:12]
+        if seed is None:
+            seed = int(hashlib.sha256(render_id.encode()).hexdigest()[:8], 16)
+        vram_mb, gpu_mode, preemptible = self._gpu_fields(render_type, gpu)
+        lease_request = LeaseRequest(
+            owner=job_id,
+            vram_mb=vram_mb,
+            mode=gpu_mode,
+            preemptible=preemptible,
+            tag=RENDER_TAG,
+        )
+        admitted, admission_reason = self.rt.gpu.can_admit(lease_request)
+        if gpu is not None and gpu.require_immediate and not admitted:
+            raise Error(
+                "gpu_busy",
+                409,
+                reason=admission_reason,
+                vram_mb=vram_mb,
+                mode=gpu_mode,
+            )
+        spec = RenderSpec(
+            prompt=prompt,
+            refs=tuple(refs),
+            frames=frames,
+            fps=fps,
+            seed=seed,
+            audio=AudioMode(audio_mode),
+            audio_path=audio_path if audio_mode == AudioMode.PATH.value else None,
+            lora=tuple((item.name, item.weight) for item in lora),
+            sampling=dict(sampling or {}),
+            checkpoint=checkpoint,
+            output_dir=str(self.rt.output_dir),
+            output_name=render_id,
+            extra={"render_id": render_id, "render_type": render_type},
+        )
+        now = now_iso()
+        sidecar_path = str(Path(self.rt.output_dir) / f"{render_id}.sidecar.json")
+        superseded: list[str] = []
+        if shot_id is not None:
+            old_ids = [
+                r["id"]
+                for r in db.execute(
+                    "SELECT id FROM gen_render WHERE shot_id=? AND type=? AND stale=0",
+                    (shot_id, render_type),
+                ).fetchall()
+            ]
+            if old_ids:
+                db.execute(
+                    """UPDATE gen_render SET stale=1, stale_reason=?, superseded_by=?,
+                    updated_at=? WHERE shot_id=? AND type=? AND stale=0""",
+                    ("superseded", render_id, now, shot_id, render_type),
+                )
+                self._mirror_render_status(db, old_ids, "stale")
+                superseded.extend(old_ids)
+            if render_type == "first_frame":
+                video_ids = [
+                    r["id"]
+                    for r in db.execute(
+                        "SELECT id FROM gen_render WHERE shot_id=? AND type='video' AND stale=0",
+                        (shot_id,),
+                    ).fetchall()
+                ]
+                if video_ids:
+                    db.execute(
+                        """UPDATE gen_render SET stale=1, stale_reason='first_frame_replaced',
+                        superseded_by=?, updated_at=? WHERE shot_id=? AND type='video' AND stale=0""",
+                        (render_id, now, shot_id),
+                    )
+                    self._mirror_render_status(db, video_ids, "stale")
+                    superseded.extend(video_ids)
+        lora_doc = [item.model_dump(mode="json") for item in lora]
+        db.execute(
+            """INSERT INTO gen_render(id,shot_id,series_id,type,version,job_id,prompt,seed,
+            frames,fps,engine,engine_version,checkpoint,lora_json,sampling_json,refs_json,
+            provider,model,audio_mode,audio_path,status,stale,sidecar_path,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                render_id,
+                shot_id,
+                series_id,
+                render_type,
+                version,
+                job_id,
+                prompt,
+                seed,
+                frames,
+                fps,
+                entry.id,
+                None,
+                checkpoint,
+                json.dumps(lora_doc),
+                json.dumps(dict(sampling or {})),
+                json.dumps(list(refs)),
+                provider,
+                model,
+                audio_mode,
+                audio_path,
+                "queued",
+                0,
+                sidecar_path,
+                now,
+                now,
+            ),
+        )
+        db.execute(
+            "INSERT INTO render(id,shot_id,prompt_id,version,path,status) VALUES(?,?,?,?,?,?)",
+            (render_id, shot_id, None, version, None, "queued"),
+        )
+        payload = {
+            "render_id": render_id,
+            "shot_id": shot_id,
+            "series_id": series_id,
+            "target": target,
+            "engine": entry.id,
+            "type": render_type,
+            "version": version,
+            "provider": provider,
+            "model": model,
+            "retake_of": retake_of,
+            "spec": spec.to_dict(),
+        }
+        created_at = time.time()
+        job = Job(
+            id=job_id,
+            kind="render",
+            payload=payload,
+            priority=priority,
+            created_at=created_at,
+            available_at=created_at,
+            max_attempts=self.queue.policy.max_attempts,
+            idempotency_key=job_key,
+            group_key=spec.group_key,
+            is_redo=is_redo,
+            vram_mb=vram_mb,
+            gpu_mode=gpu_mode,
+            preemptible=preemptible,
+        )
+        stored, cursor = self.store.insert_into(db, job)
+        response = self._response_from_job(
+            db,
+            stored,
+            cursor=cursor,
+            admitted=admitted,
+            admission_reason=admission_reason,
+            superseded=superseded,
+        )
+        return response, 202
+
+    def _response_from_job(
+        self,
+        db,
+        job: Job,
+        *,
+        cursor: int | None = None,
+        admitted: bool | None = None,
+        admission_reason: str | None = None,
+        superseded: list[str] | None = None,
+    ) -> dict[str, Any]:
+        render_id = job.payload.get("render_id")
+        render = self._render_row(db, render_id)
+        if admitted is None:
+            admitted, admission_reason = self.rt.gpu.can_admit(
+                LeaseRequest(
+                    owner=job.id,
+                    vram_mb=job.vram_mb,
+                    mode=job.gpu_mode,
+                    preemptible=job.preemptible,
+                    tag=RENDER_TAG,
+                )
+            )
+        since = max((cursor or 1) - 1, 0)
+        doc = {
+            "id": job.id,
+            "job_id": job.id,
+            "status": job.state.value,
+            "type": job.kind,
+            "render_id": render_id,
+            "render_type": render["type"] if render else job.payload.get("type"),
+            "render_version": render["version"] if render else job.payload.get("version"),
+            "shot_id": job.payload.get("shot_id"),
+            "series_id": job.payload.get("series_id"),
+            "seed": render["seed"] if render else None,
+            "priority": job.priority,
+            "is_redo": job.is_redo,
+            "version": job.version,
+            "gpu": {
+                "vram_mb": job.vram_mb,
+                "mode": job.gpu_mode,
+                "preemptible": job.preemptible,
+                "admitted": admitted,
+                "reason": admission_reason,
+            },
+            "events": f"/api/v1/events?since={since}",
+        }
+        if superseded is not None:
+            doc["superseded"] = superseded
+        return doc
+
+    # ------------------------------------------------------------------
+    # engines
+    # ------------------------------------------------------------------
+    def list_engines(self) -> list[dict[str, Any]]:
+        self._ready()
+        return self.rt.engines.list_engines()
+
+    def probe_engine(self, engine_id: str) -> dict[str, Any]:
+        self._ready()
+        result = self.rt.engines.probe(engine_id)
+        health = result.get("health") or {}
+        capability = result.get("capability") or {}
+        if not health.get("ok") or capability.get("error"):
+            with self.db.write() as db:
+                events.append(
+                    db,
+                    "engine.down",
+                    engine_id,
+                    {
+                        "status": health.get("status"),
+                        "error": health.get("error") or capability.get("error"),
+                    },
+                    None,
+                )
+        return result
+
+    def free_engine(self, engine_id: str) -> dict[str, Any]:
+        self._ready()
+        return self.rt.engines.free(engine_id)
+
+    # ------------------------------------------------------------------
+    # jobs
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _with_file_flags(render: dict[str, Any]) -> dict[str, Any]:
+        sidecar = render.get("sidecar_path")
+        output = render.get("output_path")
+        render["sidecar_exists"] = bool(sidecar and Path(sidecar).is_file())
+        render["output_exists"] = bool(output and Path(output).is_file())
+        return render
+
+    def _enrich_job(self, db, row: Mapping[str, Any]) -> dict[str, Any]:
+        out = dict(row)
+        job_row = db.execute(
+            "SELECT * FROM gen_job WHERE id=?", (row["id"],)
+        ).fetchone()
+        if job_row is not None:
+            job = Job.from_dict(json.loads(job_row["data_json"]))
+            out.update(
+                {
+                    "kind": job.kind,
+                    "version": job.version,
+                    "attempts": job.attempts,
+                    "max_attempts": job.max_attempts,
+                    "is_redo": job.is_redo,
+                    "consecutive_failures": job.consecutive_failures,
+                    "cancel_requested": job.cancel_requested,
+                    "last_error": redact(job.last_error),
+                    "gpu": {
+                        "vram_mb": job.vram_mb,
+                        "mode": job.gpu_mode,
+                        "preemptible": job.preemptible,
+                    },
+                    "engine": job.payload.get("engine"),
+                    "render_id": job.payload.get("render_id"),
+                    "shot_id": job.payload.get("shot_id"),
+                    "render_type": job.payload.get("type"),
+                    "result": job.result,
+                }
+            )
+            render_id = job.payload.get("render_id")
+            if render_id:
+                render = self._render_row(db, render_id)
+                if render is not None:
+                    render = self._with_file_flags(render)
+                out["render"] = render
+                out["render_status"] = render["status"] if render else None
+                out["render_version"] = render["version"] if render else None
+                out["render_stale"] = render["stale"] if render else None
+        return out
+
+    def list_jobs(
+        self, user: Principal, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        self._ready()
+        with self.db.connect() as db:
+            query = (
+                "SELECT id,type,target,priority,status,retry_count,error,created_at,"
+                "started_at,finished_at,series_id FROM job WHERE "
+                "(? IS NULL OR series_id IN (SELECT value FROM json_each(?)))"
+            )
+            params: list[Any] = [user.series, user.series]
+            if status is not None:
+                query += " AND status=?"
+                params.append(status)
+            query += " ORDER BY created_at, id"
+            rows = db.execute(query, params).fetchall()
+            return [self._enrich_job(db, dict(row)) for row in rows]
+
+    def get_job(self, user: Principal, job_id: str) -> dict[str, Any]:
+        self._ready()
+        with self.db.connect() as db:
+            row = db.execute("SELECT * FROM job WHERE id=?", (job_id,)).fetchone()
+            if row is None:
+                raise Error("not_found", 404, job=job_id)
+            user.check(row["series_id"])
+            detail = self._enrich_job(db, dict(row))
+            event_rows = db.execute(
+                "SELECT cursor,type,payload_json,created_at FROM event WHERE target=? ORDER BY cursor",
+                (job_id,),
+            ).fetchall()
+            detail["events"] = [
+                {
+                    "cursor": ev["cursor"],
+                    "type": ev["type"],
+                    "payload": json.loads(ev["payload_json"]),
+                    "created_at": ev["created_at"],
+                }
+                for ev in event_rows
+            ]
+        return detail
+
+    def _job_series(self, job_id: str) -> str | None:
+        with self.db.connect() as db:
+            row = db.execute("SELECT series_id FROM job WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            raise Error("not_found", 404, job=job_id)
+        return row["series_id"]
+
+    def _current_version(self, job_id: str) -> int | None:
+        with self.db.connect() as db:
+            row = db.execute(
+                "SELECT data_json FROM gen_job WHERE id=?", (job_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return int(json.loads(row["data_json"])["version"])
+
+    def cancel_job(
+        self, user: Principal, job_id: str, expected_version: int | None = None
+    ) -> dict[str, Any]:
+        self._ready()
+        user.check(self._job_series(job_id))
+        try:
+            job = self.store.get(job_id)
+        except NotFound:
+            raise Error("not_found", 404, job=job_id) from None
+        if job.state in TERMINAL:
+            raise Error("job_not_cancellable", 409, state=job.state.value)
+        if expected_version is not None and job.version != expected_version:
+            raise Error("stale_version", 409, current_version=job.version)
+        try:
+            updated = self.queue.cancel(job_id, expected_version=expected_version)
+        except NotFound:
+            raise Error("not_found", 404, job=job_id) from None
+        except VersionConflict:
+            raise Error(
+                "stale_version", 409, current_version=self._current_version(job_id)
+            ) from None
+        except InvalidTransition:
+            raise Error("job_not_cancellable", 409) from None
+        scheduler = self.rt.scheduler
+        with scheduler._lock:  # noqa: SLF001 - cooperative cancellation token registry
+            token = scheduler._tokens.get(job_id)
+        if token is not None:
+            token.cancel("user")
+        result = self.get_job(user, job_id)
+        result["cancel_requested"] = bool(updated.cancel_requested)
+        return result
+
+    def patch_job(
+        self, user: Principal, job_id: str, body: JobPatchRequest
+    ) -> dict[str, Any]:
+        self._ready()
+        user.check(self._job_series(job_id))
+        try:
+            job = self.store.get(job_id)
+        except NotFound:
+            raise Error("not_found", 404, job=job_id) from None
+        if job.state in TERMINAL:
+            raise Error("job_not_editable", 409, state=job.state.value)
+        if body.expected_version is not None and job.version != body.expected_version:
+            raise Error("stale_version", 409, current_version=job.version)
+        changes: dict[str, Any] = {}
+        if body.priority is not None:
+            changes["priority"] = body.priority
+        try:
+            self.store.compare_and_set(job.evolve(**changes), job.version)
+        except VersionConflict:
+            raise Error(
+                "stale_version", 409, current_version=self._current_version(job_id)
+            ) from None
+        except InvalidTransition:
+            raise Error("job_not_editable", 409) from None
+        return self.get_job(user, job_id)
+
+    # ------------------------------------------------------------------
+    # renders
+    # ------------------------------------------------------------------
+    def get_render(self, user: Principal, render_id: str) -> dict[str, Any]:
+        self._ready()
+        with self.db.connect() as db:
+            render = self._render_row(db, render_id)
+        if render is None:
+            raise Error("not_found", 404, render=render_id)
+        user.check(render["series_id"])
+        return self._with_file_flags(render)
+
+    def list_shot_renders(self, user: Principal, shot_id: str) -> list[dict[str, Any]]:
+        self._ready()
+        shot = self._shot(shot_id)
+        user.check(shot["series_id"])
+        with self.db.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM gen_render WHERE shot_id=? ORDER BY rowid", (shot_id,)
+            ).fetchall()
+            return [render_dict(row) for row in rows]

@@ -1,0 +1,415 @@
+"""Single-step scheduler: claim -> GPU gate -> render -> heartbeat/cancel/timeout -> finish."""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from app.engine.base import CancelToken, EngineAdapter, EngineError, RenderResult, RenderSpec
+
+from .gpu import FakeGpuLeaseClient, GpuLease, GpuLeaseClient, LeaseRequest, RENDER_TAG  # noqa: F401 (re-export)
+from .memory_store import InMemoryJobStore  # noqa: F401
+from .models import Job, JobState, JobStore, LeaseError, NotFound, VersionConflict
+from .queue import JobFilter, JobQueue, QueuePolicy
+
+__all__ = ["Scheduler", "SchedulerConfig", "RunOutcome", "ReconcileReport", "reconcile_orphans", "GpuLeaseClient", "FakeGpuLeaseClient"]
+
+# Recognised output/sidecar suffixes for orphan reconciliation. Image outputs
+# (first frames) are PNG; JPEG/WebP are accepted defensively as still formats.
+OUTPUT_SUFFIXES = (
+    ".mp4.part",
+    ".json.part",
+    ".png.part",
+    ".jpg.part",
+    ".jpeg.part",
+    ".webp.part",
+    ".mp4",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".sidecar.json",
+    ".json",
+)
+VIDEO_SUFFIXES = (".mp4",)
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".mp4")
+
+
+@dataclass(frozen=True)
+class SchedulerConfig:
+    heartbeat_interval: float = 10.0
+    poll_interval: float = 0.05
+    job_timeout: float = 1800.0
+    cancel_grace: float = 5.0
+    gpu_lease_ttl: float = 60.0
+    defer_delay: float = 5.0
+    free_on_abort: bool = True
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    job: Job
+    state: str  # succeeded | failed | retrying | parked | cancelled | timeout | lease_lost
+    result: RenderResult | None = None
+    detail: str = ""
+
+
+@dataclass
+class ReconcileReport:
+    adopted: list[str] = field(default_factory=list)  # output already complete -> marked succeeded
+    requeued: list[str] = field(default_factory=list)  # lost work -> retry (or parked)
+    still_running: list[str] = field(default_factory=list)
+    partials_removed: list[str] = field(default_factory=list)
+    orphan_files: list[str] = field(default_factory=list)  # files no job owns
+    orphans_deleted: list[str] = field(default_factory=list)
+
+
+def _spec_for(job: Job, default_output_dir: Path) -> RenderSpec:
+    spec = RenderSpec.from_dict(job.payload["spec"])
+    return replace(
+        spec,
+        output_dir=spec.output_dir or str(default_output_dir),
+        output_name=spec.output_name or job.id,
+    )
+
+
+class Scheduler:
+    def __init__(
+        self,
+        queue: JobQueue,
+        engines: Mapping[str, EngineAdapter],
+        *,
+        output_dir: str | Path,
+        gpu: GpuLeaseClient | None = None,
+        config: SchedulerConfig | None = None,
+        worker_id: str = "worker-1",
+        gate: JobFilter | None = None,
+        default_engine: str | None = None,
+        before_complete: Callable[[Job, RenderResult], Any] | None = None,
+    ) -> None:
+        self.queue = queue
+        self.engines = engines
+        self.output_dir = Path(output_dir)
+        self.gpu = gpu
+        self.config = config or SchedulerConfig()
+        self.worker_id = worker_id
+        self.gate = gate  # extra admission hook (e.g. Resolve busy, <12GB rule)
+        self.default_engine = default_engine
+        # Optional completion barrier invoked after a successful engine render
+        # and strictly *before* the job transitions to succeeded (and before
+        # the success event is appended). If it raises, the job is marked
+        # failed instead of succeeded. A returned object may expose
+        # ``result_updates`` (mapping merged into the stored job result) and
+        # ``rollback()`` (called if the completion transaction fails).
+        self.before_complete = before_complete
+        self._last_group: str | None = None
+        self._tokens: dict[str, CancelToken] = {}
+        self._lock = threading.Lock()
+
+    # -- public single-step API -----------------------------------------
+    def claim_next(self) -> tuple[Job, GpuLease | None] | None:
+        """Claim the best runnable job whose GPU request is admitted."""
+        while True:
+            job = self.queue.claim_next(self.worker_id, last_group=self._last_group, accept=self.gate)
+            if job is None:
+                return None
+            if self.gpu is None or (job.vram_mb == 0 and job.gpu_mode == "shared"):
+                return job, None
+            lease = self.gpu.acquire(
+                LeaseRequest(job.id, job.vram_mb, job.gpu_mode, job.preemptible, tag=RENDER_TAG if job.kind == "render" else job.kind),
+                ttl=self.config.gpu_lease_ttl,
+            )
+            if lease is not None:
+                return job, lease
+            self.queue.defer(job.id, job.lease_token, self.config.defer_delay)
+
+    def heartbeat(self, job_id: str) -> Job:
+        job = self.queue.store.get(job_id)
+        return self.queue.heartbeat(job_id, job.lease_token or "")
+
+    def request_cancel(self, job_id: str) -> Job:
+        job = self.queue.cancel(job_id)
+        with self._lock:
+            token = self._tokens.get(job_id)
+        if token is not None:
+            token.cancel("user")
+        return job
+
+    def run_once(self) -> RunOutcome | None:
+        claimed = self.claim_next()
+        if claimed is None:
+            return None
+        job, lease = claimed
+        try:
+            return self.run_job(job, lease)
+        finally:
+            if lease is not None and self.gpu is not None:
+                self.gpu.release(lease.lease_id)
+
+    def run_until_idle(self, max_jobs: int = 1000) -> list[RunOutcome]:
+        out: list[RunOutcome] = []
+        while len(out) < max_jobs and (o := self.run_once()) is not None:
+            out.append(o)
+        return out
+
+    # -- execution -------------------------------------------------------
+    def run_job(self, job: Job, lease: GpuLease | None = None) -> RunOutcome:
+        token_str = job.lease_token or ""
+        cancel = CancelToken()
+        with self._lock:
+            self._tokens[job.id] = cancel
+        try:
+            engine = self._engine_for(job)
+            spec = _spec_for(job, self.output_dir)
+        except (KeyError, ValueError, TypeError) as exc:
+            failed = self.queue.fail(job.id, token_str, f"bad job: {exc}", retryable=False)
+            with self._lock:
+                self._tokens.pop(job.id, None)
+            return RunOutcome(failed, "failed", detail=str(exc))
+        try:
+            return self._run_with_engine(job, token_str, engine, spec, lease, cancel)
+        finally:
+            with self._lock:
+                self._tokens.pop(job.id, None)
+
+    def _engine_for(self, job: Job) -> EngineAdapter:
+        name = job.payload.get("engine") or self.default_engine
+        if name is None and len(self.engines) == 1:
+            name = next(iter(self.engines))
+        return self.engines[name]  # KeyError -> bad job
+
+    def _run_with_engine(
+        self, job: Job, token: str, engine: EngineAdapter, spec: RenderSpec, lease: GpuLease | None, cancel: CancelToken
+    ) -> RunOutcome:
+        box: dict[str, object] = {}
+        done = threading.Event()
+
+        def target() -> None:
+            try:
+                box["result"] = engine.render(spec, cancel=cancel)
+            except Exception as exc:  # noqa: BLE001 - engine boundary
+                box["error"] = exc
+            finally:
+                done.set()
+
+        cfg = self.config
+        threading.Thread(target=target, name=f"render-{job.id}", daemon=True).start()
+        started = time.monotonic()
+        next_beat = started + cfg.heartbeat_interval
+        timed_out = lost = False
+        while not done.wait(cfg.poll_interval):
+            now = time.monotonic()
+            if now - started > cfg.job_timeout:
+                timed_out = True
+                cancel.cancel("timeout")
+                done.wait(cfg.cancel_grace)
+                break
+            if now >= next_beat:
+                next_beat = now + cfg.heartbeat_interval
+                try:
+                    self.queue.heartbeat(job.id, token)
+                except (LeaseError, VersionConflict, NotFound):
+                    lost = True
+                    cancel.cancel("lease lost")
+                    break
+                if lease is not None and self.gpu is not None and not self.gpu.heartbeat(lease.lease_id, ttl=cfg.gpu_lease_ttl):
+                    lost = True
+                    cancel.cancel("gpu lease lost")
+                    break
+            try:
+                if self.queue.store.get(job.id).cancel_requested:
+                    cancel.cancel("user")
+            except NotFound:
+                pass
+
+        if lost:
+            self._free(engine)
+            return RunOutcome(self.queue.store.get(job.id), "lease_lost", detail=cancel.reason or "")
+        if timed_out:
+            self._free(engine)
+            failed = self.queue.fail(job.id, token, f"timeout after {cfg.job_timeout}s")
+            return RunOutcome(failed, "timeout", detail=f"-> {failed.state.value}")
+
+        error = box.get("error")
+        result = box.get("result")
+        if error is not None:
+            retryable = error.retryable if isinstance(error, EngineError) else True
+            return self._finish_failure(job, token, f"{type(error).__name__}: {error}", retryable, None)
+        assert isinstance(result, RenderResult)
+        if result.cancelled or (cancel.cancelled and not result.success):
+            self._free(engine)
+            return RunOutcome(self.queue.mark_cancelled(job.id, token), "cancelled", result)
+        if not result.success:
+            return self._finish_failure(job, token, result.error or "render failed", result.retryable, result)
+        prepared: Any = None
+        if self.before_complete is not None:
+            try:
+                prepared = self.before_complete(job, result)
+            except Exception as exc:  # noqa: BLE001 - completion hook boundary
+                # The sidecar/artifact was not durably produced: never mark
+                # succeeded and never emit a success event.
+                return self._finish_failure(
+                    job,
+                    token,
+                    f"completion failed: {type(exc).__name__}: {exc}",
+                    False,
+                    result,
+                )
+        rollback = getattr(prepared, "rollback", None) if prepared is not None else None
+        result_payload = result.to_dict()
+        updates = getattr(prepared, "result_updates", None) if prepared is not None else None
+        if isinstance(updates, Mapping):
+            result_payload.update(updates)
+        try:
+            done_job = self.queue.complete(job.id, token, result_payload)
+        except Exception:
+            if callable(rollback):
+                try:
+                    rollback()
+                except Exception:  # noqa: BLE001 - best effort compensation
+                    pass
+            raise
+        self._last_group = job.group_key or spec.group_key
+        return RunOutcome(done_job, "succeeded", result)
+
+    def _finish_failure(self, job: Job, token: str, message: str, retryable: bool, result: RenderResult | None) -> RunOutcome:
+        failed = self.queue.fail(job.id, token, message, retryable=retryable)
+        state = {JobState.QUEUED: "retrying", JobState.PARKED: "parked"}.get(failed.state, failed.state.value)
+        return RunOutcome(failed, state, result, message)
+
+    def _free(self, engine: EngineAdapter) -> None:
+        if self.config.free_on_abort:
+            try:
+                engine.free()
+            except Exception:  # noqa: BLE001 - best effort, VRAM cleanup must not mask the real outcome
+                pass
+
+
+# -- reconciliation ------------------------------------------------------
+def _expected_stem(job: Job) -> tuple[str, str | None]:
+    spec = job.payload.get("spec") or {}
+    return spec.get("output_name") or job.id, spec.get("output_dir")
+
+
+def _expected_output_suffixes(job: Job) -> tuple[str, ...]:
+    spec = job.payload.get("spec") or {}
+    extra = spec.get("extra") or {}
+    render_type = str(
+        extra.get("render_type")
+        or extra.get("kind")
+        or extra.get("type")
+        or job.payload.get("type")
+        or ""
+    ).strip().lower()
+    if render_type in ("first_frame", "first-frame", "image", "still") or spec.get(
+        "frames"
+    ) == 1:
+        return IMAGE_SUFFIXES
+    return VIDEO_SUFFIXES
+
+
+def _stem_of(name: str) -> str | None:
+    for suffix in OUTPUT_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return None
+
+
+def reconcile_orphans(
+    store: JobStore,
+    output_dir: str | Path,
+    *,
+    policy: QueuePolicy | None = None,
+    clock: Callable[[], float] = time.time,
+    stale_all: bool = False,
+    engine_busy: Callable[[Job], bool] | None = None,
+    delete_orphan_files: bool = False,
+) -> ReconcileReport:
+    """Run after a restart. ``stale_all=True`` treats every running job as orphaned
+    (nothing of the previous process survives); otherwise only expired leases are.
+    """
+    queue = JobQueue(store, policy, clock=clock)
+    default_dir = Path(output_dir)
+    report = ReconcileReport()
+    now = clock()
+
+    for job in store.list(JobState.RUNNING):
+        if not (stale_all or (job.lease_expires_at is not None and job.lease_expires_at < now)):
+            continue
+        if engine_busy is not None and engine_busy(job):
+            report.still_running.append(job.id)
+            continue
+        stem, out_dir = _expected_stem(job)
+        base = Path(out_dir) if out_dir else default_dir
+        suffixes = _expected_output_suffixes(job)
+        outputs = [base / f"{stem}{suffix}" for suffix in suffixes]
+        sidecars = [base / f"{stem}.json", base / f"{stem}.sidecar.json"]
+        adopted_output = adopted_sidecar = None
+        for output in outputs:
+            for sidecar in sidecars:
+                if _output_complete(output, sidecar):
+                    adopted_output, adopted_sidecar = output, sidecar
+                    break
+            if adopted_output is not None:
+                break
+        if adopted_output is not None and adopted_sidecar is not None:
+            meta = json.loads(adopted_sidecar.read_text(encoding="utf-8"))
+            result = {
+                "success": True,
+                "output_path": str(adopted_output),
+                "sidecar_path": str(adopted_sidecar),
+                "metadata": meta,
+                "adopted": True,
+            }
+            store.compare_and_set(
+                job.evolve(state=JobState.SUCCEEDED, result=result, consecutive_failures=0, finished_at=now, lease_token=None, lease_expires_at=None),
+                job.version,
+            )
+            report.adopted.append(job.id)
+            continue
+        leftovers = [*sidecars, base / f"{stem}.json.part", base / f"{stem}.sidecar.json.part"]
+        for suffix in suffixes:
+            leftovers.append(base / f"{stem}{suffix}")
+            leftovers.append(base / f"{stem}{suffix}.part")
+        for leftover in dict.fromkeys(leftovers):
+            if leftover.exists():
+                leftover.unlink()
+                report.partials_removed.append(str(leftover))
+        queue.record_failure(job, "orphaned after restart", True)
+        report.requeued.append(job.id)
+
+    _scan_orphan_files(store, default_dir, report, delete_orphan_files)
+    return report
+
+
+def _output_complete(output: Path, sidecar: Path) -> bool:
+    if not (output.is_file() and output.stat().st_size > 0 and sidecar.is_file()):
+        return False
+    try:
+        doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    if doc.get("complete") is True:
+        return True
+    # Generation sidecars are written by the completion barrier before the DB
+    # transition; their success status is an equivalent completeness marker.
+    return doc.get("schema") == "tela.render.sidecar/1" and doc.get("status") == "succeeded"
+
+
+def _scan_orphan_files(store: JobStore, default_dir: Path, report: ReconcileReport, delete: bool) -> None:
+    if not default_dir.is_dir():
+        return
+    known = {_expected_stem(j)[0] for j in store.list()}
+    for path in sorted(default_dir.iterdir()):
+        stem = _stem_of(path.name)
+        if stem is None or stem in known or not path.is_file():
+            continue
+        report.orphan_files.append(str(path))
+        if delete:
+            path.unlink()
+            report.orphans_deleted.append(str(path))

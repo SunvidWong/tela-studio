@@ -1,0 +1,2179 @@
+// 後端 /api/v1 domain schema 型別（對齊 integration branch 實際 FastAPI/Pydantic 模型）。
+// 這裡只描述後端實際回傳／接受的 snake_case 形狀；前端畫面用的 view model 仍在 types.ts。
+
+export type BackendAudioPolicy = 'native' | 'native_music_off' | 'external_dub';
+
+export interface ApiErrorBody {
+  code?: string;
+  message?: string;
+  details?: Record<string, unknown>;
+  request_id?: string;
+}
+
+/* ── 系統 ─────────────────────────────────────────────────── */
+
+export interface HealthResponse {
+  status: string;
+}
+
+export interface HostResponse {
+  system: string;
+  machine: string;
+  python: string;
+}
+
+export interface EngineHealth {
+  ok: boolean;
+  status: string;
+  error: string | null;
+  detail: Record<string, unknown>;
+  latency: number | null;
+}
+
+export interface EngineCapability {
+  engine: string;
+  features: Record<string, string>;
+  sync_render?: string;
+  async_render?: string;
+  progress?: string;
+  cancel?: string;
+  verified?: boolean;
+  notes?: string[];
+  error?: string | null;
+}
+
+export interface EngineInfo {
+  id: string;
+  type: string;
+  enabled: boolean;
+  provisional: boolean;
+  note: string;
+  health: EngineHealth;
+  capability: EngineCapability | null;
+  probe_status: string;
+  checked_at: number | null;
+}
+
+export interface FreeEngineResult {
+  engine: string;
+  ok: boolean;
+  freed_mb: number | null;
+  error: string | null;
+  freed_at: number;
+}
+
+/* ── 系列 / 集數 / 劇本分鏡 ──────────────────────────────── */
+
+export interface SeriesOut {
+  id: string;
+  name: string | null;
+  width: number;
+  height: number;
+  aspect: string;
+  frame_count: number;
+  fps: number;
+  duration_seconds: number;
+  audio_policy: BackendAudioPolicy;
+  style_lora: string | null;
+  rule_set_version: string;
+  sampling_preset: string;
+  segment_count: number;
+  characters: string[];
+  version: number;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface SeriesCreateBody {
+  id?: string | null;
+  name: string;
+  width?: number | null;
+  height?: number | null;
+  aspect?: '16:9' | '9:16' | null;
+  frame_count?: number;
+  fps?: number;
+  audio_policy?: BackendAudioPolicy;
+  style_lora?: string | null;
+  rule_set_version?: string;
+  sampling_preset?: string;
+  segment_count?: number;
+  characters?: string[];
+}
+
+export interface SeriesUpdateBody {
+  expected_version: number;
+  name?: string | null;
+  width?: number | null;
+  height?: number | null;
+  aspect?: '16:9' | '9:16' | null;
+  frame_count?: number | null;
+  fps?: number | null;
+  audio_policy?: BackendAudioPolicy | null;
+  style_lora?: string | null;
+  rule_set_version?: string | null;
+  sampling_preset?: string | null;
+  segment_count?: number | null;
+  characters?: string[] | null;
+}
+
+export interface AudioPolicyUpdateBody {
+  expected_version: number;
+  audio_policy: BackendAudioPolicy;
+}
+
+export interface EpisodeSummaryOut {
+  id: string;
+  series_id: string;
+  number: number | null;
+  title: string | null;
+  status: string | null;
+  priority: number;
+  target_sentences: string[];
+  current_script_version: number;
+  created_at: string | null;
+}
+
+export interface ShotOut {
+  id: string;
+  episode_id: string;
+  position: number | null;
+  mode: string;
+  status: string | null;
+  characters: string[];
+  storyboard: SegmentOut | null;
+}
+
+export interface EpisodeOut extends EpisodeSummaryOut {
+  shots: ShotOut[];
+}
+
+export interface EpisodeCreateBody {
+  id?: string | null;
+  number?: number | null;
+  title?: string | null;
+  target_sentences?: string[];
+  segment_count?: number | null;
+  priority?: number;
+}
+
+export interface BeatOut {
+  order: number;
+  start_frame: number;
+  end_frame: number;
+  characters: string[];
+  action_camera_zh: string;
+  dialogue_en: string;
+  speaker: string | null;
+  translation_zh: string;
+  shot_id?: string | null;
+}
+
+export interface SegmentOut {
+  shot_id: string;
+  order: number;
+  beats: BeatOut[];
+}
+
+export interface StoryboardIn {
+  target_sentences: string[];
+  segments: SegmentOut[];
+}
+
+export interface ProblemOut {
+  code: string;
+  path: string;
+  message: string;
+  severity: 'error' | 'warning';
+}
+
+export interface ValidationResultOut {
+  valid: boolean;
+  problems: ProblemOut[];
+  rule_set_version: string;
+  frame_count: number;
+  fps: number;
+  duration_seconds: number;
+  error_count: number;
+  warning_count: number;
+}
+
+export interface ScriptWriteBody {
+  expected_version: number;
+  source: 'manual' | 'generated' | 'imported';
+  script: StoryboardIn;
+}
+
+export interface ScriptValidateBody {
+  script: StoryboardIn;
+  rule_set_version?: string | null;
+}
+
+export interface GenerateScriptBody {
+  expected_version: number;
+  outline: string;
+  target_sentences: string[];
+  characters?: string[] | null;
+  scenes?: string[];
+}
+
+export interface ScriptVersionOut {
+  episode_id: string;
+  version: number;
+  source: string;
+  script: StoryboardIn;
+  validation: ValidationResultOut | null;
+  generator: string | null;
+  model: string | null;
+  author_agent: string | null;
+  created_at: string | null;
+}
+
+export interface GenerateAttemptOut {
+  attempt: number;
+  ok: boolean;
+  problem_codes: string[];
+}
+
+export interface GenerateAcceptedOut extends ScriptVersionOut {
+  status: 'accepted';
+  attempts: GenerateAttemptOut[];
+}
+
+export interface ScriptVersionSummaryOut {
+  episode_id: string;
+  version: number;
+  source: string;
+  valid: boolean;
+  target_sentences: string[];
+  segment_count: number;
+  generator: string | null;
+  model: string | null;
+  author_agent: string | null;
+  created_at: string | null;
+}
+
+export interface DiffChangeOut {
+  path: string;
+  op: 'add' | 'remove' | 'replace';
+  before: unknown;
+  after: unknown;
+}
+
+export interface DiffResponseOut {
+  episode_id: string;
+  from_version: number;
+  to_version: number;
+  identical: boolean;
+  changes: DiffChangeOut[];
+}
+
+export interface RuleSetOut {
+  version: string;
+  default_frame_count: number;
+  default_fps: number;
+  beats_per_segment: number;
+  max_dialogue_per_segment: number;
+  min_target_occurrences: number;
+  dedupe_across_series: boolean;
+  require_character_presence: boolean;
+  required_skill_version: string;
+  banned_terms: Record<string, string[]>;
+}
+
+/* ── 提示詞工單 ─────────────────────────────────────────── */
+
+export interface PromptTaskPayload {
+  schema_version?: number;
+  task_type?: string;
+  series_id?: string;
+  episode_id?: string;
+  shot_id?: string;
+  shot_position?: number | null;
+  mode?: string;
+  frame_count?: number;
+  fps?: number;
+  seconds?: number;
+  timeline?: Record<string, unknown>;
+  beats?: BeatOut[];
+  characters?: string[];
+  scenes?: string[];
+  audio_policy?: BackendAudioPolicy;
+  script_version?: number;
+  first_frame_description?: string | null;
+  rules?: {
+    required_source?: string;
+    required_skill_version?: string;
+    trigger?: string;
+    fields?: string[];
+    timeline_end_frame?: number;
+    timeline_end_seconds?: number;
+    max_dialogue_per_segment?: number;
+    audio_policy?: BackendAudioPolicy;
+    music_instruction?: string;
+  };
+  provenance?: Record<string, unknown>;
+  validation?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface PromptTaskOut {
+  id: string;
+  shot_id: string;
+  episode_id: string;
+  type: string;
+  status: string;
+  expected_version: number;
+  prompt: string | null;
+  source: string | null;
+  skill_version: string | null;
+  nonce: string | null;
+  signature: string | null;
+  author_agent: string | null;
+  provider: string | null;
+  model: string | null;
+  request_id: string | null;
+  validation: Record<string, unknown> | null;
+  payload: PromptTaskPayload | null;
+  lease_expires_at: number | null;
+  created_at: string | null;
+}
+
+export interface PromptTaskCreateBody {
+  type?: 'video' | 'first_frame';
+  shot_ids?: string[] | null;
+  expected_script_version?: number | null;
+}
+
+export interface PromptTaskCreateResponse {
+  episode_id: string;
+  script_version: number;
+  type: string;
+  count: number;
+  tasks: PromptTaskOut[];
+}
+
+export interface PromptTaskListResponse {
+  episode_id: string;
+  count: number;
+  tasks: PromptTaskOut[];
+}
+
+export interface ClaimResponse {
+  lease_token: string;
+  expires_at: number;
+  expected_version: number;
+  nonce: string;
+  signature: string;
+}
+
+export interface LeaseResponse {
+  lease_token: string;
+  expires_at: number;
+}
+
+export interface PromptHeartbeatBody {
+  lease_token: string;
+}
+
+export interface PromptSubmissionBody {
+  lease_token: string;
+  expected_version: number;
+  source: 'h3-prompt-writing';
+  skill_version: string;
+  nonce: string;
+  signature: string;
+  prompt: string;
+  provider?: string | null;
+  model?: string | null;
+}
+
+/* ── 審核中心 ───────────────────────────────────────────── */
+
+export type ReviewGate = 'Q0' | 'Q1' | 'Q1a' | 'Q2' | 'Q3';
+export type SubjectType = 'prompt' | 'render' | 'cut';
+export type ReviewVerdict = 'pass' | 'fail' | 'unsure' | 'pass-flagged';
+export type ReviewStatus = 'pending' | 'decided' | 'shadow' | 'superseded';
+export type ReviewMode = 'manual' | 'auto' | 'vlm_shadow';
+export type CheckStatus = 'pass' | 'fail' | 'unsure';
+
+export interface CheckItemOut {
+  name: string;
+  status: CheckStatus;
+  measured?: unknown;
+  threshold?: unknown;
+  message?: string;
+}
+
+export interface ReviewRecordOut {
+  id: string;
+  subject_type: SubjectType;
+  subject_id: string;
+  expected_version: number;
+  gate: ReviewGate;
+  status: ReviewStatus;
+  mode: ReviewMode;
+  authoritative: boolean;
+  verdict: ReviewVerdict | null;
+  reason_code: string | null;
+  tags: string[];
+  notes: string | null;
+  confidence: number | null;
+  evidence: Record<string, unknown>;
+  reviewer: string | null;
+  agent_name: string | null;
+  model_name: string | null;
+  series_id: string | null;
+  contact_sheet_url: string | null;
+  supersedes_id: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ReviewQueueFilters {
+  subject_type?: SubjectType;
+  gate?: ReviewGate;
+  status?: ReviewStatus;
+}
+
+export interface VerdictBody {
+  expected_version: number;
+  verdict: ReviewVerdict;
+  subject_type?: SubjectType;
+  subject_id?: string;
+  gate?: ReviewGate;
+  reason_code?: string | null;
+  tags?: string[];
+  notes?: string | null;
+  confidence?: number | null;
+  evidence?: Record<string, unknown>;
+  reviewer: string;
+  agent_name?: string | null;
+  model_name?: string | null;
+}
+
+export interface VlmCheckResultOut {
+  name: string;
+  verdict: CheckStatus;
+  reason: string | null;
+  reason_code: string | null;
+  timecode: string | null;
+  evidence: Record<string, unknown>;
+  confidence: number | null;
+}
+
+export interface VlmReviewResultOut {
+  provider: string;
+  model: string;
+  request_id: string;
+  checks: VlmCheckResultOut[];
+  confidence: number | null;
+  summary: string | null;
+  suggested_verdict: ReviewVerdict | null;
+  shadow: boolean;
+  review_id: string | null;
+}
+
+export interface VlmReviewBody {
+  provider?: string | null;
+  model?: string | null;
+  checklist?: string[] | null;
+  frames?: string[];
+  context?: Record<string, unknown>;
+}
+
+export interface AuditGateSummaryOut {
+  total: number;
+  by_status: Record<string, number>;
+  verdicts: Record<string, number>;
+  shadow_suggestions: Record<string, number>;
+}
+
+export interface AuditReviewOut {
+  id: string;
+  subject_type: SubjectType;
+  subject_id: string;
+  expected_version: number;
+  gate: ReviewGate;
+  status: ReviewStatus;
+  mode: ReviewMode;
+  authoritative: boolean;
+  verdict: ReviewVerdict | null;
+  reason_code: string | null;
+  tags: string[];
+  reviewer: string | null;
+  agent_name: string | null;
+  model_name: string | null;
+  confidence: number | null;
+  contact_sheet_url: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AuditReportOut {
+  episode_id: string;
+  series_id: string;
+  episode_status: string | null;
+  generated_at: string;
+  total_reviews: number;
+  pending_review_ids: string[];
+  by_status: Record<string, number>;
+  by_mode: Record<string, number>;
+  by_verdict: Record<string, number>;
+  shadow_by_verdict: Record<string, number>;
+  gates: Record<ReviewGate, AuditGateSummaryOut>;
+  cuts: { id: string; version: number; status: string; approved_by: string | null; created_at: string | null }[];
+  q3: {
+    latest_cut_id: string | null;
+    latest_cut_version: number | null;
+    approved: boolean;
+    delivery_blocked: boolean;
+  };
+  reviews: AuditReviewOut[];
+}
+
+/* ── 生成任務 / 引擎 / 模型路由 ─────────────────────────── */
+
+export type BackendJobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'parked' | 'cancelled';
+
+export interface LoraSpecBody {
+  name: string;
+  weight: number;
+}
+
+export interface GpuSpecBody {
+  vram_mb?: number | null;
+  mode?: 'shared' | 'exclusive';
+  preemptible?: boolean;
+  require_immediate?: boolean;
+}
+
+export interface ShotRenderBody {
+  type?: 'first_frame' | 'video';
+  engine?: string;
+  prompt?: string | null;
+  seed?: number | null;
+  frames?: number | null;
+  fps?: number | null;
+  checkpoint?: string | null;
+  lora?: LoraSpecBody[];
+  sampling?: Record<string, unknown>;
+  refs?: string[];
+  audio?: 'generate' | 'none' | 'path' | null;
+  audio_path?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  priority?: number;
+  gpu?: GpuSpecBody | null;
+}
+
+export type RetakeBody = Omit<ShotRenderBody, 'type' | 'engine'> & {
+  engine?: string | null;
+  type?: 'first_frame' | 'video' | null;
+  base_render_id?: string | null;
+};
+
+export interface FreeRenderBody extends ShotRenderBody {
+  type?: 'first_frame' | 'video';
+  prompt: string;
+}
+
+export interface JobCancelBody {
+  expected_version?: number | null;
+}
+
+export interface JobPatchBody {
+  priority?: number;
+  expected_version?: number | null;
+}
+
+export interface RenderResponse {
+  id: string;
+  job_id: string;
+  status: string;
+  type: string;
+  render_id: string;
+  render_type: 'first_frame' | 'video' | string;
+  render_version: number | null;
+  shot_id: string | null;
+  series_id: string | null;
+  seed: number | null;
+  priority: number;
+  is_redo: boolean;
+  version: number;
+  gpu: {
+    vram_mb: number | null;
+    mode: string;
+    preemptible: boolean;
+    admitted: boolean;
+    reason: string | null;
+  };
+  events: string;
+  superseded?: string[];
+}
+
+export interface RenderOut {
+  id: string;
+  shot_id: string | null;
+  series_id: string | null;
+  type: 'first_frame' | 'video' | string;
+  version: number;
+  job_id: string | null;
+  prompt: string | null;
+  seed: number | null;
+  frames: number | null;
+  fps: number | null;
+  engine: string | null;
+  engine_version: string | null;
+  checkpoint: string | null;
+  lora: LoraSpecBody[];
+  sampling: Record<string, unknown>;
+  refs: string[];
+  provider: string | null;
+  model: string | null;
+  audio_mode: string | null;
+  audio_path: string | null;
+  status: string;
+  stale: boolean;
+  stale_reason: string | null;
+  superseded_by: string | null;
+  output_path: string | null;
+  engine_sidecar_path: string | null;
+  sidecar_path: string | null;
+  elapsed: number | null;
+  error: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  finished_at: string | null;
+  sidecar_exists?: boolean;
+  output_exists?: boolean;
+}
+
+export interface JobEventOut {
+  cursor: number;
+  type: string;
+  payload: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface JobGpuInfo {
+  vram_mb: number | null;
+  mode: string;
+  preemptible: boolean;
+}
+
+export interface JobRecord {
+  id: string;
+  type: string;
+  target: string | null;
+  priority: number;
+  status: BackendJobStatus | string;
+  retry_count?: number;
+  error?: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  series_id: string | null;
+  kind?: string;
+  version?: number;
+  attempts?: number;
+  max_attempts?: number;
+  is_redo?: boolean;
+  consecutive_failures?: number;
+  cancel_requested?: boolean;
+  last_error?: string | null;
+  gpu?: JobGpuInfo;
+  engine?: string | null;
+  render_id?: string | null;
+  shot_id?: string | null;
+  render_type?: string | null;
+  result?: Record<string, unknown> | null;
+  render?: RenderOut | null;
+  render_status?: string | null;
+  render_version?: number | null;
+  render_stale?: boolean | null;
+  events?: JobEventOut[];
+  cancel_requested_state?: boolean;
+}
+
+export interface ProviderInfo {
+  id: string;
+  kind: string;
+  local: boolean;
+  enabled: boolean;
+  models: string[];
+  ok: boolean;
+  error: string | null;
+}
+
+export interface ProviderModelsResponse {
+  provider: string;
+  ok: boolean;
+  models: string[];
+  count: number;
+  error: string | null;
+}
+
+export interface ProviderTestResponse {
+  provider: string;
+  ok: boolean;
+  latency_ms: number;
+  error: string | null;
+  tested_at: number;
+}
+
+export interface RouteTargetOut {
+  provider: string;
+  model: string;
+  snapshot?: string | null;
+  price?: Record<string, number> | null;
+}
+
+export interface RouteBudgetOut {
+  per_episode: number | null;
+  per_day: number | null;
+  per_call: number | null;
+}
+
+export interface RouteOut {
+  task: string;
+  targets: RouteTargetOut[];
+  local_only: boolean;
+  budget: RouteBudgetOut;
+  timeout: number | null;
+  version: number;
+  updated_by: string | null;
+  updated_at: string | null;
+}
+
+export interface RouteBodyIn {
+  targets: RouteTargetOut[];
+  local_only: boolean;
+  budget?: RouteBudgetOut;
+  timeout?: number | null;
+  expected_version?: number | null;
+}
+
+export interface ModelRoutePatchBody extends RouteBodyIn {
+  task: string;
+}
+
+export interface UsageTotals {
+  records: number;
+  input_tokens: number;
+  output_tokens: number;
+  seconds: number;
+  cost_microcredits: number;
+  settled_records: number;
+  pending_records: number;
+}
+
+export interface UsageItemOut {
+  call_id: string;
+  task: string;
+  provider: string;
+  model: string;
+  model_snapshot: string | null;
+  request_id: string | null;
+  episode: string | null;
+  series_id: string | null;
+  day: string | null;
+  status: string;
+  usage: Record<string, unknown> | null;
+  estimate: Record<string, unknown> | null;
+  estimated_cost_microcredits: number | null;
+  actual_cost_microcredits: number | null;
+  cost_microcredits: number;
+  cost: number;
+  data_types: string[];
+  content_hash: string | null;
+  latency_ms: number | null;
+  created_at: string | null;
+}
+
+export interface UsageResponse {
+  source: string;
+  mirrored_table: string;
+  mirrored: number;
+  filters: {
+    provider: string | null;
+    task: string | null;
+    episode: string | null;
+    status: string | null;
+  };
+  count: number;
+  totals: UsageTotals;
+  items: UsageItemOut[];
+}
+
+export interface UsageFilters {
+  provider?: string;
+  task?: string;
+  episode?: string;
+  status?: string;
+}
+
+/* ── 事件 SSE ───────────────────────────────────────────── */
+
+export interface EventItemOut {
+  cursor: number;
+  id?: number;
+  type: string;
+  target: string;
+  payload: Record<string, unknown>;
+  series_id?: string | null;
+  created_at?: string | null;
+}
+
+/* ── 剪輯時間線 / 交付（Delivery API） ───────────────────── */
+
+export type BackendTrackType = 'native' | 'dialogue' | 'music' | 'sfx';
+
+export interface TrackRefOut {
+  type: BackendTrackType;
+  asset_id: string;
+  version: number | string;
+  path?: string | null;
+  meta?: Record<string, unknown>;
+}
+
+export interface TrackInputBody {
+  type: BackendTrackType;
+  asset_id: string;
+  version: number | string;
+  path?: string | null;
+  meta?: Record<string, unknown>;
+}
+
+export interface ClipEditOut {
+  render_id?: string;
+  trim_head_frames?: number;
+  trim_tail_frames?: number;
+  fade_in_frames?: number;
+  fade_out_frames?: number;
+  has_audio?: boolean | null;
+  volume_db?: number;
+  total_frames?: number | null;
+}
+
+export interface ClipEditBody {
+  render_id: string;
+  trim_head_frames?: number;
+  trim_tail_frames?: number;
+  fade_in_frames?: number;
+  fade_out_frames?: number;
+  has_audio?: boolean | null;
+  volume_db?: number;
+  total_frames?: number | null;
+}
+
+export interface BookendBody {
+  kind: 'intro' | 'outro';
+  path: string;
+  duration_sec: number;
+  has_audio?: boolean;
+  fade_in_sec?: number;
+  fade_out_sec?: number;
+}
+
+export interface CutTimelineOut {
+  clips?: Record<string, ClipEditOut>;
+  intro?: BookendBody | null;
+  outro?: BookendBody | null;
+  [key: string]: unknown;
+}
+
+export interface CutOut {
+  id: string;
+  episode_id: string;
+  series_id: string | null;
+  render_ids: string[];
+  tracks: TrackRefOut[];
+  tracks_fingerprint: string;
+  version: number;
+  status: string;
+  approved_by: string | null;
+  approved_at: string | null;
+  stale: boolean;
+  stale_reason: string | null;
+  timeline: CutTimelineOut;
+  note: string | null;
+  created_by: string | null;
+  author_agent: string | null;
+  author_model: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface CutListOut {
+  episode_id: string;
+  series_id: string | null;
+  count: number;
+  cuts: CutOut[];
+  latest_cut_id: string | null;
+  latest_frozen_id: string | null;
+}
+
+export interface CutCreateBody {
+  render_ids?: string[];
+  tracks?: TrackInputBody[] | null;
+  clips?: ClipEditBody[] | null;
+  intro?: BookendBody | null;
+  outro?: BookendBody | null;
+  note?: string | null;
+}
+
+export interface CutPatchBody {
+  expected_version: number;
+  render_ids?: string[];
+  tracks?: TrackInputBody[] | null;
+  clips?: ClipEditBody[] | null;
+  intro?: BookendBody | null;
+  outro?: BookendBody | null;
+  note?: string | null;
+}
+
+export interface CutApproveBody {
+  expected_version: number;
+  note?: string | null;
+}
+
+export interface ImpactBody {
+  change_type: 'first_frame' | 'render' | 'track';
+  id?: string | null;
+  target_id?: string | null;
+  render_id?: string | null;
+  shot_id?: string | null;
+  asset_id?: string | null;
+  track_type?: BackendTrackType | null;
+  version?: number | string | null;
+}
+
+export interface ImpactClipOut {
+  render_id: string;
+  index: number;
+  shot_id: string | null;
+  path: string | null;
+  action: string;
+  trim?: Record<string, unknown>;
+}
+
+export interface ImpactAudioOut {
+  track_type: BackendTrackType | string;
+  asset_id: string;
+  version: number | string;
+  action: string;
+}
+
+export interface ImpactOut {
+  cut_id: string;
+  episode_id: string;
+  cut_version: number;
+  cut_status: string;
+  change_type: string;
+  target_id: string | null;
+  track_type: string | null;
+  version: number | string | null;
+  clips: ImpactClipOut[];
+  subtitles: Array<Record<string, unknown>>;
+  audio: ImpactAudioOut[];
+  assemble: {
+    required: boolean;
+    cut_id: string;
+    cut_version: number;
+    reason: string | null;
+    actions: string[];
+  };
+  final: { required: boolean; variants: string[]; reason: string | null };
+  requires_cut_update: boolean;
+  requires_new_cut_version: boolean;
+  executed: boolean;
+  dry_run: boolean;
+  summary: {
+    clips: number;
+    subtitles: number;
+    audio: number;
+    assemble_required: boolean;
+    final_required: boolean;
+    matched: number;
+  };
+  reasons: string[];
+}
+
+export interface StaleCutOut {
+  cut_id: string;
+  version: number;
+  status?: string;
+  stale?: boolean;
+  stale_reason?: string;
+}
+
+export interface EpisodeTracksOut {
+  episode_id: string;
+  series_id: string | null;
+  audio_policy: BackendAudioPolicy;
+  tracks: TrackRefOut[];
+  tracks_fingerprint: string;
+  version: number;
+  source: string;
+  updated_by: string | null;
+  updated_at: string | null;
+  stale_cuts?: StaleCutOut[];
+  updated_drafts?: { cut_id: string; version: number }[];
+}
+
+export interface TracksPatchBody {
+  expected_version: number;
+  tracks: TrackInputBody[];
+  note?: string | null;
+}
+
+export interface AssembleBody {
+  cut_id?: string | null;
+  execute?: boolean;
+  retry_job_id?: string | null;
+  required_tracks?: BackendTrackType[] | null;
+  priority?: number;
+}
+
+export interface AssembleOut {
+  job_id: string;
+  job: Record<string, unknown> | null;
+  status: string;
+  episode_id: string;
+  series_id: string | null;
+  cut_id: string;
+  cut_version: number;
+  audio_policy: BackendAudioPolicy;
+  required_tracks: string[];
+  tracks: Array<Record<string, unknown>>;
+  tracks_fingerprint: string;
+  empty_tracks: boolean;
+  timeline: Record<string, unknown>;
+  placements: Array<Record<string, unknown>>;
+  clips: Array<Record<string, unknown>>;
+  output: {
+    path: string;
+    video_cut_path: string;
+    mix_path: string | null;
+    stems_dir: string | null;
+    workspace: string;
+    placeholder: boolean;
+  };
+  plan: Record<string, unknown>;
+  artifact: {
+    artifact_id: string;
+    url: string;
+    path: string;
+    kind: string;
+    version: number;
+    sha256: string;
+    placeholder: boolean;
+  };
+  executed: boolean;
+  retry_count: number;
+  warnings: string[];
+  events: { type: string; cursor: number }[];
+  created_at: string;
+}
+
+export interface SubtitlesBody {
+  cut_id?: string | null;
+  retime?: boolean;
+  beats?: Array<Record<string, unknown>> | null;
+  lines?: Array<Record<string, unknown>> | null;
+  script?: Record<string, unknown> | Array<Record<string, unknown>> | null;
+  transcript?: Array<Record<string, unknown>> | Record<string, unknown> | null;
+  language?: string;
+  fps?: number | null;
+  burn_in?: Record<string, unknown> | boolean | null;
+  orientation?: 'landscape' | 'portrait';
+  safe_area?: Record<string, unknown> | null;
+  font_family?: string;
+  font_size?: number | null;
+  highlight_color?: string;
+  target_sentences?: string[] | null;
+  match_threshold?: number;
+  snap_to_frame?: boolean;
+  audio_path?: string | null;
+}
+
+export interface SubtitleCueOut {
+  index: number;
+  start_sec: number;
+  end_sec: number;
+  text: string;
+  segment_id?: string | null;
+  speaker?: string | null;
+  meta?: Record<string, unknown>;
+}
+
+export interface SubtitleArtifactOut {
+  artifact_id: string;
+  url: string;
+  path: string;
+  sha256: string;
+  size_bytes: number;
+  version: number;
+}
+
+export interface SubtitlesOut {
+  episode_id: string;
+  series_id: string | null;
+  cut_id: string | null;
+  cut_version: number;
+  version: number;
+  cues: SubtitleCueOut[];
+  count: number;
+  target_indices: number[];
+  retime: boolean;
+  snap_to_frame: boolean;
+  fps: number;
+  total_duration_sec: number;
+  timeline: Record<string, unknown> | null;
+  srt: SubtitleArtifactOut;
+  ass: SubtitleArtifactOut;
+  burn_in: Record<string, unknown>;
+  whisper: Record<string, unknown>;
+  language: string;
+  beats_origin: string;
+  warnings: string[];
+}
+
+export interface DialogueCheckBody {
+  cut_id?: string | null;
+  retime?: boolean;
+  beats?: Array<Record<string, unknown>> | null;
+  lines?: Array<Record<string, unknown>> | null;
+  script?: Record<string, unknown> | Array<Record<string, unknown>> | null;
+  transcript?: Array<Record<string, unknown>> | Record<string, unknown> | null;
+  audio_path?: string | null;
+  match_threshold?: number;
+  lookahead?: number;
+  record?: boolean;
+  language?: string;
+}
+
+export interface DialogueFlagOut {
+  type: string;
+  severity?: string;
+  auto_reject?: boolean;
+  script_index?: number | null;
+  text?: string | null;
+  transcript_text?: string | null;
+  message?: string;
+  expected_count?: number;
+  actual_count?: number;
+  suggested_clip?: {
+    start_sec: number;
+    end_sec: number;
+    segment_id: string | null;
+    source?: string;
+  };
+  [key: string]: unknown;
+}
+
+export interface DialogueCheckOut {
+  episode_id: string;
+  series_id: string | null;
+  cut_id: string | null;
+  cut_version: number | null;
+  passed: boolean;
+  verdict: string;
+  auto_reject: boolean;
+  rejection_reason: string | null;
+  flags: DialogueFlagOut[];
+  suggested_clips: Array<Record<string, unknown>>;
+  summary: Record<string, unknown>;
+  match_threshold: number;
+  script_lines: Array<Record<string, unknown>>;
+  transcript: Array<Record<string, unknown>>;
+  whisper: Record<string, unknown>;
+  note: string;
+  version: number | null;
+  artifact: {
+    artifact_id: string;
+    url: string;
+    path: string;
+    sha256: string;
+    size_bytes: number;
+    version: number;
+  } | null;
+}
+
+export interface DeliverBody {
+  cut_id?: string | null;
+  note?: string | null;
+}
+
+export interface DeliveryGateOut {
+  gate: string;
+  passed: boolean;
+  detail: Record<string, unknown>;
+}
+
+export interface DeliverableFileOut {
+  path: string;
+  relative: string;
+  sha256?: string | null;
+  size_bytes?: number | null;
+  placeholder?: boolean;
+  artifact_id?: string;
+  url?: string;
+  source_artifact_id?: string;
+  [key: string]: unknown;
+}
+
+export interface DeliverOut {
+  delivery_id: string;
+  episode_id: string;
+  series_id: string | null;
+  version: number;
+  idempotent_replay: boolean;
+  created_at: string;
+  created_by: string | null;
+  audio_policy: BackendAudioPolicy;
+  cut: Record<string, unknown>;
+  gates: DeliveryGateOut[];
+  review: Record<string, unknown>;
+  license: Record<string, unknown>;
+  subtitles: Record<string, unknown>;
+  deliverables: {
+    full_subs: DeliverableFileOut;
+    full_nosubs: DeliverableFileOut;
+    srt: DeliverableFileOut;
+    ass: DeliverableFileOut;
+    stems: DeliverableFileOut[];
+    audit_report: DeliverableFileOut;
+    manifest: DeliverableFileOut;
+    checksums: DeliverableFileOut;
+    [key: string]: unknown;
+  };
+  checksums: { algorithm: string; files: Record<string, string>; path?: string };
+  manifest: Record<string, unknown>;
+  audit_report: Record<string, unknown>;
+  events: Array<{ type: string; cursor: number }>;
+}
+
+export interface ResolveExportOut {
+  episode_id: string;
+  series_id: string | null;
+  cut_id: string;
+  cut_version: number;
+  format: 'fcpxml' | 'edl' | string;
+  version: number;
+  cached: boolean;
+  path: string;
+  url: string;
+  sha256: string;
+  size_bytes: number;
+  content: string;
+  validation: {
+    passed: boolean;
+    format: string;
+    checks: Array<{ name: string; passed: boolean; detail?: unknown }>;
+  };
+  relink: {
+    artifact_id: string | null;
+    url: string | null;
+    path: string | null;
+    sha256: string | null;
+    media: Array<Record<string, unknown>>;
+    missing: number;
+  };
+  checksum_manifest: {
+    artifact_id: string | null;
+    url: string | null;
+    path: string | null;
+    sha256: string | null;
+    algorithm: string;
+    files: Record<string, string>;
+  };
+  timeline: {
+    fps: number;
+    total_frames: number;
+    total_duration_sec: number;
+    clips: Array<{
+      name: string;
+      path: string;
+      offset_frames: number;
+      effective_frames: number;
+    }>;
+    tracks: Array<{
+      track_type: string;
+      asset_id: string;
+      version: number | string;
+      path: string;
+    }>;
+  };
+  resolve_bridge: { status: string; note: string };
+  generated_at: string | null;
+}
+
+export interface ArtifactOut {
+  id: string;
+  episode_id: string;
+  series_id: string | null;
+  cut_id: string | null;
+  cut_version: number | null;
+  kind: string;
+  version: number;
+  path: string | null;
+  sha256: string | null;
+  size_bytes: number | null;
+  metadata: Record<string, unknown>;
+  created_by: string | null;
+  created_at: string | null;
+  url?: string;
+  download_url?: string;
+}
+
+export interface ArtifactListOut {
+  episode_id: string;
+  count: number;
+  artifacts: ArtifactOut[];
+}
+
+/* ── 音樂與音效（Audio API） ─────────────────────────────── */
+
+export type AudioLicenseStatus = 'unverified' | 'verified' | 'rejected' | 'pending';
+
+export interface AudioAssetOut {
+  id: string;
+  type: string;
+  version: number;
+  path: string | null;
+  sha256: string | null;
+  license_status: AudioLicenseStatus | string;
+  status: string | null;
+  voice_id: string | null;
+  voice_ids: string[];
+  series_id: string | null;
+  episode_id: string | null;
+  shot_id: string | null;
+  provider: string | null;
+  model: string | null;
+  model_snapshot: string | null;
+  source_request_id: string | null;
+  prompt: string | null;
+  lyrics: string | null;
+  language: string | null;
+  duration_sec: number | null;
+  lufs: number | null;
+  true_peak_db: number | null;
+  metadata: Record<string, unknown>;
+  created_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  stale_at: string | null;
+  deliverable: boolean;
+  delivery_reasons: string[];
+}
+
+export interface AudioGenerationOut {
+  id: string;
+  kind: string;
+  status: string;
+  episode_id: string | null;
+  series_id: string | null;
+  provider: string | null;
+  model: string | null;
+  model_snapshot: string | null;
+  request_id: string | null;
+  route: string | null;
+  asset_id: string | null;
+  asset: AudioAssetOut | null;
+  license_status: string | null;
+  deliverable: boolean;
+  delivery_reasons: string[];
+  request: Record<string, unknown>;
+  result: Record<string, unknown> | null;
+  error: string | null;
+  created_by: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string | null;
+}
+
+export interface MusicGenerateBody {
+  prompt: string;
+  style?: string | null;
+  lyrics?: string | null;
+  bpm?: number | null;
+  duration_sec?: number;
+  instrumental?: boolean;
+  provider?: string | null;
+  route?: string | null;
+  language?: string | null;
+  episode_id?: string | null;
+  title?: string | null;
+}
+
+export type SfxGenerateBody = MusicGenerateBody;
+
+export interface MusicSelectBody {
+  asset_id: string;
+  track_type?: 'music' | 'sfx';
+  meta?: Record<string, unknown>;
+}
+
+export interface MusicSelectOut {
+  id: string;
+  episode_id: string;
+  asset_id: string;
+  track_type: string;
+  cut_id: string;
+  cut_version: number;
+  cut_status: string;
+  tracks: TrackRefOut[];
+  previous_tracks: TrackRefOut[];
+  license_status: string;
+  deliverable: boolean;
+  delivery_reasons: string[];
+  warnings: string[];
+  created_by: string | null;
+  created_at: string;
+}
+
+export interface AudioDeliveryGateOut {
+  ok: boolean;
+  episode_id: string | null;
+  checked: number;
+  allowed: string[];
+  blocked: Array<{ asset_id: string | null; reasons: string[] }>;
+}
+
+export interface DialogueStrategyBody {
+  episode_id?: string | null;
+  audio_policy?: string | null;
+  whisper_issues?: unknown;
+  retries?: number;
+  external_audio_path?: string | null;
+}
+
+export interface DialogueStrategyOut {
+  audio_policy: string;
+  default_policy: string;
+  retries: number;
+  min_retries_before_replace: number;
+  should_replace: boolean;
+  recommended_action: string;
+  tela_audio_args: string[] | string | null;
+  reason: string;
+}
+
+/* ── 配音與聲音 / 審批（Voices / Dubbing / Approvals） ─────── */
+
+export interface VoiceConsentOut {
+  hash: string | null;
+  scope: string[];
+  signed_at: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface VoiceConsentValidity {
+  valid: boolean;
+  reasons: string[];
+}
+
+export interface VoiceOut {
+  id: string;
+  name: string;
+  role: string | null;
+  language: string;
+  description: string | null;
+  style: string | null;
+  ref_audio_path: string | null;
+  provider: string | null;
+  model: string | null;
+  model_snapshot: string | null;
+  status: string | null;
+  clone_status: string | null;
+  consent: VoiceConsentOut;
+  consent_valid: { dubbing: VoiceConsentValidity; clone: VoiceConsentValidity };
+  voice_design: Record<string, unknown>;
+  metadata: Record<string, unknown>;
+  created_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface VoiceCreateBody {
+  name: string;
+  role?: string | null;
+  language?: string;
+  description?: string | null;
+  style?: string | null;
+  ref_audio_path?: string | null;
+  consent_hash?: string | null;
+  consent_scope?: string[];
+  consent_signed_at?: string | null;
+  expires_at?: string | null;
+  provider?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface VoiceDesignBody {
+  name: string;
+  description: string;
+  language?: string;
+  role?: string | null;
+  style?: string | null;
+  provider?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface VoiceDesignOut {
+  voice: VoiceOut;
+  design: Record<string, unknown>;
+}
+
+export interface VoiceCloneBody {
+  ref_audio_path?: string | null;
+  description?: string | null;
+  style?: string | null;
+  provider?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface VoiceCloneOut {
+  status: string;
+  approval_id: string;
+  approval: ApprovalOut;
+  voice: VoiceOut;
+}
+
+export interface VoiceRevokeBody {
+  reason?: string | null;
+}
+
+export interface VoiceRevokeOut {
+  voice: VoiceOut;
+  revoked_at: string;
+  cascade: {
+    dubbing_jobs: string[];
+    audio_assets: string[];
+    rejected_approvals: string[];
+  };
+  event: string;
+}
+
+export interface ApprovalOut {
+  id: string;
+  type: string;
+  target: string;
+  requested_by: string | null;
+  status: string;
+  decided_by: string | null;
+  reason: string | null;
+  payload: Record<string, unknown>;
+  created_at: string | null;
+  decided_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ApprovalCreateBody {
+  type: string;
+  target: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface ApprovalDecisionBody {
+  reason?: string | null;
+}
+
+export interface ApprovalDecisionOut {
+  approval: ApprovalOut;
+  voice?: VoiceOut;
+}
+
+export interface DubbingLineInput {
+  text: string;
+  speaker?: string | null;
+  start_frame?: number;
+  end_frame?: number;
+  start_sec?: number;
+  end_sec?: number;
+}
+
+export interface DubbingJobBody {
+  episode_id: string;
+  script_version: number;
+  target_language: string;
+  voice_map: Record<string, string>;
+  lines?: DubbingLineInput[];
+  lip_sync?: boolean;
+}
+
+export interface DubbingEpisodeBody {
+  script_version: number;
+  target_language: string;
+  voice_map: Record<string, string>;
+  lines?: DubbingLineInput[];
+  lip_sync?: boolean;
+}
+
+export interface DubbingJobOut {
+  id: string;
+  episode_id: string;
+  series_id: string | null;
+  script_version: number | null;
+  target_language: string;
+  language: string | null;
+  voice_map: Record<string, string>;
+  status: string;
+  lip_sync: boolean;
+  version: number;
+  lines: Array<Record<string, unknown>>;
+  results: Array<Record<string, unknown>>;
+  stems: Array<Record<string, unknown>>;
+  metrics: Record<string, unknown>;
+  provider: string | null;
+  model: string | null;
+  provider_request_id: string | null;
+  output_asset_id: string | null;
+  output: AudioAssetOut | null;
+  error: string | null;
+  stale: boolean;
+  stale_at: string | null;
+  stale_reason: string | null;
+  voice_consent: Record<string, VoiceConsentValidity>;
+  created_by: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string | null;
+}
+
+export interface DubbingCancelBody {
+  expected_version?: number | null;
+  reason?: string | null;
+}
+
+/* ── 訓練 Skill 工坊（Training API） ─────────────────────── */
+
+export type DatasetKind = 'style' | 'character' | 'concept' | 'first_frame' | 'video';
+export type DatasetItemSourceType = 'render' | 'ff' | 'character' | 'asset';
+export type TrainingJobStatus =
+  | 'queued'
+  | 'running'
+  | 'checkpointing'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled';
+export type TrainingSkillStatus = 'draft' | 'evaluated' | 'promoted' | 'retired';
+export type TrainingSkillKind = 'lora' | 'baked_checkpoint';
+
+export interface TrainingDatasetItemOut {
+  id: string;
+  dataset_id: string;
+  source_type: string;
+  source_id: string;
+  source_review_id: string | null;
+  path: string | null;
+  sha256: string | null;
+  split: string;
+  negative: boolean;
+  status: string;
+  caption: string | null;
+  tags: string[];
+  license: string | null;
+  consent: unknown;
+  approved_by: string | null;
+  source_meta: Record<string, unknown>;
+  created_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface TrainingDatasetOut {
+  id: string;
+  dataset_id: string;
+  name: string;
+  series_id: string | null;
+  kind: string;
+  type?: string;
+  description: string;
+  license: string | null;
+  consent: unknown;
+  status: string;
+  version: number;
+  item_count: number;
+  train_count: number;
+  val_count: number;
+  negative_count: number;
+  manifest_hash: string | null;
+  manifest_path: string | null;
+  frozen_at: string | null;
+  manifest?: Record<string, unknown> | null;
+  items?: TrainingDatasetItemOut[];
+  created_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface TrainingDatasetCreateBody {
+  name: string;
+  series_id?: string | null;
+  kind: DatasetKind;
+  description?: string;
+  license?: string | null;
+  consent?: unknown;
+}
+
+export interface TrainingDatasetItemBody {
+  source_type: DatasetItemSourceType;
+  source_id: string;
+  source_review_id?: string | null;
+  split?: 'train' | 'val' | null;
+  negative?: boolean;
+  caption?: string | null;
+  tags?: string[];
+  path?: string | null;
+}
+
+export interface TrainingSnapshotBody {
+  expected_version?: number | null;
+  note?: string | null;
+}
+
+export interface TrainingJobConfigBody {
+  rank?: number | null;
+  alpha?: number | null;
+  steps?: number | null;
+  lr?: number | null;
+  batch?: number | null;
+  epochs?: number | null;
+  seed?: number | null;
+  resolution?: number | null;
+  num_ctx?: number | null;
+  quant?: string | null;
+  [key: string]: unknown;
+}
+
+export interface TrainingGpuBody {
+  vram_mb?: number;
+  mode?: 'shared' | 'exclusive';
+  preemptible?: boolean;
+}
+
+export interface TrainingJobCreateBody {
+  dataset_id: string;
+  skill_type?: string | null;
+  skill_name?: string | null;
+  base_model?: string | null;
+  base_checkpoint?: string | null;
+  trainer_adapter?: string;
+  trainer_version?: string | null;
+  env_lock?: Record<string, unknown> | string | null;
+  config?: TrainingJobConfigBody;
+  priority?: number;
+  budget?: Record<string, unknown> | number | null;
+  gpu?: TrainingGpuBody;
+  approval_request_id?: string | null;
+  require_approval?: boolean;
+  auto_start?: boolean;
+}
+
+export interface TrainingJobGpuOut {
+  mode: string;
+  vram_mb: number | null;
+  lease_id: string | null;
+  lease_token: string | null;
+  leased: boolean;
+}
+
+export interface TrainingJobOut {
+  id: string;
+  job_id: string;
+  dataset_id: string;
+  manifest_hash: string | null;
+  series_id: string | null;
+  skill_type: string | null;
+  skill_name: string | null;
+  base_model: string | null;
+  base_checkpoint: string | null;
+  trainer_adapter: string | null;
+  trainer_version: string | null;
+  env_lock: Record<string, unknown>;
+  config: Record<string, unknown>;
+  config_hash: string | null;
+  priority: number;
+  budget: unknown;
+  status: TrainingJobStatus | string;
+  progress: number;
+  current_step: number;
+  total_steps: number;
+  loss: number | null;
+  metrics: Record<string, unknown>;
+  result: Record<string, unknown>;
+  model_sha256: string | null;
+  artifact: Record<string, unknown>;
+  error: string | null;
+  error_code: string | null;
+  gpu: TrainingJobGpuOut;
+  approval_id: string | null;
+  approval_status: string | null;
+  latest_checkpoint: string | null;
+  checkpoint_count: number;
+  retry_count: number;
+  created_by: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string | null;
+  version: number;
+  checkpoints?: TrainingCheckpointOut[];
+}
+
+export interface TrainingCheckpointOut {
+  id: string;
+  job_id: string;
+  step: number | null;
+  epoch: number | null;
+  path: string | null;
+  sha256: string | null;
+  metrics: Record<string, unknown>;
+  size_bytes: number;
+  placeholder: boolean;
+  meta_path: string | null;
+  created_at: string | null;
+}
+
+export interface TrainingJobCancelBody {
+  expected_version?: number | null;
+  reason?: string | null;
+}
+
+export interface TrainingJobRetryBody {
+  expected_version?: number | null;
+  auto_start?: boolean;
+  config?: TrainingJobConfigBody | null;
+}
+
+export interface TrainingEvalBody {
+  eval_set?: string[] | null;
+  seed?: number | null;
+  skill_id?: string | null;
+  baseline_metrics?: Record<string, number> | null;
+  reviewer?: string | null;
+  blind_review?: boolean;
+}
+
+export interface TrainingEvalOut {
+  id: string;
+  job_id: string;
+  skill_id: string | null;
+  eval_set: string[];
+  eval_set_hash: string | null;
+  sample_count: number;
+  seed: number | null;
+  metrics: Record<string, unknown>;
+  thresholds: Record<string, number>;
+  thresholds_met: boolean;
+  verdict: string;
+  ab_blind_review: {
+    required: boolean;
+    blind: boolean;
+    completed: boolean;
+    flag?: boolean;
+    reviewer?: string | null;
+  };
+  ab_blind_review_required: boolean;
+  ab_blind_review_completed: boolean;
+  evaluator: { name: string; version: string; independent: boolean; self_evaluated: boolean };
+  self_evaluated: boolean;
+  baseline_metrics: Record<string, number> | null;
+  baseline_comparison: Record<string, Record<string, unknown>> | null;
+  sample_path: string | null;
+  reviewer: string | null;
+  status: string;
+  created_by: string | null;
+  created_at: string | null;
+}
+
+export interface TrainingEvalSummary {
+  id?: string | null;
+  verdict?: string | null;
+  metrics?: Record<string, unknown> | null;
+  thresholds_met?: boolean;
+  seed?: number | null;
+  ab_blind_review?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface TrainingSkillOut {
+  id: string;
+  skill_id: string;
+  name: string;
+  kind: string;
+  base_model: string | null;
+  training_job_id: string | null;
+  job_id: string | null;
+  dataset_id: string | null;
+  config_hash: string | null;
+  model_sha256: string | null;
+  semver: string;
+  trigger_word: string;
+  trigger_word_conflict: boolean;
+  recommended_strength: number | null;
+  compatible_engine_versions: string[];
+  known_failures: string[];
+  prohibited_uses: string[];
+  license: string | null;
+  status: string;
+  series_id: string | null;
+  last_eval_id: string | null;
+  last_eval: TrainingEvalSummary | null;
+  approval_id: string | null;
+  promoted_by: string | null;
+  promoted_at: string | null;
+  baked: TrainingBakeOut | null;
+  retired_at: string | null;
+  retire_reason: string | null;
+  notes: string | null;
+  model_card: Record<string, unknown>;
+  created_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  version: number;
+}
+
+export interface TrainingSkillCreateBody {
+  name: string;
+  kind?: TrainingSkillKind;
+  base_model?: string | null;
+  training_job_id?: string | null;
+  dataset_id?: string | null;
+  config_hash?: string | null;
+  model_sha256?: string | null;
+  semver: string;
+  trigger_word: string;
+  recommended_strength?: number;
+  compatible_engine_versions?: string[] | string | null;
+  known_failures?: string[] | string | null;
+  prohibited_uses?: string[] | string | null;
+  license?: string | null;
+  status?: 'draft' | 'evaluated';
+  eval_id?: string | null;
+  notes?: string | null;
+}
+
+export interface TrainingPromoteBody {
+  expected_version?: number | null;
+  approval_request_id?: string | null;
+  reason?: string | null;
+}
+
+export interface TrainingBakeBody {
+  expected_version?: number | null;
+  base_checkpoint?: string | null;
+  quant?: 'int4' | 'int8' | 'w4a4' | 'w4a8';
+}
+
+export interface TrainingBakeOut {
+  id: string;
+  skill_id: string;
+  kind: string;
+  quant: string | null;
+  base_checkpoint: string | null;
+  lora_sha256: string | null;
+  model_sha256: string | null;
+  path: string | null;
+  checkpoint_path: string | null;
+  baked_checkpoint: string | null;
+  command: string[];
+  placeholder: boolean;
+  metadata: Record<string, unknown>;
+  created_by: string | null;
+  created_at: string | null;
+}
+
+export interface TrainingRetireBody {
+  expected_version?: number | null;
+  reason?: string | null;
+}
+
+export interface TrainingExportOut {
+  export_version: number;
+  export_id: string;
+  generated_at: string;
+  generated_by: string;
+  skill: TrainingSkillOut;
+  dataset: Record<string, unknown>;
+  training_job: Record<string, unknown> | null;
+  artifacts: Array<Record<string, unknown>>;
+  approval: Record<string, unknown> | null;
+  external_gpu: Record<string, unknown>;
+  redactions: Record<string, unknown>;
+  contains_secrets: boolean;
+  approved: boolean;
+}
+
+export interface TrainingSkillFilters {
+  status?: TrainingSkillStatus | string;
+  kind?: TrainingSkillKind | string;
+  trigger_word?: string;
+}
+
+export interface TrainingJobFilters {
+  status?: TrainingJobStatus | string;
+  dataset_id?: string;
+  skill_type?: string;
+  limit?: number;
+}
+
+/* ── Admin / Assets / Audit（W3 admin_api） ───────────────── */
+
+export interface ApiKeyOut {
+  id: string;
+  name: string | null;
+  agent: string;
+  agent_name: string;
+  scopes: string[];
+  series_scope: string[] | null;
+  rate_limit: number;
+  daily_write_limit: number;
+  /** backend api_key.last_used_at 是 REAL（Unix epoch 秒），少數來源可能是 ISO 字串。 */
+  last_used_at: number | string | null;
+  status: string;
+  key_prefix: string | null;
+  key_hint: string | null;
+  created_at: string | null;
+  created_by: string | null;
+  revoked_at: string | null;
+  revoked_by: string | null;
+}
+
+/** POST /api/v1/api-keys 回應：明文 key/token 只會出現在這個建立回應一次。 */
+export interface ApiKeyCreateResult extends ApiKeyOut {
+  key: string;
+  token: string;
+}
+
+export interface ApiKeyCreateBody {
+  name?: string | null;
+  agent: string;
+  scopes: string[];
+  series_scope?: string[] | null;
+  rate_limit?: number;
+  daily_write_limit?: number;
+}
+
+export interface AgentConnectionOut {
+  id: string;
+  agent: string;
+  agent_name: string;
+  name: string | null;
+  scopes: string[];
+  series_scope: string[] | null;
+  rate_limit: number;
+  daily_write_limit: number;
+  status: string;
+  last_used_at: number | string | null;
+  key_prefix: string | null;
+  key_hint: string | null;
+  created_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface AuditEventOut {
+  cursor: number;
+  series_id: string | null;
+  type: string;
+  target: string | null;
+  actor: string | null;
+  payload: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface AuditEventsResponse {
+  events: AuditEventOut[];
+  count: number;
+  limit: number;
+  cursor: number | null;
+  next_cursor: number | null;
+  after: number | null;
+  has_more: boolean;
+}
+
+export interface AuditEventFilters {
+  limit?: number;
+  after?: number | null;
+  type?: string;
+  actor?: string;
+  from?: string;
+  to?: string;
+  series?: string;
+}
+
+export interface AssetOut {
+  id: string;
+  kind: string;
+  type: string | null;
+  asset_type?: string | null;
+  render_type?: string | null;
+  artifact_kind?: string | null;
+  name?: string | null;
+  role?: string | null;
+  language?: string | null;
+  description?: string | null;
+  version?: number | null;
+  status?: string | null;
+  stale?: boolean;
+  stale_reason?: string | null;
+  license_status?: string | null;
+  series_id?: string | null;
+  episode_id?: string | null;
+  shot_id?: string | null;
+  voice_id?: string | null;
+  cut_id?: string | null;
+  cut_version?: number | null;
+  provider?: string | null;
+  model?: string | null;
+  model_snapshot?: string | null;
+  source_request_id?: string | null;
+  prompt?: string | null;
+  lyrics?: string | null;
+  duration_sec?: number | null;
+  lufs?: number | null;
+  true_peak_db?: number | null;
+  sha256?: string | null;
+  size_bytes?: number | null;
+  path?: string | null;
+  content_url?: string | null;
+  thumb_url?: string | null;
+  metadata?: Record<string, unknown>;
+  created_by?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  stale_at?: string | null;
+  consent_hash_present?: boolean;
+  consent_scope?: unknown;
+  consent_signed_at?: string | null;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  clone_status?: string | null;
+}
+
+export interface AssetListPage {
+  items: AssetOut[];
+  total: number | null;
+  limit: number;
+  offset: number;
+  nextOffset: number | null;
+  /** 後端以 X-Total-Count／X-Next-Offset header 回分頁資訊；跨來源時若 CORS 未 expose 會是 false。 */
+  headersAvailable: boolean;
+}
+
+export interface AssetListFilters {
+  limit?: number;
+  offset?: number;
+  kind?: string;
+}
+
+export interface AssetBlobResult {
+  blob: Blob;
+  contentType: string;
+}
