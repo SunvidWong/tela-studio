@@ -128,7 +128,13 @@ class FakeMusicProvider:
             cost_microcredits=cost,
             lufs=self.lufs,
             true_peak_db=self.true_peak_db,
-            metadata={"local": self.local, "seed": 0, "placeholder": True},
+            metadata={
+                "local": self.local,
+                "seed": 0,
+                "placeholder": True,
+                "real": False,
+                "adapter_mode": "mock",
+            },
         )
 
 
@@ -258,7 +264,12 @@ class FakeTTSProvider:
             audio=audio,
             usage=usage,
             cost_microcredits=cost,
-            metadata={"local": self.local, "placeholder": True},
+            metadata={
+                "local": self.local,
+                "placeholder": True,
+                "real": False,
+                "adapter_mode": "mock",
+            },
         )
 
 
@@ -281,6 +292,7 @@ class VoiceDesignResult:
     metadata: dict[str, Any]
     usage: Usage
     cost_microcredits: int = 0
+    audio: bytes | None = None
 
 
 class VoiceDesigner(Protocol):
@@ -357,6 +369,7 @@ class VoiceCloneResult:
     metadata: dict[str, Any]
     usage: Usage
     cost_microcredits: int = 0
+    audio: bytes | None = None
 
 
 class VoiceCloner(Protocol):
@@ -481,6 +494,7 @@ class AudioAdapters:
     """Bundle of injectable adapters stored on ``app.state.audio_adapters``."""
 
     music: MusicProvider = field(default_factory=FakeMusicProvider)
+    sfx: MusicProvider | None = None
     tts: TTSProvider = field(default_factory=FakeTTSProvider)
     llm_shorten: Callable[[str, float], Any] | None = None
     voice_designer: VoiceDesigner = field(default_factory=FakeVoiceDesigner)

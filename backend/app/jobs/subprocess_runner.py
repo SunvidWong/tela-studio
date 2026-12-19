@@ -182,16 +182,20 @@ def run_process(
     cwd: str | Path | None = None,
     timeout: float | None = None,
     cancel: CancelToken | None = None,
+    stdin_data: bytes | str | None = None,
     max_output: int = DEFAULT_MAX_OUTPUT,
     poll_interval: float = 0.02,
     job_object_factory: Callable[[], object] | None = None,
 ) -> ProcessResult:
     argv = _validate(args)
     full_env = _build_env(base_env, env, env_hook, inherit_env)
+    stdin_payload: bytes | None = None
+    if stdin_data is not None:
+        stdin_payload = stdin_data.encode("utf8") if isinstance(stdin_data, str) else bytes(stdin_data)
     popen_kwargs: dict = {
         "env": full_env,
         "cwd": cwd,
-        "stdin": subprocess.DEVNULL,
+        "stdin": subprocess.PIPE if stdin_payload is not None else subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "shell": False,
@@ -203,6 +207,22 @@ def run_process(
         proc = subprocess.Popen(argv, start_new_session=True, **popen_kwargs)
         job = None
     try:
+        stdin_thread = None
+        if stdin_payload is not None and proc.stdin is not None:
+            def _write_stdin() -> None:
+                try:
+                    proc.stdin.write(stdin_payload)
+                    proc.stdin.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+
+            stdin_thread = threading.Thread(target=_write_stdin, daemon=True)
+            stdin_thread.start()
         out_buf: list[bytes] = []
         err_buf: list[bytes] = []
         truncated = [False]
@@ -226,6 +246,8 @@ def run_process(
         proc.wait()
         for t in threads:
             t.join(timeout=2)
+        if stdin_thread is not None:
+            stdin_thread.join(timeout=2)
         return ProcessResult(
             args=tuple(argv),
             returncode=proc.returncode,

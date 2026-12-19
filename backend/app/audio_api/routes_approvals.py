@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Annotated, Any
 from uuid import uuid4
@@ -14,8 +15,10 @@ from ..core.auth import Principal, require
 from ..core.errors import Error
 from ..providers.base import Usage
 from .adapters import VoiceCloneRequest as AdapterCloneRequest
+from .audio_probe import extension_for_format
 from .common import (
     OptionalKey,
+    atomic_write_bytes,
     dumps,
     ensure_ready,
     fetch_voice,
@@ -23,8 +26,10 @@ from .common import (
     now_iso,
     require_any,
     run_write,
+    safe_component,
 )
 from .consent import require_consent
+from .errors import AdapterError
 from .serializers import serialize_approval, serialize_voice
 from .usage import content_hash, record_provider_call, run_provider_call
 
@@ -202,24 +207,55 @@ def approve(
                     call=lambda: cloner.clone(adapter_request),
                 )
             except Exception as exc:
+                if isinstance(exc, AdapterError):
+                    raise Error(
+                        exc.code,
+                        exc.status,
+                        provider=provider,
+                        detail=exc.detail[:300],
+                    ) from exc
                 raise Error(
                     "provider_failed",
                     502,
                     provider=provider,
                     detail=f"{type(exc).__name__}: {exc}"[:300],
                 ) from exc
+            clone_metadata = dict(result.metadata or {})
+            result_audio = getattr(result, "audio", None)
+            clone_audio_path = None
+            if isinstance(result_audio, (bytes, bytearray)) and result_audio:
+                extension = extension_for_format(
+                    str(clone_metadata.get("audio_format") or "bin")
+                )
+                root = request.app.state.settings.data_root
+                audio_path = (
+                    root
+                    / "library"
+                    / "voices"
+                    / f"{safe_component(voice_id, 'voice_id')}_clone{extension}"
+                )
+                atomic_write_bytes(root, audio_path, bytes(result_audio))
+                clone_audio_path = str(audio_path)
+                clone_metadata["audio_path"] = clone_audio_path
+                clone_metadata["audio_sha256"] = hashlib.sha256(
+                    bytes(result_audio)
+                ).hexdigest()
             metadata = load_json(voice.get("metadata_json"), {})
             if not isinstance(metadata, dict):
                 metadata = {}
             patch_metadata = patch.get("metadata")
             if isinstance(patch_metadata, dict):
                 metadata.update(patch_metadata)
-            metadata["clone"] = result.metadata
+            metadata["clone"] = clone_metadata
             design = load_json(voice.get("voice_design_json"), {})
             if not isinstance(design, dict):
                 design = {}
-            design["clone"] = result.metadata
-            ref_path = patch.get("ref_audio_path") or voice.get("ref_audio_path")
+            design["clone"] = clone_metadata
+            ref_path = (
+                patch.get("ref_audio_path")
+                or voice.get("ref_audio_path")
+                or clone_audio_path
+            )
             description = (
                 patch.get("description")
                 if patch.get("description") is not None

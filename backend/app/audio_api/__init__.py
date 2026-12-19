@@ -27,17 +27,44 @@ from .adapters import (
     TTSRequest,
     TTSResult,
 )
+from .command_adapters import (
+    CommandAdapterConfig,
+    CommandMusicProvider,
+    CommandTTSProvider,
+    CommandVoiceCloner,
+    CommandVoiceDesigner,
+    default_command_runner,
+    load_command_config,
+)
 from .consent import (
     evaluate_consent,
     parse_consent_scope,
     parse_expiry,
     require_consent,
 )
+from .errors import (
+    AdapterBadOutput,
+    AdapterCancelled,
+    AdapterEgressBlocked,
+    AdapterError,
+    AdapterNotConfigured,
+    AdapterOutputTooLarge,
+    AdapterTimeout,
+)
+from .factory import build_audio_adapters, resolve_audio_modes
 from .gate import (
     DeliveryDecision,
     can_deliver,
     referenced_voice_ids,
     verify_assets_for_delivery,
+)
+from .http_adapters import (
+    HttpAdapterConfig,
+    HttpMusicProvider,
+    HttpTTSProvider,
+    HttpVoiceCloner,
+    HttpVoiceDesigner,
+    load_http_config,
 )
 from .migrations import apply as apply_audio_migrations
 from .router import router
@@ -54,7 +81,7 @@ def include_audio_router(app):
 
     state = app.state
     if getattr(state, "audio_adapters", None) is None:
-        state.audio_adapters = AudioAdapters()
+        state.audio_adapters = build_audio_adapters(getattr(state, "settings", None))
     if not getattr(state, "audio_router_mounted", False):
         app.include_router(router)
         state.audio_router_mounted = True
@@ -62,13 +89,30 @@ def include_audio_router(app):
 
 
 __all__ = [
+    "AdapterBadOutput",
+    "AdapterCancelled",
+    "AdapterEgressBlocked",
+    "AdapterError",
+    "AdapterNotConfigured",
+    "AdapterOutputTooLarge",
+    "AdapterTimeout",
     "AudioAdapters",
+    "CommandAdapterConfig",
+    "CommandMusicProvider",
+    "CommandTTSProvider",
+    "CommandVoiceCloner",
+    "CommandVoiceDesigner",
     "DeliveryDecision",
     "FakeLLMShortener",
     "FakeMusicProvider",
     "FakeTTSProvider",
     "FakeVoiceCloner",
     "FakeVoiceDesigner",
+    "HttpAdapterConfig",
+    "HttpMusicProvider",
+    "HttpTTSProvider",
+    "HttpVoiceCloner",
+    "HttpVoiceDesigner",
     "MusicProvider",
     "MusicRequest",
     "MusicResult",
@@ -76,13 +120,18 @@ __all__ = [
     "TTSRequest",
     "TTSResult",
     "apply_audio_migrations",
+    "build_audio_adapters",
     "can_deliver",
+    "default_command_runner",
     "evaluate_consent",
     "include_audio_router",
+    "load_command_config",
+    "load_http_config",
     "parse_consent_scope",
     "parse_expiry",
     "referenced_voice_ids",
     "require_consent",
+    "resolve_audio_modes",
     "router",
     "verify_assets_for_delivery",
 ]

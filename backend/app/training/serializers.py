@@ -228,6 +228,7 @@ def serialize_eval(row: Any) -> dict[str, Any]:
         "version": evaluator.get("version") or "0.1.0-fake",
         "independent": bool(evaluator.get("independent", True)),
         "self_evaluated": bool(evaluator.get("self_evaluated", False)),
+        "command": bool(evaluator.get("command", False)),
     }
     eval_set = load_json(data.get("eval_set_json"), [])
     if not isinstance(eval_set, list):
@@ -386,6 +387,10 @@ def serialize_bake(row: Any) -> dict[str, Any]:
         "baked_checkpoint": path,
         "command": command if isinstance(command, list) else [],
         "placeholder": _bool(data.get("placeholder", 1)),
+        "planned": bool(
+            (metadata.get("dry_run") if isinstance(metadata, dict) else False)
+            or (data.get("kind") == "bake_plan")
+        ),
         "metadata": redact(metadata if isinstance(metadata, dict) else {}),
         "created_by": data.get("created_by"),
         "created_at": data.get("created_at"),

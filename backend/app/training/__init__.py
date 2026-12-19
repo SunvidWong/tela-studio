@@ -31,6 +31,20 @@ from .adapters import (
     normalize_source,
 )
 from .migrations import apply as apply_training_migrations
+from .real_adapters import (
+    BakerCommandConfig,
+    CommandBakerAdapter,
+    CommandEvaluatorAdapter,
+    CommandTrainerAdapter,
+    CoreTrainingGpuLeaseClient,
+    EvaluatorCommandConfig,
+    TrainerCommandConfig,
+    build_training_adapters,
+    load_baker_config,
+    load_evaluator_config,
+    load_trainer_config,
+    resolve_training_modes,
+)
 from .router import router
 
 
@@ -43,7 +57,10 @@ def include_training_router(app):
 
     state = app.state
     if getattr(state, "training_adapters", None) is None:
-        state.training_adapters = TrainingAdapters()
+        state.training_adapters = build_training_adapters(
+            getattr(state, "settings", None),
+            app=app,
+        )
     if not getattr(state, "training_router_mounted", False):
         app.include_router(router)
         state.training_router_mounted = True
@@ -53,6 +70,12 @@ def include_training_router(app):
 __all__ = [
     "DEFAULT_EVAL_SEED",
     "DEFAULT_HOLDOUT_PROMPTS",
+    "BakerCommandConfig",
+    "CommandBakerAdapter",
+    "CommandEvaluatorAdapter",
+    "CommandTrainerAdapter",
+    "CoreTrainingGpuLeaseClient",
+    "EvaluatorCommandConfig",
     "FakeBaker",
     "FakeEvaluator",
     "FakeGpuLeaseClient",
@@ -61,11 +84,17 @@ __all__ = [
     "SourceLookup",
     "SourceRecord",
     "TrainResult",
+    "TrainerCommandConfig",
     "TrainingAdapters",
     "TrainingCancelled",
     "TrainingFailed",
     "apply_training_migrations",
+    "build_training_adapters",
     "include_training_router",
+    "load_baker_config",
+    "load_evaluator_config",
+    "load_trainer_config",
     "normalize_source",
+    "resolve_training_modes",
     "router",
 ]

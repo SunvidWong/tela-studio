@@ -50,9 +50,9 @@ def ensure_ready(request: Request) -> None:
 
     state = request.app.state
     if getattr(state, "audio_adapters", None) is None:
-        from .adapters import AudioAdapters
+        from .factory import build_audio_adapters
 
-        state.audio_adapters = AudioAdapters()
+        state.audio_adapters = build_audio_adapters(getattr(state, "settings", None))
     if not getattr(state, "audio_schema_ready", False):
         from . import migrations
 

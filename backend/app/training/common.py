@@ -60,9 +60,12 @@ def ensure_ready(request: Request) -> None:
 
     state = request.app.state
     if getattr(state, "training_adapters", None) is None:
-        from .adapters import TrainingAdapters
+        from .real_adapters import build_training_adapters
 
-        state.training_adapters = TrainingAdapters()
+        state.training_adapters = build_training_adapters(
+            getattr(state, "settings", None),
+            app=request.app,
+        )
     if not getattr(state, "training_schema_ready", False):
         from . import migrations
 

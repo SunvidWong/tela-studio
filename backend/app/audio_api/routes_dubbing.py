@@ -30,6 +30,7 @@ from ..core.auth import Principal, require
 from ..core.errors import Error
 from ..providers.base import Usage
 from .adapters import TTSRequest
+from .audio_probe import extension_for_format
 from .common import (
     OptionalKey,
     atomic_write_bytes,
@@ -43,6 +44,7 @@ from .common import (
     safe_component,
 )
 from .consent import require_consent
+from .errors import AdapterError
 from .serializers import serialize_dubbing_job
 from .usage import content_hash, record_provider_call, run_provider_call
 
@@ -281,6 +283,16 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
         series_id,
     )
 
+    root = request.app.state.settings.data_root
+    audio_dir = (
+        root
+        / "projects"
+        / safe_component(series_id, "series_id")
+        / "episodes"
+        / safe_component(episode_id, "episode_id")
+        / "audio"
+    )
+    line_files: dict[int, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
     for window, speaker, voice_id in assignments:
         estimate = Usage(seconds=max(1, math.ceil(window.duration_sec)), calls=1)
@@ -326,9 +338,35 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
                 hard_limit_sec=hard_limit,
             )
         except Exception as exc:
+            if isinstance(exc, AdapterError) and exc.fatal:
+                raise Error(
+                    exc.code,
+                    exc.status,
+                    provider=tts_provider,
+                    detail=exc.detail[:300],
+                ) from exc
             error = f"{type(exc).__name__}: {exc}"[:500]
             return _fail_job(db, job_id, episode_id, series_id, error, window.index)
 
+        tts_metadata = dict(getattr(tts_result, "metadata", {}) or {})
+        line_audio = tts_result.audio if isinstance(tts_result.audio, (bytes, bytearray)) else b""
+        line_is_placeholder = bool(tts_metadata.get("placeholder"))
+        line_info: dict[str, Any] | None = None
+        if line_audio and not line_is_placeholder:
+            line_extension = extension_for_format(
+                str(tts_metadata.get("audio_format") or "bin")
+            )
+            line_path = audio_dir / f"{job_id}_line_{window.index:02d}{line_extension}"
+            atomic_write_bytes(root, line_path, bytes(line_audio))
+            line_info = {
+                "path": str(line_path),
+                "sha256": hashlib.sha256(bytes(line_audio)).hexdigest(),
+                "size_bytes": len(line_audio),
+                "format": tts_metadata.get("audio_format"),
+                "adapter_mode": tts_metadata.get("adapter_mode"),
+                "source_request_id": tts_result.request_id,
+            }
+            line_files[window.index] = line_info
         record_provider_call(
             db,
             task="tts.synthesize",
@@ -397,11 +435,15 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
                 "overflow_sec": fit.overflow_sec,
                 "llm_target_duration_sec": fit.llm_target_duration_sec,
                 "notes": notes,
+                "audio": line_info,
                 "tts": {
                     "provider": tts_result.provider,
                     "model": tts_result.model,
                     "model_snapshot": tts_result.model_snapshot,
                     "request_id": tts_result.request_id,
+                    "adapter_mode": tts_metadata.get("adapter_mode"),
+                    "words": tts_metadata.get("words"),
+                    "cues": tts_metadata.get("cues"),
                 },
             }
         )
@@ -428,29 +470,30 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
         "fps": fps,
         "frame_count": frame_count,
     }
-    root = request.app.state.settings.data_root
-    audio_dir = (
-        root
-        / "projects"
-        / safe_component(series_id, "series_id")
-        / "episodes"
-        / safe_component(episode_id, "episode_id")
-        / "audio"
-    )
     sidecar_path = audio_dir / f"{safe_component(job_id, 'job_id')}.json"
-    stems = [
-        {
+    stems: list[dict[str, Any]] = []
+    for item in results:
+        line_info = line_files.get(item["index"])
+        stem = {
             "name": f"line_{item['index']:02d}",
             "kind": "dialogue",
             "line_index": item["index"],
             "speaker": item["speaker"],
             "voice_id": item["voice_id"],
-            "status": "planned",
-            "path": str(audio_dir / f"{job_id}_line_{item['index']:02d}.wav"),
+            "status": "ready" if line_info else "planned",
+            "path": (
+                line_info["path"]
+                if line_info
+                else str(audio_dir / f"{job_id}_line_{item['index']:02d}.wav")
+            ),
             "duration_sec": item["final_duration_sec"],
         }
-        for item in results
-    ]
+        if line_info:
+            stem["sha256"] = line_info["sha256"]
+            stem["size_bytes"] = line_info["size_bytes"]
+            stem["format"] = line_info["format"]
+            stem["adapter_mode"] = line_info["adapter_mode"]
+        stems.append(stem)
     stems.append(
         {
             "name": "dialogue",
@@ -477,8 +520,15 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
         "fps": fps,
         "frame_count": frame_count,
         "audio_policy": episode["audio_policy"],
-        "placeholder": True,
-        "note": "fake TTS metadata sidecar; no real audio rendered",
+        "placeholder": not line_files,
+        "adapter_mode": (
+            results[0]["tts"]["adapter_mode"] if results and results[0]["tts"]["adapter_mode"] else None
+        ),
+        "note": (
+            "fake TTS metadata sidecar; no real audio rendered"
+            if not line_files
+            else "real TTS audio written to line stems; sidecar metadata only for the dubbing mix"
+        ),
     }
     sidecar_bytes = dumps(output_meta).encode("utf8")
     atomic_write_bytes(root, sidecar_path, sidecar_bytes)
@@ -499,7 +549,10 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
         "script_version": body.script_version,
         "metrics": metrics,
         "line_count": len(results),
-        "placeholder": True,
+        "placeholder": not line_files,
+        "adapter_mode": (
+            results[0]["tts"]["adapter_mode"] if results and results[0]["tts"]["adapter_mode"] else None
+        ),
     }
     db.execute(
         "INSERT INTO audio_asset(id,type,version,path,voice_id,license_status,status,"

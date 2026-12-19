@@ -275,8 +275,17 @@ def create_job(request, db, user: Principal, body) -> dict[str, Any]:
     skill_type = body.skill_type or (dataset["kind"] or "style")
     base_model = body.base_model or body.base_checkpoint
     base_checkpoint = body.base_checkpoint
-    trainer_adapter = body.trainer_adapter or adapters.trainer_name()
-    trainer_version = body.trainer_version or adapters.trainer_version()
+    configured_name = adapters.trainer_name()
+    configured_version = adapters.trainer_version()
+    requested_adapter = body.trainer_adapter
+    if not requested_adapter or (
+        requested_adapter == "fake-trainer" and configured_name != "fake-trainer"
+    ):
+        trainer_adapter = configured_name
+        trainer_version = body.trainer_version or configured_version
+    else:
+        trainer_adapter = requested_adapter
+        trainer_version = body.trainer_version or configured_version
     config = _normalize_config(body.config)
     config_hash = canonical_hash(
         {
@@ -376,6 +385,7 @@ def _checkpoint_metadata(db, request, job_id: str, payload: Mapping[str, Any], n
         {"job_id": job_id, "step": step, "path": path}
     )
     metrics = payload.get("metrics") if isinstance(payload.get("metrics"), Mapping) else {}
+    placeholder = bool(payload.get("placeholder", True))
     checkpoint_id = "ckpt_" + uuid4().hex
     meta_path = None
     try:
@@ -394,7 +404,7 @@ def _checkpoint_metadata(db, request, job_id: str, payload: Mapping[str, Any], n
                     "path": path,
                     "sha256": sha256,
                     "metrics": dict(metrics),
-                    "placeholder": True,
+                    "placeholder": placeholder,
                 },
                 ensure_ascii=False,
                 sort_keys=True,
@@ -415,7 +425,7 @@ def _checkpoint_metadata(db, request, job_id: str, payload: Mapping[str, Any], n
             str(sha256),
             dumps(dict(metrics)),
             int(payload.get("size_bytes") or 0),
-            1,
+            int(placeholder),
             meta_path,
             now,
         ),
@@ -429,7 +439,7 @@ def _checkpoint_metadata(db, request, job_id: str, payload: Mapping[str, Any], n
         "sha256": str(sha256),
         "metrics": dict(metrics),
         "size_bytes": int(payload.get("size_bytes") or 0),
-        "placeholder": True,
+        "placeholder": placeholder,
         "meta_path": meta_path,
     }
 
@@ -555,6 +565,16 @@ def execute_job(request, db, job_id: str) -> None:
             f"{job_id}:{row['manifest_hash']}:{row['config_hash']}".encode()
         ).hexdigest()
         artifact = _result_attr(result, "artifact", {}) or {}
+        result_env_lock = _result_attr(result, "env_lock", None)
+        if isinstance(result_env_lock, Mapping):
+            existing_env_lock = load_json(row["env_lock"], {})
+            if isinstance(existing_env_lock, dict):
+                merged_env_lock = {**existing_env_lock, **dict(result_env_lock)}
+            else:
+                merged_env_lock = dict(result_env_lock)
+            env_lock_json = dumps(merged_env_lock)
+        else:
+            env_lock_json = row["env_lock"]
         finish = now_iso()
         total_checkpoints = db.execute(
             "SELECT COUNT(*) FROM training_checkpoint WHERE job_id=?", (job_id,)
@@ -562,7 +582,7 @@ def execute_job(request, db, job_id: str) -> None:
         db.execute(
             "UPDATE training_job SET status=?, progress=100, finished_at=?, updated_at=?, "
             "loss=?, metrics_json=?, result_json=?, model_sha256=?, artifact_json=?, "
-            "checkpoint_count=?, error=NULL, error_code=NULL WHERE id=?",
+            "env_lock=?, checkpoint_count=?, error=NULL, error_code=NULL WHERE id=?",
             (
                 JobStatus.SUCCEEDED.value,
                 finish,
@@ -580,6 +600,7 @@ def execute_job(request, db, job_id: str) -> None:
                 ),
                 model_sha,
                 dumps(artifact if isinstance(artifact, dict) else {}),
+                env_lock_json,
                 int(total_checkpoints),
                 job_id,
             ),

@@ -222,7 +222,7 @@
 
 | Method | Path | Scope | 說明 |
 | --- | --- | --- | --- |
-| POST | `/audio/music:generate` | produce | 生成配樂（`prompt` 等；目前 fake adapter 回 201 succeeded＋placeholder asset、metadata `placeholder=true`）(k) |
+| POST | `/audio/music:generate` | produce | 生成配樂（`prompt` 等；預設 mock adapter 回 201 succeeded＋placeholder asset、metadata `placeholder=true`；`http`／`command` 模式回真實音檔路徑 `.wav` 等、`metadata.placeholder=false`、`metadata.adapter_mode=http|command`、`metadata.real=true`；未配置回 503 `adapter_not_configured`、外送被封鎖回 403 `adapter_egress_blocked`）(k) |
 | POST | `/audio/sfx:generate` | produce | 生成音效（同上）(k) |
 | GET | `/audio/generations/{generation_id}` | read | 查音訊生成結果 |
 | GET | `/audio/tracks` | read | 音軌／資產清單（query `type`／`episode`／`license_status`） |
@@ -251,10 +251,11 @@
 
 - `POST /approvals` 的 `Requester` = `produce|voice|train`；`GET /approvals` 為 `read`，但審批決策（approve/reject）需 `admin` 且僅本機（loopback）。
 - 同意 scope 允許值：`dubbing`、`clone`、`training`、`marketing`、`all`（`audio_api/consent.py`）。聲音卡在 dubbing／clone 時會檢查 `consent_valid`；撤銷或到期會阻擋並在 delivery gate 列出原因。
+- **真實 adapter（W5，預設仍 mock）**：`TELA_AUDIO_ADAPTER_MODE`（或每能力 `TELA_<CAP>_ADAPTER_MODE`）=`mock|http|command`；HTTP／command 細節、env、SecretRef、外送封鎖、ACE-Step/Qwen3-TTS/VoxCPM2 範例見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3.3。`POST /dubbing/jobs` 在真實 TTS 模式下以實際 duration 做 fit，回應 `results[].audio`（`path`／`sha256`／`size_bytes`／`adapter_mode`，mock 為 `null`）、`results[].tts.words|cues`，`stems[]` 真實行檔為 `status=ready`＋`sha256`，sidecar `placeholder=false`；`/voices:design` 真實 adapter 音檔存 `<data_root>/library/voices/<voice_id>_design.<ext>` 並回 `voice_design.audio_path`／`audio_sha256`；`voice_clone` 核准後音檔存 `..._clone.<ext>` 於 `metadata.clone.audio_path`／`audio_sha256`。錯誤 mapping：`adapter_not_configured` 503、`adapter_egress_blocked` 403、`provider_timeout` 504（音樂／配音 job 則為 201 failed 並在 `error` 明列 `provider_timeout`）、`adapter_invalid_output`／`provider_http_error` 502；音樂/配音的 runtime 失敗仍維持既有 201 failed job 行為。
 
 ### 4.8 訓練 Skill 工坊（`backend/app/training/router.py`）
 
-> 目前 `trainer`／`evaluator`／`baker`／`gpu_lease client` 皆為 fake adapters（`result.simulated=true`、placeholder checkpoint、`fake_tela_quantize`），不是真實訓練。
+> 預設 `trainer`／`evaluator`／`baker`／`gpu_lease client` 仍為 deterministic fake adapters（`result.simulated=true`、placeholder checkpoint、`fake_tela_quantize`）；W5 加入可配置真實 command adapter 層（`TELA_TRAINING_ADAPTER=command` 或個別 `TELA_TRAINER_ADAPTER`／`TELA_EVALUATOR_ADAPTER`／`TELA_BAKER_ADAPTER`；env／契約見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3.3）。**實際外部 trainer／`tela quantize` 未安裝／未真跑**；command trainer job 成功時 `trainer_adapter` 記為 `command-trainer`、`metrics.simulated=false`、artifact/checkpoints `placeholder=false`；evaluator 回 `evaluator.command=true`（未設 `TELA_EVALUATOR_CMD` fallback fake）；`/training/skills/{id}/bake` 在 command 模式回 `planned`／`placeholder=false`（dry-run plan `kind=bake_plan`、`model_sha256=null`）或實際 baked checkpoint（輸出檔存在且 sha 相符），失敗為 409/503 structured code（`base_checkpoint_missing`、`baker_not_configured`、`bake_output_missing` 等）；approval gates（job／promote／export）不變。
 
 | Method | Path | Scope | 說明 |
 | --- | --- | --- | --- |
@@ -374,6 +375,10 @@
 | `TELA_OLLAMA_URL`／`OLLAMA_HOST` | 無／無 | VLM runner 預設本地 Ollama base URL（未設時用 Ollama 預設） |
 | `TELA_EVENT_RETENTION_DAYS` | `30` | `event` 表保留天數（最小 1；lifespan 啟動與週期清理使用） |
 | `TELA_EVENT_CLEANUP_INTERVAL_SEC` | `3600` | 事件清理週期秒數（可為小數）；`0` 停用週期 task（啟動仍先清一次） |
+| `TELA_AUDIO_ADAPTER_MODE`／`TELA_<CAP>_ADAPTER_MODE` | `mock` | audio/TTS/music/voice adapter 模式 `mock|http|command`（`<CAP>`＝`MUSIC`／`SFX`／`TTS`／`VOICE_DESIGN`／`VOICE_CLONE`）；可混合；HTTP/command 設定見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3.3 |
+| `TELA_AUDIO_ALLOW_ONLINE` | off | 音訊 HTTP adapter 是否允許公開 URL 外送（預設只允許 localhost／私有網段；拒絕回 403 `adapter_egress_blocked`） |
+| `TELA_TRAINING_ADAPTER`／`TELA_TRAINER_ADAPTER`／`TELA_EVALUATOR_ADAPTER`／`TELA_BAKER_ADAPTER` | `mock` | training adapter 模式 `mock|command`；`TELA_TRAINER_CMD`／`TELA_EVALUATOR_CMD`／`TELA_TELA_BIN` 等設定見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3.3 |
+| `TELA_TRAINING_GPU_LEASE` | `fake` | `core` 使用共用 `generation.gpu_manager` 的 exclusive 訓練租約；`fake` 維持 in-memory fake |
 
 > Windows 腳本層的 P: 變數（`TMP`、`HF_HOME`、`OLLAMA_MODELS`、`TELA_MODELS`、`TELA_CACHE`、`TELA_SPILL_DIR`、`NODE_COMPILE_CACHE` 等）見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md)。
 
