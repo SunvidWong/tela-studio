@@ -310,7 +310,7 @@ def test_probe_http_with_doctor_ok_and_capabilities():
     }
     cap = adapter(router(routes, seen=seen), doctor_runner=lambda t: DOCTOR_OK).probe()
     assert cap.version == "0.5.20" and cap.abi_version == "5"
-    assert cap.async_render is Tri.YES and cap.progress is Tri.YES and cap.cancel is Tri.UNKNOWN
+    assert cap.async_render is Tri.YES and cap.progress is Tri.YES and cap.cancel is Tri.YES
     assert cap.sync_render is Tri.NO and cap.verified is True and cap.error is None
     assert cap.missing == ()
     assert cap.features["image"] is Tri.YES and cap.features["video"] is Tri.NO
@@ -318,7 +318,7 @@ def test_probe_http_with_doctor_ok_and_capabilities():
     assert cap.features["legacy_render"] is Tri.NO
     assert cap.features["v1_videos"] is Tri.YES and cap.features["metrics"] is Tri.YES
     assert cap.doctor == DOCTOR_OK
-    assert any("cancel=unknown" in n for n in cap.notes)
+    assert any("cancel=yes via DELETE /v1/videos/{id}" in n for n in cap.notes)
     assert any(req.url.path == "/v1/models/tela" for req in seen)
 
 
@@ -339,7 +339,7 @@ def test_probe_doctor_exit_1_parses_stdout_json_and_reports_missing():
     assert any("doctor exited 1" in n for n in cap.notes)
     assert any("models missing" in n for n in cap.notes)
     # Capabilities are still reported, never pretending models are available.
-    assert cap.async_render is Tri.YES and cap.cancel is Tri.UNKNOWN
+    assert cap.async_render is Tri.YES and cap.cancel is Tri.YES
 
 
 def test_probe_doctor_missing_fields_and_failures():
@@ -397,7 +397,7 @@ def test_probe_health_loading_and_models_unavailable():
 
     down = adapter(lambda r: httpx.Response(503, json={"error": {"code": "service_unavailable", "message": "loading", "param": None, "type": "service_unavailable_error"}})).probe()
     assert down.error and not down.verified
-    assert down.async_render is Tri.YES and down.cancel is Tri.UNKNOWN
+    assert down.async_render is Tri.YES and down.cancel is Tri.YES
 
 
 def test_probe_legacy_opt_in_sets_sync_and_feature():
@@ -542,8 +542,12 @@ def test_video_payload_and_submit_503_loading():
     assert payload["prompt"] == "clip" and payload["model"] == "tela"
     assert payload["refs"] == ["a.png"] and payload["seed"] == 7 and payload["frames"] == 294
     assert payload["audio"] == "D:/a.wav"
-    assert payload["lora"] == [{"name": "3dsrx", "weight": 0.8, "mode": "fold"}]
-    assert payload["sampling"] == {"steps": 8} and payload["window_frames"] == 60
+    # Real 0.5.20 /v1/videos: lora entries are strings ("'lora' entries must be
+    # strings") and there is no nested ``sampling`` field ("'sampling' must be a
+    # scalar value"); sampling keys are top-level scalars.
+    assert payload["lora"] == ["3dsrx:0.8:fold"]
+    assert payload["steps"] == 8 and "sampling" not in payload
+    assert payload["window_frames"] == 60
     assert "render_id" not in payload
 
     seen = []
@@ -745,7 +749,7 @@ def test_content_url_download_and_errors(tmp_path):
     assert missing.value.code == "not_found" and missing.value.http_status == 404
 
 
-def test_cancel_video_in_progress_is_unsupported_and_non_terminal_delete():
+def test_cancel_video_deletes_in_progress_and_queued_and_maps_conflict():
     seen = []
 
     def h(req):
@@ -757,28 +761,36 @@ def test_cancel_video_in_progress_is_unsupported_and_non_terminal_delete():
                 return httpx.Response(200, json={"id": "queued", "status": "queued"})
             if req.url.path == "/v1/videos/done":
                 return httpx.Response(200, json={"id": "done", "status": "completed"})
+            if req.url.path == "/v1/videos/conflict":
+                return httpx.Response(200, json={"id": "conflict", "status": "in_progress"})
             if req.url.path == "/v1/videos/missing":
                 return httpx.Response(404, json={"error": {"code": "not_found", "message": "video job not found: missing", "param": "id", "type": "invalid_request_error"}})
         if req.method == "DELETE":
-            if req.url.path == "/v1/videos/done":
-                return httpx.Response(200, json={"id": "done", "deleted": True})
+            if req.url.path in ("/v1/videos/running", "/v1/videos/queued", "/v1/videos/done"):
+                jid = req.url.path.rsplit("/", 1)[-1]
+                return httpx.Response(200, json={"id": jid, "deleted": True, "object": "video.deleted"})
             if req.url.path == "/v1/videos/conflict":
                 return httpx.Response(409, json={"error": {"code": "conflict", "message": "cannot delete a video job while in_progress", "param": None, "type": "invalid_request_error"}})
         return httpx.Response(404)
 
     a = adapter(h)
+    # Real 0.5.20 accepts DELETE for queued and in_progress jobs (verified live).
     r1 = a.cancel_video("running")
-    assert r1.ok is False and r1.supported is False and r1.error_code == "cancel_unsupported"
-    assert r1.status == "in_progress" and "no HTTP API" in (r1.error or "")
+    assert r1.ok is True and r1.deleted is True and r1.supported is True
+    assert r1.status == "in_progress" and r1.raw == {"id": "running", "deleted": True, "object": "video.deleted"}
     r2 = a.cancel_video("queued")
-    assert r2.ok is False and r2.supported is False and r2.error_code == "cancel_unsupported"
-    assert ("DELETE", "/v1/videos/running") not in seen and ("DELETE", "/v1/videos/queued") not in seen
+    assert r2.ok is True and r2.deleted is True and r2.status == "queued"
+    assert ("DELETE", "/v1/videos/running") in seen and ("DELETE", "/v1/videos/queued") in seen
 
     r3 = a.cancel_video("done")
     assert r3.ok is True and r3.deleted is True and r3.supported is True and r3.raw["deleted"] is True
     assert ("DELETE", "/v1/videos/done") in seen
     r4 = a.cancel_video("missing")
     assert r4.ok is False and r4.status == "not_found" and r4.error_code == "not_found"
+
+    r5 = a.cancel_video("conflict")
+    assert r5.ok is False and r5.status == "in_progress" and r5.error_code == "conflict"
+    assert r5.supported is False and r5.retryable is False
 
 
 # ---------------------------------------------------------------------------
@@ -951,6 +963,107 @@ def test_probe_and_health_scrub_keys_in_doctor_and_http_errors():
     cap = a.probe()
     blob = json.dumps(cap.to_dict(), default=str)
     assert secret not in blob
+
+
+def test_video_payload_real_schema_lora_strings_and_sampling_scalars():
+    spec = RenderSpec(
+        prompt="clip",
+        frames=25,
+        audio=AudioMode.NONE,
+        lora=(("3dsrx", 0.8), ("pika", 0.5)),
+        sampling={"steps": 6, "cfg": 1.0, "sampler": "er_sde"},
+        extra={"lora_modes": {"3dsrx": "fold"}, "size": "512x512"},
+    )
+    payload = build_video_payload(spec)
+    assert payload["lora"] == ["3dsrx:0.8:fold", "pika:0.5"]
+    assert payload["steps"] == 6 and payload["cfg"] == 1.0 and payload["sampler"] == "er_sde"
+    assert "sampling" not in payload and payload["size"] == "512x512"
+    assert "lora_modes" not in payload
+
+
+def test_probe_model_caps_falls_back_to_models_list_when_alias_404():
+    routes = {
+        ("GET", "/health"): httpx.Response(200, json=HEALTH_READY),
+        ("GET", "/v1/models/tela"): httpx.Response(
+            404,
+            json={"error": {"code": "model_not_found", "message": "model not found: tela", "param": "model", "type": "invalid_request_error"}},
+        ),
+        ("GET", "/v1/models"): httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {
+                        "id": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                        "object": "model",
+                        "owned_by": "tela",
+                        "source": "tela",
+                        "capabilities": {"audio": True, "controlnet": True, "dials": True, "image": True, "video": True},
+                    }
+                ],
+            },
+        ),
+    }
+    cap = adapter(router(routes), doctor_runner=lambda t: DOCTOR_OK).probe()
+    assert cap.verified is True and cap.error is None
+    assert cap.features["image"] is Tri.YES and cap.features["video"] is Tri.YES
+    assert cap.features["audio_path"] is Tri.YES and cap.features["controlnet"] is Tri.YES
+    assert any("/v1/models/tela unavailable" in n and "minimax_h3_fl2va" in n for n in cap.notes)
+
+
+def test_free_uses_long_timeout_for_weight_unload():
+    seen = {}
+
+    class FakeClient:
+        def post(self, url, headers=None, timeout=None):
+            seen["url"] = url
+            seen["timeout"] = timeout
+            return httpx.Response(200, json={"ok": True, "status": "ok", "vram_free_mb": 83153, "vram_total_mb": 85404})
+
+    a = TelaAdapter("http://tela.test", client=FakeClient(), control_timeout=10.0)
+    r = a.free()
+    assert r.ok is True and r.freed_mb is None and r.error is None
+    assert seen["url"] == "http://tela.test/free" and seen["timeout"] and seen["timeout"] >= 60
+
+
+def test_progress_callback_normalizes_integer_percent():
+    progress = []
+    a = adapter(lambda r: httpx.Response(200, json={}))
+    for value in (0, 1, 5, 50, 100, 120):
+        a._progress_callback(lambda f, m: progress.append(round(f, 4)), value, "in_progress")
+    assert progress == [0.0, 0.01, 0.05, 0.5, 1.0, 1.0]
+    progress.clear()
+    a._progress_callback(lambda f, m: progress.append(round(f, 4)), 0.4, "in_progress")
+    a._progress_callback(lambda f, m: progress.append(round(f, 4)), 40.0, "in_progress")
+    assert progress == [0.4, 0.4]
+
+
+def test_default_cli_runner_merges_parent_environment(monkeypatch):
+    from app.engine import tela as tela_module
+
+    seen = {}
+
+    def fake_run(args, **kwargs):
+        seen["args"] = args
+        seen["env"] = kwargs.get("env")
+
+        class R:
+            returncode = 0
+            stdout = "ok"
+            stderr = ""
+
+        return R()
+
+    monkeypatch.setenv("TELA_MODELS", "D:/models/h3")
+    monkeypatch.setattr(tela_module.subprocess, "run", fake_run)
+    code, out, err = tela_module.default_cli_runner(
+        ["tela", "doctor", "--json"], {"COMFYUI_MODELS": "off", "TELA_CACHE": "D:/cache/tela"}, 5.0
+    )
+    assert (code, out, err) == (0, "ok", "")
+    assert seen["env"]["COMFYUI_MODELS"] == "off"
+    assert seen["env"]["TELA_CACHE"] == "D:/cache/tela"
+    assert seen["env"]["TELA_MODELS"] == "D:/models/h3"
+    assert "PATH" in seen["env"] or "Path" in seen["env"] or "SystemRoot" in seen["env"]
 
 
 # ---------------------------------------------------------------------------

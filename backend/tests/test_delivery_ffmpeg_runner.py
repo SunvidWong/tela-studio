@@ -39,7 +39,10 @@ def test_discovery_falls_back_to_path_and_reports_unavailable(tmp_path, monkeypa
         assert result is None
 
     # Nothing on PATH and no env var -> structured unavailable, never a crash.
+    # On Windows the documented legacy tools directory (<tela-root>\tools\ffmpeg\bin)
+    # exists on the workbench host; point it at a missing path for determinism.
     monkeypatch.setattr("app.delivery.ffmpeg_runner.shutil.which", lambda _name: None)
+    monkeypatch.setattr("app.delivery.ffmpeg_runner.WINDOWS_LEGACY_TOOLS", str(tmp_path / "no-legacy-ffmpeg"))
     missing = FfmpegRunner(tmp_path, env={})
     assert missing.available is False
     assert missing.diagnostics()["available"] is False

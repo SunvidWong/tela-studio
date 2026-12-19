@@ -170,6 +170,25 @@ def _install_fake_whisper(client, monkeypatch, *, audio_name="final_mix.wav"):
     return audio
 
 
+def test_whisper_cli_command_split_preserves_windows_paths(monkeypatch):
+    from app.delivery import transcript
+
+    monkeypatch.setattr(transcript, "_IS_WINDOWS", True)
+    parts = transcript._split_command(
+        r'<tela-root>\app\.venv\Scripts\python.exe "<tela-root>\temp\fake whisper.py"'
+    )
+    assert parts == [
+        r"<tela-root>\app\.venv\Scripts\python.exe",
+        r"<tela-root>\temp\fake whisper.py",
+    ]
+    provider = transcript.WhisperCliProvider(r"C:\Python314\python.exe C:\scripts\whisper_cli.py")
+    assert provider.argv == [r"C:\Python314\python.exe", r"C:\scripts\whisper_cli.py"]
+
+    # POSIX splitting behaviour is unchanged.
+    monkeypatch.setattr(transcript, "_IS_WINDOWS", False)
+    assert transcript._split_command('python "my script.py"') == ["python", "my script.py"]
+
+
 def test_whisper_cli_provider_retimes_subtitles_and_feeds_dialogue_check(dclient, monkeypatch):
     cut = create_approved_cut(dclient, ("r1",))
     audio = _install_fake_whisper(dclient, monkeypatch)

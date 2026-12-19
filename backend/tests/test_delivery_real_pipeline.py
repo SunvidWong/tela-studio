@@ -239,7 +239,8 @@ def test_assemble_with_injected_fake_runner_argv_and_failure(dclient):
             if part.startswith(str(root)):
                 assert Path(part).resolve().is_relative_to(root)
     assert body["output"]["path"].startswith(str(root))
-    assert "/cuts/" in body["output"]["path"] and f"/v{cut['version']}/" in body["output"]["path"]
+    out_path = body["output"]["path"].replace("\\", "/")
+    assert "/cuts/" in out_path and f"/v{cut['version']}/" in out_path
 
     # Artifacts registered: assembled video + manifest + mix + stems.
     kinds = [item["kind"] for item in body["artifacts"]]
