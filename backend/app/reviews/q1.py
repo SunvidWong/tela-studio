@@ -8,8 +8,14 @@ required for tests: inject a ``VideoProbe`` fake returning
 
 from __future__ import annotations
 
+import json
+import os
+import re
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+from .media import find_binary, path_within_root, run_command
 
 from ..core.errors import Error
 from . import migrations, repository
@@ -72,6 +78,271 @@ class UnavailableVideoProbe:
                 ),
             ),
         )
+
+
+
+
+# ---------------------------------------------------------------------------
+# Real ffprobe/ffmpeg based probe (default production implementation)
+# ---------------------------------------------------------------------------
+
+
+def _parse_rate(value: Any) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text in ("0/0", "N/A"):
+        return None
+    if "/" in text:
+        num, _, den = text.partition("/")
+        try:
+            numerator = float(num)
+            denominator = float(den)
+        except ValueError:
+            return None
+        if denominator <= 0:
+            return None
+        rate = numerator / denominator
+    else:
+        try:
+            rate = float(text)
+        except ValueError:
+            return None
+    return rate if rate > 0 else None
+
+
+def _parse_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+def _parse_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+_BLACK_EVENT_RE = re.compile(r"black_start:[\d.]+")
+_FREEZE_EVENT_RE = re.compile(r"freeze_start:[\d.]+")
+
+
+class FfprobeVideoProbe:
+    """Real Q1 probe built on ffprobe + ffmpeg (blackdetect/freezedetect).
+
+    Missing tools, missing files and command failures become structured
+    ``VideoProbeError`` entries so Q1 records ``unsure`` instead of passing or
+    blocking. All commands use argv lists with a timeout; the probe never
+    writes files and refuses paths outside ``allowed_root`` when configured.
+    """
+
+    def __init__(
+        self,
+        *,
+        ffmpeg: str | None = None,
+        ffprobe: str | None = None,
+        timeout_sec: float = 60.0,
+        allowed_root: str | os.PathLike[str] | None = None,
+        detect_faults: bool = True,
+        runner: Any = None,
+    ) -> None:
+        self.ffmpeg = ffmpeg
+        self.ffprobe = ffprobe
+        self.timeout_sec = float(timeout_sec)
+        self.allowed_root = str(allowed_root) if allowed_root is not None else None
+        self.detect_faults = bool(detect_faults)
+        self._runner = runner
+
+    def _error(self, code: str, message: str) -> VideoMeasurements:
+        return VideoMeasurements(
+            path="",
+            errors=(VideoProbeError(code, message[:500]),),
+        )
+
+    def _resolve_path(self, path: str) -> tuple[str | None, VideoMeasurements | None]:
+        text = str(path or "").strip()
+        if not text:
+            return None, VideoMeasurements(
+                path="",
+                errors=(VideoProbeError("invalid_path", "video path is empty"),),
+            )
+        if self.allowed_root is not None:
+            within = path_within_root(text, self.allowed_root)
+            if within is None:
+                return None, VideoMeasurements(
+                    path=text,
+                    errors=(
+                        VideoProbeError(
+                            "path_outside_sandbox",
+                            "video path is outside the configured data root",
+                        ),
+                    ),
+                )
+            target = within
+        else:
+            target = Path(text).expanduser().resolve()
+        if not target.is_file():
+            return None, VideoMeasurements(
+                path=str(target),
+                errors=(
+                    VideoProbeError("file_not_found", f"video file not found: {target}"),
+                ),
+            )
+        return str(target), None
+
+    def probe(self, path: str) -> VideoMeasurements:
+        resolved, failure = self._resolve_path(path)
+        if failure is not None:
+            return failure
+        assert resolved is not None
+
+        errors: list[VideoProbeError] = []
+        ffprobe = self.ffprobe or find_binary("ffprobe", env_var="TELA_FFPROBE")
+        ffmpeg = self.ffmpeg or find_binary("ffmpeg", env_var="TELA_FFMPEG")
+        if not ffprobe:
+            errors.append(
+                VideoProbeError(
+                    "probe_unavailable",
+                    "ffprobe executable not found (set TELA_FFPROBE or install ffmpeg under <tela-root>\\tools)",
+                )
+            )
+            return VideoMeasurements(path=resolved, errors=tuple(errors))
+
+        argv = [
+            ffprobe,
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            resolved,
+        ]
+        code, stdout, stderr, error_code = run_command(
+            argv, timeout=self.timeout_sec, runner=self._runner
+        )
+        if error_code is not None:
+            errors.append(
+                VideoProbeError(
+                    "probe_unavailable" if error_code.endswith("_missing") else error_code,
+                    f"ffprobe failed: {error_code}",
+                )
+            )
+            return VideoMeasurements(path=resolved, errors=tuple(errors))
+        if code != 0:
+            errors.append(
+                VideoProbeError(
+                    "decode_failed",
+                    f"ffprobe exited with {code}: {stderr.strip()[-300:]}",
+                )
+            )
+            return VideoMeasurements(path=resolved, decodable=False, errors=tuple(errors))
+
+        try:
+            payload = json.loads(stdout or "{}")
+        except ValueError as exc:
+            errors.append(VideoProbeError("ffprobe_parse_error", f"invalid ffprobe JSON: {exc}"))
+            return VideoMeasurements(path=resolved, errors=tuple(errors))
+
+        streams = payload.get("streams") or []
+        format_doc = payload.get("format") or {}
+        video_stream = next(
+            (stream for stream in streams if stream.get("codec_type") == "video"), None
+        )
+        audio_streams = [
+            stream for stream in streams if stream.get("codec_type") == "audio"
+        ]
+        if video_stream is None:
+            errors.append(VideoProbeError("no_video_stream", "no video stream found"))
+
+        width = _parse_int((video_stream or {}).get("width"))
+        height = _parse_int((video_stream or {}).get("height"))
+        fps = _parse_rate((video_stream or {}).get("avg_frame_rate")) or _parse_rate(
+            (video_stream or {}).get("r_frame_rate")
+        )
+        duration = _parse_float(format_doc.get("duration"))
+        if duration is None and video_stream is not None:
+            duration = _parse_float(video_stream.get("duration"))
+        frame_count = _parse_int((video_stream or {}).get("nb_frames"))
+        if frame_count is None and duration is not None and fps is not None:
+            estimated = int(round(duration * fps))
+            if estimated > 0:
+                frame_count = estimated
+
+        black_frames: int | None = None
+        frozen_frames: int | None = None
+        if self.detect_faults and ffmpeg and video_stream is not None:
+            filter_arg = (
+                "blackdetect=d=0.0:pix_th=0.10,"
+                "freezedetect=n=0.003:d=0.5"
+            )
+            ff_argv = [
+                ffmpeg,
+                "-hide_banner",
+                "-nostats",
+                "-i",
+                resolved,
+                "-an",
+                "-vf",
+                filter_arg,
+                "-f",
+                "null",
+                os.devnull,
+            ]
+            ff_code, _ff_out, ff_err, ff_error_code = run_command(
+                ff_argv, timeout=self.timeout_sec, runner=self._runner
+            )
+            if ff_error_code is None and ff_code == 0:
+                black_frames = len(_BLACK_EVENT_RE.findall(ff_err))
+                frozen_frames = len(_FREEZE_EVENT_RE.findall(ff_err))
+            elif ff_error_code is not None:
+                errors.append(
+                    VideoProbeError(
+                        "fault_detection_unavailable",
+                        f"ffmpeg fault detection failed: {ff_error_code}",
+                    )
+                )
+            else:
+                errors.append(
+                    VideoProbeError(
+                        "fault_detection_failed",
+                        f"ffmpeg exited with {ff_code}",
+                    )
+                )
+        elif self.detect_faults and not ffmpeg:
+            errors.append(
+                VideoProbeError(
+                    "fault_detection_unavailable",
+                    "ffmpeg executable not found; black/frozen frames unmeasured",
+                )
+            )
+
+        return VideoMeasurements(
+            path=resolved,
+            decodable=bool(video_stream is not None),
+            width=width,
+            height=height,
+            frame_count=frame_count,
+            duration_sec=duration,
+            fps=fps,
+            has_audio_stream=bool(audio_streams),
+            black_frames=black_frames,
+            frozen_frames=frozen_frames,
+            errors=tuple(errors),
+        )
+
+
+FfmpegVideoProbe = FfprobeVideoProbe
 
 
 @dataclass(frozen=True)

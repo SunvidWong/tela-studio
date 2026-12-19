@@ -732,16 +732,23 @@ def test_w2_cross_module_series_script_prompt_reviews_flow(client):
     report = audit.json()
     assert report["episode_id"] == "EP01"
     assert report["series_id"] == "s1"
-    assert report["total_reviews"] == 2
-    assert report["by_status"]["decided"] == 2
-    assert report["pending_review_ids"] == []
+    # Render-success automation adds Q0 + Q1 + Q1a auto rows and one pending
+    # Q2 row for the render; the prompt Q2 review above is the decided one.
+    assert report["total_reviews"] == 5
+    assert report["by_status"]["decided"] == 4
+    assert report["by_status"]["pending"] == 1
+    assert len(report["pending_review_ids"]) == 1
     assert report["gates"]["Q0"]["total"] == 1
     assert report["gates"]["Q0"]["verdicts"]["pass"] == 1
-    assert report["gates"]["Q2"]["total"] == 1
+    assert report["gates"]["Q1"]["total"] == 1
+    assert report["gates"]["Q1a"]["total"] == 1
+    assert report["gates"]["Q2"]["total"] == 2
     assert report["gates"]["Q2"]["verdicts"]["pass"] == 1
     assert report["q3"]["approved"] is False
     assert report["q3"]["delivery_blocked"] is True
-    assert {item["id"] for item in report["reviews"]} == {q0.review_id, pending.id}
+    review_ids = {item["id"] for item in report["reviews"]}
+    assert {q0.review_id, pending.id} <= review_ids
+    assert len(review_ids) == 5
 
     # 8. shared event log: pipeline, core and reviews all append to it.
     stream = client.get(BASE + "/events?since=0", headers=_auth(writer))

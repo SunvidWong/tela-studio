@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import time
 import uuid
@@ -43,6 +44,8 @@ from .util import redact
 
 if TYPE_CHECKING:  # pragma: no cover
     from .runtime import GenerationRuntime
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_FRAMES = {"video": 294, "first_frame": 1}
 DEFAULT_FPS = 24
@@ -197,7 +200,33 @@ class GenerationService:
         outcome = self.rt.scheduler.run_once()
         if outcome is not None:
             self.finalize(outcome)
+            self._after_completed(outcome)
         return outcome
+
+    def _after_completed(self, outcome: RunOutcome) -> None:
+        """Post-success review automation (Q1/Q1a/Q2/Q0 alignment).
+
+        Runs strictly after the job is durably succeeded and the sidecar
+        barrier completed. Any failure is swallowed and recorded by the
+        automation layer so it can never turn a succeeded render into a
+        failed job or disturb event ordering of the job itself.
+        """
+        if outcome is None or outcome.state != "succeeded":
+            return
+        job = outcome.job
+        if job is None or job.kind != "render":
+            return
+        render_id = (job.payload or {}).get("render_id")
+        if not render_id:
+            return
+        try:
+            from app.reviews import automation
+
+            automation.on_render_succeeded(self.rt, str(render_id), job=job)
+        except Exception as exc:  # noqa: BLE001 - automation must never fail a job
+            logger.warning(
+                "review automation hook failed for %s: %s", render_id, exc
+            )
 
     def drain(self, max_jobs: int = 100) -> list[RunOutcome]:
         self._ready()

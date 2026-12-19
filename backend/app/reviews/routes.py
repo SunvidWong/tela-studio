@@ -14,6 +14,8 @@ Implemented routes:
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Request
@@ -180,16 +182,47 @@ def vlm_review(
 ):
     database = _database(request)
     req = body or VlmReviewRequest()
-    with database.write() as db:
+    content = [request.method, request.url.path, req.model_dump(mode="json")]
+    # Resolve/authorize and check for an idempotent replay without holding a
+    # write transaction: the VLM runner may write usage to the provider ledger
+    # on a separate SQLite connection.
+    with database.connect() as db:
         ctx = repository.resolve_subject(db, SubjectType.RENDER, id)
         user.check(ctx.series_id)
-        content = [request.method, request.url.path, req.model_dump(mode="json")]
+        if key is not None:
+            if not key.strip():
+                raise Error("invalid_key", 422)
+            digest = hashlib.sha256(
+                json.dumps(content, sort_keys=True).encode()
+            ).hexdigest()
+            row = db.execute(
+                "SELECT * FROM idempotency WHERE scope=? AND key=?",
+                (user.id, key),
+            ).fetchone()
+            if row is not None:
+                if row["content_hash"] != digest:
+                    raise Error("idempotency_conflict")
+                return JSONResponse(json.loads(row["response_json"]), row["status"])
+    # Provider/runner errors (503 vlm_not_configured / provider_unavailable,
+    # 502 vlm_failed / vlm_invalid_response) propagate before any shadow row
+    # is written.
+    result_out = vlm.invoke_shadow_runner(
+        id, ctx, req, runner, user, request.state.request_id
+    )
+    with database.write() as db:
+        current_ctx = repository.resolve_subject(db, SubjectType.RENDER, id)
 
         def action():
-            result = vlm.run_shadow_review(
-                db, ctx, id, req, runner, user, request.state.request_id
+            stored = vlm.store_shadow_result(
+                db,
+                current_ctx,
+                id,
+                result_out,
+                req,
+                user,
+                request.state.request_id,
             )
-            return result.model_dump(mode="json"), 200
+            return stored.model_dump(mode="json"), 200
 
         data, status = idempotency.execute(db, user.id, key, content, action)
         return JSONResponse(data, status)

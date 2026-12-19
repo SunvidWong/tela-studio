@@ -718,8 +718,10 @@ def test_event_cursor_replay_across_jobs(env):
         headers=env.headers("reader"),
     )
     tail_items, tail_ids = parse_sse(tail)
-    assert [i["target"] for i in tail_items] == [two["job_id"]] * 3
-    assert [i["type"] for i in tail_items] == ["job.queued", "job.started", "job.done"]
+    # Render success may be followed by review automation events (Q0/Q1/Q1a/Q2);
+    # the job's own event stream stays exactly queued -> started -> done.
+    job_events = [i for i in tail_items if i["target"] == two["job_id"]]
+    assert [i["type"] for i in job_events] == ["job.queued", "job.started", "job.done"]
     assert tail_ids == sorted(tail_ids) and tail_ids[0] > first_cursor
     # Last-Event-ID works like core: reconnects resume from the cursor
     resumed = env.client.get(
@@ -728,4 +730,6 @@ def test_event_cursor_replay_across_jobs(env):
         headers={**env.headers("reader"), "Last-Event-ID": str(first_cursor)},
     )
     resumed_items, _ = parse_sse(resumed)
-    assert [i["target"] for i in resumed_items] == [two["job_id"]] * 3
+    assert [i["target"] for i in resumed_items if i["target"] == two["job_id"]] == [
+        two["job_id"]
+    ] * 3

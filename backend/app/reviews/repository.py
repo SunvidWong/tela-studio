@@ -479,6 +479,51 @@ def open_review(
     ).fetchall()
     for row in existing:
         if int(row["expected_version"] or 0) == ctx.expected_version:
+            # Reuse the pending row (no duplicate queue entry / event). When
+            # the caller supplies metadata explicitly (e.g. a contact sheet
+            # link or notes), update the row with those values so later
+            # openers can enrich/refresh the same queue item.
+            old_evidence = _parse_evidence(_field(row, "evidence_json"))
+            new_evidence = dict(evidence) if evidence is not None else old_evidence
+            old_tags = _parse_tags(_field(row, "tags"))
+            new_tags = list(tags) if tags is not None else old_tags
+            new_contact = (
+                contact_sheet_url
+                if contact_sheet_url is not None
+                else _field(row, "contact_sheet_url")
+            )
+            new_notes = notes if notes is not None else _field(row, "notes")
+            new_reason = reason_code if reason_code is not None else _field(row, "reason")
+            new_reviewer = reviewer if reviewer is not None else _field(row, "reviewer")
+            new_agent = agent_name if agent_name is not None else _field(row, "agent_name")
+            changed = (
+                new_evidence != old_evidence
+                or new_tags != old_tags
+                or new_contact != _field(row, "contact_sheet_url")
+                or new_notes != _field(row, "notes")
+                or new_reason != _field(row, "reason")
+                or new_reviewer != _field(row, "reviewer")
+                or new_agent != _field(row, "agent_name")
+            )
+            if changed:
+                db.execute(
+                    """UPDATE review
+                       SET evidence_json = ?, tags = ?, contact_sheet_url = ?,
+                           notes = ?, reason = ?, reviewer = ?, agent_name = ?,
+                           updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""",
+                    (
+                        json.dumps(new_evidence),
+                        json.dumps(new_tags),
+                        new_contact,
+                        new_notes,
+                        new_reason,
+                        new_reviewer,
+                        new_agent,
+                        row["id"],
+                    ),
+                )
+                row = fetch_review_row(db, row["id"])
             return row_to_record(row)
 
     supersedes_id = existing[0]["id"] if existing else None

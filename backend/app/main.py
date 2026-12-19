@@ -9,6 +9,7 @@ from .api.routes import router
 from .audio_api import include_audio_router
 from .delivery import include_delivery_router
 from .reviews.routes import router as reviews_router
+from .reviews.vlm_runner import LazyVlmRunner
 from .training import include_training_router
 from .core.config import Settings, load_settings
 from .core.db import Database
@@ -17,6 +18,13 @@ from .core.guards import build_env
 from .generation import GenerationRuntime, generation_router
 from .pipeline.router import router as pipeline_router
 from .production import include_production_router
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
 
 
 def create_app(settings: Settings | None = None):
@@ -39,6 +47,14 @@ def create_app(settings: Settings | None = None):
     app.state.settings = settings
     app.state.db = Database(settings.db_path)
     app.state.generation = GenerationRuntime(settings, app.state.db)
+    # Review automation defaults: post-render Q1/Q1a/Q2 creation is enabled and
+    # can be switched off per app (app.state.reviews_automation_enabled=False
+    # or TELA_REVIEWS_AUTOMATION=0). Automatic shadow VLM runs are opt-in
+    # (TELA_REVIEWS_AUTO_VLM_SHADOW=1 or an explicitly injected vlm_runner).
+    app.state.generation.app_state = app.state
+    app.state.reviews_automation_enabled = _env_flag("TELA_REVIEWS_AUTOMATION", True)
+    app.state.reviews_auto_vlm_shadow = _env_flag("TELA_REVIEWS_AUTO_VLM_SHADOW", False)
+    app.state.vlm_runner = LazyVlmRunner(app.state)
     install(app)
     app.add_middleware(
         CORSMiddleware,

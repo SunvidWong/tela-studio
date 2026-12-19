@@ -170,9 +170,12 @@ def test_produce_mock_renders_and_pending_reviews(tmp_path):
             assert Path(entry["output_path"]).is_file()
         reviews = doc["reviews"]
         assert reviews["status"] == "succeeded"
-        assert reviews["q0"]["created"] == 2
-        assert reviews["q0"]["existing"] == 0
-        assert reviews["q2"]["created"] == 2
+        # Render-success automation already created Q0/Q1/Q1a/Q2 rows; the
+        # production review stage reuses them (idempotent, no duplicates).
+        assert reviews["q0"]["created"] == 0
+        assert reviews["q0"]["existing"] == 2
+        assert reviews["q2"]["created"] == 0
+        assert reviews["q2"]["existing"] == 2
         assert reviews["q2"]["pending"] == 2
         stages = {stage["name"]: stage["status"] for stage in doc["stages"]}
         assert stages == {
@@ -287,7 +290,8 @@ def test_produce_opens_reviews_after_manual_mock_render_completion(tmp_path):
         assert second_doc["renders"]["submitted"] == 0
         assert second_doc["renders"]["completed"] == 2
         assert second_doc["reviews"]["q0"]["existing"] == 2
-        assert second_doc["reviews"]["q2"]["created"] == 2
+        assert second_doc["reviews"]["q2"]["created"] == 0
+        assert second_doc["reviews"]["q2"]["existing"] == 2
         assert second_doc["reviews"]["q2"]["pending"] == 2
         queue = env.get("reader", "/reviews/queue", params={"gate": "Q2"})
         assert len(queue.json()) == 2
@@ -318,7 +322,8 @@ def test_produce_q0_blocked_shot_is_not_rendered(tmp_path):
         )
         assert blocked["shot_id"] == base["shots"][1]
         assert blocked["problems"]
-        assert doc["reviews"]["q0"]["created"] == 2
+        assert doc["reviews"]["q0"]["created"] == 1
+        assert doc["reviews"]["q0"]["existing"] == 1
         assert doc["reviews"]["q2"]["pending"] == 1
         q0_shot = next(
             item

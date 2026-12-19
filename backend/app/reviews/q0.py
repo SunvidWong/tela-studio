@@ -10,6 +10,7 @@ failed Q0 review; they must not enter rendering.
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
 from typing import Any, Callable, Mapping, Sequence
@@ -318,30 +319,68 @@ def _evaluate(
         "expected_version": int(_get(row, "expected_version", 1)),
     }
     review_id: str | None = None
+    final_verdict = verdict
+    final_checks = checks
+    final_evidence = evidence
+    final_blocked = blocked
     if record:
-        record_obj = repository.record_auto_review(
-            db,
-            subject_type=SubjectType.PROMPT,
-            subject_id=prompt_id,
-            expected_version=int(_get(row, "expected_version", 1)),
-            gate=ReviewGate.Q0,
-            checks=checks,
-            verdict=verdict,
-            evidence=evidence,
-            needs_human_review=False,
-            blocked=blocked,
-            reviewer="auto:q0",
-        )
-        review_id = record_obj.id
+        existing = db.execute(
+            """SELECT * FROM review
+               WHERE subject_type = 'prompt' AND subject_id = ? AND gate = 'Q0'
+                 AND expected_version = ? AND status <> 'shadow'
+               ORDER BY rowid DESC LIMIT 1""",
+            (prompt_id, int(_get(row, "expected_version", 1))),
+        ).fetchone()
+        if existing is not None:
+            # Idempotent per prompt version: reuse the recorded Q0 row and
+            # report its stored verdict/checks so callers see the same result.
+            review_id = existing["id"]
+            try:
+                stored_evidence = json.loads(existing["evidence_json"] or "{}")
+            except (TypeError, ValueError):
+                stored_evidence = {}
+            stored_verdict = _get(existing, "verdict", None)
+            if stored_verdict:
+                final_verdict = ReviewVerdict(stored_verdict)
+            stored_checks = []
+            for raw in stored_evidence.get("checks") or []:
+                try:
+                    stored_checks.append(CheckItem.model_validate(raw))
+                except Exception:  # noqa: BLE001 - fall back to live checks
+                    stored_checks = []
+                    break
+            if stored_checks:
+                final_checks = stored_checks
+            if stored_evidence:
+                final_evidence = stored_evidence
+            final_blocked = bool(
+                stored_evidence.get("blocked", final_verdict is not ReviewVerdict.PASS)
+            )
+        else:
+            record_obj = repository.record_auto_review(
+                db,
+                subject_type=SubjectType.PROMPT,
+                subject_id=prompt_id,
+                expected_version=int(_get(row, "expected_version", 1)),
+                gate=ReviewGate.Q0,
+                checks=checks,
+                verdict=verdict,
+                evidence=evidence,
+                needs_human_review=False,
+                blocked=blocked,
+                reviewer="auto:q0",
+            )
+            review_id = record_obj.id
 
+    final_passed = final_verdict is ReviewVerdict.PASS
     return GateCheckReport(
         gate=ReviewGate.Q0,
-        verdict=verdict,
-        passed=passed,
-        blocked=blocked,
+        verdict=final_verdict,
+        passed=final_passed,
+        blocked=final_blocked,
         needs_human_review=False,
-        checks=checks,
-        evidence=evidence,
+        checks=final_checks,
+        evidence=final_evidence,
         review_id=review_id,
         subject_type=SubjectType.PROMPT,
         subject_id=prompt_id,

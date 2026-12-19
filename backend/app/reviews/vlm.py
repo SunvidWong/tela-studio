@@ -77,22 +77,49 @@ def _shadow_tags(checks: list[VlmCheckResult]) -> list[str]:
     return tags
 
 
-def run_shadow_review(
-    db,
-    ctx: repository.SubjectContext,
+def _effective_request(
+    ctx: repository.SubjectContext, request: VlmReviewRequest
+) -> VlmReviewRequest:
+    return request.model_copy(
+        update={
+            "context": {
+                **dict(request.context or {}),
+                "render_path": ctx.path,
+                "series_id": ctx.series_id,
+                "expected_version": ctx.expected_version,
+            }
+        }
+    )
+
+
+def _safe_message(exc: Exception) -> str:
+    text = str(exc)[:500]
+    for marker in ("Bearer ", "sk-"):
+        if marker in text:
+            text = text.split(marker)[0] + "[redacted]"
+    return text
+
+
+def invoke_shadow_runner(
     render_id: str,
+    ctx: repository.SubjectContext,
     request: VlmReviewRequest,
     runner: Any,
-    principal: Any,
+    principal: Any = None,
     request_id: str | None = None,
 ) -> VlmReviewResult:
-    """Run the injected VLM runner and store a shadow-only review record."""
+    """Invoke the VLM runner outside any open DB write transaction.
+
+    Provider calls may write to the provider ledger on a separate connection;
+    keeping this step transaction-free avoids SQLite write-lock deadlocks.
+    """
 
     if ctx.subject_type is not SubjectType.RENDER:
         raise Error("invalid_input", 422, field="subject_type")
 
+    effective_request = _effective_request(ctx, request)
     try:
-        raw = _invoke_runner(runner, render_id, request)
+        raw = _invoke_runner(runner, render_id, effective_request)
     except Error:
         raise
     except Exception as exc:  # provider/runner failure
@@ -100,7 +127,7 @@ def run_shadow_review(
             "vlm_failed",
             502,
             error=type(exc).__name__,
-            message=str(exc)[:500],
+            message=_safe_message(exc),
         ) from exc
 
     try:
@@ -114,52 +141,89 @@ def run_shadow_review(
 
     suggested = derive_suggestion(result.checks)
     confidence = derive_confidence(result.checks, result.confidence)
-    review_id = repository.new_review_id()
-    result_out = result.model_copy(
+    return result.model_copy(
         update={
             "suggested_verdict": suggested,
             "confidence": confidence,
             "shadow": True,
-            "review_id": review_id,
+            "review_id": repository.new_review_id(),
         }
     )
+
+
+def store_shadow_result(
+    db,
+    ctx: repository.SubjectContext,
+    render_id: str,
+    result_out: VlmReviewResult,
+    request: VlmReviewRequest,
+    principal: Any = None,
+    request_id: str | None = None,
+) -> VlmReviewResult:
+    """Persist a shadow-only review record for an already invoked result."""
 
     evidence: dict[str, Any] = result_out.model_dump(mode="json")
     evidence["request"] = request.model_dump(mode="json")
     evidence["requester_agent"] = getattr(principal, "agent", None)
     evidence["http_request_id"] = request_id
+    evidence["shadow_only"] = True
+    evidence["authoritative"] = False
 
     reason_code = next(
         (
             check.reason_code.strip()
-            for check in result.checks
+            for check in result_out.checks
             if check.verdict is not CheckStatus.PASS and check.reason_code
         ),
         None,
     )
     repository.record_shadow_review(
         db,
-        review_id=review_id,
+        review_id=result_out.review_id or repository.new_review_id(),
         subject_type=SubjectType.RENDER,
         subject_id=render_id,
         expected_version=ctx.expected_version,
         gate=ReviewGate.Q2,
         series_id=ctx.series_id,
-        verdict=suggested,
+        verdict=result_out.suggested_verdict,
         reason_code=reason_code,
-        tags=_shadow_tags(result.checks),
-        notes=result.summary,
-        confidence=confidence,
+        tags=_shadow_tags(result_out.checks),
+        notes=result_out.summary,
+        confidence=result_out.confidence,
         evidence=evidence,
-        reviewer=f"{result.provider}/{result.model}",
+        reviewer=f"{result_out.provider}/{result_out.model}",
         agent_name=getattr(principal, "agent", None),
-        model_name=result.model,
+        model_name=result_out.model,
         event_payload={
             "render_id": render_id,
-            "provider": result.provider,
-            "model": result.model,
-            "vlm_request_id": result.request_id,
-            "suggested_verdict": suggested.value,
+            "provider": result_out.provider,
+            "model": result_out.model,
+            "model_snapshot": result_out.model_snapshot,
+            "vlm_request_id": result_out.request_id,
+            "suggested_verdict": (
+                result_out.suggested_verdict.value
+                if result_out.suggested_verdict
+                else None
+            ),
         },
     )
     return result_out
+
+
+def run_shadow_review(
+    db,
+    ctx: repository.SubjectContext,
+    render_id: str,
+    request: VlmReviewRequest,
+    runner: Any,
+    principal: Any,
+    request_id: str | None = None,
+) -> VlmReviewResult:
+    """Run the injected VLM runner and store a shadow-only review record."""
+
+    result_out = invoke_shadow_runner(
+        render_id, ctx, request, runner, principal, request_id
+    )
+    return store_shadow_result(
+        db, ctx, render_id, result_out, request, principal, request_id
+    )

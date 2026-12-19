@@ -187,12 +187,15 @@ class VlmReviewResult(BaseModel):
     provider: Text
     model: Text
     request_id: Text
+    model_snapshot: str | None = None
     checks: list[VlmCheckResult] = Field(min_length=1)
     confidence: float | None = Field(default=None, ge=0, le=1)
     summary: str | None = None
     suggested_verdict: ReviewVerdict | None = None
     shadow: bool = True
     review_id: str | None = None
+    usage: dict[str, Any] | None = None
+    cost_microcredits: int | None = None
 
 
 class ReviewRecord(BaseModel):
