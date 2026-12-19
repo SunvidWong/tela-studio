@@ -3,11 +3,13 @@
 The W1 smoke test already covers core/providers/audio/engine/jobs. This file
 adds the W2 integration surface:
 
-1. the single FastAPI app mounts generation, core, pipeline and reviews routers together
+1. the single FastAPI app mounts generation, core, pipeline, reviews and audio
+   routers together
    (no duplicate operation ids, no shadowed routes) and imports every module;
 2. the core ``0001_initial.sql`` migration, the pipeline ``ALTER``/new-table
-   helper, the reviews ``ALTER``/index helper and the generation ``gen_*``
-   schema helper compose in any order and stay idempotent when re-run;
+   helper, the reviews ``ALTER``/index helper, the generation ``gen_*``
+   schema helper and the audio API schema helper compose in any order and stay
+   idempotent when re-run;
 3. a deterministic cross-module flow without any real LLM/VLM:
    series -> episode -> script -> validate -> prompt tasks -> core
    claim/submit -> generation mock render -> reviews Q0 gate -> reviews Q2
@@ -24,6 +26,7 @@ from pathlib import Path
 
 import pytest
 
+from app.audio_api import apply_audio_migrations, include_audio_router
 from app.core.auth import provision
 from app.core.db import Database
 from app.generation.store import init_schema as generation_init_schema
@@ -125,7 +128,7 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
     assert response.status_code == 200
     paths = response.json()["paths"]
 
-    # Generation, core, pipeline and reviews routes are all present on one app.
+    # Generation, core, pipeline, reviews and audio routes are on one app.
     for path in (
         BASE + "/health",
         BASE + "/prompt-tasks/{id}/claim",
@@ -158,6 +161,27 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
         BASE + "/reviews/{id}/verdict",
         BASE + "/renders/{id}/vlm-review",
         BASE + "/episodes/{ep}/audit-report",
+        BASE + "/voices",
+        BASE + "/voices:design",
+        BASE + "/voices/{voice_id}",
+        BASE + "/voices/{voice_id}/clone",
+        BASE + "/voices/{voice_id}/revoke",
+        BASE + "/approvals",
+        BASE + "/approvals/{approval_id}",
+        BASE + "/approvals/{approval_id}/approve",
+        BASE + "/approvals/{approval_id}/reject",
+        BASE + "/audio/music:generate",
+        BASE + "/audio/sfx:generate",
+        BASE + "/audio/generations/{generation_id}",
+        BASE + "/audio/tracks",
+        BASE + "/audio/lipsync",
+        BASE + "/audio/delivery-gate",
+        BASE + "/library/music",
+        BASE + "/episodes/{episode_id}/music:select",
+        BASE + "/episodes/{episode_id}/dub",
+        BASE + "/dubbing/jobs",
+        BASE + "/dubbing/jobs/{job_id}",
+        BASE + "/dubbing/jobs/{job_id}/cancel",
     ):
         assert path in paths, path
 
@@ -172,10 +196,16 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
     # Health still answers with every router mounted.
     assert client.get(BASE + "/health").json() == {"status": "ok"}
 
+    # Re-calling include_audio_router (as the audio API fixtures do) is a no-op.
+    route_count = len(client.app.routes)
+    include_audio_router(client.app)
+    assert len(client.app.routes) == route_count
+
     # First use of each router applies its lazy schema extension; the
     # generation lifespan hook has already created its own tables.
     assert client.get(BASE + "/rule-sets").status_code == 200
     assert client.get(BASE + "/reviews/queue").status_code == 200
+    assert client.get(BASE + "/voices").status_code == 200
     with client.app.state.db.connect() as db:
         tables = _tables(db)
     assert {
@@ -184,12 +214,16 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
         "gen_model_route",
         "gen_usage_meta",
         "provider_call_ledger",
+        "audio_generation",
+        "music_selection",
+        "voice_consent",
         "script_version",
         "reviews_schema",
     } <= tables
 
     # Every W1/W2 backend module imports cleanly alongside the others.
     import app.audio.contracts  # noqa: F401
+    import app.audio_api.routes_dubbing  # noqa: F401
     import app.engine.mock  # noqa: F401
     import app.generation.service  # noqa: F401
     import app.mcp_server.tools  # noqa: F401
@@ -255,6 +289,44 @@ def test_w2_schema_extensions_compose_and_are_idempotent(tmp_path):
             "gen_model_route",
             "gen_usage_meta",
         } <= _tables(conn)
+
+    # Audio API schema helper is idempotent and adds its columns/tables on top.
+    with first.write() as conn:
+        apply_audio_migrations(conn)
+        apply_audio_migrations(conn)
+    with second.write() as conn:
+        apply_audio_migrations(conn)
+        apply_audio_migrations(conn)
+    for db in (first, second):
+        with db.connect() as conn:
+            assert {
+                "audio_generation",
+                "music_selection",
+                "voice_consent",
+            } <= _tables(conn)
+            assert {
+                "role",
+                "language",
+                "description",
+                "ref_audio_path",
+                "consent_signed_at",
+            } <= _columns(conn, "voice_profile")
+            assert {
+                "series_id",
+                "episode_id",
+                "duration_sec",
+                "lufs",
+                "sha256",
+                "stale_at",
+            } <= _columns(conn, "audio_asset")
+            assert {
+                "series_id",
+                "lines_json",
+                "results_json",
+                "stale_reason",
+            } <= _columns(conn, "dubbing_job")
+            assert {"payload_json", "decided_at"} <= _columns(conn, "approval_request")
+            assert "model_snapshot" in _columns(conn, "provider_call")
 
 
 def test_w2_cross_module_series_script_prompt_reviews_flow(client):

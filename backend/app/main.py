@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from .api.routes import router
+from .audio_api import include_audio_router
 from .reviews.routes import router as reviews_router
 from .core.config import Settings, load_settings
 from .core.db import Database
@@ -41,6 +42,7 @@ def create_app(settings: Settings | None = None):
     app.include_router(router)
     app.include_router(pipeline_router)
     app.include_router(reviews_router)
+    include_audio_router(app)
     return app
 
 

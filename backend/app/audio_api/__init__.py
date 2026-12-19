@@ -44,12 +44,20 @@ from .router import router
 
 
 def include_audio_router(app):
-    """Mount the audio API router and install default fake adapters."""
+    """Mount the audio API router and install default fake adapters.
+
+    Idempotent: calling it again on an app that already has the audio router
+    (for example the test fixtures that call ``include_audio_router`` on an
+    app returned by ``create_app``) keeps the existing adapters and does not
+    register duplicate routes.
+    """
 
     state = app.state
     if getattr(state, "audio_adapters", None) is None:
         state.audio_adapters = AudioAdapters()
-    app.include_router(router)
+    if not getattr(state, "audio_router_mounted", False):
+        app.include_router(router)
+        state.audio_router_mounted = True
     return app
 
 
