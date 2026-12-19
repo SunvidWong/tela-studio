@@ -1,7 +1,10 @@
-"""Tela Studio W2 Delivery package.
+"""Tela Studio W2/W4 Delivery package.
 
-Provides cuts/tracks, assemble planning, subtitles, dialogue-check, delivery
-gates/manifest/audit report, and Resolve FCPXML/EDL export + readback.
+Provides cuts/tracks, real ffmpeg assemble (``ffmpeg_runner`` + ``media_ops``),
+subtitles, dialogue-check (``transcript`` providers), delivery gates +
+materialised deliverables/manifest/audit report, the unified
+``GET /episodes/{ep}/delivery-audit`` report, and Resolve FCPXML/EDL export +
+readback verification.
 
 Mount with ``include_delivery_router(app)`` (preferred; avoids clobbering the
 reviews worker's ``GET /episodes/{ep}/audit-report`` when already mounted) or

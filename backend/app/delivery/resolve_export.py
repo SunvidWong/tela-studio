@@ -511,6 +511,56 @@ def media_and_checksums(ctx: dict[str, Any]) -> tuple[list[dict[str, Any]], dict
     return media, checksums
 
 
+def verify_media_integrity(
+    ctx: dict[str, Any], manifest: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Re-hash every media file of the cut against the checksum manifest."""
+
+    files = (manifest or {}).get("files") or {}
+    checked: list[dict[str, Any]] = []
+    drifted: list[dict[str, Any]] = []
+    for entry in ctx["entries"]:
+        path = entry["path"]
+        expected = files.get(path)
+        info = file_info(path)
+        row = {
+            "kind": "clip" if entry.get("render_id") else "bookend",
+            "name": entry["name"],
+            "path": path,
+            "exists": info["exists"],
+            "expected_sha256": expected,
+            "actual_sha256": info["sha256"],
+            "matches": bool(expected) and info["exists"] and info["sha256"] == expected,
+        }
+        checked.append(row)
+        if expected and not row["matches"]:
+            drifted.append(row)
+    for track in ctx["resolved_tracks"]:
+        path = track["path"]
+        expected = files.get(path)
+        info = file_info(path)
+        row = {
+            "kind": "track",
+            "name": f"{track['track_type']}:{track['asset_id']}:v{track['version']}",
+            "path": path,
+            "exists": info["exists"],
+            "expected_sha256": expected,
+            "actual_sha256": info["sha256"],
+            "matches": bool(expected) and info["exists"] and info["sha256"] == expected,
+        }
+        checked.append(row)
+        if expected and not row["matches"]:
+            drifted.append(row)
+    missing_expected = [row for row in checked if not row["expected_sha256"] and row["exists"]]
+    return {
+        "ok": not drifted and not missing_expected,
+        "checked": len(checked),
+        "drifted": drifted,
+        "unlisted": missing_expected,
+        "files": checked,
+    }
+
+
 def _find_cached_export(db, episode_id: str, fmt: str, cut_id: str, cut_version: int):
     for row in list_artifact_rows(db, episode_id, kinds=(fmt,)):
         item = artifact_row_to_dict(row)
@@ -655,6 +705,7 @@ def resolve_export(
                     for track in ctx["resolved_tracks"]
                 ],
             },
+            "media_integrity": verify_media_integrity(ctx, checksum_manifest),
             "resolve_bridge": bridge,
             "generated_at": metadata.get("generated_at"),
         }
@@ -856,6 +907,7 @@ def resolve_export(
                 for track in ctx["resolved_tracks"]
             ],
         },
+        "media_integrity": verify_media_integrity(ctx, checksum_manifest),
         "resolve_bridge": bridge,
         "generated_at": stamp,
     }

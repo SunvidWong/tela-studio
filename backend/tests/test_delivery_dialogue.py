@@ -168,8 +168,19 @@ def test_dialogue_check_flags_missing_extra_and_repeat_mismatch(dclient):
             "missing_line",
             "extra_line",
             "repeat_count_mismatch",
+            "timing_drift",
         )
     assert "never auto-rejects" in body["note"]
+
+    # Timing drift: the second "Hello Ollie." was recognized ~3.9s after its
+    # script window, which is reported as a flag with a listen-back clip.
+    drift = [f for f in body["flags"] if f["type"] == "timing_drift"]
+    assert drift and drift[0]["auto_reject"] is False
+    assert abs(drift[0]["drift_sec"]) > body["timing"]["max_drift_sec"]
+    assert body["timing"]["drift_flags"] == len(drift)
+    assert body["timing"]["max_observed_drift_sec"] > 1.0
+    assert any(c["reason"] == "timing_drift" for c in body["suggested_clips"])
+    assert body["subtitle_alignment"]["available"] is False
 
 
 def test_dialogue_check_injected_transcriber_scopes_and_unavailable(dclient):

@@ -1,9 +1,23 @@
-"""Assemble planning for a frozen cut (ffmpeg concat + audio mix plan)."""
+"""Assemble for a frozen cut: ffmpeg concat + audio mix plan *and* real render.
+
+``execute=false`` (default) only returns the deterministic ffmpeg plan.  With
+``execute=true`` the plan is actually run through
+:mod:`app.delivery.ffmpeg_runner` (list argv, sandboxed paths, guarded env):
+render clips are probed, concatenated with frame-accurate trims/fades, the
+audio lanes (native/dialogue/music/sfx) are loudnormed + ducked + mixed to
+-16 LUFS with stems kept, muxed into ``assembled.mp4`` and verified with
+ffprobe (duration / frame count / checksum / size) before an
+``assembled_video`` artifact is registered.
+
+When media or ffmpeg is unavailable the call never pretends to have rendered:
+the response carries ``executed: false`` plus a structured ``execution`` block
+(``status: "unavailable"``, ``reasons: [...]``).  ``strict=true`` turns that
+into a 422 ``assemble_preflight_failed`` instead.
+"""
 
 from __future__ import annotations
 
-import shutil
-import subprocess
+import json
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +30,13 @@ from ..audio.timeline import (
 )
 from ..core.errors import Error
 from .assemble_tracks import required_tracks_for
+from .ffmpeg_runner import (
+    FfmpegUnavailable,
+    PathPolicyError as RunnerPathError,
+    resolve_runner,
+    runner_or_error,
+)
+from .media_ops import media_summary, verify_audio, verify_clip
 from .repo import (
     append_event,
     append_stage_event,
@@ -32,8 +53,17 @@ from .repo import (
     series_row,
     tracks_from_row,
 )
-from .storage import now_iso, output_root, safe_segment, sha256_file
+from .storage import (
+    atomic_write_text,
+    episode_dir,
+    now_iso,
+    safe_segment,
+    sha256_file,
+)
 from .timeline_build import build_cut_timeline, resolve_track_path
+
+FRAME_TOLERANCE = 2
+DURATION_TOLERANCE_SEC = 0.35
 
 
 def resolve_episode_cut(
@@ -78,26 +108,182 @@ def _resolved_lane_payload(resolved: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _ffmpeg_available() -> bool:
-    return shutil.which("ffmpeg") is not None
+def _job_doc(row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "series_id": row["series_id"],
+        "type": row["type"],
+        "target": row["target"],
+        "priority": row["priority"],
+        "status": row["status"],
+        "retry_count": int(row["retry_count"] or 0),
+        "error": row["error"],
+        "created_at": row["created_at"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+    }
 
 
-def _run_commands(commands: list[list[str]], timeout: int = 900) -> tuple[bool, str | None]:
-    for command in commands:
-        try:
-            proc = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
+def check_track_integrity(db, resolved_tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Freshness/version checks for every referenced audio asset."""
+
+    issues: list[dict[str, Any]] = []
+    for resolved in resolved_tracks:
+        asset = resolved.get("asset")
+        track_version = resolved.get("version")
+        if asset is not None and col(asset, "version") is not None:
+            try:
+                asset_version = int(asset["version"])
+                wanted = int(track_version)
+            except (TypeError, ValueError):
+                asset_version = wanted = None
+            if asset_version is not None and wanted is not None and asset_version != wanted:
+                issues.append(
+                    {
+                        "code": "track_version_mismatch",
+                        "track_type": resolved["track_type"],
+                        "asset_id": resolved["asset_id"],
+                        "track_version": track_version,
+                        "asset_version": asset_version,
+                        "message": (
+                            f"track {resolved['track_type']} references asset "
+                            f"{resolved['asset_id']!r} v{track_version} but the "
+                            f"audio_asset row is v{asset_version}"
+                        ),
+                    }
+                )
+        status = str((asset or {}).get("status") or "").lower()
+        if status in ("stale", "revoked", "failed", "deleted"):
+            issues.append(
+                {
+                    "code": "track_asset_stale",
+                    "track_type": resolved["track_type"],
+                    "asset_id": resolved["asset_id"],
+                    "asset_status": status,
+                    "message": (
+                        f"audio asset {resolved['asset_id']!r} status is {status!r}"
+                    ),
+                }
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return False, str(exc)
-        if proc.returncode != 0:
-            tail = (proc.stderr or proc.stdout or "").strip()[-2000:]
-            return False, f"ffmpeg exited {proc.returncode}: {tail}"
-    return True, None
+    return issues
+
+
+def _preflight_media(
+    runner,
+    clip_infos: list[dict[str, Any]],
+    resolved_tracks: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Probe every input file; returns (issues, probe map)."""
+
+    issues: list[dict[str, Any]] = []
+    probes: dict[str, Any] = {"clips": [], "tracks": []}
+    for info in clip_infos:
+        if "render_id" not in info:
+            # Bookend (intro/outro): needs to be a decodable video too.
+            probe = verify_clip(runner, info.get("path", ""), require_video=False)
+            probes["clips"].append({"kind": info.get("kind"), **probe})
+            if not probe["decodable"]:
+                issues.append(
+                    {
+                        "code": "bookend_unavailable",
+                        "kind": info.get("kind"),
+                        "path": info.get("path"),
+                        "reasons": probe["reasons"],
+                    }
+                )
+            continue
+        probe = verify_clip(runner, info.get("path", ""))
+        probes["clips"].append({"render_id": info["render_id"], **probe})
+        if not probe["decodable"]:
+            code = "clip_missing" if not probe.get("exists") else "clip_not_decodable"
+            issues.append(
+                {
+                    "code": code,
+                    "render_id": info["render_id"],
+                    "path": info.get("path"),
+                    "reasons": probe["reasons"],
+                    "placeholder_path": info.get("placeholder"),
+                }
+            )
+    for resolved in resolved_tracks:
+        probe = verify_audio(runner, resolved["path"])
+        probes["tracks"].append(
+            {
+                "track_type": resolved["track_type"],
+                "asset_id": resolved["asset_id"],
+                "version": resolved["version"],
+                **probe,
+            }
+        )
+        if not probe["decodable"]:
+            code = (
+                "track_file_missing"
+                if not probe.get("exists")
+                else "track_not_decodable"
+            )
+            issues.append(
+                {
+                    "code": code,
+                    "track_type": resolved["track_type"],
+                    "asset_id": resolved["asset_id"],
+                    "version": resolved["version"],
+                    "path": resolved["path"],
+                    "path_source": resolved.get("path_source"),
+                    "placeholder": bool(resolved.get("placeholder")),
+                    "reasons": probe["reasons"],
+                }
+            )
+    return issues, probes
+
+
+def _verify_render_outputs(
+    runner,
+    final_output: Path,
+    concat_output: Path,
+    timeline_frames: int,
+    timeline_duration: float,
+    has_tracks: bool,
+) -> dict[str, Any]:
+    final_probe = verify_clip(runner, final_output, require_video=True, require_audio=True)
+    issues: list[dict[str, Any]] = []
+    if not final_probe["decodable"]:
+        issues.append(
+            {
+                "code": "output_invalid",
+                "path": str(final_output),
+                "reasons": final_probe["reasons"],
+            }
+        )
+    videos = {
+        "assembled": final_probe,
+    }
+    if has_tracks and concat_output != final_output:
+        videos["video_cut"] = verify_clip(runner, concat_output, require_video=True)
+    frame_count = final_probe.get("frame_count")
+    if frame_count is not None and timeline_frames:
+        if abs(int(frame_count) - int(timeline_frames)) > FRAME_TOLERANCE:
+            issues.append(
+                {
+                    "code": "frame_count_mismatch",
+                    "expected": int(timeline_frames),
+                    "actual": int(frame_count),
+                    "tolerance": FRAME_TOLERANCE,
+                }
+            )
+    duration = final_probe.get("duration_sec")
+    if duration is not None and timeline_duration:
+        if abs(float(duration) - float(timeline_duration)) > max(
+            DURATION_TOLERANCE_SEC, float(timeline_duration) * 0.1
+        ):
+            issues.append(
+                {
+                    "code": "duration_mismatch",
+                    "expected": round(float(timeline_duration), 3),
+                    "actual": duration,
+                    "tolerance_sec": DURATION_TOLERANCE_SEC,
+                }
+            )
+    return {"issues": issues, "videos": videos, "final": final_probe}
 
 
 def create_assemble_plan(
@@ -107,6 +293,7 @@ def create_assemble_plan(
     user,
     body,
     *,
+    request=None,
     request_id: str | None = None,
     idem_key: str | None = None,
 ) -> dict[str, Any]:
@@ -162,14 +349,17 @@ def create_assemble_plan(
 
     data_root = Path(settings.data_root).resolve()
     workspace = (
-        output_root(data_root, series_id, episode_id)
-        / "assemble"
-        / f"{safe_segment(episode_id)}_cut_{safe_segment(cut_id)}_v{cut_version}"
-        / safe_segment(job_id)
+        episode_dir(data_root, series_id, episode_id)
+        / "cuts"
+        / safe_segment(cut_id, "cut")
+        / f"v{cut_version}"
+        / (safe_segment(job_id, "job") + (f"_r{retry_count}" if retry_count else ""))
     ).resolve()
     workspace.mkdir(parents=True, exist_ok=True)
     final_output = (workspace / "assembled.mp4").resolve()
     concat_output = (workspace / "video_cut.mp4").resolve() if tracks else final_output
+    expected_duration = float(timeline.total_duration_sec)
+    expected_frames = int(round(expected_duration * float(timeline.fps or 24.0)))
 
     try:
         concat_filter = build_concat_filter(timeline)
@@ -182,6 +372,7 @@ def create_assemble_plan(
         raise Error("invalid_timeline", 422, detail=str(exc)) from exc
 
     resolved_tracks: list[dict[str, Any]] = []
+    integrity_issues: list[dict[str, Any]] = []
     mix_plan = None
     mix_command = None
     stem_commands: list[list[str]] = []
@@ -189,13 +380,14 @@ def create_assemble_plan(
     mux_command = None
     warnings: list[str] = []
     commands: list[list[str]] = [concat_argv]
+    mix_output = (workspace / "audio" / "final_mix.m4a").resolve()
+    stems_dir = (workspace / "audio" / "stems").resolve()
     if tracks:
         resolved_tracks = [
             resolve_track_path(db, settings, ep_row, ref) for ref in tracks
         ]
+        integrity_issues = check_track_integrity(db, resolved_tracks)
         lanes = [_resolved_lane_payload(item) for item in resolved_tracks]
-        mix_output = (workspace / "audio" / "final_mix.m4a").resolve()
-        stems_dir = (workspace / "audio" / "stems").resolve()
         try:
             mix_plan = build_mix_plan(
                 lanes,
@@ -206,6 +398,7 @@ def create_assemble_plan(
                 preserve_stems=True,
                 audio_codec="aac",
                 audio_bitrate="192k",
+                max_duration_sec=expected_duration if expected_duration > 0 else None,
             )
             mix_command = mix_plan.mix_command()
             stem_commands = mix_plan.stem_commands()
@@ -213,6 +406,9 @@ def create_assemble_plan(
         except (MixError, TimelineError) as exc:
             raise Error("invalid_track_plan", 422, detail=str(exc)) from exc
         warnings.extend(mix_plan.warnings)
+        # ffmpeg does not create output directories itself.
+        mix_output.parent.mkdir(parents=True, exist_ok=True)
+        stems_dir.mkdir(parents=True, exist_ok=True)
         mux_command = [
             "ffmpeg",
             "-hide_banner",
@@ -232,36 +428,157 @@ def create_assemble_plan(
             "aac",
             "-b:a",
             "192k",
-            "-movflags",
-            "+faststart",
-            str(final_output),
+            # pad short mixes with silence and cut long ones to the cut length
+            "-af",
+            "apad",
         ]
+        if expected_duration > 0:
+            mux_command.extend(["-t", f"{expected_duration:.3f}"])
+        mux_command.extend(["-movflags", "+faststart", str(final_output)])
         commands.extend(stem_commands)
         commands.append(mix_command)
         commands.append(mux_command)
 
+    version_issues = [i for i in integrity_issues if i["code"] == "track_version_mismatch"]
+    if version_issues:
+        raise Error(
+            "track_version_mismatch",
+            409,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            reasons=integrity_issues,
+        )
+    if integrity_issues:
+        warnings.extend(issue["code"] for issue in integrity_issues)
+
+    execute_requested = bool(getattr(body, "execute", False))
+    strict = bool(getattr(body, "strict", False))
+    runner, runner_error = runner_or_error(settings, request)
+    execution: dict[str, Any] = {
+        "status": "planned",
+        "requested": execute_requested,
+        "executed": False,
+        "reasons": [],
+        "runner": {},
+        "probes": {},
+        "verification": {},
+        "commands": [],
+        "failed_command_index": None,
+    }
+    if runner is not None and hasattr(runner, "diagnostics"):
+        try:
+            execution["runner"] = runner.diagnostics()
+        except Exception:  # pragma: no cover - injected fake
+            execution["runner"] = {}
+
     executed = False
     job_status = "planned"
     job_error = None
-    if getattr(body, "execute", False):
-        media_paths = [info["path"] for info in clip_infos]
-        missing_files = [path for path in media_paths if not Path(path).is_file()]
-        if tracks:
-            missing_files.extend(
-                item["path"]
-                for item in resolved_tracks
-                if not Path(item["path"]).is_file()
-            )
-        if missing_files or not _ffmpeg_available():
-            warnings.append("execute_requested_but_media_or_ffmpeg_unavailable")
+    media: dict[str, Any] = {}
+    manifest_path: Path | None = None
+
+    if execute_requested:
+        issues: list[dict[str, Any]] = []
+        if runner is None:
+            issues.append(runner_error or {"code": "ffmpeg_unavailable"})
         else:
-            ok, error = _run_commands(commands)
-            if ok:
-                executed = True
-                job_status = "succeeded"
-            else:
+            probe_issues, probes = _preflight_media(runner, clip_infos, resolved_tracks)
+            execution["probes"] = probes
+            issues.extend(probe_issues)
+        issues.extend(issue for issue in integrity_issues if issue["code"] != "track_version_mismatch")
+        if issues:
+            execution["status"] = "unavailable"
+            execution["reasons"] = issues
+            warnings.append("execute_requested_but_media_or_ffmpeg_unavailable")
+            if strict:
+                raise Error(
+                    "assemble_preflight_failed",
+                    422,
+                    cut_id=cut_id,
+                    cut_version=cut_version,
+                    reasons=issues,
+                    message="cannot execute assemble: media or ffmpeg unavailable",
+                )
+        else:
+            assert runner is not None
+            try:
+                batch = runner.run_all(commands)
+            except FfmpegUnavailable as exc:  # pragma: no cover - defensive
+                batch = {"ok": False, "error": str(exc), "results": []}
+            except RunnerPathError as exc:
+                raise Error("invalid_path", 422, path=exc.path, reason=exc.reason) from exc
+            except TimelineError as exc:  # pragma: no cover - defensive
+                batch = {"ok": False, "error": str(exc), "results": []}
+            execution["commands"] = batch.get("results", [])
+            if not batch.get("ok"):
+                execution["status"] = "failed"
+                execution["reasons"] = [
+                    {
+                        "code": "ffmpeg_failed",
+                        "error": batch.get("error"),
+                        "failed_command_index": max(
+                            0, int(batch.get("executed", 0)) - 1
+                        )
+                        if batch.get("executed")
+                        else 0,
+                    }
+                ]
                 job_status = "failed"
-                job_error = error
+                job_error = str(batch.get("error"))
+                removed = []
+                for partial in (final_output, concat_output, mix_output):
+                    if partial.is_file():
+                        partial.unlink()
+                        removed.append(str(partial))
+                if removed:
+                    execution["removed_partial_outputs"] = removed
+            else:
+                verification = _verify_render_outputs(
+                    runner,
+                    final_output,
+                    concat_output,
+                    expected_frames,
+                    expected_duration,
+                    bool(tracks),
+                )
+                execution["verification"] = {
+                    "ok": not verification["issues"],
+                    "issues": verification["issues"],
+                    "expected_frames": expected_frames,
+                    "expected_duration_sec": round(expected_duration, 3),
+                    "videos": verification["videos"],
+                }
+                if verification["issues"]:
+                    execution["status"] = "failed"
+                    execution["reasons"] = verification["issues"]
+                    job_status = "failed"
+                    job_error = "output verification failed: " + ", ".join(
+                        issue["code"] for issue in verification["issues"]
+                    )
+                else:
+                    executed = True
+                    execution["status"] = "executed"
+                    execution["executed"] = True
+                    job_status = "succeeded"
+
+    media = {}
+    stems_media: list[dict[str, Any]] = []
+    if executed and runner is not None:
+        media["assembled"] = media_summary(runner, final_output)
+        if concat_output != final_output:
+            media["video_cut"] = media_summary(runner, concat_output)
+        if tracks:
+            media["mix"] = media_summary(runner, mix_output, probe=True)
+            for resolved in resolved_tracks:
+                stem_path = stems_dir / f"{resolved['track_type']}_stem.wav"
+                stems_media.append(
+                    {
+                        "track_type": resolved["track_type"],
+                        "asset_id": resolved["asset_id"],
+                        "version": resolved["version"],
+                        **media_summary(runner, stem_path),
+                    }
+                )
 
     stamp = now_iso()
     if retry_row is not None:
@@ -272,25 +589,13 @@ def create_assemble_plan(
                 job_status,
                 job_error,
                 retry_count,
-                stamp if body.execute else None,
+                stamp if execute_requested else None,
                 stamp if job_status in ("succeeded", "failed") else None,
                 job_id,
             ),
         )
         job_row = fetch_job_row(db, job_id)
-        job_doc = {
-            "id": job_row["id"],
-            "series_id": job_row["series_id"],
-            "type": job_row["type"],
-            "target": job_row["target"],
-            "priority": job_row["priority"],
-            "status": job_row["status"],
-            "retry_count": int(job_row["retry_count"] or 0),
-            "error": job_row["error"],
-            "created_at": job_row["created_at"],
-            "started_at": job_row["started_at"],
-            "finished_at": job_row["finished_at"],
-        }
+        job_doc = _job_doc(job_row)
     else:
         job_doc = insert_job(
             db,
@@ -308,7 +613,25 @@ def create_assemble_plan(
         db, episode_id, ("assembled_video", "assemble_plan")
     )
     artifact_kind = "assembled_video" if executed else "assemble_plan"
-    final_sha = sha256_file(final_output) if executed else None
+    final_sha = media.get("assembled", {}).get("sha256") if executed else None
+    final_size = media.get("assembled", {}).get("size_bytes") if executed else None
+    assemble_metadata = {
+        "job_id": job_id,
+        "cut_id": cut_id,
+        "cut_version": cut_version,
+        "executed": executed,
+        "placeholder": not executed,
+        "job_status": job_status,
+        "ffmpeg": commands,
+        "timeline": timeline.to_dict(),
+        "tracks": resolved_tracks,
+        "warnings": warnings,
+        "execution": execution,
+        "media": media,
+        "stems": stems_media,
+        "expected_frames": expected_frames,
+        "expected_duration_sec": round(expected_duration, 3),
+    }
     artifact = insert_artifact(
         db,
         episode_id=episode_id,
@@ -319,21 +642,116 @@ def create_assemble_plan(
         cut_version=cut_version,
         path=str(final_output),
         sha256=final_sha,
-        size_bytes=final_output.stat().st_size if executed and final_output.is_file() else None,
-        metadata={
-            "job_id": job_id,
-            "cut_id": cut_id,
-            "cut_version": cut_version,
-            "executed": executed,
-            "placeholder": not executed,
-            "job_status": job_status,
-            "ffmpeg": commands,
-            "timeline": timeline.to_dict(),
-            "tracks": resolved_tracks,
-            "warnings": warnings,
-        },
+        size_bytes=final_size,
+        metadata=assemble_metadata,
         created_by=getattr(user, "agent", None),
     )
+
+    extra_artifacts: list[dict[str, Any]] = []
+    if executed and runner is not None:
+        manifest_doc = {
+            "kind": "assemble_manifest",
+            "generated_at": stamp,
+            "episode_id": episode_id,
+            "series_id": series_id,
+            "cut_id": cut_id,
+            "cut_version": cut_version,
+            "job_id": job_id,
+            "audio_policy": policy,
+            "timeline": timeline.to_dict(),
+            "placements": [placement.to_dict() for placement in timeline.placements()],
+            "clips": clip_infos,
+            "tracks": resolved_tracks,
+            "mix": mix_dict,
+            "commands": execution["commands"],
+            "probes": execution["probes"],
+            "verification": execution["verification"],
+            "media": media,
+            "stems": stems_media,
+            "warnings": warnings,
+            "runner": execution["runner"],
+            "expected_frames": expected_frames,
+            "expected_duration_sec": round(expected_duration, 3),
+        }
+        manifest_text = json.dumps(
+            manifest_doc, ensure_ascii=False, indent=2, sort_keys=True
+        )
+        manifest_path = (workspace / "assemble_manifest.json").resolve()
+        atomic_write_text(manifest_path, manifest_text)
+        manifest_version = next_artifact_version(
+            db, episode_id, ("assemble_manifest",)
+        )
+        extra_artifacts.append(
+            insert_artifact(
+                db,
+                episode_id=episode_id,
+                series_id=series_id,
+                kind="assemble_manifest",
+                version=manifest_version,
+                cut_id=cut_id,
+                cut_version=cut_version,
+                path=str(manifest_path),
+                sha256=sha256_file(manifest_path),
+                size_bytes=len(manifest_text.encode("utf8")),
+                metadata={
+                    "job_id": job_id,
+                    "cut_id": cut_id,
+                    "cut_version": cut_version,
+                    "media": media,
+                    "stems": stems_media,
+                },
+                created_by=getattr(user, "agent", None),
+            )
+        )
+        if media.get("mix", {}).get("exists"):
+            extra_artifacts.append(
+                insert_artifact(
+                    db,
+                    episode_id=episode_id,
+                    series_id=series_id,
+                    kind="audio_mix",
+                    version=next_artifact_version(db, episode_id, ("audio_mix",)),
+                    cut_id=cut_id,
+                    cut_version=cut_version,
+                    path=str(mix_output),
+                    sha256=media["mix"].get("sha256"),
+                    size_bytes=media["mix"].get("size_bytes"),
+                    metadata={
+                        "job_id": job_id,
+                        "cut_id": cut_id,
+                        "cut_version": cut_version,
+                        **media["mix"],
+                    },
+                    created_by=getattr(user, "agent", None),
+                )
+            )
+        for stem in stems_media:
+            if not stem.get("exists"):
+                continue
+            extra_artifacts.append(
+                insert_artifact(
+                    db,
+                    episode_id=episode_id,
+                    series_id=series_id,
+                    kind="audio_stem",
+                    version=next_artifact_version(db, episode_id, ("audio_stem",)),
+                    cut_id=cut_id,
+                    cut_version=cut_version,
+                    path=stem["path"],
+                    sha256=stem.get("sha256"),
+                    size_bytes=stem.get("size_bytes"),
+                    metadata={
+                        "job_id": job_id,
+                        "track_type": stem["track_type"],
+                        "asset_id": stem["asset_id"],
+                        "version": stem["version"],
+                        "cut_id": cut_id,
+                        "cut_version": cut_version,
+                        **stem,
+                    },
+                    created_by=getattr(user, "agent", None),
+                )
+            )
 
     events: list[dict[str, Any]] = []
     queued_cursor = append_event(
@@ -349,6 +767,7 @@ def create_assemble_plan(
             "status": job_status,
             "retry": retry_row is not None,
             "retry_count": retry_count,
+            "execution_status": execution["status"],
             "by": getattr(user, "agent", None),
             "request_id": request_id,
         },
@@ -368,6 +787,7 @@ def create_assemble_plan(
                 "cut_version": cut_version,
                 "status": job_status,
                 "error": job_error,
+                "execution_status": execution["status"],
             },
             series_id,
         )
@@ -383,6 +803,9 @@ def create_assemble_plan(
                 "cut_version": cut_version,
                 "job_id": job_id,
                 "artifact_id": artifact["id"],
+                "sha256": final_sha,
+                "duration_sec": media.get("assembled", {}).get("duration_sec"),
+                "frame_count": media.get("assembled", {}).get("frame_count"),
             },
         )
         events.append({"type": "episode.stage_changed", "cursor": stage_cursor})
@@ -406,10 +829,12 @@ def create_assemble_plan(
         "output": {
             "path": str(final_output),
             "video_cut_path": str(concat_output),
-            "mix_path": str(workspace / "audio" / "final_mix.m4a") if tracks else None,
-            "stems_dir": str(workspace / "audio" / "stems") if tracks else None,
+            "mix_path": str(mix_output) if tracks else None,
+            "stems_dir": str(stems_dir) if tracks else None,
             "workspace": str(workspace),
+            "manifest_path": str(manifest_path) if manifest_path else None,
             "placeholder": not executed,
+            "real": executed,
         },
         "plan": {
             "ffmpeg": concat_argv,
@@ -420,7 +845,9 @@ def create_assemble_plan(
             "mux_command": mux_command,
             "commands": commands,
             "warnings": warnings,
-            "execute_requested": bool(getattr(body, "execute", False)),
+            "execute_requested": execute_requested,
+            "expected_frames": expected_frames,
+            "expected_duration_sec": round(expected_duration, 3),
         },
         "artifact": {
             "artifact_id": artifact["id"],
@@ -429,9 +856,25 @@ def create_assemble_plan(
             "kind": artifact_kind,
             "version": artifact_version,
             "sha256": final_sha,
+            "size_bytes": final_size,
             "placeholder": not executed,
         },
+        "media": media,
+        "stems": stems_media,
+        "artifacts": [
+            {
+                "artifact_id": item["id"],
+                "kind": item["kind"],
+                "version": item["version"],
+                "path": item["path"],
+                "sha256": item["sha256"],
+                "url": artifact_url(episode_id, item["id"]),
+            }
+            for item in extra_artifacts
+        ],
         "executed": executed,
+        "execution": execution,
+        "issues": execution.get("reasons") or [],
         "retry_count": retry_count,
         "warnings": warnings,
         "events": events,

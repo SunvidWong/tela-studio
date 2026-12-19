@@ -236,6 +236,267 @@ def make_file(client, name: str, content: str = "dummy media") -> str:
     return str(target)
 
 
+# ---------------------------------------------------------------------------
+# Real media helpers (ffmpeg lavfi).  Tests needing them skip when ffmpeg is
+# absent so the plan/argv tests still run everywhere.
+# ---------------------------------------------------------------------------
+
+
+def ffmpeg_binary(data_root=None):
+    """Locate ffmpeg through the delivery runner discovery order."""
+
+    from app.delivery.ffmpeg_runner import FfmpegRunner
+
+    runner = FfmpegRunner(data_root or Path(__file__).parent)
+    return runner.ffmpeg_path, runner.ffprobe_path
+
+
+def require_ffmpeg(data_root=None):
+    import pytest
+
+    ffmpeg, ffprobe = ffmpeg_binary(data_root)
+    if not ffmpeg or not ffprobe:
+        pytest.skip("ffmpeg/ffprobe not available in this environment")
+    return ffmpeg, ffprobe
+
+
+def _run(argv):
+    import subprocess
+
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"media generation failed ({argv[0]}): {proc.stderr[-500:]}"
+        )
+    return proc
+
+
+def make_clip(
+    client,
+    name: str,
+    *,
+    seconds: float = 12.25,
+    fps: int = 24,
+    size: str = "160x120",
+    freq: int = 440,
+    with_audio: bool = True,
+) -> str:
+    """Generate a real, decodable MP4 (testsrc + sine) inside data_root."""
+
+    ffmpeg, _ = require_ffmpeg(client.tmp_path)
+    target = Path(client.tmp_path) / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    argv = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc=size={size}:rate={fps}:duration={seconds}",
+    ]
+    if with_audio:
+        argv += [
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency={freq}:duration={seconds}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ]
+    else:
+        argv += [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+        ]
+    argv.append(str(target))
+    _run(argv)
+    return str(target)
+
+
+def make_wav(
+    client,
+    name: str,
+    *,
+    seconds: float = 12.25,
+    freq: int = 330,
+    sample_rate: int = 48000,
+) -> str:
+    """Generate a real PCM WAV (sine tone) inside data_root."""
+
+    ffmpeg, _ = require_ffmpeg(client.tmp_path)
+    target = Path(client.tmp_path) / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency={freq}:sample_rate={sample_rate}:duration={seconds}",
+            "-c:a",
+            "pcm_s16le",
+            str(target),
+        ]
+    )
+    return str(target)
+
+
+def probe_media(path):
+    """ffprobe a produced file through the delivery runner."""
+
+    from app.delivery.ffmpeg_runner import FfmpegRunner
+
+    runner = FfmpegRunner(Path(path).resolve().parent)
+    return runner.probe(path).to_dict()
+
+
+class FakeFfmpegRunner:
+    """Deterministic stand-in for FfmpegRunner (argv/flow tests, no binary)."""
+
+    ffmpeg_path = "ffmpeg"
+    ffprobe_path = "ffprobe"
+
+    def __init__(
+        self,
+        *,
+        available=True,
+        probe_ok=True,
+        fail_on=None,
+        frames=552,
+        duration=23.0,
+        has_ass=False,
+        create_outputs=True,
+    ):
+        self.available = available
+        self.ffprobe_available = available
+        self.probe_ok = probe_ok
+        self.fail_on = fail_on
+        self.frames = frames
+        self.duration = duration
+        self.has_ass = has_ass
+        self.create_outputs = create_outputs
+        self.commands = []
+        self.probed = []
+
+    def diagnostics(self):
+        return {
+            "available": self.available,
+            "ffmpeg": self.ffmpeg_path if self.available else None,
+            "ffprobe": self.ffprobe_path if self.available else None,
+            "searched": ["fake"],
+        }
+
+    def capabilities(self):
+        return {
+            "available": self.available,
+            "filters_known": True,
+            "has_ass": self.has_ass,
+            "has_loudnorm": True,
+            "has_sidechaincompress": True,
+            "has_libx264": True,
+            "has_aac": True,
+            "has_pcm_s16le": True,
+        }
+
+    def supports_filter(self, name):
+        return name == "ass" and self.has_ass
+
+    def run(self, argv, timeout=None, cancel_event=None, validate=True):
+        from app.delivery.ffmpeg_runner import RunResult
+
+        command = [str(part) for part in argv]
+        self.commands.append(command)
+        output = command[-1] if command else ""
+        failed = bool(self.fail_on and self.fail_on in " ".join(command))
+        if failed:
+            return RunResult(
+                ok=False,
+                command=tuple(command),
+                returncode=1,
+                stderr="fake runner failure",
+                error="fake runner failure",
+            )
+        if self.create_outputs and output and output != "-":
+            target = Path(output)
+            if not target.is_absolute():
+                target = Path.cwd() / target
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"FAKE-MEDIA:" + target.name.encode("utf8"))
+        return RunResult(ok=True, command=tuple(command), returncode=0)
+
+    def run_all(self, commands, timeout=None, cancel_event=None):
+        results = []
+        error = None
+        for index, command in enumerate(commands):
+            result = self.run(command)
+            results.append(result.to_dict())
+            if not result.ok:
+                error = f"command {index} failed: {result.error}"
+                break
+        return {
+            "ok": error is None,
+            "error": error,
+            "results": results,
+            "executed": len(results),
+            "total": len(commands),
+        }
+
+    def probe(self, path):
+        from app.delivery.ffmpeg_runner import ProbeResult
+
+        self.probed.append(str(path))
+        exists = Path(str(path)).is_file()
+        if not self.probe_ok or not exists:
+            return ProbeResult(
+                ok=False,
+                path=str(path),
+                error="file_missing" if not exists else "fake_probe_failed",
+            )
+        return ProbeResult(
+            ok=True,
+            path=str(path),
+            format_name="mov,mp4",
+            duration_sec=self.duration,
+            size_bytes=Path(str(path)).stat().st_size,
+            has_video=True,
+            has_audio=True,
+            video={
+                "codec_name": "h264",
+                "width": 160,
+                "height": 120,
+                "fps": 24.0,
+                "frame_count": self.frames,
+                "duration_sec": self.duration,
+            },
+            audio={
+                "codec_name": "aac",
+                "sample_rate": 48000,
+                "channels": 2,
+                "duration_sec": self.duration,
+            },
+            stream_count=2,
+        )
+
+
 def sse_events(client, since=0):
     response = client.get(f"{BASE}/events", params={"since": since})
     assert response.status_code == 200

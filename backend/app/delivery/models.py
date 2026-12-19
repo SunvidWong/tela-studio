@@ -140,6 +140,7 @@ class AssembleRequest(BaseModel):
 
     cut_id: str | None = None
     execute: bool = False
+    strict: bool = False
     retry_job_id: str | None = None
     required_tracks: list[TrackTypeName] | None = None
     priority: int = 0
@@ -166,6 +167,10 @@ class SubtitlesRequest(BaseModel):
     match_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     snap_to_frame: bool = False
     audio_path: str | None = None
+    include_gloss: bool = True
+    max_line_chars: int = Field(default=42, ge=12, le=120)
+    max_lines: int = Field(default=2, ge=1, le=4)
+    whisper_language: str | None = None
 
 
 class DialogueCheckRequest(BaseModel):
@@ -182,6 +187,7 @@ class DialogueCheckRequest(BaseModel):
     lookahead: int = Field(default=5, ge=1, le=50)
     record: bool = True
     language: str = "en"
+    max_drift_sec: float = Field(default=0.75, ge=0.0, le=10.0)
 
 
 class DeliverRequest(BaseModel):
@@ -189,3 +195,10 @@ class DeliverRequest(BaseModel):
 
     cut_id: str | None = None
     note: str | None = None
+    # "auto": materialise the real deliverables when media + ffmpeg allow it and
+    # fall back to an explicit degraded placeholder (never silently) otherwise.
+    # "strict": refuse delivery (409) whenever real media cannot be produced.
+    mode: Literal["auto", "strict"] = "auto"
+    force_reassemble: bool = False
+    burn_in: bool = True
+    include_stems: bool = True
