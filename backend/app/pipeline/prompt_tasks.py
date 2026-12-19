@@ -11,10 +11,10 @@ Core compatibility notes for W3/W4:
   actually submitted version.
 - ``nonce`` / ``signature`` stay NULL until core ``POST .../claim`` issues the
   one-time challenge.
-- Core submission currently overwrites ``validation_json`` with
-  ``{"challenge": true}``; a later core change should merge the Q0 structure
-  validation result into ``validation_json`` while keeping the work-order
-  requirements in ``payload_json``.
+- Core submission merges the Q0 structure validation result into
+  ``validation_json`` while preserving the work-order ``requirements`` (see
+  ``app.core.prompt_validation``); the full work-order stays in
+  ``payload_json``.
 """
 
 from __future__ import annotations

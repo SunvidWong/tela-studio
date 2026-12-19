@@ -1,5 +1,5 @@
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints
 
@@ -38,6 +38,17 @@ class PromptTask(BaseModel):
     expected_version: PositiveInt
     prompt: str | None = None
     lease_expires_at: float | None = None
+    series_id: str | None = None
+    episode_id: str | None = None
+    source: str | None = None
+    skill_version: str | None = None
+    author_agent: str | None = None
+    provider: str | None = None
+    model: str | None = None
+    request_id: str | None = None
+    validation: dict[str, Any] | None = None
+    payload: dict[str, Any] | None = None
+    created_at: str | None = None
 
 
 class Lease(BaseModel):

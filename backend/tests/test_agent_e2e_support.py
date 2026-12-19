@@ -20,8 +20,6 @@ from app.audio.qa import AudioMeasurements
 from app.core.auth import provision
 from app.core.config import Settings
 from app.main import create_app
-from app.reviews import migrations as review_migrations
-from app.reviews import repository as review_repository
 from test_pipeline_support import make_valid_storyboard
 
 BASE = "/api/v1"
@@ -317,21 +315,6 @@ def prepare_rendered_shot(env: RestEnv, *, prompt: str = GOOD_PROMPT) -> dict[st
         "job_id": render_doc["job_id"],
         "outcome": outcome,
     }
-
-
-def open_pending_review(
-    app,
-    subject_type: str,
-    subject_id: str,
-    gate: str,
-    expected_version: int,
-    **kwargs,
-):
-    review_migrations.ensure_schema(app.state.db)
-    with app.state.db.write() as db:
-        return review_repository.open_review(
-            db, subject_type, subject_id, gate, expected_version, **kwargs
-        )
 
 
 class FakeAudioProbe:

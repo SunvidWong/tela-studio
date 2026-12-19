@@ -2,6 +2,8 @@
 
 Implemented routes:
 - ``GET  /api/v1/reviews/queue`` (read scope)
+- ``POST /api/v1/reviews`` (review scope; opens a pending Q0/Q1/Q1a/Q2/Q3
+  review row, optimistic ``expected_version`` lock, never auto-passes)
 - ``GET  /api/v1/reviews/{id}`` (read scope)
 - ``POST /api/v1/reviews/{id}/verdict`` (review scope, required
   ``Idempotency-Key``, optimistic ``expected_version`` lock, 409 stale)
@@ -23,6 +25,7 @@ from ..core.errors import Error
 from ..core.models import ApiError
 from . import audit, migrations, repository, vlm
 from .models import (
+    ReviewCreate,
     ReviewGate,
     ReviewRecord,
     ReviewStatus,
@@ -77,6 +80,54 @@ def review_queue(
             status=status,
             series=user.series,
         )
+
+
+@router.post("/reviews", response_model=ReviewRecord, status_code=201)
+def create_review(
+    request: Request,
+    user: Reviewer,
+    body: ReviewCreate,
+    key: OptionalKey = None,
+):
+    """Open a pending review row for a prompt/render/cut subject version.
+
+    Creation always yields a ``pending`` manual review; verdicts (including
+    Q2/Q3) still require ``POST /reviews/{id}/verdict`` from a human reviewer.
+    """
+
+    if body.verdict is not None:
+        raise Error(
+            "invalid_input",
+            422,
+            fields=["verdict"],
+            message="reviews are opened pending; submit a verdict via /reviews/{id}/verdict",
+            gate=str(body.gate),
+        )
+    database = _database(request)
+    content = [request.method, request.url.path, body.model_dump(mode="json")]
+    with database.write() as db:
+
+        def action():
+            ctx = repository.resolve_subject(db, body.subject_type, body.subject_id)
+            user.check(ctx.series_id)
+            record = repository.open_review(
+                db,
+                body.subject_type,
+                body.subject_id,
+                body.gate,
+                body.expected_version,
+                contact_sheet_url=body.contact_sheet_url,
+                evidence=body.evidence,
+                notes=body.notes,
+                tags=body.tags,
+                reason_code=body.reason_code,
+                reviewer=body.reviewer,
+                agent_name=body.agent_name or user.agent,
+            )
+            return record.model_dump(mode="json"), 201
+
+        data, status = idempotency.execute(db, user.id, key, content, action)
+    return JSONResponse(data, status)
 
 
 @router.get("/reviews/{id}", response_model=ReviewRecord)
