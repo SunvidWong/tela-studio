@@ -22,8 +22,11 @@
 | `verify-tools.ps1` | 先 dot-source `env.ps1`，驗證 13+ 個環境變數都指向 P:、P: 工具版本（python/node/git/ffmpeg/ffprobe/tela/ollama）、子行程實際看到的 temp／cache 路徑，以及 Ollama：靜態解析 P: manifests，並啟動一個臨時隔離的 `ollama serve`（127.0.0.1:11499、`OLLAMA_MODELS` 指向 P:）跑 `ollama list`，完成後立即停止。報告存 `<tela-root>\logs\verify-tools.json`。預設不呼叫 11434 上的舊 C: Ollama 服務（避免它在 C: 寫 log）；要檢查可加 `-CheckLegacyService11434`。 |
 | `apply-owner-m0-decisions.ps1` | M0 後續收緊（owner 2026-12-19 item 5）：搬 `C:\Users\user\.tela\models` → `<tela-root>\models\h3`（robocopy + symlink 保留 + 全檔 SHA256 manifest，驗證通過才移除 C: 來源）；收緊 `<tela-root>\secrets` ACL（只留 user/SYSTEM/Administrators，block inheritance）；Ollama 切 P:（停止舊 C: process、停用 Startup shortcut、P: `start-tela-ollama.cmd` + 工作排程 `TelaOllama` AtStartup/SYSTEM，11434）；停用指向 C:\Users\user／舊 ComfyUI/tela 的 19 個舊工作排程（保留 XML 備份、不卸載）。可分段：`-SkipModelMove`／`-SkipAcl`／`-SkipOllama`／`-SkipServices`／`-SkipVerify`，可加 `-RunZeroCScan`。 |
 | `M0-DECISIONS-REPORT.md` | 上述執行的實際盤點、動作、驗證結果、C: 掃描觀察、待 owner 決策與回溯方式（不含敏感內容）。 |
+| `apply-owner-m0-final.ps1` | M0 最終補齊／清理（owner 2026-12-19 item 6）：補齊 H3 text encoder 與 checkpoint/LoRA（P: 自包含、symlink 轉實檔、SHA256 manifest、P: preset）；舊 C: Ollama/tela/ai-film-studio 等資料先備份到 `<archive-root>\c-drive-cleanup-<stamp>` 並驗證（大小＋大檔 SHA256）後才清理；收緊整個 `<tela-root>` ACL（只留 user/SYSTEM/Administrators，secrets 不放大）；停用 cua-driver-serve／NmemMcpGuard-Logon／Parsec Watch／agent-b_*／Redfinger/rf* 等非必要背景任務（備份 XML）；產生 `<tela-root>\config\c-write-allowlist.json`；最終驗證 `tela doctor`、ACL、Ollama 重啟、C: 磁碟。可分段：`-SkipModels`／`-SkipCBackup`／`-SkipCCleanup`／`-SkipAcl`／`-SkipServices`／`-SkipAllowlist`／`-SkipVerify`，可加 `-RunZeroCScan`。 |
+| `c-write-allowlist.json` | 上述 allowlist 的 repo 版本（執行時另寫入 `<tela-root>\config\c-write-allowlist.json`）；列出仍會寫 C: 的 OS／桌面程式與允許的 C: 路徑，以及本次停用的背景項目。不含密鑰。 |
+| `M0-FINAL-REPORT.md` | 上述執行的實際盤點、模型/備份/ACL/服務/allowlist 動作、驗證結果、C: 觀察、回溯與待決策（不含敏感內容）。 |
 
-> 註：`apply-owner-m0-decisions.ps1` 依 owner 2026-12-19 item 5 決策，是唯一會移除 C: 舊 `.tela\models` 來源與停用舊 C: 排程的例外（其餘 M0 腳本仍只唯讀 C:）；詳細結果與回溯見 `M0-DECISIONS-REPORT.md`。
+> 註：`apply-owner-m0-decisions.ps1`（item 5）與 `apply-owner-m0-final.ps1`（item 6）依 owner 2026-12-19 決策，是會移除 C: 舊資料（先備份驗證才刪除）與停用舊背景排程的例外（其餘 M0 腳本仍只唯讀 C:）；詳細結果與回溯見 `M0-DECISIONS-REPORT.md`、`M0-FINAL-REPORT.md`。
 
 ---
 
