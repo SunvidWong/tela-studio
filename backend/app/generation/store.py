@@ -62,6 +62,7 @@ SCHEMA = (
         output_path TEXT,
         engine_sidecar_path TEXT,
         sidecar_path TEXT,
+        sidecar_sha256 TEXT,
         elapsed REAL,
         error TEXT,
         created_at TEXT NOT NULL,
@@ -95,6 +96,12 @@ def init_schema(database: Database) -> None:
     with database.write() as db:
         for statement in SCHEMA:
             db.execute(statement)
+        # Migration for databases created before sidecar checksums were tracked.
+        columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(gen_render)").fetchall()
+        }
+        if "sidecar_sha256" not in columns:
+            db.execute("ALTER TABLE gen_render ADD COLUMN sidecar_sha256 TEXT")
 
 
 def iso_ts(ts: float | None) -> str | None:
@@ -303,6 +310,8 @@ class CoreJobStore:
                             "elapsed": job.result.get("elapsed"),
                             "output": job.result.get("output_path"),
                             "sidecar": job.result.get("sidecar_path"),
+                            "render_sidecar": job.result.get("render_sidecar_path"),
+                            "render_sidecar_sha256": job.result.get("render_sidecar_sha256"),
                         }
                     )
                 if job.state is JobState.CANCELLED:
@@ -334,13 +343,17 @@ class CoreJobStore:
             meta = result.get("metadata") or {}
             db.execute(
                 """UPDATE gen_render SET status='succeeded', output_path=?, engine_sidecar_path=?,
-                elapsed=?, error=NULL, engine_version=COALESCE(engine_version, ?), updated_at=?,
+                elapsed=?, error=NULL, engine_version=COALESCE(engine_version, ?),
+                sidecar_path=COALESCE(?, sidecar_path),
+                sidecar_sha256=COALESCE(?, sidecar_sha256), updated_at=?,
                 finished_at=? WHERE id=?""",
                 (
                     result.get("output_path"),
                     result.get("sidecar_path"),
                     result.get("elapsed"),
                     meta.get("version") if isinstance(meta, Mapping) else None,
+                    result.get("render_sidecar_path"),
+                    result.get("render_sidecar_sha256"),
                     now,
                     now,
                     rid,

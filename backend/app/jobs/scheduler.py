@@ -6,7 +6,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
 
 from app.engine.base import CancelToken, EngineAdapter, EngineError, RenderResult, RenderSpec
 
@@ -70,6 +70,7 @@ class Scheduler:
         worker_id: str = "worker-1",
         gate: JobFilter | None = None,
         default_engine: str | None = None,
+        before_complete: Callable[[Job, RenderResult], Any] | None = None,
     ) -> None:
         self.queue = queue
         self.engines = engines
@@ -79,6 +80,13 @@ class Scheduler:
         self.worker_id = worker_id
         self.gate = gate  # extra admission hook (e.g. Resolve busy, <12GB rule)
         self.default_engine = default_engine
+        # Optional completion barrier invoked after a successful engine render
+        # and strictly *before* the job transitions to succeeded (and before
+        # the success event is appended). If it raises, the job is marked
+        # failed instead of succeeded. A returned object may expose
+        # ``result_updates`` (mapping merged into the stored job result) and
+        # ``rollback()`` (called if the completion transaction fails).
+        self.before_complete = before_complete
         self._last_group: str | None = None
         self._tokens: dict[str, CancelToken] = {}
         self._lock = threading.Lock()
@@ -218,8 +226,35 @@ class Scheduler:
             return RunOutcome(self.queue.mark_cancelled(job.id, token), "cancelled", result)
         if not result.success:
             return self._finish_failure(job, token, result.error or "render failed", result.retryable, result)
+        prepared: Any = None
+        if self.before_complete is not None:
+            try:
+                prepared = self.before_complete(job, result)
+            except Exception as exc:  # noqa: BLE001 - completion hook boundary
+                # The sidecar/artifact was not durably produced: never mark
+                # succeeded and never emit a success event.
+                return self._finish_failure(
+                    job,
+                    token,
+                    f"completion failed: {type(exc).__name__}: {exc}",
+                    False,
+                    result,
+                )
+        rollback = getattr(prepared, "rollback", None) if prepared is not None else None
+        result_payload = result.to_dict()
+        updates = getattr(prepared, "result_updates", None) if prepared is not None else None
+        if isinstance(updates, Mapping):
+            result_payload.update(updates)
+        try:
+            done_job = self.queue.complete(job.id, token, result_payload)
+        except Exception:
+            if callable(rollback):
+                try:
+                    rollback()
+                except Exception:  # noqa: BLE001 - best effort compensation
+                    pass
+            raise
         self._last_group = job.group_key or spec.group_key
-        done_job = self.queue.complete(job.id, token, result.to_dict())
         return RunOutcome(done_job, "succeeded", result)
 
     def _finish_failure(self, job: Job, token: str, message: str, retryable: bool, result: RenderResult | None) -> RunOutcome:
