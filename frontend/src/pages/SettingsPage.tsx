@@ -367,7 +367,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
           <div className="grid-2">
             <Panel title="安全設定" subtitle="MVP 只綁 127.0.0.1＋Agent A 同機；區網開放列上線版（必須 API 金鑰＋反向代理 TLS）。">
               <ul className="plain-list">
-                <li>API base URL：<span className="mono">http://127.0.0.1:7860/api/v1</span>（MVP 僅本機）。</li>
+                <li>API base URL：<span className="mono">http://127.0.0.1:8000/api/v1</span>（MVP 僅本機；core config 預設 port 8000，TELA_PORT 可覆寫；dev 建議走 Vite proxy /api → 8000）。</li>
                 <li>請求頭 <span className="mono">Authorization: Bearer &lt;key&gt;</span>；token 分 scope（read／produce／review／models／train／voice／admin）並可限系列。</li>
                 <li>admin token 只允許 REST／本機、不暴露在 MCP；審核 token 不能改寫生成參數。</li>
                 <li>線上模型 API key 存 <span className="mono"><tela-root>\secrets\</span>（ACL 限制）或環境變數，不入庫、不進 log、不放 C:。</li>

@@ -13,19 +13,30 @@ import {
 } from './mock';
 import type { Series } from './types';
 import type {
+  AgentConnectionOut,
   ApiErrorBody,
+  ApiKeyCreateBody,
+  ApiKeyCreateResult,
+  ApiKeyOut,
   ApprovalCreateBody,
   ApprovalDecisionBody,
   ApprovalDecisionOut,
   ApprovalOut,
   ArtifactListOut,
   ArtifactOut,
+  AssetBlobResult,
+  AssetListFilters,
+  AssetListPage,
+  AssetOut,
   AssembleBody,
   AssembleOut,
   AudioAssetOut,
   AudioDeliveryGateOut,
   AudioGenerationOut,
   AuditReportOut,
+  AuditEventFilters,
+  AuditEventOut,
+  AuditEventsResponse,
   ClaimResponse,
   ClipEditOut,
   CutApproveBody,
@@ -142,7 +153,7 @@ import type {
  *  - `VITE_API_MODE=mock`（預設）：MockTelaApi，不發任何網路請求，頁面使用既有 mock.ts 展示。
  *  - `VITE_API_MODE=live`：HttpTelaApi，fetch + AbortController/timeout + Bearer token。
  *
- * Base URL：`VITE_API_BASE_URL`（預設 `/api/v1`；vite dev server 已把 `/api` proxy 到 127.0.0.1:7860）。
+ * Base URL：`VITE_API_BASE_URL`（預設 `/api/v1`；vite dev server 已把 `/api` proxy 到 127.0.0.1:8000，可用 TELA_PORT／VITE_BACKEND_TARGET 覆寫）。
  * Token：設定頁／Agent 與 API 頁輸入，只存 localStorage（key: tela-api-token）；或開發用環境變數
  * `VITE_TELA_TOKEN`（相容舊名 `VITE_API_TOKEN`）。Token 不會出現在 console／log／DOM。
  */
@@ -488,7 +499,7 @@ export function describeApiError(err: unknown): ApiErrorInfo {
     return {
       title: '無法連線到後端',
       message: err.message,
-      hint: '請確認後端已在 127.0.0.1:7860 啟動、API base URL 正確，且瀏覽器 CORS 設定允許此來源（或改用 Vite dev proxy 的 /api/v1）。',
+      hint: '請確認後端已啟動（core config 預設 127.0.0.1:8000，可用 TELA_PORT 覆寫；計劃書舊值 7860）、API base URL 正確，且瀏覽器 CORS 設定允許此來源（或改用 Vite dev proxy 的 /api/v1；proxy target 可用 VITE_BACKEND_TARGET／TELA_PORT 覆寫）。',
       status: err.status,
       code: err.code,
       auth: false,
@@ -880,6 +891,17 @@ export interface TelaApiClient {
   bakeTrainingSkill(skillId: string, body?: TrainingBakeBody, idempotencyKey?: string): Promise<TrainingBakeOut>;
   retireTrainingSkill(skillId: string, body?: TrainingRetireBody, idempotencyKey?: string): Promise<TrainingSkillOut>;
   exportTrainingSkill(skillId: string, approvalRequestId?: string): Promise<TrainingExportOut>;
+
+  /* Admin / Assets / Audit（W3 admin_api） */
+  listApiKeys(filters?: { status?: string; agent?: string }): Promise<ApiKeyOut[]>;
+  createApiKey(body: ApiKeyCreateBody, idempotencyKey?: string): Promise<ApiKeyCreateResult>;
+  revokeApiKey(keyId: string, idempotencyKey?: string): Promise<ApiKeyOut>;
+  deleteApiKey(keyId: string, idempotencyKey?: string): Promise<ApiKeyOut>;
+  listAgentConnections(): Promise<AgentConnectionOut[]>;
+  listAuditEvents(filters?: AuditEventFilters): Promise<AuditEventsResponse>;
+  listAssets(filters?: AssetListFilters): Promise<AssetListPage>;
+  getAsset(assetId: string): Promise<AssetOut>;
+  fetchAssetBlob(assetId: string, variant: 'thumb' | 'content'): Promise<AssetBlobResult>;
 }
 
 /* ── HttpTelaApi ─────────────────────────────────────────── */
@@ -948,7 +970,10 @@ export class HttpTelaApi implements TelaApiClient {
     return headers;
   }
 
-  async request<T>(path: string, init: RequestOptions = {}): Promise<T> {
+  async requestWithHeaders<T>(
+    path: string,
+    init: RequestOptions = {},
+  ): Promise<{ data: T; headers: Headers; status: number }> {
     const method = init.method ?? 'GET';
     const hasBody = init.body !== undefined;
     const controller = new AbortController();
@@ -987,7 +1012,7 @@ export class HttpTelaApi implements TelaApiClient {
             fields.requestId ?? res.headers.get('X-Request-ID') ?? undefined,
         });
       }
-      return parsed as T;
+      return { data: parsed as T, headers: res.headers, status: res.status };
     } catch (err) {
       if (err instanceof ApiError) throw err;
       if (timedOut) {
@@ -1007,6 +1032,11 @@ export class HttpTelaApi implements TelaApiClient {
     }
   }
 
+  async request<T>(path: string, init: RequestOptions = {}): Promise<T> {
+    const { data } = await this.requestWithHeaders<T>(path, init);
+    return data;
+  }
+
   private get<T>(path: string, options?: RequestOptions): Promise<T> {
     return this.request<T>(path, { ...options, method: 'GET' });
   }
@@ -1021,6 +1051,10 @@ export class HttpTelaApi implements TelaApiClient {
 
   private patch<T>(path: string, body: unknown, options?: RequestOptions): Promise<T> {
     return this.request<T>(path, { ...options, method: 'PATCH', body });
+  }
+
+  private delete<T>(path: string, options?: RequestOptions): Promise<T> {
+    return this.request<T>(path, { ...options, method: 'DELETE' });
   }
 
   private idem(options?: RequestOptions): RequestOptions {
@@ -1842,6 +1876,142 @@ export class HttpTelaApi implements TelaApiClient {
       : '';
     return this.get<TrainingExportOut>(`/training/skills/${encodeURIComponent(skillId)}/export${qs}`);
   }
+
+  /* Admin / Assets / Audit（W3 admin_api） */
+
+  listApiKeys(filters: { status?: string; agent?: string } = {}): Promise<ApiKeyOut[]> {
+    const params = new URLSearchParams();
+    if (filters.status) params.set('status', filters.status);
+    if (filters.agent) params.set('agent', filters.agent);
+    const qs = params.toString();
+    return this.get<ApiKeyOut[]>(`/api-keys${qs ? `?${qs}` : ''}`);
+  }
+
+  createApiKey(body: ApiKeyCreateBody, idempotencyKey?: string): Promise<ApiKeyCreateResult> {
+    // 後端刻意不把建立結果寫進 idempotency 表（避免存明文 key）；
+    // 仍帶 Idempotency-Key header 以維持寫入請求一致，header 會被後端忽略。
+    return this.post<ApiKeyCreateResult>('/api-keys', body, this.idem({ idempotencyKey }));
+  }
+
+  revokeApiKey(keyId: string, idempotencyKey?: string): Promise<ApiKeyOut> {
+    return this.post<ApiKeyOut>(
+      `/api-keys/${encodeURIComponent(keyId)}/revoke`,
+      undefined,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  deleteApiKey(keyId: string, idempotencyKey?: string): Promise<ApiKeyOut> {
+    return this.delete<ApiKeyOut>(
+      `/api-keys/${encodeURIComponent(keyId)}`,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  listAgentConnections(): Promise<AgentConnectionOut[]> {
+    return this.get<AgentConnectionOut[]>('/agents/connections');
+  }
+
+  listAuditEvents(filters: AuditEventFilters = {}): Promise<AuditEventsResponse> {
+    const params = new URLSearchParams();
+    if (filters.limit !== undefined) params.set('limit', String(filters.limit));
+    if (filters.after !== undefined && filters.after !== null) params.set('after', String(filters.after));
+    if (filters.type) params.set('type', filters.type);
+    if (filters.actor) params.set('actor', filters.actor);
+    if (filters.from) params.set('from', filters.from);
+    if (filters.to) params.set('to', filters.to);
+    if (filters.series) params.set('series', filters.series);
+    const qs = params.toString();
+    return this.get<AuditEventsResponse>(`/audit/events${qs ? `?${qs}` : ''}`);
+  }
+
+  async listAssets(filters: AssetListFilters = {}): Promise<AssetListPage> {
+    const limit = filters.limit ?? 24;
+    const offset = filters.offset ?? 0;
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (filters.kind && filters.kind.trim()) params.set('kind', filters.kind.trim());
+    const { data, headers } = await this.requestWithHeaders<AssetOut[]>(
+      `/assets?${params.toString()}`,
+    );
+    const items = Array.isArray(data) ? data : [];
+    const totalHeader = headers.get('X-Total-Count');
+    const nextHeader = headers.get('X-Next-Offset');
+    const limitHeader = headers.get('X-Limit');
+    const offsetHeader = headers.get('X-Offset');
+    const parseHeaderNumber = (raw: string | null): number | null => {
+      if (raw === null || raw.trim() === '') return null;
+      const value = Number(raw);
+      return Number.isFinite(value) && value >= 0 ? value : null;
+    };
+    const total = parseHeaderNumber(totalHeader);
+    const nextOffsetHeader = parseHeaderNumber(nextHeader);
+    const headersAvailable = total !== null || nextOffsetHeader !== null;
+    return {
+      items,
+      total,
+      limit: parseHeaderNumber(limitHeader) ?? limit,
+      offset: parseHeaderNumber(offsetHeader) ?? offset,
+      nextOffset: nextOffsetHeader ?? (items.length === limit ? offset + items.length : null),
+      headersAvailable,
+    };
+  }
+
+  getAsset(assetId: string): Promise<AssetOut> {
+    return this.get<AssetOut>(`/assets/${encodeURIComponent(assetId)}`);
+  }
+
+  async fetchAssetBlob(assetId: string, variant: 'thumb' | 'content'): Promise<AssetBlobResult> {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
+    try {
+      const token = currentToken();
+      const res = await fetch(
+        this.url(`/assets/${encodeURIComponent(assetId)}/${variant}`),
+        {
+          method: 'GET',
+          headers: {
+            Accept: '*/*',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          signal: controller.signal,
+        },
+      );
+      if (!res.ok) {
+        const text = await res.text();
+        let parsed: unknown;
+        try {
+          parsed = text ? JSON.parse(text) : undefined;
+        } catch {
+          parsed = undefined;
+        }
+        const fields = extractErrorFields(res.status, parsed);
+        throw new ApiError(res.status, fields.code, fields.message, {
+          details: fields.details,
+          requestId: fields.requestId ?? res.headers.get('X-Request-ID') ?? undefined,
+        });
+      }
+      const blob = await res.blob();
+      return {
+        blob,
+        contentType:
+          res.headers.get('Content-Type') || blob.type || 'application/octet-stream',
+      };
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      if (timedOut) {
+        throw new ApiError(0, 'timeout', `請求逾時（${this.timeoutMs / 1000}s）`, { kind: 'timeout' });
+      }
+      throw new ApiError(0, 'network_error', '無法讀取 asset 內容或請求被瀏覽器 CORS 封鎖', {
+        kind: 'network',
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
 }
 
 /* ── MockTelaApi（預設；不發網路請求） ───────────────────── */
@@ -2624,9 +2794,342 @@ function mockArtifact(
   };
 }
 
+/* ── Admin / Assets / Audit mock helpers（不發 HTTP） ─────── */
+
+const MOCK_SCOPES = ['read', 'produce', 'review', 'models', 'train', 'voice', 'admin'] as const;
+
+function cloneApiKey(key: ApiKeyOut): ApiKeyOut {
+  return {
+    ...key,
+    scopes: [...key.scopes],
+    series_scope: key.series_scope === null ? null : [...key.series_scope],
+  };
+}
+
+function initialMockApiKeys(): ApiKeyOut[] {
+  const base = {
+    last_used_at: null,
+    key_prefix: null as string | null,
+    key_hint: null as string | null,
+    created_by: 'mock-admin',
+    revoked_at: null,
+    revoked_by: null,
+  };
+  return [
+    {
+      ...base,
+      id: 'key_mock_agent-a',
+      name: 'Agent A Key',
+      agent: 'agent-a',
+      agent_name: 'agent-a',
+      scopes: ['read', 'produce', 'review'],
+      series_scope: ['ollie'],
+      rate_limit: 60,
+      daily_write_limit: 500,
+      last_used_at: '2026-12-19T09:55:00Z',
+      status: 'active',
+      key_prefix: 'tela_moc',
+      key_hint: 'tela_moc…',
+      created_at: '2026-12-19T08:00:00Z',
+    },
+    {
+      ...base,
+      id: 'key_mock_agent-b',
+      name: 'agent-b Worker Key',
+      agent: 'agent-b-worker',
+      agent_name: 'agent-b-worker',
+      scopes: ['read', 'produce', 'models'],
+      series_scope: null,
+      rate_limit: 120,
+      daily_write_limit: 1000,
+      last_used_at: '2026-12-19T09:58:00Z',
+      status: 'active',
+      key_prefix: 'tela_moc',
+      key_hint: 'tela_moc…',
+      created_at: '2026-12-19T08:10:00Z',
+    },
+    {
+      ...base,
+      id: 'key_mock_old',
+      name: 'Old Agent C Key',
+      agent: 'agent-c',
+      agent_name: 'agent-c',
+      scopes: ['read'],
+      series_scope: ['ollie'],
+      rate_limit: 30,
+      daily_write_limit: 200,
+      status: 'revoked',
+      key_prefix: 'tela_old',
+      key_hint: 'tela_old…',
+      created_at: '2026-12-18T08:00:00Z',
+      revoked_at: '2026-12-18T12:00:00Z',
+      revoked_by: 'mock-admin',
+    },
+  ];
+}
+
+function initialMockAuditEvents(): AuditEventOut[] {
+  return [
+    {
+      cursor: 1,
+      series_id: null,
+      type: 'api_key.created',
+      target: 'key_mock_agent-a',
+      actor: 'mock-admin',
+      payload: { api_key_id: 'key_mock_agent-a', agent: 'agent-a', key_prefix: 'tela_moc', actor: 'mock-admin' },
+      created_at: '2026-12-19T08:00:00Z',
+    },
+    {
+      cursor: 2,
+      series_id: 'ollie',
+      type: 'episode.produce_planned',
+      target: 'EP07',
+      actor: 'agent-a',
+      payload: { episode_id: 'EP07', script_version: 4, status: 'planned', actor: 'agent-a' },
+      created_at: '2026-12-19T09:00:00Z',
+    },
+    {
+      cursor: 3,
+      series_id: 'ollie',
+      type: 'approval.requested',
+      target: 'apr_mock_1',
+      actor: 'agent-b-worker',
+      payload: { approval_id: 'apr_mock_1', type: 'voice_clone', requested_by: 'agent-b-worker' },
+      created_at: '2026-12-19T09:20:00Z',
+    },
+    {
+      cursor: 4,
+      series_id: 'ollie',
+      type: 'job.queued',
+      target: 'job_mock_1',
+      actor: 'agent-a',
+      payload: { job_id: 'job_mock_1', priority: 0, actor: 'agent-a' },
+      created_at: '2026-12-19T09:30:00Z',
+    },
+    {
+      cursor: 5,
+      series_id: null,
+      type: 'api_key.revoked',
+      target: 'key_mock_old',
+      actor: 'mock-admin',
+      payload: { api_key_id: 'key_mock_old', agent: 'agent-c', status: 'revoked', actor: 'mock-admin' },
+      created_at: '2026-12-19T09:40:00Z',
+    },
+    {
+      cursor: 6,
+      series_id: 'ollie',
+      type: 'voice.consent_revoked',
+      target: 'voice_mock_2',
+      actor: 'mock-admin',
+      payload: { voice_id: 'voice_mock_2', cascaded_audio_assets: ['dub_mock_asset'], actor: 'mock-admin' },
+      created_at: '2026-12-19T09:50:00Z',
+    },
+  ];
+}
+
+function createMockAssets(): AssetOut[] {
+  return [
+    {
+      id: 'audio_m1',
+      kind: 'audio_asset',
+      type: 'music',
+      asset_type: 'music',
+      version: 1,
+      status: 'ready',
+      license_status: 'unverified',
+      series_id: 'ollie',
+      episode_id: 'EP07',
+      provider: 'fake-ace-step',
+      model: 'ace-step-1.5-fake',
+      prompt: 'light acoustic ukulele, glockenspiel, storybook, warm',
+      language: 'en',
+      duration_sec: 12.25,
+      lufs: -19.4,
+      true_peak_db: -1.2,
+      sha256: 'a'.repeat(64),
+      size_bytes: 204800,
+      path: 'library/music/m1.wav',
+      content_url: '/api/v1/assets/audio_m1/content',
+      thumb_url: '/api/v1/assets/audio_m1/thumb',
+      metadata: { placeholder: true, tags: ['jingle'] },
+      created_by: 'mock',
+      created_at: '2026-12-19T10:00:00Z',
+      updated_at: '2026-12-19T10:00:00Z',
+    },
+    {
+      id: 'sfx_garden_v1',
+      kind: 'audio_asset',
+      type: 'sfx',
+      asset_type: 'sfx',
+      version: 1,
+      status: 'ready',
+      license_status: 'verified',
+      series_id: 'ollie',
+      episode_id: 'EP07',
+      provider: 'fake-sfx-step',
+      model: 'sfx-fake',
+      prompt: 'leaf rustle and small bird chirp',
+      duration_sec: 2.5,
+      sha256: 'b'.repeat(64),
+      size_bytes: 40960,
+      path: 'library/sfx/garden_v1.wav',
+      content_url: '/api/v1/assets/sfx_garden_v1/content',
+      thumb_url: '/api/v1/assets/sfx_garden_v1/thumb',
+      metadata: { placeholder: true },
+      created_by: 'mock',
+      created_at: '2026-12-19T10:05:00Z',
+      updated_at: '2026-12-19T10:05:00Z',
+    },
+    {
+      id: 'art_ep07_srt',
+      kind: 'delivery_artifact',
+      type: 'srt',
+      artifact_kind: 'srt',
+      version: 1,
+      status: 'ready',
+      series_id: 'ollie',
+      episode_id: 'EP07',
+      cut_id: 'cut_mock_ep07_v1',
+      cut_version: 1,
+      sha256: 'c'.repeat(64),
+      size_bytes: 512,
+      path: 'projects/ollie/episodes/EP07/out/EP07.srt',
+      content_url: '/api/v1/assets/art_ep07_srt/content',
+      thumb_url: '/api/v1/assets/art_ep07_srt/thumb',
+      metadata: { note: 'subs' },
+      created_by: 'mock',
+      created_at: '2026-12-19T10:10:00Z',
+    },
+    {
+      id: 'r_ep07_frame',
+      kind: 'render',
+      type: 'first_frame',
+      render_type: 'first_frame',
+      version: 1,
+      status: 'succeeded',
+      stale: false,
+      series_id: 'ollie',
+      shot_id: 'EP07-03',
+      path: 'projects/ollie/episodes/EP07/ff/ff03_v1.png',
+      content_url: '/api/v1/assets/r_ep07_frame/content',
+      thumb_url: '/api/v1/assets/r_ep07_frame/thumb',
+      metadata: { seed: 7, frames: 1, fps: 24, engine: 'mock' },
+      created_at: '2026-12-19T10:15:00Z',
+      updated_at: '2026-12-19T10:15:00Z',
+    },
+    {
+      id: 'r_ep07_clip',
+      kind: 'render',
+      type: 'video',
+      render_type: 'video',
+      version: 1,
+      status: 'succeeded',
+      stale: false,
+      series_id: 'ollie',
+      shot_id: 'EP07-03',
+      path: 'projects/ollie/episodes/EP07/clips/clip03_v1.mp4',
+      content_url: '/api/v1/assets/r_ep07_clip/content',
+      thumb_url: '/api/v1/assets/r_ep07_clip/thumb',
+      metadata: { seed: 7, frames: 294, fps: 24, engine: 'mock' },
+      created_at: '2026-12-19T10:20:00Z',
+      updated_at: '2026-12-19T10:20:00Z',
+    },
+    {
+      id: 'voice_mock_1',
+      kind: 'voice_profile',
+      type: 'voice',
+      name: 'Ollie 聲音卡',
+      role: 'ollie',
+      language: 'en',
+      description: '明亮、慢速、清楚咬字的兒童英語教學旁白',
+      status: 'active',
+      provider: 'fake-qwen3-tts',
+      model: 'qwen3-tts-fake',
+      path: 'library/voices/ollie_ref.wav',
+      content_url: '/api/v1/assets/voice_mock_1/content',
+      thumb_url: '/api/v1/assets/voice_mock_1/thumb',
+      consent_hash_present: true,
+      consent_scope: ['dubbing', 'clone'],
+      expires_at: '2027-12-31',
+      metadata: {},
+      created_by: 'mock',
+      created_at: '2026-12-19T10:25:00Z',
+      updated_at: '2026-12-19T10:25:00Z',
+    },
+  ];
+}
+
+function mockAssetBlob(asset: AssetOut | undefined, variant: 'thumb' | 'content', assetId: string): Blob {
+  if (variant === 'thumb') {
+    return new Blob(
+      [
+        `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180"><rect width="320" height="180" fill="#111827"/><text x="160" y="96" font-family="sans-serif" font-size="12" fill="#9ca3af" text-anchor="middle">MOCK ${assetId}</text></svg>`,
+      ],
+      { type: 'image/svg+xml' },
+    );
+  }
+  const path = asset?.path ?? '';
+  const ext = path.includes('.') ? path.slice(path.lastIndexOf('.') + 1).toLowerCase() : '';
+  if (['srt', 'ass', 'txt', 'json', 'edl', 'fcpxml'].includes(ext)) {
+    return new Blob([`（mock）asset ${assetId} 內容預覽\n`], { type: 'text/plain; charset=utf-8' });
+  }
+  if (['mp4', 'mov', 'webm'].includes(ext) || asset?.type === 'video') {
+    return new Blob(['mock-mp4-bytes'], { type: 'video/mp4' });
+  }
+  if (['wav', 'mp3', 'm4a', 'flac'].includes(ext) || asset?.kind === 'audio_asset' || asset?.kind === 'voice_profile') {
+    return new Blob(['RIFFmockWAVE'], { type: 'audio/wav' });
+  }
+  if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext) || asset?.type === 'first_frame') {
+    return new Blob(['mock-png-bytes'], { type: 'image/png' });
+  }
+  return new Blob([`mock binary ${assetId}`], { type: 'application/octet-stream' });
+}
+
+function parseMockTimeBound(name: string, value: string, end: boolean): number {
+  const text = value.trim();
+  if (!text) {
+    throw new ApiError(422, 'invalid_input', 'invalid_input', { details: { fields: [name] } });
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    const start = Date.parse(`${text}T00:00:00.000Z`);
+    if (!Number.isFinite(start)) {
+      throw new ApiError(422, 'invalid_input', 'invalid_input', { details: { fields: [name] } });
+    }
+    return end ? start + 86_400_000 - 1 : start;
+  }
+  const normalized = /[zZ]$/.test(text) ? text.slice(0, -1) + 'Z' : text;
+  const parsed = Date.parse(normalized);
+  if (!Number.isFinite(parsed)) {
+    throw new ApiError(422, 'invalid_input', 'invalid_input', { details: { fields: [name] } });
+  }
+  return end && parsed % 1000 === 0 ? parsed + 999 : parsed;
+}
+
 class MockTelaApi implements TelaApiClient {
   mode = 'mock' as const;
   baseUrl = '/api/v1（mock，不發網路請求）';
+  private apiKeys: ApiKeyOut[] = initialMockApiKeys();
+  private auditEvents: AuditEventOut[] = initialMockAuditEvents();
+  private auditCursor = this.auditEvents.reduce((max, event) => Math.max(max, event.cursor), 0);
+  private assets: AssetOut[] = createMockAssets();
+
+  private appendMockAudit(
+    type: string,
+    target: string,
+    payload: Record<string, unknown>,
+    options: { seriesId?: string | null; actor?: string | null } = {},
+  ): void {
+    this.auditCursor += 1;
+    this.auditEvents.push({
+      cursor: this.auditCursor,
+      series_id: options.seriesId ?? null,
+      type,
+      target,
+      actor: options.actor ?? 'mock-admin',
+      payload,
+      created_at: new Date().toISOString(),
+    });
+  }
 
   private fail(status: number, code: string, message?: string): never {
     throw new ApiError(status, code, message);
@@ -4048,6 +4551,281 @@ class MockTelaApi implements TelaApiClient {
       approved: true,
     };
   }
+
+  /* Admin / Assets / Audit（W3 admin_api，mock；不發 HTTP） */
+
+  async listApiKeys(filters: { status?: string; agent?: string } = {}): Promise<ApiKeyOut[]> {
+    await delay(20);
+    return this.apiKeys
+      .filter((key) => {
+        if (filters.status && key.status !== filters.status) return false;
+        if (filters.agent && key.agent_name !== filters.agent) return false;
+        return true;
+      })
+      .map(cloneApiKey);
+  }
+
+  async createApiKey(body: ApiKeyCreateBody): Promise<ApiKeyCreateResult> {
+    await delay(120);
+    const agent = (body.agent ?? '').trim();
+    if (!agent || agent.length > 120) {
+      throw new ApiError(422, 'invalid_input', 'invalid_input', {
+        details: { fields: [['body', 'agent']] },
+      });
+    }
+    const scopes: string[] = [];
+    for (const raw of body.scopes ?? []) {
+      const scope = String(raw).trim();
+      if (!MOCK_SCOPES.includes(scope as (typeof MOCK_SCOPES)[number])) {
+        throw new ApiError(422, 'invalid_input', 'invalid_input', {
+          details: { fields: [['body', 'scopes']] },
+        });
+      }
+      if (!scopes.includes(scope)) scopes.push(scope);
+    }
+    if (scopes.length === 0) {
+      throw new ApiError(422, 'invalid_input', 'invalid_input', {
+        details: { fields: [['body', 'scopes']] },
+      });
+    }
+    const rateLimit = body.rate_limit ?? 60;
+    const dailyLimit = body.daily_write_limit ?? 1000;
+    if (!Number.isFinite(rateLimit) || rateLimit < 0 || rateLimit > 1_000_000) {
+      throw new ApiError(422, 'invalid_input', 'invalid_input', {
+        details: { fields: [['body', 'rate_limit']] },
+      });
+    }
+    if (!Number.isFinite(dailyLimit) || dailyLimit < 0 || dailyLimit > 10_000_000) {
+      throw new ApiError(422, 'invalid_input', 'invalid_input', {
+        details: { fields: [['body', 'daily_write_limit']] },
+      });
+    }
+    const seriesScope = body.series_scope ?? null;
+    if (seriesScope !== null && (!Array.isArray(seriesScope) || seriesScope.some((item) => typeof item !== 'string' || !item.trim()))) {
+      throw new ApiError(422, 'invalid_input', 'invalid_input', {
+        details: { fields: [['body', 'series_scope']] },
+      });
+    }
+    const token = `tela_mock_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}${'x'.repeat(12)}`;
+    const keyId = `key_mock_${Date.now().toString(36)}`;
+    const prefix = token.slice(0, 8);
+    const name = (body.name ?? '').trim() || agent;
+    const now = new Date().toISOString();
+    const stored: ApiKeyOut = {
+      id: keyId,
+      name,
+      agent,
+      agent_name: agent,
+      scopes,
+      series_scope: seriesScope ? [...seriesScope] : null,
+      rate_limit: rateLimit,
+      daily_write_limit: dailyLimit,
+      last_used_at: null,
+      status: 'active',
+      key_prefix: prefix,
+      key_hint: `${prefix}…`,
+      created_at: now,
+      created_by: 'mock-admin',
+      revoked_at: null,
+      revoked_by: null,
+    };
+    this.apiKeys = [stored, ...this.apiKeys];
+    this.appendMockAudit('api_key.created', keyId, {
+      api_key_id: keyId,
+      name,
+      agent,
+      scopes,
+      series_scope: seriesScope,
+      key_prefix: prefix,
+      actor: 'mock-admin',
+      created_by: 'mock-admin',
+    });
+    // 只有這個建立回應帶明文 token；內部列表只存 prefix/hint。
+    return { ...cloneApiKey(stored), key: token, token };
+  }
+
+  private revokeMockKey(keyId: string): ApiKeyOut {
+    const key = this.apiKeys.find((item) => item.id === keyId);
+    if (!key) {
+      throw new ApiError(404, 'not_found', 'not_found', {
+        details: { resource: 'api_key', id: keyId },
+      });
+    }
+    if (key.status !== 'revoked') {
+      key.status = 'revoked';
+      key.revoked_at = new Date().toISOString();
+      key.revoked_by = 'mock-admin';
+      this.appendMockAudit('api_key.revoked', key.id, {
+        api_key_id: key.id,
+        agent: key.agent_name,
+        name: key.name,
+        status: 'revoked',
+        actor: 'mock-admin',
+        revoked_by: 'mock-admin',
+        revoked_at: key.revoked_at,
+      });
+    }
+    return cloneApiKey(key);
+  }
+
+  async revokeApiKey(keyId: string): Promise<ApiKeyOut> {
+    await delay(100);
+    return this.revokeMockKey(keyId);
+  }
+
+  async deleteApiKey(keyId: string): Promise<ApiKeyOut> {
+    await delay(100);
+    return this.revokeMockKey(keyId);
+  }
+
+  async listAgentConnections(): Promise<AgentConnectionOut[]> {
+    await delay(20);
+    return this.apiKeys.map((key) => ({
+      id: key.id,
+      agent: key.agent,
+      agent_name: key.agent_name,
+      name: key.name,
+      scopes: [...key.scopes],
+      series_scope: key.series_scope === null ? null : [...key.series_scope],
+      rate_limit: key.rate_limit,
+      daily_write_limit: key.daily_write_limit,
+      status: key.status,
+      last_used_at: key.last_used_at,
+      key_prefix: key.key_prefix,
+      key_hint: key.key_hint,
+      created_at: key.created_at,
+      revoked_at: key.revoked_at,
+    }));
+  }
+
+  async listAuditEvents(filters: AuditEventFilters = {}): Promise<AuditEventsResponse> {
+    await delay(20);
+    const limit = filters.limit ?? 100;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw new ApiError(422, 'invalid_input', 'invalid_input', {
+        details: { fields: [['query', 'limit']] },
+      });
+    }
+    if (filters.after !== undefined && filters.after !== null && (!Number.isInteger(filters.after) || filters.after < 0)) {
+      throw new ApiError(422, 'invalid_input', 'invalid_input', {
+        details: { fields: [['query', 'after']] },
+      });
+    }
+    const validateText = (name: string, value: string | undefined): string | null => {
+      if (value === undefined) return null;
+      const text = value.trim();
+      if (!text || text.length > 120 || /[\x00-\x1f\x7f]/.test(text)) {
+        throw new ApiError(422, 'invalid_input', 'invalid_input', { details: { fields: [[name]] } });
+      }
+      return text;
+    };
+    const typeFilter = validateText('type', filters.type);
+    const actorFilter = validateText('actor', filters.actor);
+    const seriesFilter = validateText('series', filters.series);
+    const fromMs = filters.from ? parseMockTimeBound('from', filters.from, false) : null;
+    const toMs = filters.to ? parseMockTimeBound('to', filters.to, true) : null;
+    if (fromMs !== null && toMs !== null && fromMs > toMs) {
+      throw new ApiError(422, 'invalid_input', 'invalid_input', {
+        details: { fields: ['from', 'to'] },
+      });
+    }
+    const rows = this.auditEvents
+      .filter((event) => {
+        if (filters.after !== undefined && filters.after !== null && event.cursor <= filters.after) return false;
+        if (typeFilter) {
+          if (event.type !== typeFilter && !event.type.startsWith(`${typeFilter}.`)) return false;
+        }
+        if (actorFilter && event.actor !== actorFilter) return false;
+        if (seriesFilter && event.series_id !== seriesFilter) return false;
+        if (fromMs !== null || toMs !== null) {
+          const created = event.created_at ? Date.parse(event.created_at) : NaN;
+          if (!Number.isFinite(created)) return false;
+          if (fromMs !== null && created < fromMs) return false;
+          if (toMs !== null && created > toMs) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => a.cursor - b.cursor);
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit);
+    const lastCursor = page.length > 0 ? page[page.length - 1].cursor : filters.after ?? null;
+    return {
+      events: page,
+      count: page.length,
+      limit,
+      cursor: lastCursor,
+      next_cursor: lastCursor,
+      after: filters.after ?? null,
+      has_more: hasMore,
+    };
+  }
+
+  async listAssets(filters: AssetListFilters = {}): Promise<AssetListPage> {
+    await delay(20);
+    const limit = filters.limit ?? 24;
+    const offset = filters.offset ?? 0;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw new ApiError(422, 'invalid_input', 'invalid_input', {
+        details: { fields: [['query', 'limit']] },
+      });
+    }
+    if (!Number.isInteger(offset) || offset < 0) {
+      throw new ApiError(422, 'invalid_input', 'invalid_input', {
+        details: { fields: [['query', 'offset']] },
+      });
+    }
+    let rows = this.assets
+      .filter((asset) => {
+        if (!filters.kind || !filters.kind.trim()) return true;
+        const wanted = filters.kind.trim().toLowerCase();
+        return [asset.kind, asset.type, asset.artifact_kind]
+          .filter((value): value is string => typeof value === 'string')
+          .some((value) => value.toLowerCase() === wanted);
+      })
+      .slice()
+      .sort((a, b) => {
+        const aTime = a.updated_at ?? a.created_at ?? '';
+        const bTime = b.updated_at ?? b.created_at ?? '';
+        if (aTime !== bTime) return aTime < bTime ? 1 : -1;
+        if (a.kind !== b.kind) return a.kind < b.kind ? 1 : -1;
+        return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+      });
+    const total = rows.length;
+    const page = rows.slice(offset, offset + limit);
+    rows = page;
+    const nextOffset = offset + page.length < total ? offset + page.length : null;
+    return {
+      items: rows,
+      total,
+      limit,
+      offset,
+      nextOffset,
+      headersAvailable: true,
+    };
+  }
+
+  async getAsset(assetId: string): Promise<AssetOut> {
+    await delay(20);
+    const asset = this.assets.find((item) => item.id === assetId);
+    if (!asset) {
+      throw new ApiError(404, 'not_found', 'not_found', {
+        details: { resource: 'asset', id: assetId },
+      });
+    }
+    return asset;
+  }
+
+  async fetchAssetBlob(assetId: string, variant: 'thumb' | 'content'): Promise<AssetBlobResult> {
+    await delay(20);
+    const asset = this.assets.find((item) => item.id === assetId);
+    if (!asset) {
+      throw new ApiError(404, 'not_found', 'not_found', {
+        details: { resource: variant === 'thumb' ? 'asset' : 'asset_content', id: assetId },
+      });
+    }
+    const blob = mockAssetBlob(asset, variant, assetId);
+    return { blob, contentType: blob.type || 'application/octet-stream' };
+  }
 }
 
 /* ── SSE helper（fetch stream；帶 Bearer，避免 EventSource 不能帶 Authorization 的限制） ── */
@@ -4244,6 +5022,19 @@ export function eventsUrl(since = 0): string {
 /** Artifact 內容 URL（GET /episodes/{ep}/artifacts/{id}/content；下載連結需自行帶 Bearer token 或走同源 proxy）。 */
 export function artifactContentUrl(episodeId: string, artifactId: string): string {
   return `${getApiBaseUrl()}/episodes/${encodeURIComponent(episodeId)}/artifacts/${encodeURIComponent(artifactId)}/content`;
+}
+
+/**
+ * Asset 縮圖／內容端點路徑（不含 token，也不含 query token）。
+ * 端點需要 Authorization: Bearer，瀏覽器不能直接把 token 放 URL；實際讀取一律透過
+ * api.fetchAssetBlob()（fetch + Authorization）取得 Blob 後再建立 blob: URL。
+ */
+export function assetBlobPath(
+  assetId: string,
+  variant: 'thumb' | 'content' = 'thumb',
+  baseUrl: string = getApiBaseUrl(),
+): string {
+  return `${normalizeBaseUrl(baseUrl)}/assets/${encodeURIComponent(assetId)}/${variant}`;
 }
 
 /* ── 工廠與全域單例 ─────────────────────────────────────── */

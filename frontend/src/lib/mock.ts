@@ -94,7 +94,7 @@ export const SESSION_CONTEXT = {
   seriesId: 'ollie',
   episodeId: 'EP07',
   mode: 'mock' as const,
-  backendUrl: 'http://127.0.0.1:7860/api/v1',
+  backendUrl: 'http://127.0.0.1:8000/api/v1',
   boundHost: '127.0.0.1（MVP 僅本機）',
 };
 
@@ -1379,7 +1379,7 @@ export const MCP_TOOLS: McpTool[] = [
 ];
 
 export const AGENT_CONNECTIONS: AgentConnection[] = [
-  { id: 'agent-a', name: 'Agent A', transport: 'Streamable HTTP', state: 'connected', lastSeen: '12 秒前', tokenLabel: 'tela_agent_agent-a_••••a1f0', note: 'Settings → MCP servers 加入一次；Bot：agent-a bot tools add http://127.0.0.1:7860/mcp --name tela-studio' },
+  { id: 'agent-a', name: 'Agent A', transport: 'Streamable HTTP', state: 'connected', lastSeen: '12 秒前', tokenLabel: 'tela_agent_agent-a_••••a1f0', note: 'Settings → MCP servers 加入一次；Bot：agent-a bot tools add http://127.0.0.1:8000/mcp --name tela-studio' },
   { id: 'agent-b', name: 'agent-b', transport: 'Streamable HTTP / REST', state: 'connected', lastSeen: '3 秒前', tokenLabel: 'tela_agent_agent-b_••••4c2b', note: 'Bearer header；本次前端骨架即由 agent-b worker 產出。' },
   { id: 'agent-c', name: 'Agent C', transport: 'Streamable HTTP', state: 'idle', lastSeen: '18 分鐘前', tokenLabel: 'tela_agent_agent-c_••••9e77', note: 'config.yaml → mcp_servers: 加入 endpoint 與 token。' },
   { id: 'claude-code', name: 'Claude Code / Codex', transport: 'stdio（tela-studio-mcp）', state: 'disconnected', lastSeen: '—', tokenLabel: '（未設定）', note: '不支援 MCP 時直接用 REST／OpenAPI。' },

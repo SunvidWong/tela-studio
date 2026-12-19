@@ -27,53 +27,16 @@ import { api, streamTelaEvents } from '../lib/api';
 import type { EventItemOut } from '../lib/backendTypes';
 import { ApiConnectionPanel } from '../components/ApiConnectionPanel';
 import { ErrorBlock } from '../components/LiveStates';
+import { AGENT_SNIPPETS } from '../lib/agentSnippets';
+import { LiveAgentApiPage } from './live/LiveAgentApiPage';
 
 type TabId = 'mcp' | 'tokens' | 'approvals' | 'api';
 
-const SNIPPETS: { id: string; title: string; text: string }[] = [
-  {
-    id: 'agent-a',
-    title: 'Agent A（Settings → MCP servers，或 Bot 指令）',
-    text: `# Agent A Settings → MCP servers 加入一次，所有 agent 共用\nagent-a bot tools add http://127.0.0.1:7860/mcp --name tela-studio\nagent-a mcp list   # 驗證`,
-  },
-  {
-    id: 'agent-b',
-    title: 'agent-b（Streamable HTTP 或 REST／OpenAPI）',
-    text: `{
-  "mcpServers": {
-    "tela-studio": {
-      "type": "http",
-      "url": "http://127.0.0.1:7860/mcp",
-      "headers": { "Authorization": "Bearer \${TELA_TOKEN}" }
-    }
-  }
-}`,
-  },
-  {
-    id: 'agent-c',
-    title: 'Agent C（config.yaml → mcp_servers）',
-    text: `mcp_servers:
-  tela-studio:
-    url: http://127.0.0.1:7860/mcp
-    headers:
-      Authorization: Bearer \${TELA_TOKEN}`,
-  },
-  {
-    id: 'claude',
-    title: 'Claude Code／Codex（stdio 啟動 tela-studio-mcp）',
-    text: `{
-  "mcpServers": {
-    "tela-studio": {
-      "command": "tela-studio-mcp",
-      "args": ["--stdio"],
-      "env": { "TELA_TOKEN": "\${TELA_TOKEN}" }
-    }
-  }
-}`,
-  },
-];
+export function AgentApiPage(props: PageProps) {
+  return api.mode === 'live' ? <LiveAgentApiPage {...props} /> : <MockAgentApiPage {...props} />;
+}
 
-export function AgentApiPage({ onNavigate }: PageProps) {
+function MockAgentApiPage({ onNavigate }: PageProps) {
   const [tab, setTab] = useState<TabId>('mcp');
   const [tokens, setTokens] = useState<AgentToken[]>(AGENT_TOKENS.map((t) => ({ ...t })));
   const [approvals, setApprovals] = useState<ApprovalRequest[]>(APPROVALS);
@@ -293,7 +256,7 @@ export function AgentApiPage({ onNavigate }: PageProps) {
             <button type="button" className="btn" onClick={() => pushNotice('已測試連線：POST /mcp studio_status → 200 OK（引擎 ready、佇列 4、待審 4；mock）')}>
               測試連線（studio_status）
             </button>
-            <button type="button" className="btn" onClick={() => pushNotice('已開啟 OpenAPI 3.1：GET http://127.0.0.1:7860/openapi.json（mock，不發真實請求）')}>
+            <button type="button" className="btn" onClick={() => pushNotice('已開啟 OpenAPI 3.1：GET http://127.0.0.1:8000/openapi.json（mock，不發真實請求）')}>
               開啟 OpenAPI 3.1
             </button>
             <button type="button" className="btn btn-primary" onClick={() => pushNotice('已產生新 agent token（mock；只顯示一次，存 hash；需 admin scope 且僅 REST／本機）')}>
@@ -334,7 +297,7 @@ export function AgentApiPage({ onNavigate }: PageProps) {
             subtitle="同時提供 Streamable HTTP 與 stdio；MVP 先保留 7 個工具，其餘上線版／P1 補齊。"
             actions={
               <div className="inline-tags">
-                <Badge tone="ok" dot>running · http://127.0.0.1:7860/mcp</Badge>
+                <Badge tone="ok" dot>running · http://127.0.0.1:8000/mcp</Badge>
                 <Badge tone="neutral">stdio：tela-studio-mcp --stdio</Badge>
                 <Badge tone="muted">MVP 僅綁 127.0.0.1</Badge>
               </div>
@@ -354,7 +317,7 @@ export function AgentApiPage({ onNavigate }: PageProps) {
 
             <Panel title="接入設定片段" subtitle="複製後貼到各 agent 的 MCP 設定；token 使用各自的 agent token（勿用 admin）。">
               <div className="snippet-list">
-                {SNIPPETS.map((s) => (
+                {AGENT_SNIPPETS.map((s) => (
                   <div className="snippet" key={s.id}>
                     <div className="snippet-head">
                       <span className="cell-strong">{s.title}</span>
@@ -434,11 +397,11 @@ export function AgentApiPage({ onNavigate }: PageProps) {
         <>
           <ApiConnectionPanel />
           <div className="grid-2">
-            <Panel title="REST API（前綴 /api/v1）" subtitle="預設 http://127.0.0.1:7860，請求頭 Authorization: Bearer <key>；所有寫入支援 Idempotency-Key。">
+            <Panel title="REST API（前綴 /api/v1）" subtitle="預設 http://127.0.0.1:8000（core config；TELA_PORT 可覆寫），請求頭 Authorization: Bearer <key>；所有寫入支援 Idempotency-Key。">
               <div className="kv-grid kv-single">
                 <div className="kv">
                   <span className="kv-key">OpenAPI</span>
-                  <span className="kv-val mono">GET http://127.0.0.1:7860/openapi.json（OpenAPI 3.1）</span>
+                  <span className="kv-val mono">GET http://127.0.0.1:8000/openapi.json（OpenAPI 3.1）</span>
                 </div>
                 <div className="kv">
                   <span className="kv-key">健康檢查</span>

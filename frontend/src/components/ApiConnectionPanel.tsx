@@ -146,12 +146,23 @@ export function ApiConnectionPanel() {
           安全提醒：token 只存此瀏覽器 localStorage，不寫入 console／log、不進 repo、不顯示完整值；截圖或共用電腦使用完請清除。
           {api.mode === 'live' && (
             <>
-              {' '}若直接跨來源呼叫後端（非 Vite dev proxy 的 <span className="mono">/api/v1</span>），後端需允許 CORS
-              （含 <span className="mono">Authorization</span>、<span className="mono">Idempotency-Key</span> 與
-              <span className="mono"> text/event-stream</span>），否則瀏覽器會封鎖請求和 SSE。
+              {' '}建議走同源 Vite dev proxy 的 <span className="mono">/api/v1</span>（<span className="mono">vite.config.ts</span>
+              已 proxy <span className="mono">/api</span> → 後端預設 <span className="mono">http://127.0.0.1:8000</span>，
+              可用 <span className="mono">TELA_PORT</span>／<span className="mono">VITE_BACKEND_TARGET</span> 覆寫）。
             </>
           )}
         </InfoNote>
+        {api.mode === 'live' && (
+          <InfoNote tone="warn">
+            CORS 提示：後端已載入 CORSMiddleware，預設只允許 <span className="mono">http://localhost:5173</span> 與
+            <span className="mono"> http://127.0.0.1:5173</span>；其他來源（例如區網 IP 或不同 port）請在啟動後端前設定
+            <span className="mono"> TELA_CORS_ORIGINS</span>（逗號分隔完整 origin；不允許 <span className="mono">*</span>／
+            <span className="mono">null</span>）。若把 <span className="mono">VITE_API_BASE_URL</span> 設成跨來源 URL，
+            瀏覽器會封鎖請求與 SSE（Allow-Headers 僅 Authorization／Content-Type／Idempotency-Key）。
+            另注意後端 CORS 只 expose <span className="mono">X-Request-ID</span>；跨來源時
+            <span className="mono"> X-Total-Count</span>／<span className="mono">X-Next-Offset</span> 分頁 header 讀不到（同源 proxy 不受影響）。
+          </InfoNote>
+        )}
       </Panel>
     </>
   );
