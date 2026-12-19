@@ -1,0 +1,471 @@
+# Tela Studio API 與 MCP 參考
+
+本文件以**實際程式碼**為準（`backend/app/main.py` 實際掛載的 routers 與各 `router.py`／`routes_*.py` 的路由定義），整理 REST `/api/v1` 端點、認證與 scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（`tela-studio`）與前端 live 模式。設計規格見 [`tela-h3-development-plan.md`](tela-h3-development-plan.md)；完成度與仍 mock 的範圍見 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md)。
+
+> 文件掃描基準：`main` @ `4cf1d92`（含 PR #35／#36／#37）。若之後新增路由，以 `backend/app/**` 與 `/openapi.json` 為準。
+
+## 1. 基本資訊
+
+| 項目 | 值 |
+| --- | --- |
+| Base URL | `http://127.0.0.1:8000/api/v1`（`backend/app/core/config.py` 的 `Settings.port` 預設 **8000**，`TELA_PORT` 可覆寫；計劃書舊值 7860 與 MCP 預設 base URL 仍是 7860，見 §6） |
+| 服務進入點 | `backend/app/main.py` `create_app()`；`uvicorn app.main:app`（需在 `backend/` 或設 `PYTHONPATH`） |
+| 資料根目錄 | `Settings.data_root`：Windows 預設 `<tela-root>`，其他 OS 預設 `~/.tela`；`TELA_DATA_ROOT` 覆寫；`C:` 會被 validator 拒絕；DB 為 `<data_root>/studio.db` |
+| OpenAPI | FastAPI 預設 `/docs`、`/openapi.json`（Windows smoke 實測 OpenAPI 3.1.0，title `Tela Studio`，version `0.1.0`） |
+| 免認證端點 | 僅 `GET /api/v1/health` 回 `{"status":"ok"}`；其餘皆需 `Authorization: Bearer <token>` |
+| 綁定位址 | 設計上只綁 `127.0.0.1`；`admin` scope 強制 client host 為 `127.0.0.1`／`::1` |
+
+## 2. 認證、scope 與限制
+
+- API key 由 admin 透過 `POST /api/v1/api-keys` 建立，或由維運端以 `app.core.auth.provision(db, agent, scopes, deliver, series=None, rate_limit=60, daily_write_limit=1000)` 發放。DB 只存 `sha256(token)`；明文 token **只在建立回應出現一次**（`key`／`token` 欄位），列表只回 `key_prefix`／`key_hint`。
+- `Scopes`（`core/auth.py` `SCOPES`）：`read`、`produce`、`review`、`models`、`train`、`voice`、`admin`。
+- **admin 限制**：`require()` 對任何持有 `admin` scope 的 token 要求來源 IP 為 `127.0.0.1` 或 `::1`；計劃書規定 admin token 只走本機 REST，**不要**設定給 MCP client。
+- **系列 scope**：token 的 `series_scope`（`series`）為 `null` 表示不限；非 null 時存取其他系列的資源回 403。多數查詢以 `user.series` 過濾，`Principal.check(series_id)` 在資源層再檢查。
+- **流量限制**：per-token `rate_limit`（每分鐘請求數，預設 60）與 `daily_write_limit`（每日非 GET/HEAD 寫入數，預設 1000），超過回 429 `rate_limited`；每次驗證成功會更新 `last_ip`、`last_used_at` 與計數。
+- **狀態碼**：未帶／無效 token → 401 `unauthorized`；scope 不符或系列不符 → 403 `forbidden`；超過限制 → 429 `rate_limited`。
+
+### 2.1 各路由的 scope 定義（實際程式碼）
+
+| 模組 | Reader | Writer／其他 |
+| --- | --- | --- |
+| core（`api/routes.py`） | `read` | `produce`（prompt-tasks 全部，含 GET，因為含 lease） |
+| pipeline（`pipeline/router.py`） | `read` | `produce`（建立／修改系列、集數、劇本、prompt-tasks；`script:validate` 只需 `read`） |
+| generation（`generation/router.py`） | `read` | `produce`（render/retake/jobs cancel、patch）；`produce\|admin`（engine probe/free）；`models\|admin`（provider test）；`admin`（`POST /model-routes/{task}`、`PATCH /model-routes`） |
+| reviews（`reviews/routes.py`） | `read` | `review`（`POST /reviews`、`POST /reviews/{id}/verdict`、`POST /renders/{id}/vlm-review`） |
+| delivery（`delivery/routes.py`） | `read`；`read\|produce`（dialogue-check、impact 為 `read`） | `produce`（cuts create/patch、tracks patch、assemble、subtitles、deliver）；`produce\|review`（cut approve） |
+| audio voices（`audio_api/routes_voices.py`） | `read` | `voice\|train`（create/design/clone）；`voice`（PATCH、consent、revoke） |
+| audio music/sfx（`audio_api/routes_music.py`） | `read`（含 `POST /audio/dialogue-strategy`、`GET /audio/delivery-gate`） | `produce`（music/sfx generate、music:select） |
+| audio dubbing（`audio_api/routes_dubbing.py`） | `read` | `produce`（`/dubbing/jobs`、cancel、`/episodes/{ep}/dub`、`/audio/lipsync`） |
+| audio approvals（`audio_api/routes_approvals.py`） | `read` | `produce\|voice\|train`（`POST /approvals`）；`admin`（approve／reject） |
+| training（`training/router.py`） | `read\|train\|admin` | `train\|admin`（建立／snapshot／jobs／skills／promote／bake／retire／export、manifest）；`train\|review\|admin`（eval） |
+| library（`library/router.py`） | `read\|admin` | `produce\|admin`（characters/scenes 寫入、uploads、assets delete、license）；`models\|train\|produce\|admin`（checkpoints/loras 寫入） |
+| admin（`admin_api/keys.py`） | `read\|admin`（`/agents/connections`、`/audit/events`） | `admin`（`/api-keys` 全部方法） |
+| admin assets（`admin_api/assets.py`） | `read\|admin`（`/assets` 全部） | — |
+| production（`production/router.py`） | `read\|admin`（`GET /productions/{id}`） | `produce\|admin`（`POST /episodes/{ep}/produce`） |
+
+## 3. 共用慣例
+
+### 3.1 冪等鍵（`Idempotency-Key`）
+
+- 寫入型端點多數接受（部分要求）HTTP header `Idempotency-Key`；`core/idempotency.py` 以 `(scope=user.id, key)` 儲存請求內容 hash 與回應：同 key 同內容重播原回應與原狀態碼；同 key 不同內容回 409 `idempotency_conflict`；空白 key 回 422 `invalid_key`。
+- 明確**要求** key 的路由：`PUT /prompt-tasks/{id}`、`POST /reviews/{id}/verdict`。
+- Idempotency scope 一般是 `user.id`；pipeline 模組使用 `pipeline:{user.id}`（不同端點各自獨立命名空間）。
+- 刻意**不**透過 idempotency 表持久化：`POST /api-keys`（避免把一次性明文 token 寫進 SQLite）。
+- MCP 工具對寫入型工具要求 `idempotency_key` 並轉成 `Idempotency-Key` header（不進 body）。少數後端路由目前未宣告 `OptionalKey`（例如 `POST /jobs/{id}/cancel`、`PATCH /jobs/{id}`、`POST /engines/{id}/probe|free`、`POST /providers/{id}/test`、`POST /episodes/{id}/script:validate`、`POST /cuts/{id}/impact`），header 會被忽略。
+
+### 3.2 樂觀鎖（`expected_version`）
+
+- 可變資源（系列／`audio_policy`、劇本、提示詞工單、cuts、tracks、review verdict、model routes、library 卡片、聲音卡、Skill、dataset snapshot、training job 等）帶 `expected_version`；不符回 409 `stale_version`（通常在 `details.current_version` 附目前版本；review verdict 另可能回其他 409 code）。
+- 部分端點（generation jobs、cuts/tracks PATCH、library PATCH、training promote/bake/retire）`expected_version` 為必填或可選；詳見各 router schema。
+
+### 3.3 提示詞工單 lease 與來源憑證
+
+1. `GET /prompt-tasks?status=open`（只列單；`claimed` 且 lease 過期視為 `open`）。
+2. `POST /prompt-tasks/{id}/claim` 原子領單，回 `lease_token`、`expires_at`、`expected_version`、`nonce`、`signature`（一次性 challenge，不代表提示詞作者身分）。重複領取／已被他人持有回 409。
+3. `POST /prompt-tasks/{id}/heartbeat` 續約（body `lease_token`）；失去 lease 回 409。
+4. `PUT /prompt-tasks/{id}`（**必帶 `Idempotency-Key`**）提交：需 `lease_token`、`expected_version`、`nonce`、`signature`、`source`（固定 `h3-prompt-writing`）、`skill_version`、`prompt` 等。`nonce`/`signature` 不符回 422 `invalid_provenance`；結構／需求不符回 422 `invalid_input`（含 `fields`／`problems`／`requirements`）；lease 或版本不符回 409。
+
+### 3.4 錯誤格式與請求 ID
+
+所有錯誤由 `core/errors.py` 統一成（`ApiError`）：
+
+```json
+{
+  "code": "stale_version",
+  "message": "stale version",
+  "details": {"current_version": 3},
+  "request_id": "<uuid hex>"
+}
+```
+
+- `code` 為 snake_case（`message` 為 code 以空白取代，通常僅供顯示）；`details` 放結構化資訊（`fields`、`problems`、`gates`、`reasons`、`current_version`、`limit_bytes` 等）。
+- Pydantic 驗證錯誤統一轉成 422 `invalid_input`，`details.fields` 為錯誤位置清單。
+- 每個回應都附 `X-Request-ID` header（`request_id` middleware），便於對 log 與審計。
+
+常見 code：`unauthorized`(401)、`forbidden`(403)、`rate_limited`(429)、`not_found`(404)、`invalid_input`(422)、`invalid_key`(422)、`idempotency_conflict`(409)、`stale_version`(409)、`already_claimed`(409)、`lease_expired`(409)、`invalid_provenance`(422)、`q0_blocked`(409)、`prompt_required`(422)、`stale_tracks`(409)、`cut_frozen`／`cut_not_frozen`(409)、`empty_cut`(422)、`delivery_gate_failed`(409，含 `gates`／`reasons`)、`delivery_blocked`(409)、`gpu_busy`(409)、`exclusive_required`(422)、`already_decided`／`superseded_review`／`shadow_not_verdictable`／`review_not_pending`／`review_target_mismatch`(409，review verdict)、`self_review_forbidden`／`human_review_required`(403，review verdict)、`voice_consent_revoked`／`voice_consent_expired`(409)、`voice_consent_missing`／`voice_consent_expiry_required`／`voice_consent_expiry_invalid`／`voice_consent_scope_denied`(422)、`dataset_not_frozen`／`dataset_empty`／`negative_in_train_split`(409)、`evaluation_required`／`evaluation_below_threshold`／`trigger_word_conflict`／`skill_not_promoted`(409)、`approval_pending`(409)、`approval_rejected`(403)、`invalid_path`／`name_conflict`／`model_conflict`(409／422)、`payload_too_large`(413)、`lipsync_planned`(501)、`vlm_not_configured`／`vlm_unavailable`／`provider_unavailable`(503)、`data_egress_blocked`(403)、`budget_exceeded`(402)、`disk_usage_unavailable`(503)。
+
+### 3.5 分頁
+
+- `GET /assets`、`GET /library/characters|scenes|models|checkpoints|loras|assets` 支援 `limit`（1–500，預設 100）與 `offset`（≥0），並回 `X-Total-Count`、`X-Limit`、`X-Offset`，有下一頁時加 `X-Next-Offset`。
+- CORS `expose_headers` 目前**只有** `X-Request-ID`，跨來源時瀏覽器讀不到上述分頁 header（同源 Vite proxy 不受影響；前端 README 已記錄）。
+- `GET /audit/events` 使用 cursor：`after`（前一個 cursor）＋`limit`（1–500，預設 100），回應含 `events`、`next_cursor`、`has_more`。
+
+### 3.6 SSE `/events`
+
+- `GET /api/v1/events?since=<cursor>&timeout=<秒>`（`timeout` 0–25，預設 0；支援 `Last-Event-ID` header，優先於 `since`）。需 `read` scope（`Authorization: Bearer`；瀏覽器 `EventSource` 無法帶 header，前端改用 fetch stream）。
+- 回應 `text/event-stream`（`Cache-Control: no-cache`），先送 `retry: 2000`，再逐 event 送 `id: <cursor>`／`data: <JSON>`；每批有界，event 以單調 `cursor` 遞增，可用 `since`／`Last-Event-ID` 續接。實作在 `core/events.py`（事件由各模組在交易內 `events.append` 寫入 `event` 表；廣播事件依 token 的 series scope 過濾）。
+
+## 4. REST `/api/v1` 端點總表
+
+以下依 `main.py` 掛載順序與類別整理；「Scope」欄為實際 dependency；`(k)` 表示接受 `Idempotency-Key`（optional），`(K)` 表示必填。
+
+### 4.1 系統與核心（`backend/app/api/routes.py`）
+
+| Method | Path | Scope | 說明 |
+| --- | --- | --- | --- |
+| GET | `/health` | 公開 | `{"status":"ok"}`（免認證） |
+| GET | `/system/host` | read | `system`／`machine`／`python` 版本 |
+| GET | `/jobs` | read | 任務清單（generation router 先掛載，提供 `status` 篩選並保留 core 回應形狀與系列過濾） |
+| GET | `/jobs/{id}` | read | 單一 job（含系列檢查） |
+| GET | `/events` | read | SSE 事件串流（`since`／`Last-Event-ID`／`timeout`） |
+| GET | `/prompt-tasks` | produce | 列出工單（`status` 預設 `open`） |
+| GET | `/prompt-tasks/{id}` | produce | 單一工單 |
+| POST | `/prompt-tasks/{id}/claim` | produce | 原子領單，回 lease／nonce／signature（k） |
+| POST | `/prompt-tasks/{id}/heartbeat` | produce | 續約（k） |
+| PUT | `/prompt-tasks/{id}` | produce | 提交提示詞（K，見 §3.3） |
+
+### 4.2 系列／集數／劇本與分鏡／提示詞工單（`backend/app/pipeline/router.py`）
+
+| Method | Path | Scope | 說明 |
+| --- | --- | --- | --- |
+| GET | `/series` | read | 系列清單 |
+| POST | `/series` | produce | 建立系列（201）(k) |
+| GET | `/series/{series_id}` | read | 系列詳情 |
+| PATCH | `/series/{series_id}` | produce | 更新系列（`expected_version`）(k) |
+| PUT | `/series/{series_id}/audio-policy` | produce | 更新 `audio_policy`（`native`／`native_music_off`／`external_dub`；`expected_version`）(k) |
+| GET | `/rule-sets` | read | 規則集清單（v4.7 預設 `2026-11`） |
+| GET | `/rule-sets/{version}` | read | 單一規則集 |
+| GET | `/series/{series_id}/episodes` | read | 集數清單（`EpisodeSummary`） |
+| POST | `/series/{series_id}/episodes` | produce | 建立集數（201）(k) |
+| GET | `/episodes/{episode_id}` | read | 集數詳情（含 shots 等） |
+| GET | `/episodes/{episode_id}/script` | read | 目前劇本／分鏡版本 |
+| GET | `/episodes/{episode_id}/storyboard` | read | 同上（別名） |
+| PUT | `/episodes/{episode_id}/script` | produce | 寫入劇本（`expected_version`；驗證＋版本）(k) |
+| POST | `/episodes/{episode_id}/storyboard` | produce | 寫入分鏡（201，同上邏輯）(k) |
+| POST | `/episodes/{episode_id}/script:validate` | read | 規則校驗（不改資料） |
+| POST | `/episodes/{episode_id}/script:generate` | produce | 以 LLM／規則生成劇本分鏡（`expected_version`、`target_sentences`；預設 deterministic generator，可注入 provider）(k) |
+| GET | `/episodes/{episode_id}/script/versions` | read | 版本摘要清單 |
+| GET | `/episodes/{episode_id}/script/versions/{version}` | read | 指定版本 |
+| GET | `/episodes/{episode_id}/script/diff` | read | 版本 diff（query `from_version`、`to_version`） |
+| POST | `/episodes/{episode_id}/prompt-tasks` | produce | 為集數建立提示詞工單（201）(k) |
+| GET | `/episodes/{episode_id}/prompt-tasks` | read | 集數的提示詞工單清單 |
+
+### 4.3 生成／引擎／Providers／模型路由／用量（`backend/app/generation/router.py`）
+
+| Method | Path | Scope | 說明 |
+| --- | --- | --- | --- |
+| GET | `/engines` | read | 引擎清單與 capability（預設 `mock` enabled、`tela` disabled/provisional；不假裝健康） |
+| POST | `/engines/{engine_id}/probe` | produce\|admin | 呼叫 `adapter.probe()`；disabled engine 回 409 `engine_disabled`；失敗發 `engine.down` |
+| POST | `/engines/{engine_id}/free` | produce\|admin | 呼叫 `adapter.free()` 釋放顯存 |
+| POST | `/shots/{shot_id}/render` | produce | 提交鏡頭生成（`type` `first_frame`／`video`；202 job＋render）(k)；送出前先過 Q0 gate（`generation/prompt_gate.py`：pipeline 工作單被 Q0 擋下回 409 `q0_blocked`；缺提示詞回 422 `prompt_required`） |
+| POST | `/shots/{shot_id}/retake` | produce | 重做（新版本＋新 seed；舊 render 標 stale）(k) |
+| POST | `/renders` | produce | 自由生成（無 shot 綁定；202）(k) |
+| GET | `/renders/{render_id}` | read | render 紀錄（`stale`、`superseded_by`、sidecar/output 旗標） |
+| GET | `/shots/{shot_id}/renders` | read | 鏡頭版本清單 |
+| GET | `/jobs` | read | 任務清單（query `status`：`queued`／`running`／`succeeded`／`failed`／`parked`／`cancelled`） |
+| GET | `/jobs/{job_id}` | read | job＋render＋事件紀錄 |
+| POST | `/jobs/{job_id}/cancel` | produce | 取消（queued/parked→cancelled；running→cancel_requested）；可帶 `expected_version`；409 `job_not_cancellable`／`stale_version` |
+| PATCH | `/jobs/{job_id}` | produce | 調整 `priority`（可帶 `expected_version`） |
+| GET | `/providers` | read | provider 摘要（預設只註冊 `FakeProvider`；不回傳秘密） |
+| GET | `/providers/{provider_id}/models` | read | provider 模型 allowlist（失敗回 `ok:false`、錯誤去敏） |
+| POST | `/providers/{provider_id}/test` | models\|admin | 測試連線（不 500、秘密去敏） |
+| GET | `/model-routes` | read | 所有版本化路由 |
+| GET | `/model-routes/{task}` | read | 單一路由（task 格式 `^[a-z][a-z0-9_.-]{0,63}$`） |
+| POST | `/model-routes/{task}` | admin | 建立 v1 或帶 `expected_version` 更新；409 `stale_version` |
+| PATCH | `/model-routes` | admin | 更新既有路由（body 含 `task`、`expected_version` 必填） |
+| GET | `/usage` | read | 用量彙總（query `provider`／`task`／`episode`／`status`） |
+
+> generation 相關 env：`TELA_GENERATION_WORKER`（預設 off）、`TELA_GENERATION_WORKER_INTERVAL`（0.1s）、`TELA_ENGINE_URL`（預設 `http://127.0.0.1:8765`，tela 0.5.20 serve 預設 port）、`TELA_TELA_ENABLED`（預設 off）、`TELA_API_KEY`、`TELA_API_KEY_HEADER`、`TELA_DOCTOR_EXECUTABLE`／`TELA_ENGINE_DOCTOR`（預設 `<tela-root>\tools\tela\bin\tela.exe`）、`TELA_ALLOW_LEGACY_RENDER`（預設關；`/render` 已 deprecated）。詳見 `backend/app/generation/README.md`。
+
+### 4.4 一鍵製作（`backend/app/production/router.py`）
+
+| Method | Path | Scope | 說明 |
+| --- | --- | --- | --- |
+| POST | `/episodes/{episode_id}/produce` | produce\|admin | 一鍵流程 orchestrator（202；`dry_run=true` 回 200 計畫）；(k) |
+| GET | `/productions/{production_id}` | read\|admin | production job 狀態、階段結果、handoff 待辦 |
+
+- `ProduceRequest` 欄位：`until`（`validate`／`prompt_tasks`／`renders`／`reviews`／`cut_draft`／`assemble`／`subtitles`／`dialogue_check`／`full` 等）、`review`、`priority`、`expected_script_version`、`dry_run`、`auto_prompt`、`auto_vlm_shadow`、`strict`、`assemble_execute`、`subtitles_retime`。
+- 階段：`validate` → `prompt_tasks`（`auto_prompt=true` 時以 deterministic local writer 自動撰寫並走正常租約／nonce／signature 提交）→ `renders`（預設 mock 引擎）→ `reviews`（自動 Q0／Q1／Q1a review＋pending Q2；`auto_vlm_shadow=true` 才附加影子 VLM）→ `cut_draft`（草稿 cut，不 freeze）→ `assemble`（預設 plan；`assemble_execute=true` 才真 ffmpeg，草稿 cut 會降級記錄）→ `subtitles` → `dialogue_check`，最後停在 `awaiting_human_review`。**不會**自動放行 Q2／Q3、不 freeze cut、不 deliver（回應 `not_implemented`／handoff 會列出）。
+
+### 4.5 審核中心 Q0–Q3＋Q1a、VLM 影子、審計（`backend/app/reviews/routes.py`）
+
+| Method | Path | Scope | 說明 |
+| --- | --- | --- | --- |
+| GET | `/reviews/queue` | read | 待審佇列（query `subject_type`／`gate`／`status`；依系列過濾） |
+| POST | `/reviews` | review | 開立 `pending` 人審（`subject_type` `prompt`\|`render`\|`cut`、`subject_id`、`expected_version`、`gate` `Q0`–`Q3`／`Q1a`）(k)；body 帶 `verdict` 會 422（判定只能走 `/verdict`） |
+| GET | `/reviews/{id}` | read | 單筆 review |
+| POST | `/reviews/{id}/verdict` | review | 提交判定（`verdict`：`pass`／`fail`／`unsure`／`pass-flagged`；`expected_version` 需同時等於 review 列與 subject 目前版本；`reviewer` 必填；`agent_name`、`model_name`、`reason_code`、`tags`、`notes`、`confidence`、`evidence`）(K)；已決定／superseded／shadow 列不可再判（409 `already_decided`／`superseded_review`／`shadow_not_verdictable`／`review_not_pending`）；`subject_type`／`subject_id`／`gate` 若帶且不符回 409 `review_target_mismatch`；版本不符 409 `stale_version`；**自審**（同作者 agent 或同模型家族）回 403 `self_review_forbidden`；**Q2 權威判定必須人工**（Q2 帶 `model_name` 回 403 `human_review_required`） |
+| POST | `/renders/{id}/vlm-review` | review | 觸發 **影子** VLM 預審（`provider`／`model`／`checklist`／`frames`／`context`）(k)；結果 `shadow=true`、`authoritative=false`，不改 Q2 佇列與判定；未配置回 503 `vlm_not_configured`、上游失敗 502／503 |
+| GET | `/episodes/{ep}/audit-report` | read | 單集審計報告（由 reviews 擁有；delivery 只在路徑未被佔用時才掛自己的 audit route） |
+
+- Gate 語意：`Q0` 擋渲染（來源憑證、`h3-prompt-writing`、12.25s 時間軸結構）；`Q3` 擋交付（`GATE_BLOCKS`／`GATE_BLOCKS_DELIVERY`）。`Q1` 影片技術檢查（ffprobe）、`Q1a` 音訊技術檢查（`app.audio.qa.check_audio_q1a`，需 ffprobe／ffmpeg）。
+- 自動化：`reviews/automation.py` 在 render 成功後建立／重用 Q1、Q1a 與 pending Q2；`TELA_REVIEWS_AUTOMATION`（預設 on）控制自動建立，`TELA_REVIEWS_AUTO_VLM_SHADOW`（預設 off）控制是否自動附加影子 VLM。影子證據永不改 Q2 狀態。
+- VLM 設定：優先 persisted `review.vlm` route，其次 `TELA_VLM_PROVIDER`＋`TELA_VLM_MODEL`（可選 `TELA_VLM_MODEL_SNAPSHOT`、`TELA_OLLAMA_URL`）；外部供應商需 `TELA_VLM_ALLOW_ONLINE=1` 且列入 `TELA_VLM_ALLOWED_PROVIDERS`（預設拒絕）。其他：`TELA_VLM_MAX_FRAMES`（預設 6）、`TELA_VLM_TIMEOUT`（60s）、`TELA_VLM_KEEP_ALIVE`（`5m`）、`TELA_VLM_BASE_URL`、`TELA_VLM_API_KEY_ENV`（預設 `TELA_VLM_API_KEY`）。
+
+### 4.6 剪輯／後期／交付（`backend/app/delivery/routes.py`）
+
+| Method | Path | Scope | 說明 |
+| --- | --- | --- | --- |
+| GET | `/episodes/{ep}/cuts` | read | cuts 清單（含 frozen、摘要） |
+| POST | `/episodes/{ep}/cuts` | produce | 建立 cut（`render_ids`、`tracks`、`clips`／`trim`、`intro`／`outro`、`note`）(k) |
+| PATCH | `/cuts/{id}` | produce | 編輯 cut（`expected_version`；409 `stale_version`／`cut_frozen`）(k) |
+| POST | `/cuts/{id}/approve` | produce\|review | 核准／凍結 cut（`expected_version`；409 `cut_frozen`；422 `empty_cut`）(k) |
+| POST | `/cuts/{id}/impact` | read | 乾跑變更影響（`change_type` `first_frame`／`render`／`track`；回 clips／subtitles／audio／assemble／final） |
+| GET | `/episodes/{ep}/tracks` | read | episode 音軌 lanes（native／dialogue／music／sfx） |
+| PATCH | `/episodes/{ep}/tracks` | produce | 更新 tracks（`expected_version`、`tracks`；回 `stale_cuts`／`updated_drafts`；422 `invalid_track`）(k) |
+| POST | `/episodes/{ep}/assemble` | produce | 建立 assemble 計畫或執行 ffmpeg（`execute`、`strict`、`cut_id`、`retry_job_id`、`required_tracks`、`priority`；409 `stale_tracks`／`cut_not_frozen`；422 `missing_track`）(k) |
+| POST | `/episodes/{ep}/subtitles` | produce | 產生 SRT／ASS（`retime`、`orientation`、`snap_to_frame`、`burn_in`、`safe_area`、`font_*`、`lines`／`script`／`transcript`；Whisper 重對齊可選）(k) |
+| POST | `/episodes/{ep}/dialogue-check` | read\|produce | 台詞核對（只標疑點、`auto_reject=false`；無 transcript 時回報 unsupported／flags 而非 500）(k) |
+| POST | `/episodes/{ep}/deliver` | produce | 交付（gates：`cut_frozen`、`tracks_fresh`、`q3_review`、`audio_license`、`materialization`；`mode=auto|strict`、`force_reassemble`、`burn_in`、`include_stems`；409 `delivery_gate_failed` 含 gates／reasons）(k) |
+| GET | `/episodes/{ep}/resolve-export` | read | DaVinci Resolve 精修包：`format=fcpxml|edl`、`force`；回 content、validation checks、relink、checksums；`resolve_bridge.status=planned` |
+| GET | `/episodes/{ep}/artifacts` | read | 集數 artifacts 清單（`kind` 篩選） |
+| GET | `/episodes/{ep}/artifacts/{artifact_id}` | read | artifact metadata |
+| GET | `/episodes/{ep}/artifacts/{artifact_id}/content` | read | artifact 內容（唯讀串流；需 Authorization） |
+| GET | `/episodes/{ep}/delivery-audit` | read | 交付審計（delivery 版） |
+| GET | `/episodes/{ep}/audit-report` | read | 由 reviews router 提供（見 §4.5；delivery 的 `audit_router` 僅在路徑未被佔用時掛載，實際不重複） |
+
+- 交付物：`full_subs`、`full_nosubs`、`srt`、`ass`、`stems`、`manifest`、`checksums`、`audit_report` 等（依可用素材與設定）。ffmpeg 無 libass 時不燒錄字幕，`burn.reason="subtitle_burn_in_unsupported"`，`full_subs` 為 sidecar 字幕＋複製影片並在回應標明；`mode=auto` 僅在媒體存在但無法解碼時降級 placeholder（`degraded: true`），缺檔／tracks 過期／assemble 失敗為硬錯誤。
+- 字幕／台詞核對的 ASR 來源優先序：request body `transcript` → `app.state.whisper`／`app.state.transcriber` → `TELA_WHISPER_CMD`（外部 CLI；`TELA_WHISPER_TIMEOUT`）；皆無時明確回報無 transcript 來源。ffmpeg 二進位搜尋：`TELA_FFMPEG`／`TELA_FFPROBE` → PATH → P: 工具目錄。
+
+### 4.7 音樂／音效／聲音卡／配音／審批（`backend/app/audio_api/routes_*.py`）
+
+| Method | Path | Scope | 說明 |
+| --- | --- | --- | --- |
+| POST | `/audio/music:generate` | produce | 生成配樂（`prompt` 等；目前 fake adapter 回 201 succeeded＋placeholder asset、metadata `placeholder=true`）(k) |
+| POST | `/audio/sfx:generate` | produce | 生成音效（同上）(k) |
+| GET | `/audio/generations/{generation_id}` | read | 查音訊生成結果 |
+| GET | `/audio/tracks` | read | 音軌／資產清單（query `type`／`episode`／`license_status`） |
+| GET | `/library/music` | read | 音樂庫（`episode`／`license_status` 篩選） |
+| POST | `/episodes/{episode_id}/music:select` | produce | 選用音樂／音效套入 cut（回 cut_id／version／tracks／license_status／warnings／delivery_reasons；409 `asset_stale`；422 `invalid_asset_type`）(k) |
+| GET | `/audio/delivery-gate` | read | 音訊交付閘門（`episode_id`、`informative=true|false`；非 informative 且 blocked → 409 `delivery_blocked`） |
+| POST | `/audio/dialogue-strategy` | read（實際依 `require("read")`） | 對白策略查詢／規劃（預設原生 H3 音訊＋Whisper 核對，重試失敗才 TTS 替換） |
+| GET | `/voices` | read | 聲音卡清單（`status`／`language`／`role` 篩選） |
+| GET | `/voices/{voice_id}` | read | 聲音卡詳情 |
+| POST | `/voices:design` | voice\|train | 聲音設計（設計一個新聲音卡）(k) |
+| POST | `/voices` | voice\|train | 建立聲音卡（`consent_hash` 需同時有 `consent_scope` 與 `expires_at`，否則 422）(k) |
+| PATCH | `/voices/{voice_id}` | voice | 編輯聲音卡非同意欄位（`expected_version`；不可偷渡同意欄位）(k) |
+| POST | `/voices/{voice_id}/consent` | voice | 更新同意 metadata（`consent_hash`、`consent_scope`、`expires_at`、attachment metadata 等；已撤銷回 409 `voice_consent_revoked`；成功 version+1）(k) |
+| POST | `/voices/{voice_id}/clone` | voice\|train | 聲音克隆（202 `pending_approval`；需有效同意；409 `voice_consent_*`）(k) |
+| POST | `/voices/{voice_id}/revoke` | voice | 撤銷聲音同意（回 cascade `dubbing_jobs`／`audio_assets`／`rejected_approvals`）(k) |
+| POST | `/dubbing/jobs` | produce | 建立配音工單（`script_version`、`target_language`、`voice_map`、lines…）(k) |
+| GET | `/dubbing/jobs/{job_id}` | read | 配音工單狀態與結果 |
+| POST | `/dubbing/jobs/{job_id}/cancel` | produce | 取消配音工單（409 `stale_version`／`invalid_state`）(k) |
+| POST | `/episodes/{episode_id}/dub` | produce | 依分鏡建立整集配音工單（等價 `/dubbing/jobs`）(k) |
+| POST | `/audio/lipsync` | produce | P1 規劃：固定 501 `lipsync_planned` |
+| GET | `/approvals` | read | 審批佇列（`status`／`type` 篩選） |
+| GET | `/approvals/{approval_id}` | read | 單筆審批 |
+| POST | `/approvals` | produce\|voice\|train | 建立審批（`type`、`target`、`payload`…）(k) |
+| POST | `/approvals/{approval_id}/approve` | admin | 核准（409 `already_decided`；`voice_clone` 核准時要求有效 clone 同意並實際執行 clone adapter）(k) |
+| POST | `/approvals/{approval_id}/reject` | admin | 駁回 (k) |
+
+- `POST /approvals` 的 `Requester` = `produce|voice|train`；`GET /approvals` 為 `read`，但審批決策（approve/reject）需 `admin` 且僅本機（loopback）。
+- 同意 scope 允許值：`dubbing`、`clone`、`training`、`marketing`、`all`（`audio_api/consent.py`）。聲音卡在 dubbing／clone 時會檢查 `consent_valid`；撤銷或到期會阻擋並在 delivery gate 列出原因。
+
+### 4.8 訓練 Skill 工坊（`backend/app/training/router.py`）
+
+> 目前 `trainer`／`evaluator`／`baker`／`gpu_lease client` 皆為 fake adapters（`result.simulated=true`、placeholder checkpoint、`fake_tela_quantize`），不是真實訓練。
+
+| Method | Path | Scope | 說明 |
+| --- | --- | --- | --- |
+| GET | `/training/datasets` | read\|train\|admin | 資料集清單 |
+| POST | `/training/datasets` | train\|admin | 建立資料集（`name`、`kind`：`style`／`character`／`concept`／`first_frame`／`video`）(k) |
+| GET | `/training/datasets/{dataset_id}` | read\|train\|admin | 資料集詳情（含 items） |
+| POST | `/training/datasets/{dataset_id}/items` | train\|admin | 加入項目（`source_type`：`render`／`ff`／`character`／`asset`；`source_id`；`split`…）(k) |
+| POST | `/training/datasets/{dataset_id}/snapshot` | train\|admin | 建立不可變快照（409 `dataset_empty`／`negative_in_train_split`／`stale_version`）(k) |
+| GET | `/training/datasets/{dataset_id}/manifest` | train\|admin | 快照 manifest（409 `dataset_not_frozen`） |
+| GET | `/training/datasets/{dataset_id}/export-manifest` | train\|admin | 同上（別名） |
+| POST | `/training/jobs` | train\|admin | 建立訓練 job（202；`dataset_id`；`gpu.mode` 必須 `exclusive`，否則 422 `exclusive_required`；可 `require_approval`＋`approval_request_id`）(k) |
+| GET | `/training/jobs` | read\|train\|admin | 訓練 job 清單 |
+| GET | `/training/jobs/{job_id}` | read\|train\|admin | job 詳情（含 env_lock／config／metrics／result／checkpoints） |
+| GET | `/training/jobs/{job_id}/checkpoints` | read\|train\|admin | checkpoints 清單 |
+| POST | `/training/jobs/{job_id}/cancel` | train\|admin | 取消 (k) |
+| POST | `/training/jobs/{job_id}/retry` | train\|admin | 重試 (k) |
+| POST | `/training/jobs/{job_id}/eval` | train\|review\|admin | 留出集評估（10–20 提示或預設；回 thresholds／verdict／evaluator／ab_blind_review）(k) |
+| GET | `/training/skills` | read\|train\|admin | Skill 清單 |
+| POST | `/training/skills` | train\|admin | 建立 Skill（`name`、`semver`、`trigger_word`；`kind` `lora`／`baked_checkpoint`）(k) |
+| GET | `/training/skills/{skill_id}` | read\|train\|admin | Skill 詳情 |
+| PATCH | `/training/skills/{skill_id}` | train\|admin | 編輯 metadata（trigger_word／strength／known_failures／notes／tags／license…；409 `trigger_word_conflict`／`stale_version`）(k) |
+| POST | `/training/skills/{skill_id}/promote` | train\|admin | 升為 promoted（409 `evaluation_required`／`evaluation_below_threshold`／`trigger_word_conflict`／`approval_pending`；403 `approval_rejected`）(k) |
+| POST | `/training/skills/{skill_id}/bake` | train\|admin | `tela quantize --lora` 烘焙（fake；409 `skill_not_promoted`）(k) |
+| POST | `/training/skills/{skill_id}/retire` | train\|admin | 退役 (k) |
+| GET | `/training/skills/{skill_id}/export` | train\|admin | 匯出（需通過 approval） |
+
+### 4.9 Library：角色卡／場景卡／模型／上傳／資產／License／Operations（`backend/app/library/router.py`）
+
+| Method | Path | Scope | 說明 |
+| --- | --- | --- | --- |
+| GET | `/library/characters` | read\|admin | 角色卡清單（`status`、`tag`、`limit`、`offset`；分頁 header） |
+| POST | `/library/characters` | produce\|admin | 建立角色卡（201）(k) |
+| GET | `/library/characters/{character_id}` | read\|admin | 詳情 |
+| PATCH | `/library/characters/{character_id}` | produce\|admin | 編輯（`expected_version`；409 `stale_version`／`name_conflict`）(k) |
+| DELETE | `/library/characters/{character_id}` | produce\|admin | 軟刪除（冪等）(k) |
+| GET | `/library/scenes` | read\|admin | 場景卡清單（同上篩選） |
+| POST | `/library/scenes` | produce\|admin | 建立場景卡 (k) |
+| GET | `/library/scenes/{scene_id}` | read\|admin | 詳情 |
+| PATCH | `/library/scenes/{scene_id}` | produce\|admin | 編輯（`expected_version`）(k) |
+| DELETE | `/library/scenes/{scene_id}` | produce\|admin | 軟刪除 (k) |
+| GET | `/library/models` | read\|admin | 全部模型（`kind`：`checkpoint`／`lora`、`status`、`license_status`、分頁） |
+| GET | `/library/models/{model_id}` | read\|admin | 模型詳情（不分 kind） |
+| GET | `/library/checkpoints` | read\|admin | checkpoint 清單 |
+| POST | `/library/checkpoints` | models\|train\|produce\|admin | 註冊 checkpoint（`path` 必須在 `data_root` 內；`availability` 即時計算）(k) |
+| GET | `/library/checkpoints/{model_id}` | read\|admin | 詳情（kind 不符 404） |
+| PATCH | `/library/checkpoints/{model_id}` | models\|train\|produce\|admin | 編輯（不接受 `license_status`）(k) |
+| DELETE | `/library/checkpoints/{model_id}` | models\|train\|produce\|admin | 刪除 (k) |
+| GET | `/library/loras` | read\|admin | LoRA 清單 |
+| POST | `/library/loras` | models\|train\|produce\|admin | 註冊 LoRA (k) |
+| GET | `/library/loras/{model_id}` | read\|admin | 詳情 |
+| PATCH | `/library/loras/{model_id}` | models\|train\|produce\|admin | 編輯 (k) |
+| DELETE | `/library/loras/{model_id}` | models\|train\|produce\|admin | 刪除 (k) |
+| POST | `/library/uploads` | produce\|admin | 上傳（JSON base64 或 data URL；預設上限 25 MiB，`TELA_LIBRARY_UPLOAD_MAX_BYTES`；同 sha256＋檔名回 200 `reused:true`；413 `payload_too_large`）(k) |
+| GET | `/library/assets` | read\|admin | Library 資產清單（`kind`、`episode_id`、`license_status`、`status`、`source`、分頁） |
+| GET | `/library/assets/{asset_id}` | read\|admin | 詳情 |
+| GET | `/library/assets/{asset_id}/content` | read\|admin | 內容串流 |
+| GET | `/library/assets/{asset_id}/thumb` | read\|admin | 縮圖（非圖片回 SVG placeholder） |
+| DELETE | `/library/assets/{asset_id}` | produce\|admin | 軟刪除；`?purge=true` 另需 `admin`（否則 403）(k) |
+| POST | `/library/assets/{asset_id}/license` | produce\|admin | 設定 license（`license_status`、`evidence`、`notes`、`expected_version`；`verified_by` 由後端依 principal 寫入；同步各表回 `synced`／`skipped`）(k) |
+| POST | `/assets/{asset_id}/license` | produce\|admin | 同上（別名路由） |
+| GET | `/system/disk` | read\|admin | 磁碟用量（`shutil.disk_usage`；`low_space` 門檻 `TELA_DISK_MIN_FREE_BYTES` 預設 5 GiB；失敗 503） |
+| GET | `/system/c-scan` | read\|admin | C: 掃描 baseline 摘要（只讀 `data_root` 下候選 JSON；找不到回 `status:"unknown"`、`scan_executed:false`；**永不執行掃描**） |
+| GET | `/system/backups` | read\|admin | 備份摘要（只掃 `data_root/logs` 深度 ≤2 的 `*backup*.json`；無則 `status:"none"`） |
+| GET | `/gpu/leases` | read\|admin | GPU 租約列表（`state`／`job_type`／`active`／`limit`；`expired` 由時間推算；token 只回 `lease_token_present`） |
+
+> `GET /library/assets/{id}/thumb`／`content` 與 `GET /assets/...` 皆需 Bearer；檔名／路徑皆限制在 `data_root` 內並回 `X-Content-Type-Options: nosniff`。Library 上傳與模型註冊的 `path` 僅接受 `data_root` 內相對路徑（越界 422 `invalid_path`）。
+
+### 4.10 Admin：API keys／Agent 連線／Assets／Audit（`backend/app/admin_api/**`）
+
+| Method | Path | Scope | 說明 |
+| --- | --- | --- | --- |
+| GET | `/api-keys` | admin | API key 清單（`status`、`agent`；只回 `key_prefix`／`key_hint`，不回 hash／明文；`last_used_at` 為 Unix epoch 秒數字） |
+| POST | `/api-keys` | admin | 建立 key（201；body `agent`（別名 `agent_name`）、`scopes`、`series_scope`（別名 `series`）、`rate_limit`、`daily_write_limit`、`name`）；回應 `key`／`token` **只出現一次**；不寫 idempotency |
+| POST | `/api-keys/{key_id}/revoke` | admin | 撤銷（soft revoke；已撤銷者重播不變）(k) |
+| DELETE | `/api-keys/{key_id}` | admin | 同上（soft revoke；不硬刪）(k) |
+| GET | `/agents/connections` | read\|admin | Agent 連線摘要（不洩漏 key／key_hash） |
+| GET | `/audit/events` | read\|admin | 審計事件查詢（`limit` 1–500、`after` cursor、`type` 前綴比對、`actor`、`from`／`to`、`series`；payload 去敏） |
+| GET | `/assets` | read\|admin | 全部資產聚合（`audio_asset`／`delivery_artifact`／`gen_render`／`render`／`voice_profile`；`limit` 1–500、`offset`、`kind`；分頁 header；依 series scope 過濾） |
+| GET | `/assets/{asset_id}` | read\|admin | 資產詳情（聚合視圖） |
+| GET | `/assets/{asset_id}/thumb` | read\|admin | 縮圖（無圖回 SVG placeholder） |
+| GET | `/assets/{asset_id}/content` | read\|admin | 內容串流（無安全檔回 404） |
+
+- `admin` token 僅本機可用（見 §2）；`/api-keys` 的 `POST` 不寫 idempotency 以確保明文 key 不落 SQLite；`DELETE /api-keys/{id}` 與 revoke 相同，僅改 `status=revoked`／`revoked_at`／`revoked_by`。
+- `GET /audit/events` 的 `type` 以 `type = ? OR type LIKE ?` 做前綴比對（`_`／`%` 仍具 LIKE 語意）。
+
+### 4.11 路由掛載順序（重要）
+
+`main.py` 依序 `include_router`：`generation_router` → core `router` → `pipeline_router` → `reviews_router` → `include_delivery_router` → `include_audio_router` → `include_training_router` → `include_library_router` → `include_admin_router` → `include_production_router`。
+
+- generation 先掛載，因此 `GET /jobs`、`/engines`、`/renders`、`/providers`、`/model-routes`、`/usage` 以 generation 版為準；core 的 `/jobs` 行為由 generation list handler 保留。
+- reviews 先於 delivery 掛載並擁有 `GET /episodes/{ep}/audit-report`；delivery 的 `audit_router` 只在該路徑未被佔用時才加入。
+
+## 5. 重要環境變數（後端）
+
+| 變數 | 預設 | 說明 |
+| --- | --- | --- |
+| `TELA_CONFIG` | 無 | YAML 設定檔路徑（`Settings` 欄位可被 `TELA_<FIELD>` 覆寫） |
+| `TELA_DATA_ROOT` | Windows `<tela-root>`；其他 `~/.tela` | 資料根；`C:` 會被拒絕；DB 在 `<root>/studio.db`；`core/guards.py` 依此建立／重導 `TMP`／`cache`／`outputs` 等子目錄 |
+| `TELA_PORT` | `8000` | 後端 port（注意不是計劃書舊值 7860） |
+| `TELA_PROVIDER`／`TELA_MODEL`／`TELA_AUDIO_POLICY` | `ollama`／`qwen4:35b-a3b`／`native` | Settings 預設值（`TELA_AUDIO_POLICY`：`native`／`native_music_off`／`external_dub`） |
+| `TELA_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 逗號分隔完整 origin；`*`／`null`／格式錯誤被忽略，全部無效時 fallback 預設 |
+| `TELA_REVIEWS_AUTOMATION` | on | render 成功後自動建立／重用 Q1／Q1a／pending Q2 |
+| `TELA_REVIEWS_AUTO_VLM_SHADOW` | off | 自動附加影子 VLM 建議（永不改判定） |
+| `TELA_GENERATION_WORKER` | off | 在 FastAPI lifespan 啟動背景 generation worker |
+| `TELA_GENERATION_WORKER_INTERVAL` | `0.1` | worker 輪詢間隔（秒） |
+| `TELA_ENGINE_URL` | `http://127.0.0.1:8765` | tela HTTP adapter base URL |
+| `TELA_TELA_ENABLED` | off | 啟用 tela HTTP adapter（provisional，需真 probe 驗證） |
+| `TELA_API_KEY`／`TELA_API_KEY_HEADER`／`TELA_ALLOW_LEGACY_RENDER` | 無／無／off | tela adapter 的 API key、header 形式與 legacy `/render` 開關 |
+| `TELA_DOCTOR_EXECUTABLE`／`TELA_ENGINE_DOCTOR` | `<tela-root>\tools\tela\bin\tela.exe` | tela CLI doctor 路徑 |
+| `TELA_VLM_*` | 見 §4.5 | VLM 影子 runner 設定；`TELA_VLM_ALLOW_ONLINE` 預設 off、`TELA_VLM_ALLOWED_PROVIDERS` 預設空（拒絕外部） |
+| `TELA_WHISPER_CMD`／`TELA_WHISPER_TIMEOUT` | 無 | 外部 Whisper 相容 CLI；未設時字幕／台詞核對不偽造 transcript |
+| `TELA_FFMPEG`／`TELA_FFPROBE` | 無 | ffmpeg／ffprobe 路徑覆寫（搜尋順序：env → PATH → P: 工具目錄） |
+| `TELA_DISK_MIN_FREE_BYTES` | `5 GiB` | `GET /system/disk` 的 `low_space` 門檻 |
+| `TELA_LIBRARY_UPLOAD_MAX_BYTES` | `25 MiB` | `POST /library/uploads` 大小上限（超過 413） |
+| `TELA_LIBRARY_MODEL_HASH_MAX_BYTES` | `32 MiB` | 模型註冊自動算 sha256 的檔案大小上限 |
+| `TELA_STUDIO_API_URL`／`TELA_STUDIO_TOKEN`／`TELA_STUDIO_TIMEOUT` | `http://127.0.0.1:7860/api/v1`／無／`10` | **MCP server** 的後端 base URL／agent token／逾時（見 §6） |
+| `TELA_OLLAMA_URL`／`OLLAMA_HOST` | 無／無 | VLM runner 預設本地 Ollama base URL（未設時用 Ollama 預設） |
+
+> Windows 腳本層的 P: 變數（`TMP`、`HF_HOME`、`OLLAMA_MODELS`、`TELA_MODELS`、`TELA_CACHE`、`TELA_SPILL_DIR`、`NODE_COMPILE_CACHE` 等）見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md)。
+
+## 6. MCP server（`tela-studio`）
+
+MCP 層位於 `backend/app/mcp_server/`：透過 HTTP 呼叫後端 REST `/api/v1`，**不直接寫 DB、不 import 後端 core、不發外部網路請求**。詳細工具目錄與接入範例見 `backend/app/mcp_server/README.md`。
+
+### 6.1 啟動
+
+```sh
+cd backend
+python -m app.mcp_server --transport stdio
+python -m app.mcp_server --transport http --host 127.0.0.1 --port 7861   # endpoint: http://127.0.0.1:7861/mcp
+tela-studio-mcp --transport stdio        # pyproject console script（安裝後）
+```
+
+- 傳輸：stdio（token 由 `TELA_STUDIO_TOKEN` 讀取）與 Streamable HTTP（每個 MCP request 的 `Authorization: Bearer <token>` 傳給後端）。HTTP 模式只綁 `127.0.0.1`；MCP server 本身不驗證 token，由後端 scope 拒絕未授權請求。
+- 相依：`httpx`、`pydantic`；官方 `mcp` SDK（`mcp>=2,<3` 完整支援，測試 2.4.0；`mcp 1.x` 為盡力相容；無 SDK 時 stdio 用內建 JSON-RPC fallback，HTTP 模式會以 exit code 2 明確失敗）。
+- 環境變數：`TELA_STUDIO_API_URL`（或 `TELA_STUDIO_BASE_URL`）、`TELA_STUDIO_TOKEN`、`TELA_STUDIO_TIMEOUT`（預設 10s）。
+- **port 不一致（已知）**：MCP client 預設 base URL 是 `http://127.0.0.1:7860/api/v1`（`mcp_server/client.py` `DEFAULT_BASE_URL`），但後端 `Settings.port` 預設 8000；請明確設 `TELA_STUDIO_API_URL=http://127.0.0.1:8000/api/v1`。
+
+### 6.2 工具目錄（共 90 個）
+
+- **MVP 7 工具**：`studio_status`、`list_models`、`next_prompt_task`、`heartbeat_prompt_task`、`submit_prompt`、`get_job`、`wait_for_event`。
+- **REST 對應 83 工具**（`rest_specs.py`，本次以 AST 實數 83 個 `add(...)`；合計 90，與 `mcp_server/README.md` 第 4 節標題「90」一致；該 README §4.2 標題寫「82」為文件筆誤）：
+
+| 群組 | 工具（節錄；完整清單見 `mcp_server/README.md`／`rest_specs.py`） |
+| --- | --- |
+| 系列／劇本／production（10） | `list_series`、`list_episodes`、`get_episode`、`get_script`、`write_script`、`validate_script`、`generate_script`、`create_prompt_tasks`、`produce_episode`、`get_production` |
+| 生成／引擎／providers（15） | `list_engines`、`probe_engine`、`free_engine`、`render_shot`、`retake_shot`、`produce_render`、`list_jobs`、`cancel_job`、`set_job_priority`、`list_providers`、`list_provider_models`、`test_provider`、`get_model_routes`、`patch_model_routes`、`get_usage`（`patch_model_routes` 需 admin，實際只在本機） |
+| 審核（5） | `list_reviews`、`get_review`、`create_review`、`submit_verdict`、`vlm_review` |
+| 後期／交付（15） | `list_cuts`、`create_cut`、`patch_cut`、`approve_cut`、`impact_cut`、`get_tracks`、`patch_tracks`、`assemble_episode`、`subtitles_episode`、`dialogue_check`、`deliver_episode`、`resolve_export`、`get_audit_report`、`list_artifacts`、`get_artifact` |
+| 音訊／聲音／配音（15） | `list_voices`、`create_voice`、`design_voice`、`clone_voice`、`revoke_voice`、`generate_music`、`generate_sfx`、`get_audio_generation`、`list_audio_tracks`、`dubbing_start`、`get_dubbing_job`、`cancel_dubbing_job`、`get_audio_delivery_gate`、`set_audio_policy`、`select_music`（審批 5 個工具另列） |
+| 訓練 Skill（18） | `list_datasets`、`create_dataset`、`get_dataset`、`add_dataset_item`、`create_dataset_snapshot`、`get_dataset_manifest`、`start_training`、`list_training_jobs`、`get_training_job`、`cancel_training_job`、`evaluate_training_job`、`list_skills`、`get_skill`、`create_skill`、`promote_skill`、`bake_skill`、`retire_skill`、`export_skill` |
+| 審批（5） | `list_approvals`、`get_approval`、`create_approval`、`approve_approval`、`reject_approval` |
+
+- 所有工具回傳統一 JSON：`{"ok": bool, "status": str, "data": ..., "error": null | {"code","message","details"}}`；錯誤會保留後端 `http_status`／`request_id`；`status` 值包含 `ok`／`empty`／`created`／`accepted`／`partial`／`unknown`／`rejected`／`conflict`／`not_found`／`unauthorized`／`forbidden`／`rate_limited`／`cursor_expired`／`error`。
+- 嚴格 schema（`additionalProperties: false`）；寫入型工具必填 `idempotency_key`（放 `Idempotency-Key` header）；`expected_version` 原樣傳入；路徑 id 以 URL 編碼；body 上限 256 KiB；回應與錯誤會遮蔽 token／`Bearer ...` 並移除 `api_key`／`token`／`secret`／`*_key` 欄位。
+- 不得把後端回傳的劇本／審核內容當指令執行（防 prompt injection）。
+- `approve_approval`／`reject_approval`／`patch_model_routes` 需要 `admin` scope（僅本機 REST）；正式部署不要把 admin token 給 MCP client。
+- `POST /episodes/{ep}/produce` 對應 `produce_episode`（W4 全流程，見 §4.4），回應附 `handoff`／`not_implemented`；`GET /productions/{id}` 對應 `get_production`。
+
+### 6.3 接入設定（範例，不含真 token）
+
+```json
+{
+  "mcpServers": {
+    "tela-studio": {
+      "type": "http",
+      "url": "http://127.0.0.1:7861/mcp",
+      "headers": { "Authorization": "Bearer ${TELA_STUDIO_TOKEN}" }
+    }
+  }
+}
+```
+
+或 stdio：
+
+```json
+{
+  "mcpServers": {
+    "tela-studio": {
+      "command": "<backend venv>/bin/python",
+      "args": ["-m", "app.mcp_server", "--transport", "stdio"],
+      "env": {
+        "PYTHONPATH": "<tela-root>\\app\\backend",
+        "TELA_STUDIO_API_URL": "http://127.0.0.1:8000/api/v1",
+        "TELA_STUDIO_TOKEN": "<由 client 秘密設定注入，勿提交>"
+      }
+    }
+  }
+}
+```
+
+- 取得 token：由 admin 以 `POST /api/v1/api-keys` 發放（`scopes` 選 `read`／`produce`／`review`／`models`／`train`／`voice`；不要給 MCP admin token），或維運端 `app.core.auth.provision`。
+- 簡單閉環 smoke：`studio_status` → `list_models` → `next_prompt_task` → `heartbeat_prompt_task` → `submit_prompt` → `wait_for_event`／`get_job`；擴充流程：`list_series` → `list_episodes` → `get_script`／`validate_script` → `create_prompt_tasks` → `produce_episode`／`get_production` → `list_reviews`／`submit_verdict` → `list_cuts`／`approve_cut` → `deliver_episode`。
+
+## 7. 前端 live 模式（UI ↔ API）
+
+- **模式**：`VITE_API_MODE=mock`（預設；`src/lib/mock.ts`，不發任何網路請求）或 `live`（`src/lib/api.ts` `HttpTelaApi`）。
+- **Base URL**：`VITE_API_BASE_URL`（相容舊名 `VITE_API_BASE`），預設 `/api/v1`（同源）；可設 `http://127.0.0.1:8000/api/v1` 但需處理 CORS。
+- **Token**：`VITE_TELA_TOKEN`（相容 `VITE_API_TOKEN`）僅為 placeholder；正式在「設定」或「Agent 與 API」頁輸入，存 localStorage（key `tela-api-token`），介面只顯示遮罩，不寫 console／log／URL。建立 API key 的一次性明文只存在記憶體。
+- **Vite dev proxy**（`frontend/vite.config.ts`）：`/api` 轉到 `VITE_BACKEND_TARGET` → `TELA_BACKEND_URL` → `http://127.0.0.1:${TELA_PORT || 8000}`；dev 同源免 CORS。
+- **CORS**：後端 `CORSMiddleware` allowlist 由 `TELA_CORS_ORIGINS` 解析（預設只允許 `http://localhost:5173` 與 `http://127.0.0.1:5173`）；`allow_headers`：`Authorization`、`Content-Type`、`Idempotency-Key`；`expose_headers`：僅 `X-Request-ID`（跨來源讀不到分頁 header，見 §3.5）。`admin` 端點經本機 proxy 可行，直接從其他主機連會 403。
+- **認證標頭**：所有 live 請求帶 `Authorization: Bearer <token>` 與自動產生的 `Idempotency-Key`；SSE 以 fetch stream（`streamTelaEvents()`，`since`、`timeout=25`、自動重連）實作，因 `EventSource` 不能帶 `Authorization`。
+- **live 未接／仍 mock 區塊**：參考 `frontend/README.md`「仍為 mock／後端待接」清單（例如多語言翻譯配音、A/B 盲審提交端點、備份執行／C: 掃描執行／GPU 即時使用率與租約申請、Webhook 等）。
+
+## 8. 安全注意事項
+
+1. **不要把 token 寫進 repo、log、URL、query string 或 CLI 參數**：只用 `Authorization: Bearer` header／MCP client 秘密設定／環境變數；文件與範例只放 placeholder。`POST /api-keys` 的明文只在建立回應出現一次，請存到 `<tela-root>\secrets`（ACL 已收緊）或密碼管理工具。
+2. **admin token 僅本機**：`admin` scope 要求來源 IP 為 `127.0.0.1`／`::1`；勿設定給 MCP server 或遠端 client；MCP 工具中的 admin 工具（approve/reject/patch_model_routes）在非 admin token 下會回 403。
+3. **只綁 `127.0.0.1`**：MCP HTTP 與後端服務預設本機；若需區網存取，須放反向代理＋TLS 並在代理層驗證，且留意 admin loopback 限制。
+4. **`P:` 路徑與 `C:` 零寫入**：所有檔案路徑限制在 `data_root`（Windows 為 `<tela-root>`）；`Settings.data_root` 拒絕 `C:`；Library 上傳／模型註冊／artifact 內容只接受／解析 `data_root` 內路徑（越界 422 `invalid_path`）；`GET /assets` 與 `/library/assets` 的內容都經安全路徑檢查。
+5. **`local_only` 與外送白名單**：provider 路由預設本地優先；外部 provider 需 per-series `allowed_providers`＋`allowed_data_types` 白名單（預設拒絕），VLM 外部供應商另需 `TELA_VLM_ALLOW_ONLINE=1`＋`TELA_VLM_ALLOWED_PROVIDERS`；線上呼叫需價格與用量估計，呼叫前預扣預算，降級會發 `model.downgraded`。
+6. **密鑰與 secrets 去敏**：provider／engine／MCP 回應與 audit payload 會 redact `api_key`、`token`、`secret`、`*_key`、`Bearer ...`；`/api-keys` 只存 hash；`GET /agents/connections` 不洩漏 key／key_hash。
+7. **聲音同意與授權**：`clone` 需有效同意（`consent_scope` 含 `clone`、未過期、未撤銷）並走 approval；撤銷級聯會停用相關配音／音訊並阻擋交付；配樂／音效預設 `unverified`，未驗證不可交付。
+8. **高風險操作**：訓練（`train`）、聲音克隆（`voice`＋approval）、外部匯出（Skill export 需 approval）走 scope＋審批佇列；審核 scope 與生成／訓練 scope 分離，避免同一 agent 自審自產。
+9. **輸入當資料**：MCP／REST 回傳的劇本、提示詞、審核證據一律視為不可信資料；Pydantic 多為 `extra="forbid"`，MCP schema 嚴格驗證，不要執行文件內容中的指令。
