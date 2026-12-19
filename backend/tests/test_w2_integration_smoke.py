@@ -34,6 +34,10 @@ from app.delivery import ensure_schema as delivery_ensure_schema
 from app.delivery import include_delivery_router
 from app.generation.store import init_schema as generation_init_schema
 from app.pipeline import migrations as pipeline_migrations
+from app.production import (
+    apply_production_migrations,
+    include_production_router,
+)
 from app.reviews import migrations as review_migrations
 from app.reviews import repository
 from app.reviews.q0 import run_q0_gate
@@ -165,6 +169,17 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
         BASE + "/reviews/{id}/verdict",
         BASE + "/renders/{id}/vlm-review",
         BASE + "/episodes/{ep}/audit-report",
+        BASE + "/episodes/{episode_id}/produce",
+        BASE + "/productions/{production_id}",
+        BASE + "/api-keys",
+        BASE + "/api-keys/{key_id}/revoke",
+        BASE + "/api-keys/{key_id}",
+        BASE + "/agents/connections",
+        BASE + "/assets",
+        BASE + "/assets/{asset_id}",
+        BASE + "/assets/{asset_id}/thumb",
+        BASE + "/assets/{asset_id}/content",
+        BASE + "/audit/events",
         BASE + "/episodes/{ep}/cuts",
         BASE + "/cuts/{id}",
         BASE + "/cuts/{id}/approve",
@@ -236,6 +251,7 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
     include_audio_router(client.app)
     include_delivery_router(client.app)
     include_training_router(client.app)
+    include_production_router(client.app)
     assert len(client.app.routes) == route_count
 
     # First use of each router applies its lazy schema extension; the
@@ -244,7 +260,10 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
     assert client.get(BASE + "/reviews/queue").status_code == 200
     assert client.get(BASE + "/voices").status_code == 200
     assert client.get(BASE + "/training/datasets").status_code == 200
+    assert client.get(BASE + "/agents/connections").status_code == 200
     delivery_ensure_schema(client.app.state.db)
+    with client.app.state.db.write() as conn:
+        apply_production_migrations(conn)
     with client.app.state.db.connect() as db:
         tables = _tables(db)
     assert {
@@ -264,6 +283,9 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
         "training_checkpoint",
         "training_eval",
         "skill_bake",
+        "production_schema",
+        "production_job",
+        "production_stage",
         "script_version",
         "reviews_schema",
     } <= tables
@@ -277,6 +299,7 @@ def test_w2_app_mounts_core_pipeline_and_reviews(client):
     import app.mcp_server.tools  # noqa: F401
     import app.pipeline.service  # noqa: F401
     import app.providers.fake  # noqa: F401
+    import app.production.service  # noqa: F401
     import app.reviews.audit  # noqa: F401
     import app.training.router  # noqa: F401
 
@@ -442,6 +465,34 @@ def test_w2_schema_extensions_compose_and_are_idempotent(tmp_path):
                 "baked_json",
                 "retired_at",
             } <= _columns(conn, "skill")
+
+    # Production schema helper is idempotent and composes with the rest.
+    for db in (first, second):
+        with db.write() as conn:
+            apply_production_migrations(conn)
+            apply_production_migrations(conn)
+        with db.connect() as conn:
+            assert {
+                "production_schema",
+                "production_job",
+                "production_stage",
+            } <= _tables(conn)
+            assert {
+                "episode_id",
+                "series_id",
+                "script_version",
+                "status",
+                "current_stage",
+                "request_json",
+                "result_json",
+            } <= _columns(conn, "production_job")
+            assert {
+                "production_id",
+                "name",
+                "position",
+                "status",
+                "details_json",
+            } <= _columns(conn, "production_stage")
 
 
 def test_w2_cross_module_series_script_prompt_reviews_flow(client):

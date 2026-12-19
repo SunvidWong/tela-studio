@@ -474,14 +474,17 @@ add(
     "produce_episode",
     "POST",
     "/episodes/{episode_id}/produce",
-    "Validate an episode and its current script version and return 202 planned "
-    "(the full produce orchestrator is not implemented yet; no jobs are queued).",
+    "Run the staged one-click episode production MVP (202): validate script, "
+    "ensure prompt tasks, render shots with Q0-passing prompts and open Q2 "
+    "reviews. Use dry_run=true to validate and plan without side effects; "
+    "cut/assemble/deliver stages remain not implemented.",
     [
         P("episode_id", "Episode id."),
         B("until", "Optional target stage (<=40 chars).", max_len=40),
         B("review", "Optional review mode (<=40 chars).", max_len=40),
         B("priority", "Optional queue priority.", kind="integer", minimum=-100, maximum=1000, default=0, nullable=False),
         B("expected_script_version", "Optional expected script version.", kind="integer", minimum=0),
+        B("dry_run", "Validate and plan without side effects.", kind="boolean", default=False, nullable=False),
     ],
     idempotency="required",
 )

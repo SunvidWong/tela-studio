@@ -189,7 +189,7 @@ header），完整參數 schema 以 `tools/list` 回傳的 JSON schema 為準；
 | `validate_script` | `POST /episodes/{episode_id}/script:validate` | `episode_id`, `script` | —（讀取／動作） |
 | `generate_script` | `POST /episodes/{episode_id}/script:generate` | `episode_id`, `expected_version`, `target_sentences` | 必要 `idempotency_key` |
 | `create_prompt_tasks` | `POST /episodes/{episode_id}/prompt-tasks` | `episode_id` | 必要 `idempotency_key` |
-| `produce_episode` | `POST /episodes/{episode_id}/produce` | `episode_id` | 必要 `idempotency_key`（202 planned stub：驗證 episode／script 後回 planned，不排 job） |
+| `produce_episode` | `POST /episodes/{episode_id}/produce` | `episode_id` | 必要 `idempotency_key`（分階段 MVP：validate → prompt tasks → mock renders → pending Q2；可帶 `dry_run`；cut／assemble／deliver 未實作） |
 
 ### 生成／引擎／Providers（generation）
 
@@ -423,7 +423,7 @@ SQLite tmp_path，透過 MCP 工具跑 `list_series`／`validate_script`／`writ
   - `POST /api-keys`、`GET /agents/connections`、`GET /assets/{id}`（admin／二進位）、`POST /webhooks`、
     `GET /episodes/{ep}/artifacts/{id}/content`（二進位下載）未暴露；admin 路由不進 MCP（計劃書規定
     admin token 只允許本機 REST），二進位下載請走 REST；MCP 只回 JSON metadata／URL。
-  - `POST /episodes/{ep}/produce` 已整合到 `produce_episode`，但目前是 202 `planned` stub，尚未排 job。
+  - `POST /episodes/{ep}/produce` 對應的 `produce_episode` 已是分階段 MVP orchestrator（validate → prompt tasks → mock renders → pending Q2，`dry_run` 可只規劃）；`GET /productions/{production_id}` 尚未包成 MCP 工具，可用 REST 查詢；cut／assemble／subtitles／dialogue-check／Q3／deliver 階段仍未實作（回應列於 `not_implemented`）。
   - 未單獨暴露但 REST 已存在：`create_series`／`create_episode`／`GET /series/{id}`、
     `POST /episodes/{ep}/storyboard`、`POST /episodes/{ep}/dub`（等價 `dubbing_start`）、
     `GET /library/music`（可用 `list_audio_tracks` 過濾）、`POST /audio/dialogue-strategy`、
