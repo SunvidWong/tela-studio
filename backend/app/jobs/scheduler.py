@@ -17,7 +17,25 @@ from .queue import JobFilter, JobQueue, QueuePolicy
 
 __all__ = ["Scheduler", "SchedulerConfig", "RunOutcome", "ReconcileReport", "reconcile_orphans", "GpuLeaseClient", "FakeGpuLeaseClient"]
 
-OUTPUT_SUFFIXES = (".mp4.part", ".json.part", ".mp4", ".json")
+# Recognised output/sidecar suffixes for orphan reconciliation. Image outputs
+# (first frames) are PNG; JPEG/WebP are accepted defensively as still formats.
+OUTPUT_SUFFIXES = (
+    ".mp4.part",
+    ".json.part",
+    ".png.part",
+    ".jpg.part",
+    ".jpeg.part",
+    ".webp.part",
+    ".mp4",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".sidecar.json",
+    ".json",
+)
+VIDEO_SUFFIXES = (".mp4",)
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".mp4")
 
 
 @dataclass(frozen=True)
@@ -276,6 +294,23 @@ def _expected_stem(job: Job) -> tuple[str, str | None]:
     return spec.get("output_name") or job.id, spec.get("output_dir")
 
 
+def _expected_output_suffixes(job: Job) -> tuple[str, ...]:
+    spec = job.payload.get("spec") or {}
+    extra = spec.get("extra") or {}
+    render_type = str(
+        extra.get("render_type")
+        or extra.get("kind")
+        or extra.get("type")
+        or job.payload.get("type")
+        or ""
+    ).strip().lower()
+    if render_type in ("first_frame", "first-frame", "image", "still") or spec.get(
+        "frames"
+    ) == 1:
+        return IMAGE_SUFFIXES
+    return VIDEO_SUFFIXES
+
+
 def _stem_of(name: str) -> str | None:
     for suffix in OUTPUT_SUFFIXES:
         if name.endswith(suffix):
@@ -309,17 +344,37 @@ def reconcile_orphans(
             continue
         stem, out_dir = _expected_stem(job)
         base = Path(out_dir) if out_dir else default_dir
-        video, sidecar = base / f"{stem}.mp4", base / f"{stem}.json"
-        if _output_complete(video, sidecar):
-            meta = json.loads(sidecar.read_text(encoding="utf-8"))
-            result = {"success": True, "output_path": str(video), "sidecar_path": str(sidecar), "metadata": meta, "adopted": True}
+        suffixes = _expected_output_suffixes(job)
+        outputs = [base / f"{stem}{suffix}" for suffix in suffixes]
+        sidecars = [base / f"{stem}.json", base / f"{stem}.sidecar.json"]
+        adopted_output = adopted_sidecar = None
+        for output in outputs:
+            for sidecar in sidecars:
+                if _output_complete(output, sidecar):
+                    adopted_output, adopted_sidecar = output, sidecar
+                    break
+            if adopted_output is not None:
+                break
+        if adopted_output is not None and adopted_sidecar is not None:
+            meta = json.loads(adopted_sidecar.read_text(encoding="utf-8"))
+            result = {
+                "success": True,
+                "output_path": str(adopted_output),
+                "sidecar_path": str(adopted_sidecar),
+                "metadata": meta,
+                "adopted": True,
+            }
             store.compare_and_set(
                 job.evolve(state=JobState.SUCCEEDED, result=result, consecutive_failures=0, finished_at=now, lease_token=None, lease_expires_at=None),
                 job.version,
             )
             report.adopted.append(job.id)
             continue
-        for leftover in (video, sidecar, base / f"{stem}.mp4.part", base / f"{stem}.json.part"):
+        leftovers = [*sidecars, base / f"{stem}.json.part", base / f"{stem}.sidecar.json.part"]
+        for suffix in suffixes:
+            leftovers.append(base / f"{stem}{suffix}")
+            leftovers.append(base / f"{stem}{suffix}.part")
+        for leftover in dict.fromkeys(leftovers):
             if leftover.exists():
                 leftover.unlink()
                 report.partials_removed.append(str(leftover))
@@ -330,13 +385,20 @@ def reconcile_orphans(
     return report
 
 
-def _output_complete(video: Path, sidecar: Path) -> bool:
-    if not (video.is_file() and video.stat().st_size > 0 and sidecar.is_file()):
+def _output_complete(output: Path, sidecar: Path) -> bool:
+    if not (output.is_file() and output.stat().st_size > 0 and sidecar.is_file()):
         return False
     try:
-        return bool(json.loads(sidecar.read_text(encoding="utf-8")).get("complete"))
+        doc = json.loads(sidecar.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
+    if not isinstance(doc, dict):
+        return False
+    if doc.get("complete") is True:
+        return True
+    # Generation sidecars are written by the completion barrier before the DB
+    # transition; their success status is an equivalent completeness marker.
+    return doc.get("schema") == "tela.render.sidecar/1" and doc.get("status") == "succeeded"
 
 
 def _scan_orphan_files(store: JobStore, default_dir: Path, report: ReconcileReport, delete: bool) -> None:

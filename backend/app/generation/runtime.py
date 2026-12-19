@@ -27,6 +27,61 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_flag_optional(name: str) -> bool | None:
+    value = os.getenv(name)
+    if value is None:
+        return None
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+_TELA_CONFIG_KEYS = (
+    "tela_url",
+    "tela_engine_url",
+    "tela_api_key",
+    "tela_api_key_header",
+    "tela_doctor_executable",
+    "tela_engine_doctor",
+    "tela_allow_legacy_render",
+    "tela_enabled",
+)
+
+
+def _tela_config_values(settings: Settings) -> dict[str, object]:
+    """Read optional ``TELA_CONFIG`` YAML plus Settings attributes.
+
+    ``Settings`` only models the core fields, so the tela wiring reads its
+    own keys from the same YAML file (if present) and from optional attributes
+    on the settings object. Environment variables still take precedence.
+    """
+    values: dict[str, object] = {}
+    path = os.getenv("TELA_CONFIG")
+    if path:
+        try:
+            import yaml
+
+            data = yaml.safe_load(Path(path).read_text(encoding="utf8")) or {}
+        except Exception:  # noqa: BLE001 - optional config must not break startup
+            data = {}
+        if isinstance(data, dict):
+            for key in _TELA_CONFIG_KEYS:
+                if key in data and data[key] is not None:
+                    values[key] = data[key]
+            for key in ("url", "engine_url", "api_key", "api_key_header"):
+                if key in data and data[key] is not None:
+                    values.setdefault(f"tela_{key}", data[key])
+            section = data.get("tela")
+            if isinstance(section, dict):
+                for key, value in section.items():
+                    name = f"tela_{key}"
+                    if name in _TELA_CONFIG_KEYS and value is not None:
+                        values.setdefault(name, value)
+    for name in _TELA_CONFIG_KEYS:
+        value = getattr(settings, name, None)
+        if value is not None and value != "":
+            values[name] = value
+    return values
+
+
 class GenerationRuntime:
     def __init__(
         self,
@@ -35,6 +90,9 @@ class GenerationRuntime:
         *,
         tela_url: str | None = None,
         tela_enabled: bool | None = None,
+        tela_api_key: str | None = None,
+        tela_doctor_executable: str | None = None,
+        tela_allow_legacy_render: bool | None = None,
         worker_enabled: bool | None = None,
     ) -> None:
         self.settings = settings
@@ -42,13 +100,19 @@ class GenerationRuntime:
         self.output_dir: Path = Path(settings.data_root) / "renders"
         self.store = CoreJobStore(database)
         self.queue = JobQueue(self.store, QueuePolicy())
+        tela_config = _tela_config_values(settings)
+        if tela_enabled is None:
+            tela_enabled = _env_flag_optional("TELA_TELA_ENABLED")
+        if tela_enabled is None:
+            tela_enabled = bool(tela_config.get("tela_enabled", False))
         self.engines = EngineManager(
             output_dir=str(self.output_dir),
-            tela_url=tela_url
-            or os.getenv("TELA_ENGINE_URL", "http://127.0.0.1:8080"),
-            tela_enabled=_env_flag("TELA_TELA_ENABLED", False)
-            if tela_enabled is None
-            else tela_enabled,
+            tela_url=tela_url,
+            tela_enabled=bool(tela_enabled),
+            tela_api_key=tela_api_key,
+            tela_doctor_executable=tela_doctor_executable,
+            tela_allow_legacy_render=tela_allow_legacy_render,
+            config=tela_config,
         )
         self.gpu_manager = GpuLeaseManager()
         self.gpu = CoreGpuLeaseClient(self.gpu_manager, database)
