@@ -20,6 +20,10 @@
 | `acl-probe.ps1` | 驗證目前使用者對 `secrets`、`temp`、`tools`、`logs` 的建立／讀回／刪除測試檔（tools 另測 tela/git 可執行）、列出 ACL 摘要、測試中文空格路徑與 >260 字元長路徑、檢查 `LongPathsEnabled`。**不讀 secrets 內容**、不改 ACL。 |
 | `zero-c-scan.ps1` | C: 零寫入守衛掃描：列出 `C:\Users\user`、`C:\Users\user`、`C:\Windows\Temp` 近 N 小時（`-Hours`，預設 24）新／修改檔案，明確排除 OS pagefile/hiberfil/swapfile/MEMORY.DMP/DumpStack.log 與 CrashDumps/Minidump/WER 等。第一次用 `-Baseline` 記錄 baseline，之後每次掃「上次掃描到現在」並更新 baseline。 |
 | `verify-tools.ps1` | 先 dot-source `env.ps1`，驗證 13+ 個環境變數都指向 P:、P: 工具版本（python/node/git/ffmpeg/ffprobe/tela/ollama）、子行程實際看到的 temp／cache 路徑，以及 Ollama：靜態解析 P: manifests，並啟動一個臨時隔離的 `ollama serve`（127.0.0.1:11499、`OLLAMA_MODELS` 指向 P:）跑 `ollama list`，完成後立即停止。報告存 `<tela-root>\logs\verify-tools.json`。預設不呼叫 11434 上的舊 C: Ollama 服務（避免它在 C: 寫 log）；要檢查可加 `-CheckLegacyService11434`。 |
+| `apply-owner-m0-decisions.ps1` | M0 後續收緊（owner 2026-12-19 item 5）：搬 `C:\Users\user\.tela\models` → `<tela-root>\models\h3`（robocopy + symlink 保留 + 全檔 SHA256 manifest，驗證通過才移除 C: 來源）；收緊 `<tela-root>\secrets` ACL（只留 user/SYSTEM/Administrators，block inheritance）；Ollama 切 P:（停止舊 C: process、停用 Startup shortcut、P: `start-tela-ollama.cmd` + 工作排程 `TelaOllama` AtStartup/SYSTEM，11434）；停用指向 C:\Users\user／舊 ComfyUI/tela 的 19 個舊工作排程（保留 XML 備份、不卸載）。可分段：`-SkipModelMove`／`-SkipAcl`／`-SkipOllama`／`-SkipServices`／`-SkipVerify`，可加 `-RunZeroCScan`。 |
+| `M0-DECISIONS-REPORT.md` | 上述執行的實際盤點、動作、驗證結果、C: 掃描觀察、待 owner 決策與回溯方式（不含敏感內容）。 |
+
+> 註：`apply-owner-m0-decisions.ps1` 依 owner 2026-12-19 item 5 決策，是唯一會移除 C: 舊 `.tela\models` 來源與停用舊 C: 排程的例外（其餘 M0 腳本仍只唯讀 C:）；詳細結果與回溯見 `M0-DECISIONS-REPORT.md`。
 
 ---
 
