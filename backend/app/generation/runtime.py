@@ -76,6 +76,9 @@ class GenerationRuntime:
             else worker_enabled
         )
         self.service = GenerationService(self)
+        # Completion barrier: sidecar is durably written before the job
+        # transitions to succeeded / emits job.done (see service.prepare_sidecar).
+        self.scheduler.before_complete = self.service.prepare_sidecar
         self._init_lock = threading.Lock()
         self._initialized = False
 

@@ -12,13 +12,14 @@ import json
 import os
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from app.core import events
 from app.core.auth import Principal
 from app.core.errors import Error
-from app.engine.base import AudioMode, RenderSpec
+from app.engine.base import AudioMode, RenderResult, RenderSpec
 from app.jobs.gpu import RENDER_TAG, LeaseRequest
 from app.jobs.models import (
     TERMINAL,
@@ -50,6 +51,51 @@ DEFAULT_VRAM_MB = {"video": 14336, "first_frame": 8192}
 
 def _digest(content: Any) -> str:
     return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
+class SidecarError(RuntimeError):
+    """The generation sidecar could not be durably written/verified."""
+
+
+class SidecarArtifact(str):
+    """Path string for a written sidecar, carrying its sha256/size metadata."""
+
+    def __new__(cls, path: str, sha256: str, size: int) -> "SidecarArtifact":
+        obj = super().__new__(cls, path)
+        obj.path = path
+        obj.sha256 = sha256
+        obj.size = size
+        return obj
+
+
+@dataclass
+class PreparedSidecar:
+    """A durably written sidecar awaiting the job completion transaction."""
+
+    path: str
+    sha256: str
+    size: int
+    previous: bytes | None
+    existed: bool
+    service: "GenerationService"
+
+    @property
+    def result_updates(self) -> dict[str, Any]:
+        return {
+            "render_sidecar_path": self.path,
+            "render_sidecar_sha256": self.sha256,
+        }
+
+    def rollback(self) -> None:
+        """Restore the pre-write sidecar when the DB completion fails."""
+        target = Path(self.path)
+        if self.existed and self.previous is not None:
+            self.service._atomic_write_bytes(target, self.previous)
+            return
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
 
 
 class GenerationService:
@@ -161,6 +207,14 @@ class GenerationService:
         return outcomes
 
     def finalize(self, outcome: RunOutcome) -> None:
+        """Compatibility repair for succeeded outcomes.
+
+        Normal job execution writes the sidecar in :meth:`prepare_sidecar`,
+        which the scheduler invokes *before* committing the succeeded state
+        and ``job.done`` event. This method now only fills in a missing or
+        corrupt sidecar for legacy/custom outcomes and is a no-op when the
+        sidecar is already complete.
+        """
         job = outcome.job
         render_id = job.payload.get("render_id")
         if not render_id or outcome.state != "succeeded" or outcome.result is None:
@@ -169,10 +223,86 @@ class GenerationService:
             render = self._render_row(db, render_id)
         if render is None:
             return
+        path = render.get("sidecar_path")
+        if not path:
+            return
+        if self._sidecar_ready(path, render_id, job.id):
+            return
         doc = self._sidecar_doc(render, job, outcome.result)
-        self._write_sidecar(render.get("sidecar_path"), doc)
+        self._write_sidecar(path, doc)
 
-    def _sidecar_doc(self, render: Mapping[str, Any], job: Job, result) -> dict[str, Any]:
+    def prepare_sidecar(self, job: Job, result: RenderResult) -> PreparedSidecar | None:
+        """Durably write the generation sidecar while the job is still running.
+
+        Called by the scheduler as its pre-completion barrier: a failure here
+        propagates so the job is marked failed (never succeeded, no
+        ``job.done`` event). The returned object provides result metadata for
+        the completion transaction and a rollback if that transaction fails.
+        """
+        render_id = job.payload.get("render_id")
+        if not render_id:
+            return None
+        with self.db.connect() as db:
+            render = self._render_row(db, render_id)
+        if render is None:
+            raise SidecarError(f"render record missing for {job.id}: {render_id}")
+        path = render.get("sidecar_path")
+        if not path:
+            raise SidecarError(f"render {render_id} has no sidecar_path")
+        target = Path(path)
+        previous: bytes | None = None
+        existed = False
+        try:
+            if target.is_file():
+                existed = True
+                previous = target.read_bytes()
+        except OSError:
+            existed = False
+            previous = None
+        doc = self._sidecar_doc(render, job, result)
+        artifact = self._write_sidecar(path, doc)
+        if artifact is None:
+            raise SidecarError(f"sidecar writer returned no artifact for {path}")
+        if isinstance(artifact, SidecarArtifact):
+            digest, size = artifact.sha256, artifact.size
+        else:
+            artifact_path = Path(artifact)
+            try:
+                data = artifact_path.read_bytes()
+            except OSError as exc:
+                raise SidecarError(f"sidecar missing after write: {path}") from exc
+            if not data:
+                raise SidecarError(f"sidecar empty after write: {path}")
+            digest, size = hashlib.sha256(data).hexdigest(), len(data)
+        return PreparedSidecar(
+            path=str(path),
+            sha256=digest,
+            size=size,
+            previous=previous,
+            existed=existed,
+            service=self,
+        )
+
+    @staticmethod
+    def _sidecar_ready(path: str | os.PathLike, render_id: str, job_id: str) -> bool:
+        target = Path(path)
+        if not target.is_file():
+            return False
+        try:
+            doc = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return (
+            isinstance(doc, dict)
+            and doc.get("schema") == "tela.render.sidecar/1"
+            and doc.get("render_id") == render_id
+            and doc.get("job_id") == job_id
+            and doc.get("status") == "succeeded"
+        )
+
+    def _sidecar_doc(
+        self, render: Mapping[str, Any], job: Job, result: RenderResult
+    ) -> dict[str, Any]:
         meta = dict(result.metadata or {})
         entry = self.rt.engines.entries.get(render.get("engine") or "")
         return {
@@ -213,17 +343,60 @@ class GenerationService:
         }
 
     @staticmethod
-    def _write_sidecar(path: str | os.PathLike | None, doc: Mapping[str, Any]) -> str | None:
+    def _write_sidecar(
+        path: str | os.PathLike | None, doc: Mapping[str, Any]
+    ) -> SidecarArtifact | None:
         if not path:
             return None
         target = Path(path)
+        data = json.dumps(
+            doc, ensure_ascii=False, sort_keys=True, indent=2
+        ).encode("utf-8")
+        GenerationService._atomic_write_bytes(target, data)
+        expected = hashlib.sha256(data).hexdigest()
+        try:
+            written = target.read_bytes()
+        except OSError as exc:
+            raise SidecarError(f"sidecar unreadable after write: {target}") from exc
+        actual = hashlib.sha256(written).hexdigest()
+        if len(written) != len(data) or actual != expected:
+            raise SidecarError(f"sidecar checksum mismatch after write: {target}")
+        return SidecarArtifact(str(target), actual, len(written))
+
+    @staticmethod
+    def _atomic_write_bytes(target: Path, data: bytes) -> None:
+        """Write, fsync and atomically rename; the old file survives failures."""
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".part")
-        tmp.write_text(
-            json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2), encoding="utf-8"
-        )
-        os.replace(tmp, target)
-        return str(target)
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex}.part")
+        try:
+            with open(tmp, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target)
+            GenerationService._fsync_dir(target.parent)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _fsync_dir(directory: Path) -> None:
+        """Best-effort directory fsync (unsupported on Windows)."""
+        if os.name == "nt":
+            return
+        try:
+            fd = os.open(directory, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
 
     # ------------------------------------------------------------------
     # submissions
