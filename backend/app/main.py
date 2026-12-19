@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from .api.routes import router
+from .reviews.routes import router as reviews_router
 from .core.config import Settings, load_settings
 from .core.db import Database
 from .core.errors import install
@@ -25,6 +26,7 @@ def create_app(settings: Settings | None = None):
     install(app)
     app.include_router(router)
     app.include_router(pipeline_router)
+    app.include_router(reviews_router)
     return app
 
 
