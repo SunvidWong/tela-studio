@@ -22,7 +22,6 @@ from test_agent_e2e_support import (
     FakeAudioProbe,
     create_prompt_task,
     create_series_episode,
-    open_pending_review,
     parse_sse,
     prepare_rendered_shot,
     rest_env,
@@ -419,7 +418,7 @@ def test_render_retake_providers_usage_and_review_api(tmp_path):
         render_id = prepared["render_id"]
         job_id = prepared["job_id"]
 
-        # Q0 gate (library helper; no public REST trigger yet) records a review row.
+        # Q0 gate helper records a review row for the submitted prompt.
         q0 = run_q0_gate(env.app.state.db, task["id"], record=True)
         assert q0.verdict.value == "pass" and q0.review_id
         decided_queue = env.get(
@@ -628,22 +627,29 @@ def test_render_retake_providers_usage_and_review_api(tmp_path):
         assert shadow_verdict.status_code == 409
         assert _code(shadow_verdict) == "shadow_not_verdictable"
 
-        # Q2 pending review (seeded via repository helper; no POST /reviews yet).
-        pending = open_pending_review(
-            env.app,
-            "render",
-            retake_doc["render_id"],
-            "Q2",
-            2,
-            contact_sheet_url="https://example.invalid/sheets/r2.jpg",
+        # Q2 pending review opened through the public POST /reviews endpoint.
+        opened = env.post(
+            "reviewer",
+            "/reviews",
+            json={
+                "subject_type": "render",
+                "subject_id": retake_doc["render_id"],
+                "expected_version": 2,
+                "gate": "Q2",
+                "contact_sheet_url": "https://example.invalid/sheets/r2.jpg",
+            },
+            key="q2-open",
         )
+        assert opened.status_code == 201, opened.text
+        pending = opened.json()
+        assert pending["status"] == "pending" and pending["verdict"] is None
         queue = env.get("reader", "/reviews/queue", params={"gate": "Q2"}).json()
-        assert [row["id"] for row in queue] == [pending.id]
+        assert [row["id"] for row in queue] == [pending["id"]]
         assert queue[0]["contact_sheet_url"] == "https://example.invalid/sheets/r2.jpg"
 
         mismatch = env.post(
             "reviewer",
-            f"/reviews/{pending.id}/verdict",
+            f"/reviews/{pending['id']}/verdict",
             json={
                 "expected_version": 2,
                 "verdict": "pass",
@@ -656,7 +662,7 @@ def test_render_retake_providers_usage_and_review_api(tmp_path):
         assert _code(mismatch) == "review_target_mismatch"
         stale = env.post(
             "reviewer",
-            f"/reviews/{pending.id}/verdict",
+            f"/reviews/{pending['id']}/verdict",
             json={"expected_version": 1, "verdict": "pass", "reviewer": "alice"},
             key="q2-stale",
         )
@@ -674,7 +680,7 @@ def test_render_retake_providers_usage_and_review_api(tmp_path):
         }
         verdict = env.post(
             "reviewer",
-            f"/reviews/{pending.id}/verdict",
+            f"/reviews/{pending['id']}/verdict",
             json=verdict_body,
             key="q2-pass",
         )
@@ -686,7 +692,7 @@ def test_render_retake_providers_usage_and_review_api(tmp_path):
         assert verdict_doc["agent_name"] == "reviewer"
         replay_verdict = env.post(
             "reviewer",
-            f"/reviews/{pending.id}/verdict",
+            f"/reviews/{pending['id']}/verdict",
             json=verdict_body,
             key="q2-pass",
         )
@@ -694,7 +700,7 @@ def test_render_retake_providers_usage_and_review_api(tmp_path):
         assert replay_verdict.json() == verdict_doc
         conflict_verdict = env.post(
             "reviewer",
-            f"/reviews/{pending.id}/verdict",
+            f"/reviews/{pending['id']}/verdict",
             json={**verdict_body, "verdict": "fail"},
             key="q2-pass",
         )
@@ -702,7 +708,7 @@ def test_render_retake_providers_usage_and_review_api(tmp_path):
         assert _code(conflict_verdict) == "idempotency_conflict"
         decided_again = env.post(
             "reviewer",
-            f"/reviews/{pending.id}/verdict",
+            f"/reviews/{pending['id']}/verdict",
             json=verdict_body,
             key="q2-pass-2",
         )
@@ -939,13 +945,24 @@ def test_cut_tracks_assemble_subtitles_dialogue_deliver_audit(tmp_path):
         assert flagged_doc["auto_reject"] is False
         assert flagged_doc["flags"]
 
-        # Q3 final review: pending row seeded via repository (no POST /reviews).
-        pending = open_pending_review(
-            env.app, "cut", final_cut["id"], "Q3", final_cut["version"]
+        # Q3 final review: pending row opened through POST /reviews.
+        opened_q3 = env.post(
+            "reviewer",
+            "/reviews",
+            json={
+                "subject_type": "cut",
+                "subject_id": final_cut["id"],
+                "expected_version": final_cut["version"],
+                "gate": "Q3",
+            },
+            key="q3-open",
         )
+        assert opened_q3.status_code == 201, opened_q3.text
+        pending = opened_q3.json()
+        assert pending["status"] == "pending" and pending["gate"] == "Q3"
         self_review = env.post(
             "reviewer",
-            f"/reviews/{pending.id}/verdict",
+            f"/reviews/{pending['id']}/verdict",
             json={
                 "expected_version": final_cut["version"],
                 "verdict": "pass",
@@ -958,7 +975,7 @@ def test_cut_tracks_assemble_subtitles_dialogue_deliver_audit(tmp_path):
         assert _code(self_review) == "self_review_forbidden"
         wrong_version = env.post(
             "reviewer",
-            f"/reviews/{pending.id}/verdict",
+            f"/reviews/{pending['id']}/verdict",
             json={
                 "expected_version": final_cut["version"] - 1,
                 "verdict": "pass",
@@ -979,7 +996,7 @@ def test_cut_tracks_assemble_subtitles_dialogue_deliver_audit(tmp_path):
         }
         q3 = env.post(
             "reviewer",
-            f"/reviews/{pending.id}/verdict",
+            f"/reviews/{pending['id']}/verdict",
             json=q3_body,
             key="q3-pass",
         )
@@ -989,14 +1006,14 @@ def test_cut_tracks_assemble_subtitles_dialogue_deliver_audit(tmp_path):
         assert q3_doc["agent_name"] == "reviewer"
         q3_replay = env.post(
             "reviewer",
-            f"/reviews/{pending.id}/verdict",
+            f"/reviews/{pending['id']}/verdict",
             json=q3_body,
             key="q3-pass",
         )
         assert q3_replay.status_code == 200 and q3_replay.json() == q3_doc
         q3_again = env.post(
             "reviewer",
-            f"/reviews/{pending.id}/verdict",
+            f"/reviews/{pending['id']}/verdict",
             json=q3_body,
             key="q3-pass-2",
         )
@@ -1099,10 +1116,6 @@ def test_cut_tracks_assemble_subtitles_dialogue_deliver_audit(tmp_path):
         assert receipt_replay.json()["delivery_id"] == delivery["delivery_id"]
 
 
-@pytest.mark.xfail(
-    reason="audio.timeline.sentence_windows ignores pipeline Beat.dialogue_en, so default subtitles from the storyboard emit 0 cues",
-    strict=False,
-)
 def test_subtitles_from_storyboard_emit_dialogue_cues_gap(tmp_path):
     with rest_env(tmp_path) as env:
         prepared = prepare_rendered_shot(env)
@@ -1126,10 +1139,6 @@ def test_subtitles_from_storyboard_emit_dialogue_cues_gap(tmp_path):
         assert subs.json()["count"] >= 2
 
 
-@pytest.mark.xfail(
-    reason="Q0 gate is a library helper only; POST /shots/{id}/render does not enforce a blocked Q0 review",
-    strict=False,
-)
 def test_q0_blocked_prompt_blocks_render_gap(tmp_path):
     with rest_env(tmp_path) as env:
         base = create_series_episode(env)
@@ -1148,10 +1157,6 @@ def test_q0_blocked_prompt_blocks_render_gap(tmp_path):
         assert render.status_code == 409
 
 
-@pytest.mark.xfail(
-    reason="core PUT /prompt-tasks/{id} overwrites validation_json with {'challenge': true}; pipeline work-order requirements are not merged back",
-    strict=False,
-)
 def test_prompt_submit_keeps_validation_requirements_gap(tmp_path):
     with rest_env(tmp_path) as env:
         base = create_series_episode(env)
@@ -1164,3 +1169,6 @@ def test_prompt_submit_keeps_validation_requirements_gap(tmp_path):
         listed = env.get("reader", f"/episodes/{episode_id}/prompt-tasks").json()
         validation = listed["tasks"][0]["validation"]
         assert "requirements" in validation
+        assert validation["requirements"]["timeline_end_frame"] == 294
+        assert validation["q0"]["structure_valid"] is True
+        assert validation["structure"]["problems"] == []

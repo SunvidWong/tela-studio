@@ -1455,6 +1455,15 @@ def _normalize_beat_lines(
         if isinstance(line_count, int) and not isinstance(line_count, bool) and line_count > 1:
             return [(None, default_speaker) for _ in range(line_count)]
         text = _beat_field(beat, "text", "line")
+        if text is None:
+            # Pipeline Storyboard ``Beat`` keeps the English dialogue in
+            # ``dialogue_en``.  Explicit ``lines``/``dialogue``/``text`` still
+            # take precedence for backwards compatibility; an empty
+            # ``dialogue_en`` means the beat is silent (no subtitle text).
+            dialogue_en = _beat_field(beat, "dialogue_en")
+            if dialogue_en is not None:
+                cleaned = str(dialogue_en).strip()
+                return [(str(dialogue_en) if cleaned else None, default_speaker)]
         return [(str(text) if text is not None else None, default_speaker)]
     if isinstance(lines, (str, bytes)) or not isinstance(lines, Sequence):
         raise TimelineError("beat lines must be a sequence")

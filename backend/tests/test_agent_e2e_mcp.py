@@ -453,10 +453,6 @@ async def test_mcp_provider_secret_scrubbing(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    reason="GET /api/v1/prompt-tasks (core) returns PromptTask without pipeline payload_json, so MCP next_prompt_task lacks storyboard/characters/mode/rules",
-    strict=False,
-)
 async def test_mcp_next_prompt_task_work_order_payload_gap(tmp_path):
     async with async_env(tmp_path) as env:
         episode_id, shots = await _seed_base(env)
@@ -467,3 +463,7 @@ async def test_mcp_next_prompt_task_work_order_payload_gap(tmp_path):
         task = result["data"]["task"]
         assert "payload" in task
         assert task["payload"]["rules"]["trigger"] == "3dsrx"
+        assert task["payload"]["shot_id"] == shots[0]
+        assert {"ollie", "pinch"} <= set(task["payload"]["characters"])
+        assert task["payload"]["timeline"]["end_frame"] == 294
+        assert "requirements" in task["validation"]

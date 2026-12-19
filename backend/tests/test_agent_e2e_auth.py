@@ -241,23 +241,84 @@ def test_admin_local_only_and_voice_train_approval_scopes(tmp_path):
         assert lan.post("models", "/providers/fake/test").status_code == 200
 
 
-@pytest.mark.xfail(
-    reason="No public POST /api/v1/reviews create endpoint (reviews are only opened by internal repository/Q0/Q1a/VLM helpers)",
-    strict=False,
-)
-def test_public_review_create_endpoint_gap(tmp_path):
+def test_public_review_create_endpoint(tmp_path):
     with rest_env(tmp_path) as env:
+        base = create_series_episode(env)
+        episode_id = base["episode_id"]
+        _valid, written, _script = write_valid_script(
+            env, episode_id, base["shots"]
+        )
+        assert written.status_code == 200
+        task = create_prompt_task(env, episode_id, base["shots"][0])
         response = env.post(
             "reviewer",
             "/reviews",
             json={
-                "subject_type": "render",
-                "subject_id": "r_1",
+                "subject_type": "prompt",
+                "subject_id": task["id"],
+                "expected_version": 1,
+                "gate": "Q2",
+                "contact_sheet_url": "https://example.invalid/sheets/p1.jpg",
+                "tags": ["q2"],
+                "notes": "pending human review",
+            },
+        )
+        assert response.status_code == 201, response.text
+        created = response.json()
+        assert created["status"] == "pending"
+        assert created["gate"] == "Q2"
+        assert created["subject_type"] == "prompt"
+        assert created["subject_id"] == task["id"]
+        assert created["expected_version"] == 1
+        assert created["verdict"] is None
+        assert created["contact_sheet_url"] == "https://example.invalid/sheets/p1.jpg"
+        assert created["tags"] == ["q2"]
+        assert created["notes"] == "pending human review"
+        assert created["agent_name"] == "reviewer"
+
+        # Q2/Q3 cannot be auto-passed at creation time.
+        auto_pass = env.post(
+            "reviewer",
+            "/reviews",
+            json={
+                "subject_type": "prompt",
+                "subject_id": task["id"],
+                "expected_version": 1,
+                "gate": "Q2",
+                "verdict": "pass",
+                "reviewer": "alice",
+            },
+        )
+        assert auto_pass.status_code == 422
+        assert _code(auto_pass) == "invalid_input"
+        assert "verdict" in auto_pass.json()["details"]["fields"]
+
+        # expected_version must match the subject's current version.
+        stale = env.post(
+            "reviewer",
+            "/reviews",
+            json={
+                "subject_type": "prompt",
+                "subject_id": task["id"],
+                "expected_version": 99,
+                "gate": "Q3",
+            },
+        )
+        assert stale.status_code == 409
+        assert _code(stale) == "stale_version"
+
+        # review scope is required.
+        forbidden = env.post(
+            "writer",
+            "/reviews",
+            json={
+                "subject_type": "prompt",
+                "subject_id": task["id"],
                 "expected_version": 1,
                 "gate": "Q2",
             },
         )
-        assert response.status_code == 201
+        assert forbidden.status_code == 403
 
 
 @pytest.mark.xfail(

@@ -10,6 +10,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from ..core import events, idempotency, lease
 from ..core.auth import Principal, require
 from ..core.errors import Error
+from ..core.prompt_validation import (
+    load_json_dict,
+    merge_submission_validation,
+    requirement_problems,
+)
 from ..core.models import (
     ApiError,
     Claim,
@@ -26,7 +31,7 @@ router = APIRouter(
 Producer = Annotated[Principal, Depends(require("produce"))]
 Reader = Annotated[Principal, Depends(require("read"))]
 OptionalKey = Annotated[str | None, Header(alias="Idempotency-Key", max_length=256)]
-TASKS = """SELECT p.*,e.series_id FROM prompt_task p JOIN shot s ON s.id=p.shot_id
+TASKS = """SELECT p.*,e.series_id,s.episode_id AS episode_id FROM prompt_task p JOIN shot s ON s.id=p.shot_id
  JOIN episode e ON e.id=s.episode_id"""
 VISIBLE = "(? IS NULL OR series_id IN (SELECT value FROM json_each(?)))"
 JOBS = "SELECT id,type,target,priority,status,retry_count,created_at,started_at,finished_at,series_id FROM job"
@@ -103,13 +108,27 @@ def fetch(db, id, user):
     return row
 
 
+def prompt_task_from_row(row, *, status: str | None = None) -> PromptTask:
+    data = dict(row)
+    validation_raw = data.pop("validation_json", None)
+    payload_raw = data.pop("payload_json", None)
+    fields = {
+        name: data[name] for name in PromptTask.model_fields if name in data
+    }
+    fields["validation"] = load_json_dict(validation_raw)
+    fields["payload"] = load_json_dict(payload_raw)
+    if status is not None:
+        fields["status"] = status
+    return PromptTask(**fields)
+
+
 @router.get("/prompt-tasks")
 def tasks(request: Request, user: Producer, status: str = "open"):
     with request.app.state.db.connect() as db:
         query = f"""SELECT * FROM ({TASKS}) WHERE {VISIBLE} AND
   CASE WHEN status='claimed' AND lease_expires_at<=? THEN 'open' ELSE status END=?"""
         return [
-            PromptTask(**dict(row)).model_copy(update={"status": status})
+            prompt_task_from_row(row, status=status)
             for row in db.execute(
                 query, (user.series, user.series, time.time(), status)
             )
@@ -119,7 +138,7 @@ def tasks(request: Request, user: Producer, status: str = "open"):
 @router.get("/prompt-tasks/{id}")
 def task(request: Request, id: str, user: Producer) -> PromptTask:
     with request.app.state.db.connect() as db:
-        return PromptTask(**dict(fetch(db, id, user)))
+        return prompt_task_from_row(fetch(db, id, user))
 
 
 def transition(db, row, user, body, request_id):
@@ -165,9 +184,30 @@ def transition(db, row, user, body, request_id):
             if body.nonce != row["nonce"] or not secrets.compare_digest(
                 body.signature.encode(), row["signature"].encode()
             ):
-                raise Error("invalid_provenance", 422)
+                raise Error(
+                    "invalid_provenance",
+                    422,
+                    problems=["nonce or signature does not match the claim challenge"],
+                )
+            validation, _structure_problems = merge_submission_validation(
+                row["validation_json"], body.prompt
+            )
+            requirements = validation.get("requirements")
+            problems, fields = requirement_problems(
+                requirements,
+                source=body.source,
+                skill_version=body.skill_version,
+            )
+            if problems:
+                raise Error(
+                    "invalid_input",
+                    422,
+                    fields=fields,
+                    problems=problems,
+                    requirements=requirements,
+                )
             db.execute(
-                """UPDATE prompt_task SET status='submitted',prompt=?,source=?,skill_version=?,author_agent=?,provider=?,model=?,request_id=?,validation_json='{"challenge":true}',expected_version=expected_version+1,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL WHERE id=?""",
+                """UPDATE prompt_task SET status='submitted',prompt=?,source=?,skill_version=?,author_agent=?,provider=?,model=?,request_id=?,validation_json=?,expected_version=expected_version+1,lease_token=NULL,lease_owner=NULL,lease_expires_at=NULL WHERE id=?""",
                 (
                     body.prompt,
                     body.source,
@@ -176,11 +216,12 @@ def transition(db, row, user, body, request_id):
                     body.provider,
                     body.model,
                     request_id,
+                    json.dumps(validation, ensure_ascii=False),
                     uid,
                 ),
             )
             kind = "submitted"
-            result = PromptTask(**dict(fetch(db, uid, user))).model_dump()
+            result = prompt_task_from_row(fetch(db, uid, user)).model_dump()
         else:
             db.execute(
                 "UPDATE prompt_task SET lease_expires_at=?,heartbeat_at=? WHERE id=?",

@@ -10,6 +10,7 @@ from fastapi.security import HTTPBearer
 from app.core.auth import Principal, require
 from app.core.errors import Error
 
+from .prompt_gate import enforce_render_prompt_gate
 from .schemas import (
     FreeRenderRequest,
     JobCancelRequest,
@@ -83,6 +84,7 @@ def render_shot(
     user: Producer,
     key: OptionalKey = None,
 ):
+    enforce_render_prompt_gate(request, user, shot_id, body)
     payload, status = _rt(request).service.submit_shot_render(
         request, user, shot_id, body, key
     )

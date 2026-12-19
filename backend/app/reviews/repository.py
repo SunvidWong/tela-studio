@@ -445,6 +445,11 @@ def open_review(
     *,
     contact_sheet_url: str | None = None,
     evidence: dict[str, Any] | None = None,
+    notes: str | None = None,
+    tags: list[str] | None = None,
+    reason_code: str | None = None,
+    reviewer: str | None = None,
+    agent_name: str | None = None,
 ) -> ReviewRecord:
     """Open (or reuse) the pending review for one subject/gate/version.
 
@@ -493,7 +498,12 @@ def open_review(
         status=ReviewStatus.PENDING,
         mode=ReviewMode.MANUAL,
         authoritative=True,
+        reason_code=reason_code,
+        tags=tags,
+        notes=notes,
         evidence=evidence or {},
+        reviewer=reviewer,
+        agent_name=agent_name,
         series_id=ctx.series_id,
         contact_sheet_url=contact_sheet_url,
         supersedes_id=supersedes_id,
