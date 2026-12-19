@@ -2023,3 +2023,157 @@ export interface TrainingJobFilters {
   skill_type?: string;
   limit?: number;
 }
+
+/* ── Admin / Assets / Audit（W3 admin_api） ───────────────── */
+
+export interface ApiKeyOut {
+  id: string;
+  name: string | null;
+  agent: string;
+  agent_name: string;
+  scopes: string[];
+  series_scope: string[] | null;
+  rate_limit: number;
+  daily_write_limit: number;
+  /** backend api_key.last_used_at 是 REAL（Unix epoch 秒），少數來源可能是 ISO 字串。 */
+  last_used_at: number | string | null;
+  status: string;
+  key_prefix: string | null;
+  key_hint: string | null;
+  created_at: string | null;
+  created_by: string | null;
+  revoked_at: string | null;
+  revoked_by: string | null;
+}
+
+/** POST /api/v1/api-keys 回應：明文 key/token 只會出現在這個建立回應一次。 */
+export interface ApiKeyCreateResult extends ApiKeyOut {
+  key: string;
+  token: string;
+}
+
+export interface ApiKeyCreateBody {
+  name?: string | null;
+  agent: string;
+  scopes: string[];
+  series_scope?: string[] | null;
+  rate_limit?: number;
+  daily_write_limit?: number;
+}
+
+export interface AgentConnectionOut {
+  id: string;
+  agent: string;
+  agent_name: string;
+  name: string | null;
+  scopes: string[];
+  series_scope: string[] | null;
+  rate_limit: number;
+  daily_write_limit: number;
+  status: string;
+  last_used_at: number | string | null;
+  key_prefix: string | null;
+  key_hint: string | null;
+  created_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface AuditEventOut {
+  cursor: number;
+  series_id: string | null;
+  type: string;
+  target: string | null;
+  actor: string | null;
+  payload: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface AuditEventsResponse {
+  events: AuditEventOut[];
+  count: number;
+  limit: number;
+  cursor: number | null;
+  next_cursor: number | null;
+  after: number | null;
+  has_more: boolean;
+}
+
+export interface AuditEventFilters {
+  limit?: number;
+  after?: number | null;
+  type?: string;
+  actor?: string;
+  from?: string;
+  to?: string;
+  series?: string;
+}
+
+export interface AssetOut {
+  id: string;
+  kind: string;
+  type: string | null;
+  asset_type?: string | null;
+  render_type?: string | null;
+  artifact_kind?: string | null;
+  name?: string | null;
+  role?: string | null;
+  language?: string | null;
+  description?: string | null;
+  version?: number | null;
+  status?: string | null;
+  stale?: boolean;
+  stale_reason?: string | null;
+  license_status?: string | null;
+  series_id?: string | null;
+  episode_id?: string | null;
+  shot_id?: string | null;
+  voice_id?: string | null;
+  cut_id?: string | null;
+  cut_version?: number | null;
+  provider?: string | null;
+  model?: string | null;
+  model_snapshot?: string | null;
+  source_request_id?: string | null;
+  prompt?: string | null;
+  lyrics?: string | null;
+  duration_sec?: number | null;
+  lufs?: number | null;
+  true_peak_db?: number | null;
+  sha256?: string | null;
+  size_bytes?: number | null;
+  path?: string | null;
+  content_url?: string | null;
+  thumb_url?: string | null;
+  metadata?: Record<string, unknown>;
+  created_by?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  stale_at?: string | null;
+  consent_hash_present?: boolean;
+  consent_scope?: unknown;
+  consent_signed_at?: string | null;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  clone_status?: string | null;
+}
+
+export interface AssetListPage {
+  items: AssetOut[];
+  total: number | null;
+  limit: number;
+  offset: number;
+  nextOffset: number | null;
+  /** 後端以 X-Total-Count／X-Next-Offset header 回分頁資訊；跨來源時若 CORS 未 expose 會是 false。 */
+  headersAvailable: boolean;
+}
+
+export interface AssetListFilters {
+  limit?: number;
+  offset?: number;
+  kind?: string;
+}
+
+export interface AssetBlobResult {
+  blob: Blob;
+  contentType: string;
+}

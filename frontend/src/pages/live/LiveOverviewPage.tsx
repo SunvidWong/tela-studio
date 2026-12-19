@@ -13,7 +13,10 @@ import {
 import { BackendPendingNote, ErrorBlock, LoadingBlock } from '../../components/LiveStates';
 import { api, describeApiError } from '../../lib/api';
 import type {
+  AgentConnectionOut,
+  ApiKeyOut,
   ApprovalOut,
+  AssetListPage,
   EngineInfo,
   HealthResponse,
   HostResponse,
@@ -22,6 +25,7 @@ import type {
   RouteOut,
   UsageResponse,
 } from '../../lib/backendTypes';
+import { C_GUARD, GPU_LEASES, GPU_LIST } from '../../lib/mock';
 import { formatMicroUsd, formatTimestamp, truncateText } from '../../lib/format';
 import type { PageProps } from '../../lib/nav';
 import { useAction, useApiTokenSummary, useLiveResource } from '../../lib/useLive';
@@ -54,6 +58,11 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
   const action = useAction();
   const [lastOperation, setLastOperation] = useState<string | null>(null);
 
+  const keysRes = useLiveResource<ApiKeyOut[]>(() => api.listApiKeys(), []);
+  const connectionsRes = useLiveResource<AgentConnectionOut[]>(() => api.listAgentConnections(), []);
+  const auditRes = useLiveResource(() => api.listAuditEvents({ limit: 5 }), []);
+  const assetsRes = useLiveResource<AssetListPage>(() => api.listAssets({ limit: 1, offset: 0 }), []);
+
   const resource = useLiveResource<OverviewData>(async () => {
     const [health, host, engines, jobs, reviews, approvals, routes, usage] = await Promise.all([
       api.health(),
@@ -71,6 +80,13 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
   const data = resource.data;
   const activeJobs = data ? data.jobs.filter((job) => job.status === 'queued' || job.status === 'running') : [];
   const runningCount = activeJobs.filter((job) => job.status === 'running').length;
+  const reloadAll = () => {
+    resource.reload();
+    keysRes.reload();
+    connectionsRes.reload();
+    auditRes.reload();
+    assetsRes.reload();
+  };
 
   const probeEngine = async (engineId: string) => {
     const result = await action.run(() => api.probeEngine(engineId));
@@ -256,10 +272,10 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
             <button
               type="button"
               className="btn btn-primary"
-              onClick={resource.reload}
-              disabled={resource.loading}
+              onClick={reloadAll}
+              disabled={resource.loading || keysRes.loading || connectionsRes.loading || auditRes.loading || assetsRes.loading}
             >
-              {resource.loading ? '重新整理中…' : '重新整理'}
+              {resource.loading || keysRes.loading || auditRes.loading ? '重新整理中…' : '重新整理'}
             </button>
             <button type="button" className="btn" onClick={() => onNavigate('settings')}>
               API／Token 設定 →
@@ -340,7 +356,50 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
               icon="$"
               onClick={() => onNavigate('models')}
             />
+            <StatTile
+              label="API keys"
+              value={keysRes.data ? `${keysRes.data.filter((key) => key.status === 'active').length}/${keysRes.data.length}` : keysRes.error ? '—' : '…'}
+              hint={keysRes.error ? 'GET /api-keys（admin；見 Agent 與 API 頁）' : 'GET /api-keys（admin）'}
+              tone={keysRes.error ? 'warn' : 'info'}
+              icon="⚿"
+              onClick={() => onNavigate('agent-api')}
+            />
+            <StatTile
+              label="Agent 連線"
+              value={connectionsRes.data ? connectionsRes.data.length : connectionsRes.error ? '—' : '…'}
+              hint="GET /agents/connections"
+              tone="info"
+              icon="⇄"
+              onClick={() => onNavigate('agent-api')}
+            />
+            <StatTile
+              label="全部資產"
+              value={assetsRes.data ? assetsRes.data.total ?? assetsRes.data.items.length : assetsRes.error ? '—' : '…'}
+              hint="GET /assets（audio／render／delivery／voice）"
+              tone={assetsRes.error ? 'warn' : 'info'}
+              icon="❖"
+              onClick={() => onNavigate('assets')}
+            />
+            <StatTile
+              label="最近 Audit"
+              value={auditRes.data ? auditRes.data.count : auditRes.error ? '—' : '…'}
+              hint="GET /audit/events?limit=5（read／admin）"
+              tone={auditRes.error ? 'warn' : 'neutral'}
+              icon="☰"
+              onClick={() => onNavigate('agent-api')}
+            />
           </div>
+
+          {(keysRes.error || connectionsRes.error || auditRes.error || assetsRes.error) && (
+            <InfoNote tone="warn">
+              Admin／read 資料部分載入失敗（不影響上方總覽）：
+              {keysRes.error && <span> /api-keys（{describeApiError(keysRes.error).title}）</span>}
+              {connectionsRes.error && <span> /agents/connections（{describeApiError(connectionsRes.error).title}）</span>}
+              {auditRes.error && <span> /audit/events（{describeApiError(auditRes.error).title}）</span>}
+              {assetsRes.error && <span> /assets（{describeApiError(assetsRes.error).title}）</span>}
+              ；詳見「Agent 與 API」與「資產庫」頁。admin-only 端點需要本機 admin token。
+            </InfoNote>
+          )}
 
           <Panel
             title="引擎健康（GET /engines）"
@@ -469,16 +528,104 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
             )}
           </Panel>
 
-          <Panel title="此 integration branch 尚未提供的後端端點（後端待接）" subtitle="總覽中屬於 mock 展示的區塊在 live 模式不偽造資料；已接通的頁面不再列於此。">
+          <Panel
+            title="最近 Audit 事件（GET /audit/events?limit=5）"
+            subtitle="去敏後的稽核事件摘要；完整篩選（type／actor／from／to／series／after cursor）在「Agent 與 API → Audit」分頁。"
+            padded={false}
+            actions={
+              <button type="button" className="btn btn-sm" onClick={() => onNavigate('agent-api')}>
+                Agent 與 API →
+              </button>
+            }
+          >
+            {auditRes.loading && !auditRes.data && (
+              <div className="panel-body">
+                <LoadingBlock label="讀取 audit 事件中…" />
+              </div>
+            )}
+            {auditRes.error && (
+              <div className="panel-body">
+                <ErrorBlock error={auditRes.error} onRetry={auditRes.reload} title="讀取 audit 事件失敗" />
+              </div>
+            )}
+            {auditRes.data && (auditRes.data.events ?? []).length === 0 && (
+              <EmptyState icon="☰" title="目前沒有 audit 事件" description="建立 API key、審批、生成任務等寫入會寫入 event 表。" />
+            )}
+            {(auditRes.data?.events ?? []).length > 0 && (
+              <table className="table table-dense">
+                <thead>
+                  <tr>
+                    <th>cursor</th>
+                    <th>type</th>
+                    <th>target</th>
+                    <th>actor</th>
+                    <th>created_at</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(auditRes.data?.events ?? []).map((event) => (
+                    <tr key={event.cursor}>
+                      <td className="mono small">#{event.cursor}</td>
+                      <td>
+                        <Badge tone="neutral">{event.type}</Badge>
+                      </td>
+                      <td className="mono small">{event.target ?? '—'}</td>
+                      <td className="small">{event.actor ?? '—'}</td>
+                      <td className="mono small">{formatTimestamp(event.created_at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            <div className="panel-foot-note">
+              回傳包含 count／limit／cursor／next_cursor／has_more；payload 已去敏（secret／token pattern redacted）。
+            </div>
+          </Panel>
+
+          <Panel
+            title="模擬／待接：GPU lease、C: 掃描與磁碟用量（無後端 API）"
+            subtitle="以下為 mock.ts 展示值，明確標示「模擬／待接」；GET /system/host 目前只回 system／machine／python，尚無 GPU 欄位、gpu_lease 查詢或磁碟掃描端點。"
+          >
+            <div className="inline-tags">
+              <Badge tone="muted">模擬／待接</Badge>
+              <span className="cell-sub">不假裝來自後端；實際 GPU 狀態請看引擎 health／probe，租約與磁碟規劃見設定頁。</span>
+            </div>
+            <div className="kv-grid">
+              <div className="kv">
+                <span className="kv-key">GPU（模擬）</span>
+                <span className="kv-val mono small">
+                  {GPU_LIST.map((gpu) => `${gpu.name} · ${(gpu.vramUsedMiB / 1024).toFixed(1)}/${(gpu.vramTotalMiB / 1024).toFixed(1)} GiB · util ${gpu.utilPct}% · ${gpu.temperatureC}°C`).join('；')}
+                </span>
+              </div>
+              <div className="kv">
+                <span className="kv-key">gpu_lease（模擬）</span>
+                <span className="kv-val mono small">
+                  {GPU_LEASES.map((lease) => `${lease.owner}·${lease.jobId} ${lease.mode} ${lease.vramMb}MB ${lease.state}`).join('；')}
+                </span>
+              </div>
+              <div className="kv">
+                <span className="kv-key">C: 掃描（模擬）</span>
+                <span className="kv-val mono small">
+                  {C_GUARD.state} · lastScan {C_GUARD.lastScanAt} · newFiles24h {C_GUARD.newFiles24h} · {C_GUARD.jobObject}
+                </span>
+              </div>
+              <div className="kv">
+                <span className="kv-key">磁碟用量（模擬）</span>
+                <span className="kv-val mono small">P: 剩 1.86 TB／2.0 TB · R: 剩 14.5 TB · B: 剩 11.2 TB · C: 禁止寫入（規劃值）</span>
+              </div>
+            </div>
+          </Panel>
+
+          <Panel title="仍無後端端點／後端待接" subtitle="總覽中屬於 mock 展示的區塊在 live 模式不偽造資料；已接通的頁面不再列於此。">
             <div className="stack">
               <BackendPendingNote>
-                GPU 使用率／顯存、gpu_lease 租約表：目前 <span className="mono">GET /system/host</span> 只回 system／machine／python，尚無 GPU 欄位或 gpu_lease 查詢端點，維持 mock 展示。
+                GPU 使用率／顯存、gpu_lease 租約表、C: 零寫入掃描、磁碟空間與備份狀態：後端尚無查詢端點，維持上方「模擬／待接」展示與設定頁靜態規劃。
               </BackendPendingNote>
               <BackendPendingNote>
-                C: 零寫入掃描結果、磁碟空間與備份狀態：後端尚未提供查詢端點，維持靜態規劃資訊（設定頁）。
+                角色卡／場景卡／檢查點 CRUD 與上傳仍待接；<span className="mono">GET /assets</span> 已接通（audio_asset／delivery_artifact／render／voice_profile，含 thumb／content），資產數與預覽見「資產庫」頁。
               </BackendPendingNote>
               <BackendPendingNote>
-                資產庫 <span className="mono">GET /assets</span>（角色卡／場景卡／檢查點／縮圖）：後端尚未提供；其餘 cuts／tracks／assemble／subtitles／dialogue-check／deliver／resolve-export／artifacts、音樂／音效、配音／聲音／審批與訓練 Skill 端點已接通，見各 live 頁面。
+                Skill PATCH、聲音卡 PATCH、license_status 驗證端點尚無；其餘 cuts／tracks／assemble／subtitles／dialogue-check／deliver／resolve-export／artifacts、音樂／音效、配音／聲音／審批、訓練 Skill、api-keys／agents／audit 端點已接通，見各 live 頁面。
               </BackendPendingNote>
             </div>
           </Panel>

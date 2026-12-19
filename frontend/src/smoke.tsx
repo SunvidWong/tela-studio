@@ -3,17 +3,21 @@ import { createElement, type ComponentType } from 'react';
 import { renderToString } from 'react-dom/server';
 import { Shell } from './components/Shell';
 import { ApiConnectionPanel } from './components/ApiConnectionPanel';
+import { AssetPreview } from './components/AssetPreview';
 import {
   ApiError,
   HttpTelaApi,
   api,
   artifactContentUrl,
+  assetBlobPath,
   createApiClient,
   describeApiError,
   maskToken,
   parseSseText,
   validatePromptText,
 } from './lib/api';
+import { assetMediaKind } from './lib/assetMedia';
+import { BlobUrlRegistry } from './lib/blobUrl';
 import type { PageProps, RouteId } from './lib/nav';
 import { OverviewPage } from './pages/OverviewPage';
 import { SeriesPage } from './pages/SeriesPage';
@@ -43,6 +47,7 @@ import { LiveMusicSfxPage } from './pages/live/LiveMusicSfxPage';
 import { LiveVoicePage } from './pages/live/LiveVoicePage';
 import { LiveTrainingSkillPage } from './pages/live/LiveTrainingSkillPage';
 import { LiveAssetsPage } from './pages/live/LiveAssetsPage';
+import { LiveAgentApiPage } from './pages/live/LiveAgentApiPage';
 
 interface SmokePage {
   name: string;
@@ -81,6 +86,7 @@ const LIVE_PAGES: SmokePage[] = [
   { name: 'LiveVoicePage', Component: LiveVoicePage },
   { name: 'LiveTrainingSkillPage', Component: LiveTrainingSkillPage },
   { name: 'LiveAssetsPage', Component: LiveAssetsPage },
+  { name: 'LiveAgentApiPage', Component: LiveAgentApiPage },
 ];
 
 function check(condition: boolean, message: string): void {
@@ -120,20 +126,32 @@ export async function runSmoke(): Promise<{
   mockPages.push(`ApiConnectionPanel:${connectionPanelHtml.length}`);
 
   const livePages: string[] = [];
-  for (const { name, Component } of LIVE_PAGES) {
-    const html = renderToString(createElement(Component, { onNavigate: noop }));
-    check(html.length > 0, `${name} rendered empty`);
-    livePages.push(`${name}:${html.length}`);
+  const originalFetchForLiveSsr = globalThis.fetch;
+  let liveSsrFetchCalled = false;
+  globalThis.fetch = ((..._args: Parameters<typeof fetch>) => {
+    void _args;
+    liveSsrFetchCalled = true;
+    return Promise.reject(new Error('unexpected fetch during live SSR smoke'));
+  }) as typeof fetch;
+  try {
+    for (const { name, Component } of LIVE_PAGES) {
+      const html = renderToString(createElement(Component, { onNavigate: noop }));
+      check(html.length > 0, `${name} rendered empty`);
+      livePages.push(`${name}:${html.length}`);
+    }
+  } finally {
+    globalThis.fetch = originalFetchForLiveSsr;
   }
+  check(!liveSsrFetchCalled, 'live page SSR must not call fetch');
 
   const checks: string[] = [];
   const client = createApiClient();
   check(client.mode === 'mock', 'default mode should be mock');
   checks.push(`createApiClient().mode=${client.mode}`);
 
-  const http = new HttpTelaApi('http://127.0.0.1:7860/api/v1/', 500);
+  const http = new HttpTelaApi('http://127.0.0.1:8000/api/v1/', 500);
   check(http.mode === 'live', 'HttpTelaApi.mode should be live');
-  check(http.baseUrl === 'http://127.0.0.1:7860/api/v1', 'HttpTelaApi baseUrl should strip trailing slash');
+  check(http.baseUrl === 'http://127.0.0.1:8000/api/v1', 'HttpTelaApi baseUrl should strip trailing slash');
   checks.push(`HttpTelaApi.baseUrl=${http.baseUrl}`);
 
   // MockTelaApi 不得發任何 HTTP：用 fetch guard 驗證。
@@ -356,11 +374,244 @@ export async function runSmoke(): Promise<{
     const exported = await api.exportTrainingSkill(skill.id, 'apr_mock_1');
     check(exported.approved === true && exported.contains_secrets === false && exported.export_id.length > 0, 'mock export skill');
 
-    checks.push(`mock endpoints: engines=${engines.length}, series=${series.length}, tasks=${tasks.length}, reviews=${reviews.length}, jobs=${jobs.length}, routes=${routes.length}, usage=${usage.count}, cuts=${cuts.count}, artifacts=${artifacts.count}, voices=${voices.length}, approvals=${approvals.length}, datasets=${datasets.length}, trainingJobs=${trainingJobs.length}, skills=${skills.length}`);
+    // Admin / Assets / Audit（W3 admin_api；mock 不發 HTTP）
+    const initialKeys = await api.listApiKeys();
+    check(initialKeys.length >= 3 && initialKeys.some((key) => key.status === 'revoked'), 'mock api keys list');
+    const initialKeysJson = JSON.stringify(initialKeys);
+    check(!initialKeysJson.includes('"key"') && !initialKeysJson.includes('key_hash'), 'mock api keys list must not expose key/key_hash');
+    check(initialKeys.every((key) => 'key_prefix' in key && 'key_hint' in key && 'last_used_at' in key), 'mock api keys shape');
+    const activeKeys = await api.listApiKeys({ status: 'active' });
+    check(activeKeys.length >= 1 && activeKeys.every((key) => key.status === 'active'), 'mock api keys status filter');
+    const createdKey = await api.createApiKey({
+      name: 'Smoke Key',
+      agent: 'smoke-agent',
+      scopes: ['read', 'produce', 'read'],
+      series_scope: ['ollie'],
+      rate_limit: 120,
+      daily_write_limit: 50,
+    });
+    check(createdKey.key.length >= 32 && createdKey.token === createdKey.key, 'mock create api key one-time plaintext');
+    check(maskToken(createdKey.key).includes('••••') && !maskToken(createdKey.key).includes(createdKey.key.slice(4, 20)), 'one-time key masked for display');
+    check(createdKey.scopes.join(',') === 'read,produce' && createdKey.agent === 'smoke-agent', 'mock create api key scopes/agent');
+    check(createdKey.key_prefix === createdKey.key.slice(0, 8) && createdKey.key_hint === `${createdKey.key_prefix}…`, 'mock create api key prefix/hint');
+    const afterCreate = await api.listApiKeys();
+    const afterCreateJson = JSON.stringify(afterCreate);
+    check(!afterCreateJson.includes(createdKey.key), 'mock api keys list must not include plaintext key after create');
+    check(!afterCreateJson.includes('key_hash') && !afterCreateJson.includes('"key"'), 'mock api keys list has no key material');
+    const createdView = afterCreate.find((key) => key.id === createdKey.id);
+    check(Boolean(createdView && createdView.key_prefix === createdKey.key_prefix && createdView.status === 'active'), 'mock created key listed with prefix only');
+    const byAgent = await api.listApiKeys({ agent: 'smoke-agent' });
+    check(byAgent.length === 1 && byAgent[0].id === createdKey.id, 'mock api keys agent filter');
+    let createInvalid422 = false;
+    try {
+      await api.createApiKey({ agent: 'x', scopes: ['bogus'] });
+    } catch (err) {
+      createInvalid422 = err instanceof ApiError && err.status === 422;
+    }
+    check(createInvalid422, 'mock create api key invalid scope 422');
+
+    const connections = await api.listAgentConnections();
+    const connectionsJson = JSON.stringify(connections);
+    check(connections.length === afterCreate.length, 'mock agents connections count');
+    check(!connectionsJson.includes('key_hash') && !connectionsJson.includes(createdKey.key) && !connectionsJson.includes('"key"'), 'mock agents connections must not leak keys');
+    const smokeConnection = connections.find((item) => item.agent_name === 'smoke-agent');
+    check(Boolean(smokeConnection && smokeConnection.scopes.includes('read') && smokeConnection.key_hint === createdKey.key_hint), 'mock agents connections fields');
+
+    const auditAll = await api.listAuditEvents({ limit: 100 });
+    check(auditAll.count === auditAll.events.length && auditAll.events.length >= 6, 'mock audit events list');
+    check(auditAll.events.every((event, index, arr) => index === 0 || arr[index - 1].cursor < event.cursor), 'mock audit events cursor ascending');
+    const auditKey = await api.listAuditEvents({ type: 'api_key' });
+    check(auditKey.events.length >= 3 && auditKey.events.every((event) => event.type === 'api_key' || event.type.startsWith('api_key.')), 'mock audit type prefix filter');
+    check(auditKey.events.some((event) => event.type === 'api_key.created' && event.actor === 'mock-admin'), 'mock audit api_key.created recorded');
+    check(!JSON.stringify(auditKey.events).includes(createdKey.key), 'mock audit must not contain plaintext key');
+    const auditActor = await api.listAuditEvents({ actor: 'agent-b-worker' });
+    check(auditActor.events.length >= 1 && auditActor.events.every((event) => event.actor === 'agent-b-worker'), 'mock audit actor filter');
+    const auditSeries = await api.listAuditEvents({ series: 'ollie' });
+    check(auditSeries.events.length >= 1 && auditSeries.events.every((event) => event.series_id === 'ollie'), 'mock audit series filter');
+    const auditRange = await api.listAuditEvents({ from: '2026-12-19', to: '2026-12-19' });
+    check(auditRange.events.length >= 4 && auditRange.events.every((event) => (event.created_at ?? '').startsWith('2026-12-19')), 'mock audit from/to date filter');
+    const auditPage1 = await api.listAuditEvents({ limit: 2 });
+    check(auditPage1.count === 2 && auditPage1.has_more === true && auditPage1.next_cursor !== null, 'mock audit cursor page 1');
+    const auditPage2 = await api.listAuditEvents({ limit: 2, after: auditPage1.next_cursor ?? undefined });
+    check(auditPage2.count === 2 && auditPage2.events[0].cursor > (auditPage1.events[1]?.cursor ?? 0), 'mock audit cursor page 2 after');
+    let auditInvalid422 = false;
+    try {
+      await api.listAuditEvents({ limit: 0 });
+    } catch (err) {
+      auditInvalid422 = err instanceof ApiError && err.status === 422;
+    }
+    check(auditInvalid422, 'mock audit invalid limit 422');
+
+    const revokedKey = await api.revokeApiKey(createdKey.id);
+    check(revokedKey.status === 'revoked' && revokedKey.revoked_by === 'mock-admin' && Boolean(revokedKey.revoked_at), 'mock revoke api key');
+    const afterRevoke = await api.listAuditEvents({ type: 'api_key.revoked' });
+    check(afterRevoke.events.some((event) => event.target === createdKey.id), 'mock revoke records audit event');
+    const revokedOnly = await api.listApiKeys({ status: 'revoked' });
+    check(revokedOnly.some((key) => key.id === createdKey.id), 'mock revoked key listed');
+    let revokeMissing404 = false;
+    try {
+      await api.revokeApiKey('key_does_not_exist');
+    } catch (err) {
+      revokeMissing404 = err instanceof ApiError && err.status === 404;
+    }
+    check(revokeMissing404, 'mock revoke missing key 404');
+    const secondKey = await api.createApiKey({ agent: 'smoke-delete', scopes: ['read'] });
+    const deletedKey = await api.deleteApiKey(secondKey.id);
+    check(deletedKey.status === 'revoked' && !JSON.stringify(deletedKey).includes(secondKey.key), 'mock delete api key soft revoke');
+
+    const assetPage = await api.listAssets({ limit: 3, offset: 0 });
+    check(assetPage.items.length === 3 && assetPage.total !== null && assetPage.total >= 6, 'mock assets page 1');
+    check(assetPage.limit === 3 && assetPage.offset === 0 && assetPage.nextOffset === 3 && assetPage.headersAvailable === true, 'mock assets pagination metadata');
+    const assetPage2 = await api.listAssets({ limit: 3, offset: 3 });
+    check(assetPage2.items.length >= 1 && assetPage2.items[0].id !== assetPage.items[0].id, 'mock assets page 2');
+    const audioAssets = await api.listAssets({ kind: 'audio_asset', limit: 50 });
+    check(audioAssets.items.length >= 1 && audioAssets.items.every((asset) => asset.kind === 'audio_asset'), 'mock assets kind audio_asset filter');
+    const renderAssets = await api.listAssets({ kind: 'render', limit: 50 });
+    check(renderAssets.items.length >= 2 && renderAssets.items.every((asset) => asset.kind === 'render'), 'mock assets kind render filter');
+    const voiceAssets = await api.listAssets({ kind: 'voice_profile', limit: 50 });
+    check(voiceAssets.items.length >= 1 && voiceAssets.items.every((asset) => asset.kind === 'voice_profile'), 'mock assets kind voice_profile filter');
+    const assetDetail = await api.getAsset('audio_m1');
+    check(assetDetail.id === 'audio_m1' && assetDetail.content_url === '/api/v1/assets/audio_m1/content' && assetDetail.kind === 'audio_asset', 'mock asset detail');
+    check(assetDetail.metadata !== undefined && assetDetail.created_at !== undefined, 'mock asset detail metadata/created_at');
+    let assetMissing404 = false;
+    try {
+      await api.getAsset('asset_does_not_exist');
+    } catch (err) {
+      assetMissing404 = err instanceof ApiError && err.status === 404;
+    }
+    check(assetMissing404, 'mock asset detail 404');
+    const thumbBlob = await api.fetchAssetBlob('audio_m1', 'thumb');
+    check(thumbBlob.blob.size > 0 && thumbBlob.contentType.startsWith('image/svg+xml'), 'mock asset thumb blob');
+    const audioBlob = await api.fetchAssetBlob('audio_m1', 'content');
+    check(audioBlob.contentType === 'audio/wav' && audioBlob.blob.size > 0, 'mock asset audio content blob');
+    const videoBlob = await api.fetchAssetBlob('r_ep07_clip', 'content');
+    check(videoBlob.contentType === 'video/mp4', 'mock asset video content blob');
+    const imageBlob = await api.fetchAssetBlob('r_ep07_frame', 'content');
+    check(imageBlob.contentType === 'image/png', 'mock asset image content blob');
+    const srtBlob = await api.fetchAssetBlob('art_ep07_srt', 'content');
+    check(srtBlob.contentType.startsWith('text/plain'), 'mock asset text content blob');
+    check(assetBlobPath('audio_m1', 'thumb', '/api/v1/') === '/api/v1/assets/audio_m1/thumb', 'assetBlobPath thumb path');
+    check(assetBlobPath('audio_m1', 'content', '/api/v1') === '/api/v1/assets/audio_m1/content', 'assetBlobPath content path');
+    check(!assetBlobPath('audio_m1', 'thumb', '/api/v1').includes('token'), 'assetBlobPath must not include token');
+    check(assetMediaKind(assetDetail) === 'audio' && assetMediaKind(renderAssets.items[0]) === 'video', 'assetMediaKind audio/video');
+    check(assetMediaKind(renderAssets.items.find((asset) => asset.type === 'first_frame') ?? renderAssets.items[0]) === 'image', 'assetMediaKind first_frame image');
+    const srtAsset = (await api.listAssets({ kind: 'srt', limit: 10 })).items[0];
+    check(Boolean(srtAsset) && assetMediaKind(srtAsset) === 'text', 'assetMediaKind srt text');
+
+    checks.push(`mock endpoints: engines=${engines.length}, series=${series.length}, tasks=${tasks.length}, reviews=${reviews.length}, jobs=${jobs.length}, routes=${routes.length}, usage=${usage.count}, cuts=${cuts.count}, artifacts=${artifacts.count}, voices=${voices.length}, approvals=${approvals.length}, datasets=${datasets.length}, trainingJobs=${trainingJobs.length}, skills=${skills.length}, apiKeys=${afterCreate.length}, connections=${connections.length}, audit=${auditAll.count}, assets=${assetPage.total ?? assetPage.items.length}`);
   } finally {
     globalThis.fetch = originalFetch;
   }
   check(!fetchCalled, 'MockTelaApi must not call fetch');
+  checks.push(
+    'admin/assets/audit mock checks: api-key one-time plaintext + mask + prefix-only list + revoke/delete soft revoke; agents connections no key leak; audit type/actor/from/to/series/limit/after filters; assets pagination/kind/detail/thumb+content blob OK',
+  );
+
+  // blob URL 生命週期：建立／覆寫／釋放都必須呼叫 revokeObjectURL（不洩漏 token 到 URL）。
+  let createdUrls = 0;
+  const revokedUrls: string[] = [];
+  const registry = new BlobUrlRegistry({
+    createObjectURL: () => {
+      createdUrls += 1;
+      return `blob:smoke-${createdUrls}`;
+    },
+    revokeObjectURL: (url) => {
+      revokedUrls.push(url);
+    },
+  });
+  const fakeBlob = new Blob(['mock'], { type: 'text/plain' });
+  const firstUrl = registry.set('thumb', fakeBlob);
+  check(firstUrl === 'blob:smoke-1' && registry.activeCount === 1, 'blob registry create');
+  const secondUrl = registry.set('thumb', fakeBlob);
+  check(secondUrl === 'blob:smoke-2' && revokedUrls.includes('blob:smoke-1') && registry.activeCount === 1, 'blob registry replaces and revokes old URL');
+  const contentUrl = registry.set('content', fakeBlob);
+  check(contentUrl === 'blob:smoke-3' && registry.activeCount === 2, 'blob registry keeps thumb+content');
+  registry.release('thumb');
+  check(registry.activeCount === 1 && !registry.get('thumb') && revokedUrls.includes('blob:smoke-2'), 'blob registry release key');
+  registry.releaseAll();
+  check(registry.activeCount === 0 && revokedUrls.includes('blob:smoke-3'), 'blob registry releaseAll');
+  check(revokedUrls.length === 3, 'blob registry revoke count');
+
+  // AssetPreview SSR（不執行 effect、不發 HTTP）：初始顯示 placeholder／未載入提示，token 不在任何 URL。
+  const previewAsset = await api.getAsset('audio_m1');
+  const previewHtml = renderToString(createElement(AssetPreview, { asset: previewAsset }));
+  check(previewHtml.includes('Asset 詳情與預覽') && previewHtml.includes('audio_m1'), 'AssetPreview SSR renders asset info');
+  check(previewHtml.includes('縮圖') && previewHtml.includes('載入內容預覽'), 'AssetPreview SSR renders thumb/content placeholders');
+  check(!previewHtml.includes('Authorization: Bearer') && !previewHtml.includes('token='), 'AssetPreview must not embed token in URL');
+
+  // HttpTelaApi：用 fake fetch 驗證 GET /assets 分頁 header 與 asset blob fetch（不發真 HTTP）。
+  const fakeCalls: { url: string; method: string; headers: Record<string, string> }[] = [];
+  const realFetchForFake = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const headers: Record<string, string> = {};
+    if (init?.headers && typeof init.headers === 'object' && !Array.isArray(init.headers)) {
+      for (const [key, value] of Object.entries(init.headers as Record<string, string>)) {
+        headers[key] = String(value);
+      }
+    }
+    fakeCalls.push({ url, method: init?.method ?? 'GET', headers });
+    if (url.includes('/assets?')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'a1',
+            kind: 'render',
+            type: 'video',
+            metadata: {},
+            content_url: '/api/v1/assets/a1/content',
+            thumb_url: '/api/v1/assets/a1/thumb',
+          },
+        ]),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Total-Count': '7',
+            'X-Limit': '2',
+            'X-Offset': '0',
+            'X-Next-Offset': '2',
+          },
+        },
+      );
+    }
+    if (url.includes('/assets/a1/thumb')) {
+      return new Response(new Blob(['<svg></svg>'], { type: 'image/svg+xml' }), {
+        status: 200,
+        headers: { 'Content-Type': 'image/svg+xml' },
+      });
+    }
+    return new Response(JSON.stringify({ code: 'not_found', message: 'not_found', details: {} }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+  try {
+    const liveHttp = new HttpTelaApi('http://127.0.0.1:8000/api/v1', 500);
+    const livePage = await liveHttp.listAssets({ limit: 2, offset: 0 });
+    check(livePage.items.length === 1 && livePage.total === 7 && livePage.nextOffset === 2 && livePage.headersAvailable === true, 'HttpTelaApi listAssets parses pagination headers');
+    check(livePage.limit === 2 && livePage.offset === 0, 'HttpTelaApi listAssets limit/offset');
+    check(fakeCalls[0]?.url === 'http://127.0.0.1:8000/api/v1/assets?limit=2&offset=0', 'HttpTelaApi listAssets url');
+    const liveBlob = await liveHttp.fetchAssetBlob('a1', 'thumb');
+    check(liveBlob.contentType === 'image/svg+xml' && liveBlob.blob.size > 0, 'HttpTelaApi fetchAssetBlob returns blob');
+    const blobCall = fakeCalls.find((call) => call.url.includes('/assets/a1/thumb'));
+    check(Boolean(blobCall && blobCall.method === 'GET'), 'HttpTelaApi fetchAssetBlob GET');
+    check(Boolean(blobCall && !blobCall.url.includes('token') && !blobCall.url.includes('?')), 'HttpTelaApi asset blob URL has no token/query');
+    check(
+      Boolean(blobCall && (!blobCall.headers.Authorization || blobCall.headers.Authorization.startsWith('Bearer '))),
+      'HttpTelaApi asset blob auth uses header only',
+    );
+    let live404 = false;
+    try {
+      await liveHttp.getAsset('missing');
+    } catch (err) {
+      live404 = err instanceof ApiError && err.status === 404 && err.code === 'not_found';
+    }
+    check(live404, 'HttpTelaApi asset 404 error mapping');
+  } finally {
+    globalThis.fetch = realFetchForFake;
+  }
+  checks.push('asset blob URL registry create/release OK; AssetPreview SSR OK; HttpTelaApi asset pagination/blob fetch (fake fetch, 0 real HTTP) OK');
 
   const validPrompt = [
     'integrated_multimodal_description: 3dsrx, timeline 0.00s to 12.25s.',

@@ -14,8 +14,10 @@ import {
 } from '../../components/ui';
 import { BackendPendingNote, ErrorBlock, LoadingBlock } from '../../components/LiveStates';
 import { EpisodeSelect, JsonBlock, Kv } from '../../components/LiveHelpers';
+import { AssetPreview } from '../../components/AssetPreview';
 import { api, artifactContentUrl } from '../../lib/api';
-import type { ArtifactOut, AudioAssetOut, TrainingSkillOut, VoiceOut } from '../../lib/backendTypes';
+import type { ArtifactOut, AssetOut, AudioAssetOut, TrainingSkillOut, VoiceOut } from '../../lib/backendTypes';
+import { assetDisplayName, assetTypeLabel } from '../../lib/assetMedia';
 import { ASSETS } from '../../lib/mock';
 import { formatTimestamp, truncateText } from '../../lib/format';
 import type { PageProps } from '../../lib/nav';
@@ -24,7 +26,7 @@ import { pickEpisodeId, useEpisodeOptions } from '../../lib/useEpisodes';
 import { useAction, useLiveResource } from '../../lib/useLive';
 import { NoticeBar, useNotice } from '../../lib/useNotice';
 
-type TabId = 'artifacts' | 'music' | 'skills' | 'voices' | 'mock';
+type TabId = 'assets' | 'artifacts' | 'music' | 'skills' | 'voices' | 'mock';
 
 export function LiveAssetsPage({ onNavigate }: PageProps) {
   const episodeState = useEpisodeOptions();
@@ -32,7 +34,7 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
   const [notice, pushNotice] = useNotice();
   const action = useAction();
   const [lastOp, setLastOp] = useState<string | null>(null);
-  const [tab, setTab] = useState<TabId>('artifacts');
+  const [tab, setTab] = useState<TabId>('assets');
 
   useEffect(() => {
     if (episodeState.options.length === 0) return;
@@ -49,6 +51,22 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
   };
 
   const busy = action.pending;
+
+  const [assetKindDraft, setAssetKindDraft] = useState('');
+  const [assetKind, setAssetKind] = useState('');
+  const [assetLimit, setAssetLimit] = useState(24);
+  const [assetOffset, setAssetOffset] = useState(0);
+  const assetsRes = useLiveResource(
+    () =>
+      api.listAssets({
+        limit: assetLimit,
+        offset: assetOffset,
+        kind: assetKind.trim() || undefined,
+      }),
+    [assetLimit, assetOffset, assetKind],
+  );
+  const [selectedAsset, setSelectedAsset] = useState<AssetOut | null>(null);
+  const [assetDetail, setAssetDetail] = useState<AssetOut | null>(null);
 
   const [artifactKind, setArtifactKind] = useState('');
   const artifactsRes = useLiveResource(
@@ -85,6 +103,92 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
       setLastOp(`GET /episodes/${episodeId}/artifacts/${artifact.id}`);
     }
   };
+
+  const openAsset = async (asset: AssetOut) => {
+    setSelectedAsset(asset);
+    setAssetDetail(null);
+    const result = await action.run(() => api.getAsset(asset.id));
+    if (result) {
+      setSelectedAsset(result);
+      setAssetDetail(result);
+      setLastOp(`GET /assets/${asset.id}`);
+    }
+  };
+
+  const closeAsset = () => {
+    setSelectedAsset(null);
+    setAssetDetail(null);
+  };
+
+  const assetColumns: Column<AssetOut>[] = [
+    {
+      key: 'asset',
+      header: 'ID / kind / type',
+      render: (asset) => (
+        <div>
+          <div className="cell-strong">{assetDisplayName(asset)}</div>
+          <div className="cell-sub mono">
+            {asset.id} · {assetTypeLabel(asset)}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'source',
+      header: '來源／模型',
+      render: (asset) => (
+        <div className="cell-sub small">
+          <div>{[asset.provider, asset.model].filter(Boolean).join(' · ') || '—'}</div>
+          <div className="mono">{asset.created_by ?? '—'}</div>
+        </div>
+      ),
+    },
+    {
+      key: 'scope',
+      header: 'series / episode',
+      render: (asset) => (
+        <span className="mono small">
+          {[asset.series_id, asset.episode_id ?? asset.shot_id].filter(Boolean).join(' / ') || '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'meta',
+      header: 'metadata',
+      render: (asset) => {
+        const entries = Object.entries(asset.metadata ?? {});
+        return (
+          <div className="cell-sub small">
+            <div>{entries.length > 0 ? truncateText(JSON.stringify(asset.metadata ?? {}), 64) : '—'}</div>
+            {asset.license_status && <div>license: {asset.license_status}</div>}
+          </div>
+        );
+      },
+    },
+    {
+      key: 'created',
+      header: 'created_at',
+      render: (asset) => <span className="mono small">{formatTimestamp(asset.created_at)}</span>,
+    },
+    {
+      key: 'op',
+      header: '',
+      align: 'right',
+      render: (asset) => (
+        <button
+          type="button"
+          className={`btn btn-sm ${selectedAsset?.id === asset.id ? 'btn-primary' : ''}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            void openAsset(asset);
+          }}
+          disabled={busy}
+        >
+          {selectedAsset?.id === asset.id ? '已選取' : '詳情／預覽'}
+        </button>
+      ),
+    },
+  ];
 
   const artifactColumns: Column<ArtifactOut>[] = [
     {
@@ -217,6 +321,7 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
   ];
 
   const mockAssets = ASSETS.filter((asset) => asset.kind === '角色卡' || asset.kind === '場景卡' || asset.kind === '檢查點');
+  const assets = assetsRes.data?.items ?? [];
   const artifacts = artifactsRes.data?.artifacts ?? [];
 
   return (
@@ -225,7 +330,7 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
         index={11}
         title="資產庫（Live）"
         priorities={['P0-MVP']}
-        subtitle="後端可用的資產來源：episode artifacts、GET /library/music、GET /training/skills、GET /voices；角色卡／場景卡／檢查點無端點，維持 mock 並明確標示。"
+        subtitle="主要來源：GET /assets（audio_asset／delivery_artifact／render／voice_profile 聚合，含縮圖與內容 blob 預覽）、GET /assets/{id}；並保留 episode artifacts、/library/music、/training/skills、/voices。角色卡／場景卡／檢查點無端點，維持 mock 並明確標示。"
         actions={
           <>
             <button type="button" className="btn" onClick={() => onNavigate('training')}>
@@ -247,6 +352,7 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
             type="button"
             className="btn btn-sm"
             onClick={() => {
+              assetsRes.reload();
               artifactsRes.reload();
               musicRes.reload();
               skillsRes.reload();
@@ -268,7 +374,15 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
         {lastOp && <InfoNote tone="ok">上一個操作：{lastOp}</InfoNote>}
       </Panel>
 
-      <div className="stat-grid stat-grid-5">
+      <div className="stat-grid">
+        <StatTile
+          label="全部資產（/assets）"
+          value={assetsRes.data ? assetsRes.data.total ?? assets.length : '…'}
+          hint={`limit ${assetLimit} · offset ${assetOffset}${assetsRes.data?.nextOffset !== null && assetsRes.data?.nextOffset !== undefined ? ` · 下一頁 ${assetsRes.data.nextOffset}` : ''}`}
+          tone="info"
+          icon="❖"
+          onClick={() => setTab('assets')}
+        />
         <StatTile
           label="剪輯產物 artifacts"
           value={artifactsRes.data ? artifactsRes.data.count : '…'}
@@ -316,6 +430,7 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
 
       <Tabs
         items={[
+          { id: 'assets', label: '全部資產（GET /assets）', count: assetsRes.data?.total ?? assets.length },
           { id: 'artifacts', label: '剪輯產物 artifacts', count: artifactsRes.data?.count ?? 0 },
           { id: 'music', label: '音樂庫', count: musicRes.data?.length ?? 0 },
           { id: 'skills', label: '訓練 Skill（LoRA）', count: skillsRes.data?.length ?? 0 },
@@ -325,6 +440,139 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
         active={tab}
         onChange={(id) => setTab(id as TabId)}
       />
+
+      {tab === 'assets' && (
+        <>
+          <Panel
+            title="全部資產（GET /assets，read／admin）"
+            subtitle="聚合 audio_asset／delivery_artifact／gen_render／render／voice_profile；顯示 kind／type／來源（provider·model·created_by）／metadata（去敏）／created_at。kind 可精確比對 kind／type／artifact_kind（例：audio_asset、music、render、video、first_frame、delivery_artifact、srt、voice_profile）。"
+            padded={false}
+            actions={
+              <div className="inline-tags">
+                <label className="live-form-field">
+                  <span>kind／type 篩選</span>
+                  <input
+                    className="input live-inline-input"
+                    value={assetKindDraft}
+                    onChange={(event) => setAssetKindDraft(event.target.value)}
+                    placeholder="audio_asset / render / music"
+                    autoComplete="off"
+                  />
+                </label>
+                <label className="live-form-field">
+                  <span>每頁 limit</span>
+                  <select
+                    className="input live-inline-input"
+                    value={assetLimit}
+                    onChange={(event) => {
+                      setAssetLimit(Number(event.target.value));
+                      setAssetOffset(0);
+                    }}
+                  >
+                    {[12, 24, 50, 100].map((value) => (
+                      <option key={value} value={value}>
+                        {value}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => {
+                    setAssetKind(assetKindDraft.trim());
+                    setAssetOffset(0);
+                  }}
+                  disabled={assetsRes.loading}
+                >
+                  套用篩選
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setAssetKindDraft('');
+                    setAssetKind('');
+                    setAssetOffset(0);
+                  }}
+                  disabled={assetsRes.loading}
+                >
+                  清除篩選
+                </button>
+                <button type="button" className="btn btn-sm" onClick={assetsRes.reload} disabled={assetsRes.loading}>
+                  {assetsRes.loading ? '載入中…' : '重新整理'}
+                </button>
+              </div>
+            }
+          >
+            {assetsRes.loading && !assetsRes.data && (
+              <div className="panel-body">
+                <LoadingBlock label="讀取 assets 中…" />
+              </div>
+            )}
+            {assetsRes.error && (
+              <div className="panel-body">
+                <ErrorBlock error={assetsRes.error} onRetry={assetsRes.reload} title="讀取 assets 失敗" />
+              </div>
+            )}
+            {assetsRes.data && assets.length === 0 && (
+              <EmptyState
+                icon="❖"
+                title={assetKind ? `沒有 kind／type 為「${assetKind}」的資產` : '後端目前沒有資產'}
+                description="可清除 kind 篩選、調整 offset，或到剪輯時間線／音樂／聲音頁產生內容。"
+              />
+            )}
+            {assets.length > 0 && (
+              <Table
+                columns={assetColumns}
+                rows={assets}
+                rowKey={(asset) => asset.id}
+                dense
+                activeRowKey={selectedAsset?.id}
+                onRowClick={(asset) => void openAsset(asset)}
+              />
+            )}
+            <div className="panel-body">
+              <ActionRow>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setAssetOffset(Math.max(0, assetOffset - assetLimit))}
+                  disabled={assetsRes.loading || assetOffset === 0}
+                >
+                  上一頁（offset {Math.max(0, assetOffset - assetLimit)}）
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setAssetOffset(assetsRes.data?.nextOffset ?? assetOffset + assetLimit)}
+                  disabled={
+                    assetsRes.loading ||
+                    assetsRes.data?.nextOffset === null ||
+                    assetsRes.data?.nextOffset === undefined
+                  }
+                >
+                  下一頁（offset {assetsRes.data?.nextOffset ?? '—'}）
+                </button>
+                <span className="cell-sub mono">
+                  offset {assetOffset} · limit {assetLimit} · total {assetsRes.data?.total ?? '未知'}
+                  {assetsRes.data && !assetsRes.data.headersAvailable
+                    ? '（X-Total-Count 未 expose，總數未知；請走同源 proxy）'
+                    : ''}
+                </span>
+              </ActionRow>
+              {selectedAsset && (
+                <AssetPreview asset={assetDetail ?? selectedAsset} onClose={closeAsset} />
+              )}
+              <InfoNote tone="info">
+                縮圖與內容端點（<span className="mono">GET /assets/{'{id}'}/thumb</span>、<span className="mono">/content</span>）需要
+                <span className="mono"> Authorization: Bearer</span>；UI 以 fetch 取得 Blob 後建立 <span className="mono">blob:</span> URL，
+                token 不出現在 URL，切換／關閉時自動 <span className="mono">revokeObjectURL</span>；失敗時顯示 SVG placeholder。
+              </InfoNote>
+            </div>
+          </Panel>
+        </>
+      )}
 
       {tab === 'artifacts' && (
         <Panel
@@ -522,9 +770,9 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
       {tab === 'mock' && (
         <>
           <InfoNote tone="info">
-            <Badge tone="muted">mock／後端待接</Badge> 以下為 mock.ts 的展示資料：後端目前沒有角色卡、場景卡、LoRA 上傳或檢查點管理端點（GET /assets 不存在）；表格不假裝來自後端。
+            <Badge tone="muted">mock／後端待接</Badge> 以下為 mock.ts 的展示資料：<span className="mono">GET /assets</span> 已存在並可查 audio_asset／delivery_artifact／render／voice_profile（見「全部資產」分頁），但後端仍沒有角色卡、場景卡、參考圖上傳、LoRA 上傳或檢查點管理端點；表格不假裝來自後端。
           </InfoNote>
-          <Panel title="角色卡／場景卡／檢查點（mock 展示，後端待接）" subtitle="資料來源：src/lib/mock.ts ASSETS；實際 backend 尚無 /assets 清單、上傳、編輯與烘焙端點。">
+          <Panel title="角色卡／場景卡／檢查點（mock 展示，後端待接）" subtitle="資料來源：src/lib/mock.ts ASSETS；實際 backend 的 /assets 只聚合資料庫既有資產（audio_asset／delivery_artifact／render／voice_profile），沒有角色卡／場景卡／檢查點 CRUD、上傳、編輯與烘焙端點。">
             <div className="asset-grid">
               {mockAssets.map((asset) => (
                 <div className="asset-card" key={asset.id}>
@@ -570,16 +818,16 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
           </Panel>
           <Panel title="其他後端待接的資產端點" subtitle="以下端點目前不存在於 integration branch。">
             <div className="stack">
-              <BackendPendingNote>GET /assets、GET /assets/{'{id}'}、GET /assets/{'{id}'}/thumb：無清單／縮圖端點；目前只有 episode artifacts 有內容端點（GET /episodes/{'{ep}'}/artifacts/{'{id}'}/content）。</BackendPendingNote>
-              <BackendPendingNote>角色卡／場景卡 CRUD、參考圖上傳、角色 embedding 相似度（P1）、tela 檢查點清單與 quantize --lora 烘焙端點（目前僅 training 的 fake baker）。</BackendPendingNote>
+              <BackendPendingNote>角色卡／場景卡 CRUD、參考圖上傳、角色 embedding 相似度（P1）、tela 檢查點清單與 quantize --lora 烘焙端點（目前僅 training 的 fake baker）；/assets 不包含 training skill（在「訓練 Skill」分頁用 GET /training/skills）。</BackendPendingNote>
               <BackendPendingNote>磁碟空間檢查與保留策略、C: 零寫入掃描結果：尚無查詢端點（規劃值只顯示在設定頁）。</BackendPendingNote>
             </div>
           </Panel>
         </>
       )}
 
-      <Panel title="資產總覽（後端真實資料）" subtitle="以上列表皆來自 GET /episodes/{ep}/artifacts、/library/music、/training/skills、/voices；快速跳轉各管理頁。">
+      <Panel title="資產總覽（後端真實資料）" subtitle="以上列表皆來自 GET /assets、GET /episodes/{ep}/artifacts、/library/music、/training/skills、/voices；快速跳轉各管理頁。">
         <div className="kv-grid">
+          <Kv k="/assets 全部" v={assetsRes.data ? `${assetsRes.data.total ?? assets.length} 筆（目前頁 ${assets.length} 筆）` : '—'} mono />
           <Kv k="artifacts" v={artifactsRes.data ? `${artifactsRes.data.count} 筆（${episodeId ?? '—'}）` : '—'} mono />
           <Kv k="music library" v={musicRes.data ? `${musicRes.data.length} 筆` : '—'} mono />
           <Kv k="training skills" v={skillsRes.data ? `${skillsRes.data.length} 筆` : '—'} mono />

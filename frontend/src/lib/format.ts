@@ -20,9 +20,19 @@ export function formatCountdown(expiresAt: number | null | undefined): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export function formatTimestamp(value: string | null | undefined): string {
-  if (!value) return '—';
-  return value.replace('T', ' ').replace(/\.000Z$/, 'Z');
+export function formatTimestamp(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === '') return '—';
+  // 後端 api_key.last_used_at 是 SQLite REAL（Unix epoch 秒），其他時間欄位多是 ISO 字串。
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return '—';
+    try {
+      return new Date(value * 1000).toLocaleString('zh-TW', { hour12: false });
+    } catch {
+      return String(value);
+    }
+  }
+  const text = String(value);
+  return text.replace('T', ' ').replace(/\.000Z$/, 'Z');
 }
 
 export function truncateText(value: string | null | undefined, max = 80): string {
