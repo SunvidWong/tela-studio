@@ -7,6 +7,7 @@ from .core.config import Settings, load_settings
 from .core.db import Database
 from .core.errors import install
 from .core.guards import build_env
+from .pipeline.router import router as pipeline_router
 
 
 def create_app(settings: Settings | None = None):
@@ -23,6 +24,7 @@ def create_app(settings: Settings | None = None):
     app.state.db = Database(settings.db_path)
     install(app)
     app.include_router(router)
+    app.include_router(pipeline_router)
     return app
 
 
