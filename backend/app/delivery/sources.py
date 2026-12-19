@@ -329,6 +329,20 @@ def build_script_cues(
             meta["target"] = True
         if beat.get("expected_count") is not None:
             meta["expected_count"] = beat.get("expected_count")
+        for key in (
+            "text_zh",
+            "zh",
+            "gloss",
+            "translation",
+            "translation_zh",
+            "meaning",
+            "meaning_zh",
+            "chinese",
+        ):
+            gloss = beat.get(key)
+            if isinstance(gloss, str) and gloss.strip():
+                meta["gloss"] = gloss.strip()
+                break
         try:
             cues.append(
                 SubtitleCue(

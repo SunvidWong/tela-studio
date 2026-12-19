@@ -13,7 +13,7 @@ from ..core.auth import require
 from ..core.errors import Error
 from ..core.models import ApiError
 from .assemble import create_assemble_plan, resolve_episode_cut
-from .audit import build_episode_audit
+from .audit import audit_report_full, build_episode_audit
 from .auth import require_any
 from .cuts import (
     approve_cut,
@@ -253,6 +253,7 @@ def assemble_route(
             ep_row,
             user,
             body,
+            request=request,
             request_id=getattr(request.state, "request_id", None),
             idem_key=key,
         )
@@ -446,6 +447,33 @@ def artifact_content_route(
     return FileResponse(
         str(target), media_type=media_type, filename=target.name
     )
+
+
+@router.get("/episodes/{ep}/delivery-audit")
+def delivery_audit_route(
+    request: Request,
+    ep: str,
+    user: Reader,
+    cut_id: str | None = Query(None),
+    verify_files: bool = Query(True),
+):
+    """Unified single-episode audit report (reviews + delivery + media facts).
+
+    The Review Center keeps ``GET /episodes/{ep}/audit-report``; this endpoint
+    is Delivery's read-only superset used as the delivery receipt report.
+    """
+
+    database = _db(request)
+    with database.connect() as db:
+        ep_row = episode_row(db, ep, user)
+        cut_row = None
+        if cut_id:
+            cut_row = fetch_cut_row(db, cut_id, user)
+            if cut_row["episode_id"] != ep_row["id"]:
+                raise Error("not_found", 404, cut_id=cut_id, episode_id=ep_row["id"])
+        return audit_report_full(
+            request, db, ep_row, cut_row=cut_row, verify_files=verify_files
+        )
 
 
 @audit_router.get("/episodes/{ep}/audit-report")

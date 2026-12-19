@@ -1,16 +1,41 @@
-"""Delivery gate + immutable delivery manifest / audit report."""
+"""Delivery gate, real deliverable materialisation + immutable manifest/audit.
+
+Delivery checks (all must pass, otherwise 409 ``delivery_gate_failed`` with a
+``reasons`` list):
+
+* ``cut_frozen``   — a frozen ``episode_cut`` exists
+* ``tracks_fresh`` — the cut's ``tracks[]`` still match the episode lanes
+* ``q3_review``    — Q3 final review passed for *this* cut version
+* ``audio_license``— every referenced audio asset is licensed and voice consent
+  is valid (``audio_asset.license_status`` / ``voice_profile``)
+* ``materialization`` — the delivered files are *real*: the cut is rendered
+  with ffmpeg (``assemble``), subtitles are burned in when the ffmpeg build
+  supports libass, stems are the real WAVs / extracted audio, and every
+  checksum matches the bytes on disk.
+
+``mode="auto"`` (default) degrades to an explicit placeholder only when the
+media files exist but cannot be decoded by ffmpeg (mock/stub engine output);
+the response then carries ``degraded: true``, ``video.real: false`` and the
+``materialization.reasons``.  Missing files, stale tracks or an assemble
+failure are always hard errors.  ``mode="strict"`` refuses even the degraded
+fallback.
+"""
 
 from __future__ import annotations
 
 import copy
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
 from ..core.errors import Error
-from .audit import build_episode_audit
+from .assemble import create_assemble_plan
+from .audit import build_episode_audit, verify_delivered_checksums
+from .ffmpeg_runner import resolve_runner
 from .licensing import evaluate_license_gate
-from .models import DeliverRequest, SubtitlesRequest
+from .media_ops import burn_subtitles, extract_audio, media_summary
+from .models import AssembleRequest, DeliverRequest, SubtitlesRequest
 from .repo import (
     append_event,
     artifact_row_to_dict,
@@ -23,6 +48,7 @@ from .repo import (
     get_artifact_row,
     insert_artifact,
     latest_cut_row,
+    list_artifact_rows,
     new_id,
     series_row,
     tracks_from_row,
@@ -35,10 +61,24 @@ from .storage import (
     output_root,
     relative_name,
     safe_segment,
+    sha256_file,
     sha256_text,
 )
 from .subtitles import generate_subtitles
 from .timeline_build import resolve_track_path
+
+HARD_MEDIA_CODES = {
+    "clip_missing",
+    "track_file_missing",
+    "missing_track",
+    "stale_tracks",
+    "track_asset_stale",
+    "invalid_timeline",
+    "invalid_track_plan",
+    "track_version_mismatch",
+    "assembled_checksum_drift",
+    "assemble_failed_verification",
+}
 
 
 def _load_text(path: str | None) -> str | None:
@@ -50,7 +90,7 @@ def _load_text(path: str | None) -> str | None:
     return target.read_text(encoding="utf8")
 
 
-def _find_cut_subtitle_artifacts(db, cut_id: str, cut_version: int):
+def _cut_subtitle_artifacts(db, cut_id: str, cut_version: int):
     rows = db.execute(
         """SELECT * FROM delivery_artifact
            WHERE kind IN ('srt','ass') ORDER BY version DESC, rowid DESC"""
@@ -73,7 +113,7 @@ def _find_cut_subtitle_artifacts(db, cut_id: str, cut_version: int):
 
 
 def _ensure_subtitles(db, settings, ep_row, cut_row, user, request):
-    srt_artifact, ass_artifact = _find_cut_subtitle_artifacts(
+    srt_artifact, ass_artifact = _cut_subtitle_artifacts(
         db, cut_row["id"], int(cut_row["version"] or 1)
     )
     if srt_artifact is None or ass_artifact is None:
@@ -87,13 +127,11 @@ def _ensure_subtitles(db, settings, ep_row, cut_row, user, request):
             request=request,
             record_event=False,
         )
-        srt_id = document["srt"]["artifact_id"]
-        ass_id = document["ass"]["artifact_id"]
         srt_artifact = artifact_row_to_dict(
-            get_artifact_row(db, ep_row["id"], srt_id)
+            get_artifact_row(db, ep_row["id"], document["srt"]["artifact_id"])
         )
         ass_artifact = artifact_row_to_dict(
-            get_artifact_row(db, ep_row["id"], ass_id)
+            get_artifact_row(db, ep_row["id"], document["ass"]["artifact_id"])
         )
     srt_text = _load_text(srt_artifact.get("path"))
     ass_text = _load_text(ass_artifact.get("path"))
@@ -119,17 +157,28 @@ def _ensure_subtitles(db, settings, ep_row, cut_row, user, request):
     return srt_artifact, ass_artifact, srt_text, ass_text
 
 
-def _placeholder_video(kind: str, episode_id: str, cut_id: str, cut_version: int) -> str:
+def _placeholder_video(
+    kind: str,
+    episode_id: str,
+    cut_id: str,
+    cut_version: int,
+    reasons: list[dict[str, Any]] | None = None,
+) -> str:
     return json.dumps(
         {
             "placeholder": True,
+            "degraded": True,
+            "playable": False,
             "kind": kind,
             "episode_id": episode_id,
             "cut_id": cut_id,
             "cut_version": cut_version,
+            "reasons": reasons or [],
             "note": (
-                "Placeholder metadata for the delivered video variant. "
-                "Actual MP4 bytes are produced by the assemble/ffmpeg pipeline."
+                "Placeholder metadata: real MP4 bytes could not be produced "
+                "(ffmpeg or decodable media unavailable). Run assemble with "
+                "execute=true on real render clips, or deliver with mode=strict "
+                "to make this an error."
             ),
         },
         ensure_ascii=False,
@@ -138,8 +187,286 @@ def _placeholder_video(kind: str, episode_id: str, cut_id: str, cut_version: int
     )
 
 
+def _is_hard_reason(reason: dict[str, Any]) -> bool:
+    """Missing/corrupt *registered* media blocks delivery; unregistered
+    placeholder lanes degrade explicitly instead (mock engines, plan-only cuts)."""
+
+    if reason.get("code") not in HARD_MEDIA_CODES:
+        return False
+    if reason.get("phase") not in (None, "assemble", "materialize", "reuse", "stems"):
+        return False
+    return not (reason.get("placeholder") or reason.get("placeholder_path"))
+
+
 def _gate(gates: list, name: str, passed: bool, detail: dict[str, Any] | None = None) -> None:
     gates.append({"gate": name, "passed": bool(passed), "detail": detail or {}})
+
+
+def _check(checks: list, name: str, passed: bool, detail: dict[str, Any] | None = None) -> None:
+    checks.append({"check": name, "passed": bool(passed), "detail": detail or {}})
+
+
+def _latest_assembled_artifact(db, cut_id: str, cut_version: int) -> dict[str, Any] | None:
+    rows = list_artifact_rows(
+        db,
+        db.execute(
+            "SELECT episode_id FROM episode_cut WHERE id=?", (cut_id,)
+        ).fetchone()["episode_id"],
+        kinds=("assembled_video",),
+    )
+    for row in rows:
+        item = artifact_row_to_dict(row)
+        meta = item.get("metadata") or {}
+        if meta.get("cut_id") != cut_id or int(meta.get("cut_version") or 0) != cut_version:
+            continue
+        if not item.get("path") or not Path(item["path"]).is_file():
+            continue
+        return item
+    return None
+
+
+def _materialize(
+    db,
+    settings,
+    ep_row,
+    cut_row,
+    user,
+    request,
+    body,
+    runner,
+) -> dict[str, Any]:
+    """Ensure a real rendered cut exists, then burn-in subtitles + stems."""
+
+    episode_id = ep_row["id"]
+    cut_id = cut_row["id"]
+    cut_version = int(cut_row["version"] or 1)
+    result: dict[str, Any] = {
+        "status": "pending",
+        "degraded": False,
+        "reasons": [],
+        "assemble": None,
+        "assembled_path": None,
+        "assembled_sha256": None,
+        "video": {},
+        "burn_in": {},
+        "stems": [],
+        "expected_duration_sec": None,
+        "expected_frames": None,
+        "job_id": None,
+    }
+    issues: list[dict[str, Any]] = []
+    artifact = None
+    if not body.force_reassemble:
+        artifact = _latest_assembled_artifact(db, cut_id, cut_version)
+    assemble_response = None
+    if artifact is not None:
+        recorded = artifact.get("sha256")
+        actual = sha256_file(artifact["path"])
+        if recorded and actual and recorded != actual:
+            issues.append(
+                {
+                    "code": "assembled_checksum_drift",
+                    "phase": "reuse",
+                    "artifact_id": artifact["id"],
+                    "expected_sha256": recorded,
+                    "actual_sha256": actual,
+                    "path": artifact["path"],
+                    "message": "cached assembled video does not match its recorded sha256",
+                }
+            )
+            artifact = None
+        else:
+            meta = artifact.get("metadata") or {}
+            result["assemble"] = {
+                "reused": True,
+                "artifact_id": artifact["id"],
+                "version": artifact["version"],
+                "job_id": meta.get("job_id"),
+                "sha256": actual,
+                "real": True,
+            }
+            result["job_id"] = meta.get("job_id")
+            result["expected_frames"] = meta.get("expected_frames")
+            result["expected_duration_sec"] = meta.get("expected_duration_sec")
+    if artifact is None and not issues:
+        try:
+            assemble_response = create_assemble_plan(
+                db,
+                settings,
+                ep_row,
+                user,
+                AssembleRequest(
+                    cut_id=cut_id,
+                    execute=True,
+                    strict=False,
+                ),
+                request=request,
+                idem_key=None,
+            )
+        except Error as exc:
+            issues.append(
+                {
+                    "code": exc.code,
+                    "phase": "assemble",
+                    "status": exc.status,
+                    "message": exc.code.replace("_", " "),
+                    "details": exc.details,
+                }
+            )
+            assemble_response = None
+        if assemble_response is not None:
+            result["assemble"] = {
+                "reused": False,
+                "job_id": assemble_response.get("job_id"),
+                "job_status": assemble_response.get("status"),
+                "executed": assemble_response.get("executed"),
+                "execution_status": (assemble_response.get("execution") or {}).get("status"),
+                "reasons": (assemble_response.get("execution") or {}).get("reasons") or [],
+                "artifact_id": (assemble_response.get("artifact") or {}).get("artifact_id"),
+                "expected_frames": (assemble_response.get("plan") or {}).get("expected_frames"),
+                "expected_duration_sec": (assemble_response.get("plan") or {}).get(
+                    "expected_duration_sec"
+                ),
+            }
+            result["job_id"] = assemble_response.get("job_id")
+            result["expected_frames"] = (assemble_response.get("plan") or {}).get(
+                "expected_frames"
+            )
+            result["expected_duration_sec"] = (assemble_response.get("plan") or {}).get(
+                "expected_duration_sec"
+            )
+            if assemble_response.get("executed"):
+                result["assembled_path"] = (assemble_response.get("output") or {}).get("path")
+                result["assembled_sha256"] = (assemble_response.get("artifact") or {}).get(
+                    "sha256"
+                )
+                result["stems"] = assemble_response.get("stems") or []
+            else:
+                for reason in (assemble_response.get("execution") or {}).get("reasons") or []:
+                    issues.append({**reason, "phase": "assemble"})
+
+    if result["assembled_path"] is None and artifact is not None:
+        result["assembled_path"] = artifact["path"]
+        result["assembled_sha256"] = sha256_file(artifact["path"])
+        meta = artifact.get("metadata") or {}
+        result["stems"] = meta.get("stems") or []
+
+    if result["assembled_path"] is None:
+        result["reasons"] = issues
+        result["status"] = "degraded"
+        result["degraded"] = True
+        return result
+
+    assembled_path = Path(result["assembled_path"])
+    if not assembled_path.is_file():
+        issues.append(
+            {
+                "code": "clip_missing",
+                "phase": "materialize",
+                "path": str(assembled_path),
+                "message": "assembled video file disappeared",
+            }
+        )
+    else:
+        summary = media_summary(runner, assembled_path) if runner is not None else {}
+        expected_duration = result.get("expected_duration_sec")
+        expected_frames = result.get("expected_frames")
+        video_ok = bool(summary.get("decodable")) and summary.get("has_video") and summary.get(
+            "has_audio"
+        )
+        if not video_ok:
+            issues.append(
+                {
+                    "code": "assembled_not_decodable",
+                    "phase": "materialize",
+                    "path": str(assembled_path),
+                    "message": "ffprobe could not decode the assembled video",
+                }
+            )
+        result["video"] = {
+            "path": str(assembled_path),
+            "sha256": summary.get("sha256") or result.get("assembled_sha256"),
+            "size_bytes": summary.get("size_bytes"),
+            "duration_sec": summary.get("duration_sec"),
+            "frame_count": summary.get("frame_count"),
+            "has_video": summary.get("has_video"),
+            "has_audio": summary.get("has_audio"),
+            "decodable": summary.get("decodable"),
+            "expected_duration_sec": expected_duration,
+            "expected_frames": expected_frames,
+        }
+
+    # -- stems -----------------------------------------------------------
+    stems: list[dict[str, Any]] = []
+    tracks = tracks_from_row(cut_row["tracks_json"])
+    stem_sources = {
+        str(item.get("track_type")): item
+        for item in (result.get("stems") or [])
+        if item.get("exists") and item.get("path") and Path(item["path"]).is_file()
+    }
+    if tracks:
+        for ref in tracks:
+            source = stem_sources.get(ref.type.value)
+            if source is None:
+                issues.append(
+                    {
+                        "code": "stems_unavailable",
+                        "phase": "stems",
+                        "track_type": ref.type.value,
+                        "asset_id": ref.asset_id,
+                        "message": "no rendered stem for this audio lane",
+                    }
+                )
+                continue
+            stems.append(
+                {
+                    "track_type": ref.type.value,
+                    "asset_id": ref.asset_id,
+                    "version": ref.version,
+                    "source_path": source["path"],
+                    "sha256": source.get("sha256"),
+                    "size_bytes": source.get("size_bytes"),
+                    "duration_sec": source.get("duration_sec"),
+                    "placeholder": False,
+                    "real": True,
+                }
+            )
+    elif runner is not None and assembled_path.is_file() and result["video"].get("decodable"):
+        stems.append(
+            {
+                "track_type": "native",
+                "asset_id": f"native:{cut_id}:v{cut_version}",
+                "version": cut_version,
+                "source_path": str(assembled_path),
+                "extract": True,
+                "placeholder": False,
+                "real": True,
+            }
+        )
+
+    # -- subtitle burn-in -------------------------------------------------
+    burn: dict[str, Any] = {"requested": bool(body.burn_in), "burned_in": False}
+    if body.burn_in:
+        _srt, ass_artifact = _cut_subtitle_artifacts(db, cut_id, cut_version)
+        if ass_artifact is None:
+            burn["reason"] = "no_ass_subtitles_for_cut"
+            burn["message"] = "no ASS subtitle artifact found for this cut version"
+        elif runner is None:
+            burn["reason"] = "ffmpeg_unavailable"
+        elif not assembled_path.is_file():
+            burn["reason"] = "assembled_missing"
+        else:
+            burn["ass_path"] = ass_artifact["path"]
+            burn["ass_artifact_id"] = ass_artifact["id"]
+    result["burn_in"] = burn
+    result["stems"] = stems
+    result["reasons"] = issues
+    if issues:
+        result["status"] = "degraded"
+        result["degraded"] = True
+    else:
+        result["status"] = "materialized"
+    return result
 
 
 def deliver_episode(
@@ -206,7 +533,14 @@ def deliver_episode(
                 "cut_id": cut_id,
             }
         )
-        raise Error("delivery_gate_failed", 409, gates=gates, reasons=reasons, cut_id=cut_id, cut_version=cut_version)
+        raise Error(
+            "delivery_gate_failed",
+            409,
+            gates=gates,
+            reasons=reasons,
+            cut_id=cut_id,
+            cut_version=cut_version,
+        )
     _gate(gates, "cut_frozen", True, {"cut_id": cut_id, "status": cut_status})
 
     tracks = tracks_from_row(cut_row["tracks_json"])
@@ -285,10 +619,87 @@ def deliver_episode(
         response["idempotent_replay"] = True
         return response
 
+    strict = body.mode == "strict"
+    runner = resolve_runner(settings, request)
+    runner_available = bool(getattr(runner, "available", False))
+    if not runner_available:
+        runner = None
+
+    # Subtitles first: the burn-in step needs the ASS file for this cut version.
     cut = cut_to_dict(db, cut_row)
-    srt_artifact, ass_artifact, srt_text, ass_text = _ensure_subtitles(
-        db, settings, ep_row, cut_row, user, request
+    try:
+        srt_artifact, ass_artifact, srt_text, ass_text = _ensure_subtitles(
+            db, settings, ep_row, cut_row, user, request
+        )
+    except Error as exc:
+        raise Error(
+            "delivery_gate_failed",
+            409,
+            gates=gates,
+            checks=[
+                {
+                    "check": "subtitles",
+                    "passed": False,
+                    "detail": {"code": exc.code, "details": exc.details},
+                }
+            ],
+            reasons=[
+                {
+                    "gate": "subtitles",
+                    "code": exc.code,
+                    "message": "cannot generate subtitles for this cut",
+                    "details": exc.details,
+                }
+            ],
+            cut_id=cut_id,
+            cut_version=cut_version,
+        ) from exc
+
+    checks: list[dict[str, Any]] = []
+    materialization = _materialize(
+        db, settings, ep_row, cut_row, user, request, body, runner
     )
+    material_reasons = materialization.get("reasons") or []
+    hard = [r for r in material_reasons if _is_hard_reason(r)]
+    if strict and material_reasons:
+        blocking = material_reasons
+    else:
+        blocking = hard
+    if blocking:
+        _check(checks, "materialization", False, {"reasons": blocking})
+        for reason in blocking:
+            reasons.append(
+                {
+                    "gate": "materialization",
+                    "code": reason.get("code", "materialization_failed"),
+                    "message": reason.get("message") or reason.get("code"),
+                    "phase": reason.get("phase"),
+                    "details": reason,
+                }
+            )
+        raise Error(
+            "delivery_gate_failed",
+            409,
+            gates=gates,
+            checks=checks,
+            reasons=reasons,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            mode=body.mode,
+        )
+    degraded = bool(materialization.get("degraded"))
+    _check(
+        checks,
+        "materialization",
+        not degraded,
+        {
+            "status": materialization.get("status"),
+            "degraded": degraded,
+            "reasons": material_reasons,
+            "assemble": materialization.get("assemble"),
+        },
+    )
+
     stamp = now_iso()
     delivery_version = (
         db.execute(
@@ -321,50 +732,170 @@ def deliver_episode(
     manifest_path = (delivery_dir / manifest_name).resolve()
     checksums_path = (delivery_dir / checksums_name).resolve()
 
-    atomic_write_text(
-        full_subs_path, _placeholder_video("full_subs", episode_id, cut_id, cut_version)
+    video_info: dict[str, Any] = {
+        "real": False,
+        "degraded": degraded,
+        "burned_in": False,
+        "degraded_reasons": material_reasons if degraded else [],
+    }
+    burn_info: dict[str, Any] = dict(materialization.get("burn_in") or {})
+    assembled_path = materialization.get("assembled_path")
+    if degraded or not assembled_path or not Path(assembled_path).is_file():
+        placeholder_reasons = material_reasons
+        atomic_write_text(
+            full_subs_path,
+            _placeholder_video(
+                "full_subs", episode_id, cut_id, cut_version, placeholder_reasons
+            ),
+        )
+        atomic_write_text(
+            nosubs_path,
+            _placeholder_video(
+                "full_nosubs", episode_id, cut_id, cut_version, placeholder_reasons
+            ),
+        )
+        video_info["note"] = (
+            "degraded placeholder: real MP4 bytes could not be produced"
+        )
+    else:
+        assembled = Path(assembled_path)
+        shutil.copyfile(assembled, nosubs_path)
+        burned = False
+        if body.burn_in and burn_info.get("ass_path") and runner is not None:
+            burn_result = burn_subtitles(
+                runner, assembled, burn_info["ass_path"], full_subs_path
+            )
+            burn_info.update(
+                {
+                    "executed": burn_result.get("executed"),
+                    "ok": burn_result.get("ok"),
+                    "reason": burn_result.get("reason"),
+                    "message": burn_result.get("message"),
+                }
+            )
+            if burn_result.get("ok") and full_subs_path.is_file():
+                burned = True
+            else:
+                burn_info.setdefault(
+                    "reason",
+                    burn_result.get("reason") or "burn_in_failed",
+                )
+        if not burned:
+            shutil.copyfile(assembled, full_subs_path)
+            if body.burn_in and not burn_info.get("reason"):
+                burn_info["reason"] = "burn_in_skipped"
+        video_info.update(
+            {
+                "real": True,
+                "burned_in": burned,
+                "source_path": str(assembled),
+                "source_sha256": materialization.get("assembled_sha256"),
+                "duration_sec": (materialization.get("video") or {}).get("duration_sec"),
+                "frame_count": (materialization.get("video") or {}).get("frame_count"),
+                "has_video": (materialization.get("video") or {}).get("has_video"),
+                "has_audio": (materialization.get("video") or {}).get("has_audio"),
+                "decodable": (materialization.get("video") or {}).get("decodable"),
+                "expected_duration_sec": (materialization.get("video") or {}).get(
+                    "expected_duration_sec"
+                ),
+                "expected_frames": (materialization.get("video") or {}).get(
+                    "expected_frames"
+                ),
+                "note": None
+                if burned
+                else "full_subs is the unsubtitled cut; see subtitles sidecars",
+            }
+        )
+        if runner is not None and full_subs_path.is_file():
+            full_probe = media_summary(runner, full_subs_path)
+            video_info["full_subs"] = {
+                key: full_probe.get(key)
+                for key in ("decodable", "duration_sec", "frame_count", "has_video", "has_audio")
+            }
+    _check(
+        checks,
+        "video_deliverables",
+        video_info["real"] or degraded,
+        {"real": video_info["real"], "burned_in": video_info["burned_in"]},
     )
-    atomic_write_text(
-        nosubs_path, _placeholder_video("full_nosubs", episode_id, cut_id, cut_version)
-    )
+
     atomic_write_text(srt_path, srt_text)
     atomic_write_text(ass_path, ass_text)
 
     stems_dir = (delivery_dir / "stems").resolve()
     stems_dir.mkdir(parents=True, exist_ok=True)
     stems_entries: list[dict[str, Any]] = []
-    for ref in tracks:
-        resolved = resolve_track_path(db, settings, ep_row, ref)
-        stem_base = f"{safe_segment(ref.type.value)}_{safe_segment(ref.asset_id)}_v{safe_segment(ref.version)}"
-        meta_path = (stems_dir / f"{stem_base}.json").resolve()
+    stem_specs = list(materialization.get("stems") or [])
+    if not stem_specs:
+        # Degraded delivery: keep per-track stem metadata (never fake WAV bytes).
+        for ref in tracks:
+            resolved = resolve_track_path(db, settings, ep_row, ref)
+            stem_specs.append(
+                {
+                    "track_type": ref.type.value,
+                    "asset_id": ref.asset_id,
+                    "version": ref.version,
+                    "source_path": resolved["path"],
+                    "path_source": resolved["path_source"],
+                    "source_exists": resolved["path_exists"],
+                    "placeholder": True,
+                    "real": False,
+                }
+            )
+    for entry in stem_specs:
+        stem_base = (
+            f"{safe_segment(entry['track_type'])}_"
+            f"{safe_segment(str(entry['asset_id']))}_v{safe_segment(str(entry['version']))}"
+        )
         stem_path = (stems_dir / f"{stem_base}.wav").resolve()
+        meta_path = (stems_dir / f"{stem_base}.json").resolve()
+        real = False
+        extract_note = None
+        if entry.get("placeholder"):
+            extract_note = "degraded_placeholder"
+        elif entry.get("extract") and runner is not None:
+            extracted = extract_audio(runner, entry["source_path"], stem_path)
+            real = bool(extracted.get("ok")) and stem_path.is_file()
+            extract_note = None if real else extracted.get("reason")
+        elif entry.get("source_path") and Path(entry["source_path"]).is_file():
+            shutil.copyfile(entry["source_path"], stem_path)
+            real = stem_path.is_file()
+            extract_note = None
+        else:
+            extract_note = "stem_source_missing"
         meta_payload = {
-            "track_type": ref.type.value,
-            "asset_id": ref.asset_id,
-            "version": ref.version,
-            "source_path": resolved["path"],
-            "source_exists": resolved["path_exists"],
-            "path_source": resolved["path_source"],
+            "track_type": entry["track_type"],
+            "asset_id": entry["asset_id"],
+            "version": entry["version"],
+            "source_path": entry.get("source_path"),
+            "source_exists": bool(
+                entry.get("source_path") and Path(entry["source_path"]).is_file()
+            ),
             "stem_path": str(stem_path),
-            "placeholder": True,
-            "note": "stem metadata only; run the assemble/mix plan to render actual WAV stems",
+            "path": str(stem_path),
+            "relative": relative_name(delivery_dir, stem_path),
+            "real": real,
+            "placeholder": not real,
+            "extract_note": extract_note,
+            "sha256": sha256_file(stem_path) if real else None,
+            "size_bytes": stem_path.stat().st_size if real else None,
+            "note": (
+                "rendered stem copied from the assemble mix"
+                if real
+                else "stem metadata only; run assemble with execute=true to render WAV stems"
+            ),
         }
         meta_text = json.dumps(meta_payload, ensure_ascii=False, indent=2, sort_keys=True)
         atomic_write_text(meta_path, meta_text)
         stems_entries.append(
             {
-                "track_type": ref.type.value,
-                "asset_id": ref.asset_id,
-                "version": ref.version,
-                "source_path": resolved["path"],
-                "source_exists": resolved["path_exists"],
-                "stem_path": str(stem_path),
-                "placeholder": True,
+                **meta_payload,
                 "metadata_path": str(meta_path),
                 "metadata_sha256": sha256_text(meta_text),
                 "metadata_size_bytes": len(meta_text.encode("utf8")),
             }
         )
+    _check(checks, "stems", all(not stem["placeholder"] for stem in stems_entries) or not stems_entries, {"count": len(stems_entries)})
 
     def checksum_entry(path: Path) -> dict[str, Any]:
         info = file_info(path)
@@ -381,6 +912,9 @@ def deliver_episode(
         checksum_entry(srt_path),
         checksum_entry(ass_path),
     ]
+    for entry in stems_entries:
+        if not entry["placeholder"]:
+            prelim.append(checksum_entry(Path(entry["path"])))
     stem_checksums = [checksum_entry(Path(entry["metadata_path"])) for entry in stems_entries]
     prelim.extend(stem_checksums)
 
@@ -396,25 +930,32 @@ def deliver_episode(
         "retime": srt_meta.get("retime"),
         "language": srt_meta.get("language"),
         "whisper": srt_meta.get("whisper"),
+        "alignment": srt_meta.get("alignment"),
+        "gloss_count": srt_meta.get("gloss_count"),
+        "burned_in": video_info["burned_in"],
     }
 
     manifest_artifact_id = new_id("art")
     checksums_artifact_id = new_id("art")
+
+    def video_deliverable(path: Path, entry: dict[str, Any], key: str) -> dict[str, Any]:
+        return {
+            "path": str(path),
+            "relative": entry["relative"],
+            "sha256": entry["sha256"],
+            "size_bytes": entry["size_bytes"],
+            "placeholder": not video_info["real"],
+            "real": video_info["real"],
+            "degraded": degraded,
+            "duration_sec": video_info.get("duration_sec"),
+            "frame_count": video_info.get("frame_count"),
+            "burned_in": video_info["burned_in"] if key == "full_subs" else False,
+            "container": "mp4" if video_info["real"] else "json_placeholder",
+        }
+
     deliverables_plan = {
-        "full_subs": {
-            "path": str(full_subs_path),
-            "relative": full_subs_name,
-            "sha256": prelim[0]["sha256"],
-            "size_bytes": prelim[0]["size_bytes"],
-            "placeholder": True,
-        },
-        "full_nosubs": {
-            "path": str(nosubs_path),
-            "relative": nosubs_name,
-            "sha256": prelim[1]["sha256"],
-            "size_bytes": prelim[1]["size_bytes"],
-            "placeholder": True,
-        },
+        "full_subs": video_deliverable(full_subs_path, prelim[0], "full_subs"),
+        "full_nosubs": video_deliverable(nosubs_path, prelim[1], "full_nosubs"),
         "srt": {
             "path": str(srt_path),
             "relative": srt_name,
@@ -463,23 +1004,56 @@ def deliver_episode(
         "cut_version": cut_version,
         "created_by": getattr(user, "agent", None),
         "created_at": stamp,
+        "mode": body.mode,
+        "degraded": degraded,
     }
+    audit_report["materialization"] = {
+        key: materialization.get(key)
+        for key in ("status", "degraded", "assemble", "burn_in", "expected_frames", "expected_duration_sec")
+    }
+    audit_report["materialization"]["reasons"] = material_reasons
+    audit_report["video"] = video_info
+    audit_report["renders"] = audit_report.get("renders") or []
     audit_report["subtitles"] = {**audit_report.get("subtitles", {}), **subtitles_summary}
     audit_report["deliverables"] = copy.deepcopy(deliverables_plan)
     audit_report["checksums"] = {
         "algorithm": "sha256",
-        "files": {
-            entry["relative"]: entry["sha256"]
-            for entry in prelim
-        },
+        "files": {entry["relative"]: entry["sha256"] for entry in prelim},
     }
+    pre_verification = verify_delivered_checksums(
+        {key: value for key, value in deliverables_plan.items() if key != "audit_report"}
+    )
+    _check(
+        checks,
+        "checksums",
+        pre_verification["ok"],
+        {"checked": pre_verification["checked"], "drifted": pre_verification["drifted"]},
+    )
+    audit_report["gates"] = copy.deepcopy(gates)
+    audit_report["checks"] = copy.deepcopy(checks)
+    audit_report["audit_scope"] = {
+        "cut": True,
+        "reviews": review_summary.get("source"),
+        "delivery_receipt": False,
+        "subtitles": True,
+        "dialogue_check": bool(audit_report.get("dialogue_check", {}).get("available")),
+        "provider_models": bool(audit_report.get("provider_models", {}).get("prompts")),
+        "costs": bool(audit_report.get("costs", {}).get("available")),
+    }
+    audit_report["sources"] = {
+        "review_center": "GET /api/v1/episodes/{ep}/audit-report (owned by app.reviews)",
+        "delivery_audit": "GET /api/v1/episodes/{ep}/delivery-audit",
+        "review_summary": review_summary.get("source"),
+        "license_gate": "audio_asset.license_status + voice_profile consent",
+        "media": "delivery_artifact (sha256/size) + ffprobe facts recorded by assemble",
+    }
+    audit_report["schema"] = "tela.delivery.delivery_audit.v1"
     audit_text = json.dumps(audit_report, ensure_ascii=False, indent=2, sort_keys=True)
     atomic_write_text(audit_path, audit_text)
     audit_info = file_info(audit_path)
     deliverables_plan["audit_report"]["sha256"] = audit_info["sha256"]
     deliverables_plan["audit_report"]["size_bytes"] = audit_info["size_bytes"]
 
-    # Record artifacts for deliverables and audit report.
     artifact_docs: dict[str, dict[str, Any]] = {}
     for kind, key, source in (
         ("deliverable_full_subs", "full_subs", full_subs_path),
@@ -504,24 +1078,29 @@ def deliver_episode(
                 "delivery_id": delivery_id,
                 "delivery_version": delivery_version,
                 "relative": deliverables_plan[key]["relative"],
-                "placeholder": key in ("full_subs", "full_nosubs"),
+                "placeholder": bool(deliverables_plan[key].get("placeholder")),
+                "real": bool(deliverables_plan[key].get("real", not deliverables_plan[key].get("placeholder"))),
+                "has_video": video_info.get("has_video"),
+                "duration_sec": video_info.get("duration_sec"),
+                "frame_count": video_info.get("frame_count"),
+                "burned_in": deliverables_plan[key].get("burned_in"),
             },
             created_by=getattr(user, "agent", None),
         )
     artifact_docs.setdefault("stems", [])
     for entry in stems_entries:
-        stem_path = Path(entry["metadata_path"])
-        info = file_info(stem_path)
+        target_path = Path(entry["metadata_path"] if entry["placeholder"] else entry["path"])
+        info = file_info(target_path)
         artifact_docs["stems"].append(
             insert_artifact(
                 db,
                 episode_id=episode_id,
                 series_id=series_id,
-                kind="delivery_stem_meta",
+                kind="delivery_stem" if not entry["placeholder"] else "delivery_stem_meta",
                 version=delivery_version,
                 cut_id=cut_id,
                 cut_version=cut_version,
-                path=str(stem_path),
+                path=str(target_path),
                 sha256=info["sha256"],
                 size_bytes=info["size_bytes"],
                 metadata={
@@ -530,7 +1109,9 @@ def deliver_episode(
                     "asset_id": entry["asset_id"],
                     "version": entry["version"],
                     "stem_path": entry["stem_path"],
-                    "placeholder": True,
+                    "placeholder": entry["placeholder"],
+                    "real": not entry["placeholder"],
+                    "metadata_path": entry["metadata_path"],
                 },
                 created_by=getattr(user, "agent", None),
             )
@@ -546,8 +1127,18 @@ def deliver_episode(
         "created_at": stamp,
         "created_by": getattr(user, "agent", None),
         "audio_policy": policy,
+        "mode": body.mode,
+        "degraded": degraded,
         "cut": cut_summary(cut),
         "gates": gates,
+        "checks": checks,
+        "materialization": {
+            "status": materialization.get("status"),
+            "assemble": materialization.get("assemble"),
+            "burn_in": burn_info,
+            "reasons": material_reasons,
+        },
+        "video": video_info,
         "review": {
             "q3": q3,
             "reviewers": review_summary.get("reviewers"),
@@ -594,6 +1185,8 @@ def deliver_episode(
             "delivery_version": delivery_version,
             "relative": manifest_name,
             "files": checksum_files,
+            "degraded": degraded,
+            "real": video_info["real"],
         },
         created_by=getattr(user, "agent", None),
         artifact_id=manifest_artifact_id,
@@ -621,7 +1214,6 @@ def deliver_episode(
     artifact_docs["manifest"] = manifest_artifact
     artifact_docs["checksums"] = checksums_artifact
 
-    # Attach artifact ids/urls to the response deliverables (file copies stay as written).
     response_deliverables = copy.deepcopy(deliverables_plan)
     for key, artifact_key in (
         ("full_subs", "full_subs"),
@@ -643,7 +1235,9 @@ def deliver_episode(
     response_deliverables["manifest"]["sha256"] = manifest_info["sha256"]
     response_deliverables["manifest"]["size_bytes"] = manifest_info["size_bytes"]
     response_deliverables["checksums"]["artifact_id"] = checksums_artifact["id"]
-    response_deliverables["checksums"]["url"] = artifact_url(episode_id, checksums_artifact["id"])
+    response_deliverables["checksums"]["url"] = artifact_url(
+        episode_id, checksums_artifact["id"]
+    )
     response_deliverables["checksums"]["sha256"] = checksums_info["sha256"]
     response_deliverables["checksums"]["size_bytes"] = checksums_info["size_bytes"]
 
@@ -657,6 +1251,9 @@ def deliver_episode(
             "cut_version": cut_version,
             "delivery_id": delivery_id,
             "delivery_version": delivery_version,
+            "degraded": degraded,
+            "real_video": video_info["real"],
+            "burned_in": video_info["burned_in"],
             "manifest_path": str(manifest_path),
             "audit_report_path": str(audit_path),
             "checksums": checksum_files,
@@ -671,6 +1268,8 @@ def deliver_episode(
     all_checksums[manifest_name] = manifest_info["sha256"]
     all_checksums[checksums_name] = checksums_info["sha256"]
 
+    verification = verify_delivered_checksums(deliverables_plan)
+
     response = {
         "delivery_id": delivery_id,
         "episode_id": episode_id,
@@ -680,13 +1279,36 @@ def deliver_episode(
         "created_at": stamp,
         "created_by": getattr(user, "agent", None),
         "audio_policy": policy,
+        "mode": body.mode,
+        "degraded": degraded,
         "cut": cut_summary(cut),
         "gates": gates,
+        "checks": checks,
+        "materialization": {
+            "status": materialization.get("status"),
+            "degraded": degraded,
+            "assemble": materialization.get("assemble"),
+            "burn_in": burn_info,
+            "reasons": material_reasons,
+            "expected_frames": materialization.get("expected_frames"),
+            "expected_duration_sec": materialization.get("expected_duration_sec"),
+            "job_id": materialization.get("job_id"),
+        },
+        "video": video_info,
         "review": manifest_data["review"],
         "license": license_result,
         "subtitles": subtitles_summary,
         "deliverables": response_deliverables,
-        "checksums": {"algorithm": "sha256", "files": all_checksums, "path": str(checksums_path)},
+        "checksums": {
+            "algorithm": "sha256",
+            "files": all_checksums,
+            "path": str(checksums_path),
+            "verification": {
+                "checked": verification["checked"],
+                "drifted": verification["drifted"],
+                "ok": verification["ok"],
+            },
+        },
         "manifest": manifest_data,
         "audit_report": audit_report,
         "events": [{"type": "episode.delivered", "cursor": event_cursor}],

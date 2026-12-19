@@ -80,6 +80,7 @@ def test_deliver_gates_cut_missing_draft_and_stale(dclient):
 
 
 def test_deliver_gates_q3_variants(dclient):
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
     cut = create_approved_cut(dclient, ("r1",))
     missing = dclient.post(
         f"{BASE}/episodes/{EP}/deliver", json={"cut_id": cut["id"]}
@@ -198,12 +199,15 @@ def test_deliver_gates_q3_variants(dclient):
 
 
 def test_deliver_gate_license_unverified_and_voice_consent(dclient):
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
+    m1_file = make_file(dclient, "audio/m1.wav", "music-bytes")
+    d1_file = make_file(dclient, "audio/d1.wav", "dialogue-bytes")
     cut = create_approved_cut(
         dclient,
             ("r1",),
         tracks=[
-            {"type": "music", "asset_id": "m1", "version": 1},
-            {"type": "dialogue", "asset_id": "d1", "version": 1},
+            {"type": "music", "asset_id": "m1", "version": 1, "path": m1_file},
+            {"type": "dialogue", "asset_id": "d1", "version": 1, "path": d1_file},
         ],
     )
     add_review(dclient, cut["id"], cut["version"], verdict="pass", reviewer="alice")
@@ -247,9 +251,18 @@ def test_deliver_gate_license_unverified_and_voice_consent(dclient):
 
 
 def test_deliver_empty_audio_asset_table_passes_with_gate_note(dclient):
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
+    m_file = make_file(dclient, "audio/m.wav", "music-bytes")
     cut = _deliver_ready(
         dclient,
-            tracks=[{"type": "music", "asset_id": "m-missing-row", "version": 1}],
+            tracks=[
+                {
+                    "type": "music",
+                    "asset_id": "m-missing-row",
+                    "version": 1,
+                    "path": m_file,
+                }
+            ],
     )
     response = dclient.post(
         f"{BASE}/episodes/{EP}/deliver", json={"cut_id": cut["id"]}
@@ -454,10 +467,12 @@ def test_deliver_success_manifest_audit_checksums_event_replay(dclient):
 
 
 def test_deliver_injected_review_querier_and_audit_report(dclient):
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
+    m_file = make_file(dclient, "audio/m1.wav", "music-bytes")
     cut = create_approved_cut(
         dclient,
             ("r1",),
-        tracks=[{"type": "music", "asset_id": "m1", "version": 1}],
+        tracks=[{"type": "music", "asset_id": "m1", "version": 1, "path": m_file}],
     )
     contexts = []
 
@@ -540,7 +555,7 @@ def test_deliver_injected_review_querier_and_audit_report(dclient):
 
 
 def test_deliver_review_summary_from_core_review_table(dclient):
-    seed_render(dclient, "r1")
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
     cut = create_approved_cut(dclient, ("r1",))
     add_review(
         dclient,
@@ -592,6 +607,7 @@ def test_deliver_review_summary_from_core_review_table(dclient):
 
 
 def test_review_summary_tolerates_reviews_module_columns(dclient):
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
     cut = create_approved_cut(dclient, ("r1",))
     with dclient.app.state.db.write() as db:
         cols = {row["name"] for row in db.execute("PRAGMA table_info(review)")}

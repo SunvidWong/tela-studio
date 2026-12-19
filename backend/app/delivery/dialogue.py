@@ -11,6 +11,7 @@ import difflib
 import json
 from collections import Counter
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from ..core.errors import Error
@@ -21,9 +22,10 @@ from .repo import (
     insert_artifact,
     next_artifact_version,
 )
+from .repo import artifact_row_to_dict, list_artifact_rows
 from .sources import build_script_cues, normalize_text
 from .storage import atomic_write_text, output_root, safe_segment, sha256_text
-from .subtitles import resolve_transcript
+from .subtitles import parse_srt, resolve_transcript
 
 
 def _similarity(a: str, b: str) -> float:
@@ -248,6 +250,51 @@ def run_dialogue_check(
         )
     flags.extend(repeat_flags)
 
+    # Timing drift: matched lines whose recognized start is far from the script
+    # window.  Only a flag for human listen-back; never a rejection.
+    drift_limit = float(body.max_drift_sec)
+    drift_flags: list[dict[str, Any]] = []
+    drifts: list[float] = []
+    for script_pos, t_index in sorted(matched_pair.items(), key=lambda kv: kv[1]):
+        item = script_items[script_pos]
+        t_item = transcript_items[t_index]
+        drift = round(float(t_item["start_sec"]) - float(item["start_sec"]), 3)
+        drifts.append(abs(drift))
+        if abs(drift) <= drift_limit:
+            continue
+        drift_flags.append(
+            {
+                "type": "timing_drift",
+                "severity": "flag",
+                "auto_reject": False,
+                "script_index": item["index"],
+                "text": item["text"],
+                "transcript_text": t_item["text"],
+                "drift_sec": drift,
+                "max_drift_sec": drift_limit,
+                "script_start_sec": round(float(item["start_sec"]), 3),
+                "script_end_sec": round(float(item["end_sec"]), 3),
+                "transcript_start_sec": round(float(t_item["start_sec"]), 3),
+                "transcript_end_sec": round(float(t_item["end_sec"]), 3),
+                "message": (
+                    f"recognized speech starts {drift:+.2f}s away from the script "
+                    f"window (limit {drift_limit:.2f}s); listen back to this clip"
+                ),
+                "suggested_clip": {
+                    "start_sec": max(0.0, round(float(t_item["start_sec"]) - 0.5, 3)),
+                    "end_sec": round(float(t_item["end_sec"]) + 0.5, 3),
+                    "segment_id": item["segment_id"],
+                    "source": "transcript",
+                },
+            }
+        )
+    drift_flags.sort(key=lambda f: f["suggested_clip"]["start_sec"])
+    flags.extend(drift_flags)
+
+    subtitle_alignment = _subtitle_alignment(
+        db, cut_row, script_items, tolerance=max(0.05, drift_limit)
+    )
+
     suggested_clips: list[dict[str, Any]] = []
     seen_clips: set[tuple] = set()
     for flag in flags:
@@ -274,6 +321,12 @@ def run_dialogue_check(
         "repeat_mismatch": len(repeat_flags),
         "flags": len(flags),
     }
+    timing = {
+        "max_drift_sec": drift_limit,
+        "drift_flags": len(drift_flags),
+        "max_observed_drift_sec": round(max(drifts), 3) if drifts else 0.0,
+        "compared": len(matched_pair),
+    }
     whisper_info = dict(whisper_info)
     whisper_info["matched"] = len(matched_pair)
     whisper_info["used"] = bool(segments)
@@ -292,6 +345,8 @@ def run_dialogue_check(
         "flags": flags,
         "suggested_clips": suggested_clips,
         "summary": summary,
+        "timing": timing,
+        "subtitle_alignment": subtitle_alignment,
         "match_threshold": threshold,
         "script_lines": [
             {
@@ -336,6 +391,8 @@ def run_dialogue_check(
             metadata={
                 "flags": flags,
                 "summary": summary,
+                "timing": timing,
+                "subtitle_alignment": subtitle_alignment,
                 "passed": document["passed"],
                 "verdict": document["verdict"],
                 "auto_reject": False,
@@ -373,6 +430,62 @@ def run_dialogue_check(
         document["version"] = None
         document["artifact"] = None
     return document
+
+
+def _subtitle_alignment(
+    db, cut_row, script_items: list[dict[str, Any]], *, tolerance: float = 0.75
+) -> dict[str, Any]:
+    """Compare the latest SRT cues for this cut with the script timings."""
+
+    if cut_row is None:
+        return {"available": False, "reason": "no_cut"}
+    cut_id = cut_row["id"]
+    cut_version = int(cut_row["version"] or 1)
+    episode_id = cut_row["episode_id"]
+    rows = list_artifact_rows(db, episode_id, kinds=("srt",))
+    selected = None
+    for row in rows:
+        item = artifact_row_to_dict(row)
+        meta = item.get("metadata") or {}
+        if meta.get("cut_id") != cut_id or int(meta.get("cut_version") or 0) != cut_version:
+            continue
+        if item.get("path") and Path(item["path"]).is_file():
+            selected = item
+            break
+    if selected is None:
+        return {"available": False, "reason": "no_subtitles_for_cut"}
+    try:
+        cues = parse_srt(Path(selected["path"]).read_text(encoding="utf8"))
+    except (OSError, ValueError) as exc:
+        return {"available": False, "reason": f"unreadable_subtitles: {exc}"}
+    cue_norms = [normalize_text(cue["text"]) for cue in cues]
+    max_delta = 0.0
+    compared = 0
+    text_matched = 0
+    for script_item, cue, cue_norm in zip(script_items, cues, cue_norms):
+        delta = abs(float(cue["start_sec"]) - float(script_item["start_sec"]))
+        max_delta = max(max_delta, delta)
+        compared += 1
+        if cue_norm == script_item["norm"]:
+            text_matched += 1
+    return {
+        "available": True,
+        "artifact_id": selected["id"],
+        "version": selected["version"],
+        "sha256": selected.get("sha256"),
+        "path": selected["path"],
+        "cues": len(cues),
+        "script_lines": len(script_items),
+        "compared": compared,
+        "text_matched": text_matched,
+        "tolerance_sec": tolerance,
+        "max_start_delta_sec": round(max_delta, 3),
+        "consistent": (
+            compared == len(cues) == len(script_items)
+            and text_matched == compared
+            and max_delta <= tolerance
+        ),
+    }
 
 
 def _overlap(script_item: Mapping[str, Any], transcript_item: Mapping[str, Any]) -> float:

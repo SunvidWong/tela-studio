@@ -7,6 +7,8 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from pathlib import Path
+
 from ..audio.timeline import SubtitleCue
 from ..core.errors import Error
 from .models import SubtitlesRequest
@@ -212,60 +214,27 @@ def _ass_seconds(value: str) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Transcript hook (Whisper injectable)
+# Transcript resolution (injected provider / TELA_WHISPER_CMD / request body)
 # ---------------------------------------------------------------------------
 
 
-def _normalize_transcript_segments(raw: Any) -> list[dict[str, Any]]:
-    if raw is None:
-        return []
-    if hasattr(raw, "segments"):
-        raw = raw.segments
-    if isinstance(raw, Mapping):
-        raw = raw.get("segments", raw.get("results", raw.get("transcript", [])))
-    if isinstance(raw, (str, bytes)):
-        return []
-    segments: list[dict[str, Any]] = []
-    for item in raw or []:
-        if isinstance(item, Mapping):
-            data = dict(item)
-        elif hasattr(item, "__dict__"):
-            data = dict(vars(item))
-        else:
-            continue
-        text = data.get("text")
-        if text is None or not str(text).strip():
-            continue
-        start = data.get("start_sec", data.get("start", data.get("start_time")))
-        end = data.get("end_sec", data.get("end", data.get("end_time")))
-        if start is None or end is None:
-            continue
-        try:
-            start_f, end_f = float(start), float(end)
-        except (TypeError, ValueError):
-            continue
-        if start_f < 0:
-            start_f = 0.0
-        if end_f <= start_f:
-            end_f = start_f + 0.01
-        segments.append(
-            {
-                "start_sec": start_f,
-                "end_sec": end_f,
-                "text": str(text).strip(),
-                "speaker": data.get("speaker"),
-            }
-        )
-    segments.sort(key=lambda s: (s["start_sec"], s["end_sec"]))
-    return segments
+def final_mix_path(db, settings, ep_row, cut_row) -> str:
+    """Locate the audio that subtitles are re-aligned against (final mix)."""
 
+    from .repo import artifact_row_to_dict, list_artifact_rows
 
-def _default_audio_path(settings, ep_row, cut_row, db) -> str:
-    latest = latest_artifact(
-        db, ep_row["id"], kinds=("assembled_video", "assemble_plan")
-    )
-    if latest and latest.get("path"):
-        return latest["path"]
+    cut_id = cut_row["id"] if cut_row is not None else None
+    cut_version = int(cut_row["version"] or 1) if cut_row is not None else None
+    for row in list_artifact_rows(db, ep_row["id"], kinds=("assembled_video",)):
+        item = artifact_row_to_dict(row)
+        meta = item.get("metadata") or {}
+        if cut_id is not None and (
+            meta.get("cut_id") != cut_id or int(meta.get("cut_version") or 0) != cut_version
+        ):
+            continue
+        path = item.get("path")
+        if path and Path(path).is_file():
+            return str(path)
     return str(
         episode_dir(settings.data_root, ep_row["series_id"], ep_row["id"])
         / "out"
@@ -274,44 +243,61 @@ def _default_audio_path(settings, ep_row, cut_row, db) -> str:
     )
 
 
-def resolve_transcript(request, db, settings, ep_row, cut_row, body, *, audio_path=None) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+def resolve_transcript(
+    request, db, settings, ep_row, cut_row, body, *, audio_path=None
+) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+    """Resolve transcript segments for subtitles / dialogue-check.
+
+    Order: request ``transcript`` → injected provider (``app.state.whisper`` /
+    ``app.state.transcriber`` / ...) → ``TELA_WHISPER_CMD`` external CLI.
+    No transcript source means zero segments (never fabricated); callers decide
+    whether that is a 422 (dialogue-check) or script-timing fallback (subtitles).
+    """
+
+    from .ffmpeg_runner import FfmpegRunner
+    from .transcript import normalize_segments, provider_from_env, resolve_transcript_provider
+
     path = (
         audio_path
         or getattr(body, "audio_path", None)
-        or _default_audio_path(settings, ep_row, cut_row, db)
+        or final_mix_path(db, settings, ep_row, cut_row)
     )
+    language = getattr(body, "whisper_language", None) or getattr(body, "language", None)
     raw = getattr(body, "transcript", None)
     source = "request.transcript" if raw is not None else "none"
-    if raw is None and request is not None:
-        for attr in ("whisper", "transcriber", "subtitle_transcriber", "dialogue_transcriber"):
-            hook = getattr(request.app.state, attr, None)
-            if hook is None:
-                continue
+    provider_error: str | None = None
+    if raw is None:
+        sandbox = None
+        try:
+            sandbox = FfmpegRunner(settings.data_root).sandbox
+        except Exception:  # pragma: no cover - defensive
+            sandbox = None
+        provider = resolve_transcript_provider(request, sandbox=sandbox)
+        if provider is None:
+            provider = provider_from_env(sandbox=sandbox)
+        if provider is not None:
             try:
-                if hasattr(hook, "transcribe"):
-                    try:
-                        raw = hook.transcribe(path, language=getattr(body, "language", None))
-                    except TypeError:
-                        raw = hook.transcribe(path)
-                elif callable(hook):
-                    try:
-                        raw = hook(path, language=getattr(body, "language", None))
-                    except TypeError:
-                        raw = hook(path)
-                else:
-                    raw = hook
-            except Exception as exc:  # injected fake may raise; surface as 422/503
-                raise Error("transcriber_failed", 503, detail=str(exc)) from exc
-            source = f"app.state.{attr}" if raw is not None else "none"
-            if raw is not None:
-                break
-    segments = _normalize_transcript_segments(raw)
+                raw = provider.transcribe(path, language=language)
+                source = getattr(provider, "name", "provider")
+            except Exception as exc:
+                provider_error = f"{type(exc).__name__}: {exc}"
+                raise Error(
+                    "transcriber_failed", 503, detail=provider_error, provider=source
+                ) from exc
+            if raw is None:
+                source = "none"
+    segments = normalize_segments(raw)
+    audio_exists = Path(path).is_file()
     info = {
         "used": bool(segments),
         "source": source if segments else "none",
+        "provider": source if segments else None,
         "segments": len(segments),
         "matched": 0,
         "audio_path": path,
+        "audio_exists": audio_exists,
+        "language": language,
+        "error": provider_error,
     }
     return segments, info, path
 
@@ -517,6 +503,106 @@ def build_burn_metadata(
     }
 
 
+
+# ---------------------------------------------------------------------------
+# Line wrapping + Chinese gloss (English script text stays the source of truth)
+# ---------------------------------------------------------------------------
+
+GLOSS_KEYS = ("text_zh", "zh", "gloss", "translation", "translation_zh", "meaning", "meaning_zh", "chinese")
+
+
+def wrap_cue_text(text: str, *, max_chars: int = 42, max_lines: int = 2) -> list[str]:
+    """Wrap one subtitle line on word boundaries (never drops words)."""
+
+    cleaned = " ".join(str(text or "").replace("\r", " ").replace("\n", " ").split())
+    if not cleaned:
+        return []
+    if max_chars <= 0 or len(cleaned) <= max_chars:
+        return [cleaned]
+    words = cleaned.split(" ")
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        while len(word) > max_chars:
+            # Hard-split an over-long token (URLs, invented words).
+            if current:
+                lines.append(current)
+                current = ""
+            lines.append(word[:max_chars])
+            word = word[max_chars:]
+        if not current:
+            current = word
+        elif len(current) + 1 + len(word) <= max_chars:
+            current = f"{current} {word}"
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    limit = max(1, int(max_lines))
+    if len(lines) > limit:
+        head = lines[: limit - 1]
+        tail = " ".join(lines[limit - 1 :])
+        lines = [*head, tail]
+    return lines
+
+
+def cue_gloss(meta: Mapping[str, Any]) -> str | None:
+    for key in GLOSS_KEYS:
+        value = meta.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def display_cues(
+    cues: Sequence[SubtitleCue],
+    *,
+    include_gloss: bool = True,
+    max_line_chars: int = 42,
+    max_lines: int = 2,
+) -> tuple[list[SubtitleCue], list[dict[str, Any]]]:
+    """Return cues whose ``text`` is the wrapped/bilingual render text.
+
+    ``SubtitleCue.text`` keeps the English original for the *render* copy while
+    the callers report both the original and wrapped lines in metadata.
+    """
+
+    rendered: list[SubtitleCue] = []
+    payloads: list[dict[str, Any]] = []
+    for cue in cues:
+        original = str(cue.text)
+        lines = wrap_cue_text(original, max_chars=max_line_chars, max_lines=max_lines)
+        gloss = cue_gloss(cue.meta) if include_gloss else None
+        display_lines = list(lines)
+        if gloss:
+            display_lines.extend(
+                wrap_cue_text(gloss, max_chars=max_line_chars, max_lines=max_lines)
+            )
+        meta = dict(cue.meta)
+        meta["wrapped_lines"] = len(lines)
+        if gloss:
+            meta["gloss"] = gloss
+        rendered.append(
+            SubtitleCue(
+                index=cue.index,
+                start_sec=cue.start_sec,
+                end_sec=cue.end_sec,
+                text="\n".join(display_lines) if display_lines else original,
+                segment_id=cue.segment_id,
+                speaker=cue.speaker,
+                meta=meta,
+            )
+        )
+        payload = cue.to_dict()
+        payload["text"] = original
+        payload["wrapped"] = lines
+        payload["gloss"] = gloss
+        payload["srt_text"] = "\n".join(display_lines)
+        payloads.append(payload)
+    return rendered, payloads
+
+
 # ---------------------------------------------------------------------------
 # Generation service
 # ---------------------------------------------------------------------------
@@ -551,6 +637,16 @@ def generate_subtitles(
     )
     cues = list(data["cues"])
     total_duration = data["total_duration_sec"]
+    if not cues and not data.get("beats_count"):
+        raise Error(
+            "no_script_lines",
+            422,
+            episode_id=episode_id,
+            detail=(
+                "no storyboard beats and no lines/beats/script in the request; "
+                "cannot generate subtitles without source dialogue"
+            ),
+        )
     segments, whisper_info, _ = resolve_transcript(
         request, db, settings, ep_row, cut_row, body
     )
@@ -570,6 +666,12 @@ def generate_subtitles(
     if segments and matched < len(cues):
         warnings.append("some_lines_kept_script_timing")
     config = build_burn_config(body, series, episode_id)
+    render_cues, cue_payloads = display_cues(
+        cues,
+        include_gloss=body.include_gloss,
+        max_line_chars=body.max_line_chars,
+        max_lines=body.max_lines,
+    )
     version = next_artifact_version(db, episode_id, ("srt", "ass"))
     base_dir = output_root(settings.data_root, ep_row["series_id"], episode_id) / "subtitles"
     cut_part = safe_segment(cut_row["id"]) if cut_row is not None else "nocut"
@@ -577,16 +679,28 @@ def generate_subtitles(
     base_name = f"{safe_segment(episode_id)}_cut_{cut_part}_v{version}"
     srt_path = (base_dir / f"{base_name}.srt").resolve()
     ass_path = (base_dir / f"{base_name}.ass").resolve()
-    srt_text = render_srt(cues)
-    ass_text = render_ass(cues, config)
+    srt_text = render_srt(render_cues)
+    ass_text = render_ass(render_cues, config)
     atomic_write_text(srt_path, srt_text)
     atomic_write_text(ass_path, ass_text)
     srt_sha = sha256_text(srt_text)
     ass_sha = sha256_text(ass_text)
-    cue_payloads = [cue.to_dict() for cue in cues]
     metadata = {
         "cues": cue_payloads,
         "count": len(cues),
+        "line_wrap": {
+            "max_line_chars": body.max_line_chars,
+            "max_lines": body.max_lines,
+            "include_gloss": body.include_gloss,
+        },
+        "gloss_count": sum(1 for cue in cue_payloads if cue.get("gloss")),
+        "alignment": {
+            "audio_path": whisper_info.get("audio_path"),
+            "audio_exists": whisper_info.get("audio_exists"),
+            "transcript_source": whisper_info.get("source"),
+            "aligned_cues": int(whisper_info.get("matched") or 0),
+            "script_timed_cues": len(cues) - int(whisper_info.get("matched") or 0),
+        },
         "retime": body.retime,
         "snap_to_frame": body.snap_to_frame,
         "language": body.language,
@@ -694,6 +808,9 @@ def generate_subtitles(
         },
         "burn_in": burn_meta,
         "whisper": whisper_info,
+        "alignment": metadata["alignment"],
+        "line_wrap": metadata["line_wrap"],
+        "gloss_count": metadata["gloss_count"],
         "language": body.language,
         "beats_origin": data["beats_origin"],
         "warnings": warnings,
