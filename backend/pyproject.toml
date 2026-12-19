@@ -10,7 +10,11 @@ dependencies = ["fastapi>=0.115", "uvicorn", "pydantic>=2", "httpx", "pyyaml"]
 
 [project.optional-dependencies]
 test = ["pytest", "pytest-asyncio", "pytest-cov"]
-mcp = ["mcp>=1"]
+mcp = ["mcp>=2,<3"]
+mcp-v1 = ["mcp>=1,<2"]
+
+[project.scripts]
+tela-studio-mcp = "app.mcp_server.server:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
