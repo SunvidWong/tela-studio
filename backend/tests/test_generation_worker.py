@@ -44,6 +44,11 @@ def test_default_worker_disabled_and_explicit_start_stop(env):
         detail = _wait_status(env, submitted["job_id"], "succeeded")
         assert detail["render"]["status"] == "succeeded"
         assert detail["render"]["sidecar_exists"] is True
+        # The job can flip to succeeded just before run_once returns and bumps
+        # the counter, so wait for the worker loop to finish accounting for it.
+        deadline = time.time() + 1.0
+        while env.runtime.worker.processed < 1 and time.time() < deadline:
+            time.sleep(0.01)
         assert env.runtime.worker.processed >= 1
     finally:
         env.runtime.stop_worker()
