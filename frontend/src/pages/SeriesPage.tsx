@@ -15,8 +15,14 @@ import { AUDIO_POLICY_META, EPISODE_STAGE_LABELS, SERIES_LIST, stageProgress } f
 import type { PageProps } from '../lib/nav';
 import type { AudioPolicy, EpisodeSummary, Series } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api } from '../lib/api';
+import { LiveSeriesPage } from './live/LiveSeriesPage';
 
-export function SeriesPage({ onNavigate }: PageProps) {
+export function SeriesPage(props: PageProps) {
+  return api.mode === 'live' ? <LiveSeriesPage {...props} /> : <MockSeriesPage {...props} />;
+}
+
+function MockSeriesPage({ onNavigate }: PageProps) {
   const [seriesId, setSeriesId] = useState(SERIES_LIST[0].id);
   const [policyOverride, setPolicyOverride] = useState<Record<string, AudioPolicy>>({});
   const [notice, pushNotice] = useNotice();

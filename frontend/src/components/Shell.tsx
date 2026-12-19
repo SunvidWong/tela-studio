@@ -1,5 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { api } from '../lib/api';
+import { useApiTokenSummary } from '../lib/useLive';
+import { getSelectedEpisodeId, getSelectedSeriesId } from '../lib/selection';
 import { APP_VERSION, C_GUARD, ENGINE_STATUS, GPU_LIST, SERIES_LIST, SESSION_CONTEXT } from '../lib/mock';
 import { NAV_GROUPS, NAV_ITEMS, type RouteId } from '../lib/nav';
 import { Badge } from './ui';
@@ -15,6 +17,10 @@ interface ShellProps {
 export function Shell({ route, onNavigate, theme, onToggleTheme, children }: ShellProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const token = useApiTokenSummary();
+  const live = api.mode === 'live';
+  const selectedSeriesId = getSelectedSeriesId();
+  const selectedEpisodeId = getSelectedEpisodeId();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -133,48 +139,93 @@ export function Shell({ route, onNavigate, theme, onToggleTheme, children }: She
             >
               ☰
             </button>
-            <div className="context-block">
-              <div className="context-series">
-                <span className="context-kicker">目前系列</span>
-                <strong>{series.title}</strong>
-                <Badge tone={series.audioPolicy === 'native' ? 'ok' : series.audioPolicy === 'external_dub' ? 'info' : 'warn'}>
-                  audio_policy: {series.audioPolicy}
-                </Badge>
+            {live ? (
+              <div className="context-block">
+                <div className="context-series">
+                  <span className="context-kicker">目前系列</span>
+                  <strong className="mono">{selectedSeriesId ?? '未選擇（Live）'}</strong>
+                  <Badge tone="online">Live API</Badge>
+                </div>
+                <div className="context-episode">
+                  <span className="context-kicker">集數</span>
+                  <span className="mono">{selectedEpisodeId ?? '—'}</span>
+                  <span className="ctx-sep">·</span>
+                  <span className="muted">由系列頁選擇 · API base {api.baseUrl}</span>
+                </div>
               </div>
-              <div className="context-episode">
-                <span className="context-kicker">集數</span>
-                <span className="mono">{episode.code}</span>
-                <span>{episode.title}</span>
-                <span className="ctx-sep">·</span>
-                <span className="muted">{series.frames} 幀 @ {series.fps}fps = 12.25s／段</span>
+            ) : (
+              <div className="context-block">
+                <div className="context-series">
+                  <span className="context-kicker">目前系列</span>
+                  <strong>{series.title}</strong>
+                  <Badge tone={series.audioPolicy === 'native' ? 'ok' : series.audioPolicy === 'external_dub' ? 'info' : 'warn'}>
+                    audio_policy: {series.audioPolicy}
+                  </Badge>
+                </div>
+                <div className="context-episode">
+                  <span className="context-kicker">集數</span>
+                  <span className="mono">{episode.code}</span>
+                  <span>{episode.title}</span>
+                  <span className="ctx-sep">·</span>
+                  <span className="muted">{series.frames} 幀 @ {series.fps}fps = 12.25s／段</span>
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
           <div className="topbar-right">
-            <span className="status-pill" title={ENGINE_STATUS.probe}>
-              <span className={`dot ${engineBusy ? 'dot-busy' : 'dot-ok'}`} aria-hidden="true" />
-              <span className="pill-label">引擎</span> tela {ENGINE_STATUS.version}（{ENGINE_STATUS.abi}）· {engineBusy ? '忙碌' : '就緒'}
-            </span>
-            <span className="status-pill" title={`${gpu.name}｜${gpu.role}`}>
-              <span className="dot dot-ok" aria-hidden="true" />
-              <span className="pill-label">GPU</span> {gpu.utilPct}% · {vramUsedGiB}/{vramTotalGiB} GiB
-            </span>
-            <span className={`status-pill ${C_GUARD.state === 'ok' ? 'pill-ok' : 'pill-warn'}`} title={C_GUARD.jobObject}>
-              <span className={`dot ${C_GUARD.state === 'ok' ? 'dot-ok' : 'dot-warn'}`} aria-hidden="true" />
-              <span className="pill-label">C: 零寫入</span> {C_GUARD.state === 'ok' ? '正常' : '告警'} · 24h {C_GUARD.newFiles24h} 新檔
-            </span>
-            <span className="status-pill" title={`後端 base URL：${SESSION_CONTEXT.backendUrl}`}>
+            {live ? (
+              <>
+                <span className="status-pill" title="引擎狀態請見總覽頁 GET /engines">
+                  <span className="dot dot-ok" aria-hidden="true" />
+                  <span className="pill-label">引擎</span> 見總覽
+                </span>
+                <span className="status-pill" title="後端尚未提供 GPU／gpu_lease 欄位（後端待接）">
+                  <span className="dot dot-warn" aria-hidden="true" />
+                  <span className="pill-label">GPU</span> 後端待接
+                </span>
+                <span className="status-pill" title="後端尚未提供 C: 零寫入掃描端點（後端待接）">
+                  <span className="dot dot-warn" aria-hidden="true" />
+                  <span className="pill-label">C: 零寫入</span> 後端待接
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="status-pill" title={ENGINE_STATUS.probe}>
+                  <span className={`dot ${engineBusy ? 'dot-busy' : 'dot-ok'}`} aria-hidden="true" />
+                  <span className="pill-label">引擎</span> tela {ENGINE_STATUS.version}（{ENGINE_STATUS.abi}）· {engineBusy ? '忙碌' : '就緒'}
+                </span>
+                <span className="status-pill" title={`${gpu.name}｜${gpu.role}`}>
+                  <span className="dot dot-ok" aria-hidden="true" />
+                  <span className="pill-label">GPU</span> {gpu.utilPct}% · {vramUsedGiB}/{vramTotalGiB} GiB
+                </span>
+                <span className={`status-pill ${C_GUARD.state === 'ok' ? 'pill-ok' : 'pill-warn'}`} title={C_GUARD.jobObject}>
+                  <span className={`dot ${C_GUARD.state === 'ok' ? 'dot-ok' : 'dot-warn'}`} aria-hidden="true" />
+                  <span className="pill-label">C: 零寫入</span> {C_GUARD.state === 'ok' ? '正常' : '告警'} · 24h {C_GUARD.newFiles24h} 新檔
+                </span>
+              </>
+            )}
+            <span className="status-pill" title={`後端 base URL：${live ? api.baseUrl : SESSION_CONTEXT.backendUrl}`}>
               <span className={`dot ${api.mode === 'mock' ? 'dot-warn' : 'dot-ok'}`} aria-hidden="true" />
-              <span className="pill-label">API</span> {api.mode === 'mock' ? 'Mock 模式' : 'Live /api/v1'}
+              <span className="pill-label">API</span> {api.mode === 'mock' ? 'Mock 模式' : `Live ${api.baseUrl}`}
             </span>
-            <span className="status-pill user-pill" title={`${SESSION_CONTEXT.roleLabel}｜${SESSION_CONTEXT.tokenMasked}`}>
-              <span className="avatar" aria-hidden="true">
-                {SESSION_CONTEXT.user.slice(0, 1).toUpperCase()}
+            {live ? (
+              <span className="status-pill user-pill" title={`token 來源：${token.source}`}>
+                <span className="avatar" aria-hidden="true">
+                  ◍
+                </span>
+                <span className="user-name mono">{token.hasToken ? token.masked : '未設定 token'}</span>
+                <Badge tone={token.hasToken ? 'ok' : 'warn'}>{token.source === 'localStorage' ? 'localStorage' : token.source === 'env' ? 'env' : '無'}</Badge>
               </span>
-              <span className="user-name">{SESSION_CONTEXT.user}</span>
-              <Badge tone="neutral">{SESSION_CONTEXT.role}</Badge>
-            </span>
+            ) : (
+              <span className="status-pill user-pill" title={`${SESSION_CONTEXT.roleLabel}｜${SESSION_CONTEXT.tokenMasked}`}>
+                <span className="avatar" aria-hidden="true">
+                  {SESSION_CONTEXT.user.slice(0, 1).toUpperCase()}
+                </span>
+                <span className="user-name">{SESSION_CONTEXT.user}</span>
+                <Badge tone="neutral">{SESSION_CONTEXT.role}</Badge>
+              </span>
+            )}
             <button
               type="button"
               className="icon-btn theme-btn"

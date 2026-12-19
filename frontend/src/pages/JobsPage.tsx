@@ -17,10 +17,16 @@ import { JOBS } from '../lib/mock';
 import type { PageProps } from '../lib/nav';
 import type { GenerationJob } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api } from '../lib/api';
+import { LiveJobsPage } from './live/LiveJobsPage';
 
 type Filter = 'all' | 'running' | 'queued' | 'done' | 'parked' | 'failed' | 'cancelled';
 
-export function JobsPage(_props: PageProps) {
+export function JobsPage(props: PageProps) {
+  return api.mode === 'live' ? <LiveJobsPage {...props} /> : <MockJobsPage {...props} />;
+}
+
+function MockJobsPage(_props: PageProps) {
   const [jobs, setJobs] = useState<GenerationJob[]>(JOBS.map((j) => ({ ...j })));
   const [filter, setFilter] = useState<Filter>('all');
   const [notice, pushNotice] = useNotice();

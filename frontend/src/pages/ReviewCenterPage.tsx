@@ -16,6 +16,8 @@ import { REVIEW_QUEUE } from '../lib/mock';
 import type { PageProps } from '../lib/nav';
 import type { BadgeTone, ReviewChecklistItem, ReviewItem } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api } from '../lib/api';
+import { LiveReviewCenterPage } from './live/LiveReviewCenterPage';
 
 const GATE_TONE: Record<ReviewItem['gate'], BadgeTone> = {
   Q0: 'p0mvp',
@@ -65,7 +67,11 @@ function checkLabel(state: ReviewChecklistItem['state']): string {
   }
 }
 
-export function ReviewCenterPage({ onNavigate }: PageProps) {
+export function ReviewCenterPage(props: PageProps) {
+  return api.mode === 'live' ? <LiveReviewCenterPage {...props} /> : <MockReviewCenterPage {...props} />;
+}
+
+function MockReviewCenterPage({ onNavigate }: PageProps) {
   const [queue, setQueue] = useState<ReviewItem[]>(() => REVIEW_QUEUE.map((r) => ({ ...r, checklist: r.checklist.map((c) => ({ ...c })) })));
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [checkOverride, setCheckOverride] = useState<Record<string, ReviewChecklistItem['state']>>({});

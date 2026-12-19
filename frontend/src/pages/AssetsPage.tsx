@@ -62,6 +62,9 @@ export function AssetsPage({ onNavigate }: PageProps) {
         }
       />
       <NoticeBar notice={notice} />
+      <InfoNote tone="info">
+        後端待接：此頁保留 mock 展示（live 模式亦然）；後端尚未提供 /assets 與資產上傳／編輯端點（角色卡、場景卡、LoRA、檢查點管理）。
+      </InfoNote>
 
       <div className="stat-grid stat-grid-5">
         <StatTile label="角色卡" value={`${assets.filter((a) => a.kind === '角色卡').length} 張`} hint="Ollie／Pinch／Stella；外觀描述＋參考圖＋聲音卡連結" tone="info" icon="☺" />

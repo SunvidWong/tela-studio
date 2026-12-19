@@ -149,6 +149,9 @@ export function VoicePage({ onNavigate }: PageProps) {
         }
       />
       <NoticeBar notice={notice} />
+      <InfoNote tone="info">
+        後端待接：此頁保留 mock 展示（live 模式亦然）；後端尚未提供 /voices、/voices:design、/dubbing/jobs、/audio/lipsync 等端點。
+      </InfoNote>
 
       <div className="stat-grid stat-grid-4">
         <StatTile label="角色聲音卡" value={`${voices.length} 張`} hint={`有效 ${activeCount} · 缺同意／已撤銷 ${blockedCount}`} tone={blockedCount > 0 ? 'warn' : 'ok'} icon="◍" />

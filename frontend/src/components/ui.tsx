@@ -99,6 +99,14 @@ const STATE_LABEL: Record<string, string> = {
   unverified: '未確認授權',
   overflow: '超窗',
   expired_lease: '租約過期',
+  decided: '已判定',
+  shadow: '影子預審',
+  superseded: '已作廢',
+  succeeded: '完成',
+  provisional: '暫定 provisional',
+  not_probed: '未探測',
+  planned: '規劃中',
+  claimed: '已領取',
 };
 
 export function stateTone(state: string): BadgeTone {
@@ -120,6 +128,8 @@ export function stateTone(state: string): BadgeTone {
     case 'settled':
     case 'selected':
     case 'exported':
+    case 'decided':
+    case 'succeeded':
       return 'ok';
     case 'running':
     case 'leased':
@@ -129,7 +139,10 @@ export function stateTone(state: string): BadgeTone {
     case 'retake':
     case 'rendering':
     case 'draining':
+    case 'claimed':
       return 'info';
+    case 'shadow':
+      return 'shadow';
     case 'pending':
     case 'queued':
     case 'open':
@@ -138,6 +151,7 @@ export function stateTone(state: string): BadgeTone {
     case 'draft':
     case 'idle':
     case 'expiring':
+    case 'provisional':
       return 'warn';
     case 'warn':
     case 'warning':
@@ -161,6 +175,7 @@ export function stateTone(state: string): BadgeTone {
     case 'expired':
       return 'danger';
     case 'stale':
+    case 'superseded':
       return 'muted';
     default:
       return 'neutral';
