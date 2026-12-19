@@ -260,10 +260,6 @@ def test_public_review_create_endpoint_gap(tmp_path):
         assert response.status_code == 201
 
 
-@pytest.mark.xfail(
-    reason="Admin API key issuing/revocation endpoints (plan GET/POST/revoke /api-keys) are not implemented; core.auth.provision is internal only",
-    strict=False,
-)
 def test_admin_api_keys_endpoint_gap(tmp_path):
     with rest_env(tmp_path) as env:
         response = env.post(
@@ -274,10 +270,6 @@ def test_admin_api_keys_endpoint_gap(tmp_path):
         assert response.status_code in (200, 201)
 
 
-@pytest.mark.xfail(
-    reason="GET /api/v1/agents/connections (Agent connection status) is not implemented",
-    strict=False,
-)
 def test_agents_connections_endpoint_gap(tmp_path):
     with rest_env(tmp_path) as env:
         assert env.get("reader", "/agents/connections").status_code == 200

@@ -1,7 +1,10 @@
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
+from .admin_api import cors_origins, include_admin_router
 from .api.routes import router
 from .audio_api import include_audio_router
 from .delivery import include_delivery_router
@@ -36,6 +39,15 @@ def create_app(settings: Settings | None = None):
     app.state.db = Database(settings.db_path)
     app.state.generation = GenerationRuntime(settings, app.state.db)
     install(app)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins(os.environ),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+        expose_headers=["X-Request-ID"],
+        max_age=600,
+    )
     # Generation router is mounted before the core router so that its extended
     # /jobs (status filter, cancel, priority) and new /engines, /renders,
     # /providers, /model-routes, /usage endpoints take precedence; core /jobs
@@ -49,6 +61,7 @@ def create_app(settings: Settings | None = None):
     include_delivery_router(app)
     include_audio_router(app)
     include_training_router(app)
+    include_admin_router(app)
     return app
 
 
