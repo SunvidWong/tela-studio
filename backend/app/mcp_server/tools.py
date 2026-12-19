@@ -269,7 +269,7 @@ def _model_id(model: Any) -> str | None:
 def _availability_of(record: Any) -> str:
     if not isinstance(record, dict):
         return "unknown"
-    for key in ("available", "is_available"):
+    for key in ("available", "is_available", "ok"):
         value = record.get(key)
         if isinstance(value, bool):
             return "available" if value else "unavailable"
@@ -421,7 +421,19 @@ async def _collect_models(
             )
 
         provider_models: list[dict[str, Any]] = []
+        provider_availability = _availability_of(raw_provider)
         for raw_model in models_raw or []:
+            if isinstance(raw_model, str):
+                name = raw_model.strip()
+                if not name:
+                    continue
+                model_view = {"id": name, "name": name}
+                model_view.setdefault("provider_id", pid)
+                model_view["locality"] = locality
+                model_view["availability"] = provider_availability
+                provider_models.append(model_view)
+                model_entries.append(model_view)
+                continue
             if not isinstance(raw_model, dict):
                 continue
             model_view = sanitize_data(dict(raw_model))
@@ -433,7 +445,7 @@ async def _collect_models(
 
         provider_view["id"] = pid
         provider_view["locality"] = locality
-        provider_view["availability"] = _availability_of(raw_provider)
+        provider_view["availability"] = provider_availability
         provider_view["models_count"] = len(provider_models)
         provider_view["models_status"] = models_status
         if source:
