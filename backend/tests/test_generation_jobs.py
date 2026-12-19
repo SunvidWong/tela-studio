@@ -1,0 +1,651 @@
+"""Render / retake / free-render job API, scheduler execution, sidecars, events."""
+from __future__ import annotations
+
+import json
+import threading
+import time
+
+import pytest
+
+from app.engine.mock import MockEngine
+from app.jobs.models import JobState
+from test_generation_support import (  # noqa: F401 (fixtures)
+    BASE,
+    admin_env,
+    env,
+    parse_sse,
+)
+
+VIDEO = {
+    "type": "video",
+    "prompt": "a fox runs through snow",
+    "seed": 7,
+    "checkpoint": "fast-h3",
+    "lora": [{"name": "3dsrx", "weight": 0.8}],
+    "sampling": {"steps": 8, "cfg": 1.0},
+    "provider": "fake",
+    "model": "fake-chat",
+}
+
+
+def submit(env, body=None, key=None, shot="s"):
+    return env.post(
+        "writer",
+        f"/shots/{shot}/render",
+        key=key,
+        json=dict(body or VIDEO),
+    )
+
+
+def test_submit_render_creates_job_render_events_and_idempotency(env):
+    response = submit(env, key="render-key-1")
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["status"] == "queued" and body["type"] == "render"
+    assert body["job_id"] == body["id"]
+    assert body["render_id"].startswith("r_")
+    assert (body["render_type"], body["render_version"]) == ("video", 1)
+    assert body["shot_id"] == "s" and body["series_id"] == "a"
+    assert body["seed"] == 7 and body["is_redo"] is False
+    assert body["gpu"] == {
+        "vram_mb": 14336,
+        "mode": "shared",
+        "preemptible": False,
+        "admitted": True,
+        "reason": "ok",
+    }
+    assert body["events"].startswith("/api/v1/events?since=")
+
+    # core job mirror + module render records agree in one transaction
+    jobs = env.db_rows("SELECT * FROM job WHERE id=?", (body["job_id"],))
+    assert len(jobs) == 1
+    job = jobs[0]
+    assert (job["type"], job["target"], job["status"]) == ("render", "s", "queued")
+    assert job["series_id"] == "a" and job["priority"] == 0
+    assert job["idempotency_key"] and job["idempotency_key"].startswith("/api/v1/shots/s/render:")
+    render = env.db_rows("SELECT * FROM gen_render WHERE id=?", (body["render_id"],))[0]
+    assert render["status"] == "queued" and render["engine"] == "mock"
+    assert render["prompt"] == VIDEO["prompt"] and render["checkpoint"] == "fast-h3"
+    assert json.loads(render["lora_json"]) == [{"name": "3dsrx", "weight": 0.8}]
+    assert render["provider"] == "fake" and render["model"] == "fake-chat"
+    assert render["sidecar_path"].endswith(f"{body['render_id']}.sidecar.json")
+    core_render = env.db_rows("SELECT * FROM render WHERE id=?", (body["render_id"],))
+    assert core_render[0]["status"] == "queued" and core_render[0]["shot_id"] == "s"
+    events = env.db_rows(
+        "SELECT type,target,payload_json,series_id FROM event WHERE target=?",
+        (body["job_id"],),
+    )
+    assert [e["type"] for e in events] == ["job.queued"]
+    assert events[0]["series_id"] == "a"
+    payload = json.loads(events[0]["payload_json"])
+    assert payload["render_id"] == body["render_id"] and payload["state"] == "queued"
+
+    # listed and readable through the job API
+    listed = env.get("reader", "/jobs", params={"status": "queued"}).json()
+    assert [j["id"] for j in listed] == [body["job_id"]]
+    assert listed[0]["render_id"] == body["render_id"]
+    detail = env.get("reader", f"/jobs/{body['job_id']}").json()
+    assert detail["status"] == "queued" and detail["version"] == 1
+    assert detail["render"]["status"] == "queued"
+    assert [e["type"] for e in detail["events"]] == ["job.queued"]
+
+    # idempotent replay: same key + same content returns the original 202 body
+    replay = submit(env, key="render-key-1")
+    assert replay.status_code == 202 and replay.json() == body
+    assert len(env.db_rows("SELECT id FROM job WHERE type='render'")) == 1
+    assert len(env.db_rows("SELECT id FROM gen_render")) == 1
+
+    # same key + different content -> 409 idempotency_conflict
+    conflict = submit(env, body={**VIDEO, "prompt": "changed"}, key="render-key-1")
+    assert conflict.status_code == 409
+    assert conflict.json()["code"] == "idempotency_conflict"
+
+    # a new render for the same shot/type bumps the version and marks the old stale
+    second = submit(env, body={**VIDEO, "prompt": "second take"}, key="render-key-2")
+    assert second.status_code == 202
+    second_body = second.json()
+    assert second_body["render_version"] == 2
+    assert second_body["superseded"] == [body["render_id"]]
+    old = env.get("reader", f"/renders/{body['render_id']}").json()
+    assert old["stale"] is True and old["stale_reason"] == "superseded"
+    assert old["superseded_by"] == second_body["render_id"]
+    core_old = env.db_rows("SELECT status FROM render WHERE id=?", (body["render_id"],))[0]
+    assert core_old["status"] == "stale"
+    versions = env.get("reader", "/shots/s/renders").json()
+    assert [(r["version"], r["stale"]) for r in versions] == [(1, True), (2, False)]
+
+
+def test_submit_validation_and_error_statuses(env):
+    assert submit(env, shot="missing").status_code == 404
+    for bad in [
+        {**VIDEO, "prompt": ""},
+        {**VIDEO, "prompt": "   "},
+        {**VIDEO, "frames": 0},
+        {**VIDEO, "type": "weird"},
+        {**VIDEO, "seed": -1},
+        {**VIDEO, "unexpected": 1},
+        {**VIDEO, "prompt": "x" * 16001},
+    ]:
+        response = submit(env, body=bad)
+        assert response.status_code == 422, (bad, response.text)
+        assert response.json()["code"] == "invalid_input"
+
+    # no prompt in body and no submitted prompt_task for the shot -> 422
+    no_prompt = submit(env, body={"type": "video"}, shot="s2")
+    assert no_prompt.status_code == 422
+    assert no_prompt.json()["code"] == "prompt_required"
+
+    # prompt falls back to the latest submitted prompt_task of the shot
+    fallback = submit(env, body={"type": "video"})
+    assert fallback.status_code == 202, fallback.text
+    rid = fallback.json()["render_id"]
+    render = env.get("reader", f"/renders/{rid}").json()
+    assert render["prompt"] == "a prompt from task"
+    assert isinstance(render["seed"], int)  # deterministic when omitted
+
+    # unknown / disabled engine
+    ghost = submit(env, body={**VIDEO, "engine": "ghost"})
+    assert ghost.status_code == 404 and ghost.json()["code"] == "not_found"
+    tela = submit(env, body={**VIDEO, "engine": "tela"})
+    assert tela.status_code == 409 and tela.json()["code"] == "engine_disabled"
+
+    # first_frame defaults: 1 frame, no audio
+    ff = submit(env, body={"type": "first_frame", "prompt": "a fox face"})
+    assert ff.status_code == 202
+    ff_render = env.get("reader", f"/renders/{ff.json()['render_id']}").json()
+    assert ff_render["frames"] == 1 and ff_render["audio_mode"] == "none"
+    assert ff_render["fps"] == 24.0
+
+    # series scope and auth
+    assert submit(env, key="series-b").status_code == 202  # sanity for writer
+    assert env.post(
+        "other", "/shots/s/render", json={**VIDEO, "prompt": "nope"}
+    ).status_code == 403
+    assert env.post("reader", "/shots/s/render", json=VIDEO).status_code == 403
+    assert env.client.post(
+        BASE + "/shots/s/render", json=VIDEO
+    ).status_code == 401
+
+
+def test_execute_job_success_render_record_sidecar_and_events(env):
+    env.fast_scheduler()
+    submitted = submit(env, key="run-ok").json()
+    job_id, render_id = submitted["job_id"], submitted["render_id"]
+
+    outcome = env.run_job()
+    assert outcome is not None and outcome.state == "succeeded"
+    assert outcome.job.state is JobState.SUCCEEDED
+    mock = env.runtime.engines.entries["mock"].adapter
+    assert isinstance(mock, MockEngine) and mock.render_calls == 1
+
+    detail = env.get("reader", f"/jobs/{job_id}").json()
+    assert detail["status"] == "succeeded"
+    assert detail["started_at"] and detail["finished_at"]
+    assert detail["attempts"] == 1 and detail["error"] is None
+    assert detail["result"]["frames"] == 294
+    assert detail["result"]["audio_present"] is True
+    render = detail["render"]
+    assert render["status"] == "succeeded"
+    output_path = render["output_path"]
+    assert output_path.endswith(f"{render_id}.mp4")
+    assert render["output_exists"] and render["sidecar_exists"]
+    assert render["engine_version"] == "mock-1.0"
+    assert render["elapsed"] is not None and render["elapsed"] >= 0
+    scenario = env.render_sidecar(render_id)
+    assert scenario["schema"] == "tela.render.sidecar/1"
+    assert scenario["render_id"] == render_id and scenario["version"] == 1
+    assert scenario["shot_id"] == "s" and scenario["series_id"] == "a"
+    assert scenario["job_id"] == job_id and scenario["status"] == "succeeded"
+    assert scenario["stale"] is False
+    assert scenario["engine"] == {"id": "mock", "type": "mock", "version": "mock-1.0"}
+    assert scenario["checkpoint"] == "fast-h3"
+    assert scenario["lora"] == [{"name": "3dsrx", "weight": 0.8}]
+    assert scenario["sampling"] == {"steps": 8, "cfg": 1.0}
+    assert scenario["seed"] == 7
+    assert (scenario["provider"], scenario["model"]) == ("fake", "fake-chat")
+    assert scenario["frames"] == 294 and scenario["fps"] == 24.0
+    assert scenario["duration"] == pytest.approx(12.25)
+    assert scenario["output"] == output_path
+    assert scenario["prompt"] == VIDEO["prompt"] and scenario["elapsed"] >= 0
+    assert scenario["completed_at"] and scenario["attempts"] == 1
+    assert scenario["spec_hash"]
+    # engine-native sidecar + video exist next to our generation sidecar
+    engine_sidecar = env.runtime.output_dir / f"{render_id}.json"
+    assert engine_sidecar.is_file()
+    assert json.loads(engine_sidecar.read_text(encoding="utf8"))["complete"] is True
+    assert (env.runtime.output_dir / f"{render_id}.mp4").is_file()
+    assert not list(env.runtime.output_dir.glob("*.part"))
+
+    core_job = env.db_rows("SELECT * FROM job WHERE id=?", (job_id,))[0]
+    assert core_job["status"] == "succeeded" and core_job["error"] is None
+    assert core_job["started_at"] and core_job["finished_at"]
+    core_render = env.db_rows("SELECT * FROM render WHERE id=?", (render_id,))[0]
+    assert core_render["status"] == "succeeded" and core_render["path"] == output_path
+
+    # gpu lease acquired and released around the render
+    leases = env.db_rows("SELECT * FROM gpu_lease ORDER BY created_at")
+    assert len(leases) == 1
+    assert leases[0]["state"] == "released" and leases[0]["target"] == job_id
+    assert leases[0]["vram_mb"] == 14336 and leases[0]["mode"] == "shared"
+    assert env.runtime.gpu.manager.active == {}
+
+    # events: job.queued -> job.started -> job.done, replayable over SSE
+    kinds = [e["type"] for e in detail["events"]]
+    assert kinds == ["job.queued", "job.started", "job.done"]
+    cursors = [e["cursor"] for e in detail["events"]]
+    assert cursors == sorted(cursors)
+    done_payload = detail["events"][-1]["payload"]
+    assert done_payload["frames"] == 294 and done_payload["output"] == output_path
+    assert done_payload["state"] == "succeeded"
+    sse = env.client.get(
+        BASE + "/events",
+        params={"since": 0, "timeout": 0},
+        headers=env.headers("reader"),
+    )
+    assert sse.status_code == 200
+    assert sse.headers["content-type"].startswith("text/event-stream")
+    items, ids = parse_sse(sse)
+    job_items = [i for i in items if i["target"] == job_id]
+    assert [i["type"] for i in job_items] == kinds
+    assert ids == [i["cursor"] for i in items] == sorted(ids)
+    # cursor replay: nothing new after the last cursor
+    tail = env.client.get(
+        BASE + "/events",
+        params={"since": ids[-1], "timeout": 0},
+        headers=env.headers("reader"),
+    )
+    tail_items, _ = parse_sse(tail)
+    assert [i for i in tail_items if i["target"] == job_id] == []
+    # queue is idle again
+    assert env.run_job() is None
+
+
+def test_execute_job_failure_retry_and_park(env):
+    env.fast_scheduler()
+    broken = MockEngine(
+        name="broken",
+        fail_on=lambda spec, attempt: "engine rejected request",
+        fail_retryable=False,
+    )
+    env.runtime.register_engine("broken", broken, type="mock")
+    submitted = submit(env, body={**VIDEO, "engine": "broken"}, key="fail-1").json()
+    outcome = env.run_job()
+    assert outcome is not None and outcome.state == "failed"
+    detail = env.get("reader", f"/jobs/{submitted['job_id']}").json()
+    assert detail["status"] == "failed"
+    assert "engine rejected request" in detail["error"]
+    assert detail["render"]["status"] == "failed"
+    assert "engine rejected request" in detail["render"]["error"]
+    assert [e["type"] for e in detail["events"]] == ["job.queued", "job.started", "job.failed"]
+    assert detail["events"][-1]["payload"]["state"] == "failed"
+    assert detail["events"][-1]["payload"].get("cancelled") is not True
+
+    # retryable failure: retry then succeed on the second attempt
+    flaky = MockEngine(name="flaky1", fail_first=1)
+    env.runtime.register_engine("flaky1", flaky, type="mock")
+    retried = submit(env, body={**VIDEO, "engine": "flaky1"}, key="retry-1").json()
+    first = env.run_job()
+    assert first is not None and first.state == "retrying"
+    detail = env.get("reader", f"/jobs/{retried['job_id']}").json()
+    assert detail["status"] == "queued" and detail["attempts"] == 1
+    assert detail["render"]["status"] == "queued"
+    time.sleep(0.02)
+    second = env.run_job()
+    assert second is not None and second.state == "succeeded"
+    assert env.get("reader", f"/jobs/{retried['job_id']}").json()["attempts"] == 2
+    kinds = [e["type"] for e in env.get("reader", f"/jobs/{retried['job_id']}").json()["events"]]
+    assert kinds == ["job.queued", "job.started", "job.queued", "job.started", "job.done"]
+
+    # persistent retryable failure: parked after max_attempts (3)
+    parking = MockEngine(name="parking", fail_first=5)
+    env.runtime.register_engine("parking", parking, type="mock")
+    parked_job = submit(env, body={**VIDEO, "engine": "parking"}, key="park-1").json()
+    states = []
+    for _ in range(3):
+        outcome = env.run_job()
+        assert outcome is not None
+        states.append(outcome.state)
+        time.sleep(0.02)
+    assert states == ["retrying", "retrying", "parked"]
+    detail = env.get("reader", f"/jobs/{parked_job['job_id']}").json()
+    assert detail["status"] == "parked"
+    assert detail["consecutive_failures"] == 3
+    assert detail["render"]["status"] == "failed"
+    assert detail["events"][-1]["type"] == "job.failed"
+    assert detail["events"][-1]["payload"]["state"] == "parked"
+    assert parking.render_calls == 3
+    assert env.run_job() is None
+
+
+def test_job_list_filters_cancel_and_priority(env):
+    env.fast_scheduler()
+    first = submit(env, body={**VIDEO, "priority": 0}, key="job-a").json()
+    second = submit(env, body={**VIDEO, "priority": 50, "prompt": "b"}, key="job-b").json()
+
+    listed = env.get("reader", "/jobs").json()
+    assert {j["id"] for j in listed} == {first["job_id"], second["job_id"]}
+    assert env.get("reader", "/jobs", params={"status": "queued"}).json()[0]["status"] == "queued"
+    assert env.get("reader", "/jobs", params={"status": "succeeded"}).json() == []
+    assert env.get("reader", "/jobs", params={"status": "bogus"}).status_code == 422
+    # series scoping
+    assert env.get("other", "/jobs").json() == []
+    assert env.get("other", f"/jobs/{first['job_id']}").status_code == 403
+    assert env.get("reader", "/jobs/missing").status_code == 404
+    assert env.get("reader", "/jobs", params={"status": "queued"}).status_code == 200
+    assert env.client.get(BASE + "/jobs").status_code == 401
+
+    # PATCH priority with optimistic locking
+    assert env.patch("reader", f"/jobs/{first['job_id']}", json={"priority": 5}).status_code == 403
+    assert env.patch("writer", f"/jobs/{first['job_id']}", json={}).status_code == 422
+    stale = env.patch(
+        "writer", f"/jobs/{first['job_id']}", json={"priority": 5, "expected_version": 99}
+    )
+    assert stale.status_code == 409 and stale.json()["code"] == "stale_version"
+    patched = env.patch(
+        "writer", f"/jobs/{first['job_id']}", json={"priority": 80, "expected_version": 1}
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["priority"] == 80 and patched.json()["version"] == 2
+    assert env.get("other", f"/jobs/{first['job_id']}").status_code == 403
+    assert env.patch("writer", "/jobs/missing", json={"priority": 1}).status_code == 404
+    # core job table mirrors the priority change
+    assert env.db_rows("SELECT priority FROM job WHERE id=?", (first["job_id"],))[0]["priority"] == 80
+
+    # priority ordering: the higher-priority job is claimed first
+    order = [env.run_job().job.id, env.run_job().job.id]
+    assert order == [first["job_id"], second["job_id"]]
+    assert env.run_job() is None
+    assert env.patch("writer", f"/jobs/{first['job_id']}", json={"priority": 1}).status_code == 409
+    assert env.get("reader", "/jobs", params={"status": "succeeded"}).json()[0]["status"] == "succeeded"
+
+    # cancel a queued job
+    queued = submit(env, body={**VIDEO, "prompt": "cancel me"}, key="job-c").json()
+    assert env.post("reader", f"/jobs/{queued['job_id']}/cancel").status_code == 403
+    assert env.post("writer", "/jobs/missing/cancel").status_code == 404
+    cancelled = env.post("writer", f"/jobs/{queued['job_id']}/cancel")
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["status"] == "cancelled"
+    detail = env.get("reader", f"/jobs/{queued['job_id']}").json()
+    assert detail["status"] == "cancelled" and detail["render"]["status"] == "cancelled"
+    assert detail["events"][-1]["type"] == "job.failed"
+    assert detail["events"][-1]["payload"]["state"] == "cancelled"
+    assert detail["events"][-1]["payload"]["cancelled"] is True
+    assert env.db_rows("SELECT status FROM job WHERE id=?", (queued["job_id"],))[0]["status"] == "cancelled"
+    again = env.post("writer", f"/jobs/{queued['job_id']}/cancel")
+    assert again.status_code == 409 and again.json()["code"] == "job_not_cancellable"
+
+    # cancel with expected_version: stale -> 409, matching -> 200
+    another = submit(env, body={**VIDEO, "prompt": "cancel me twice"}, key="job-d").json()
+    stale_cancel = env.post(
+        "writer",
+        f"/jobs/{another['job_id']}/cancel",
+        json={"expected_version": 99},
+    )
+    assert stale_cancel.status_code == 409 and stale_cancel.json()["code"] == "stale_version"
+    ok_cancel = env.post(
+        "writer",
+        f"/jobs/{another['job_id']}/cancel",
+        json={"expected_version": 1},
+    )
+    assert ok_cancel.status_code == 200 and ok_cancel.json()["status"] == "cancelled"
+
+
+def test_cancel_running_job_stops_engine(env):
+    env.fast_scheduler()
+    slow = MockEngine(name="slow", render_seconds=1.0)
+    env.runtime.register_engine("slow", slow, type="mock")
+    submitted = submit(env, body={**VIDEO, "engine": "slow"}, key="slow-1").json()
+    outcome_box: dict = {}
+
+    def run():
+        outcome_box["outcome"] = env.run_job()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if env.runtime.store.get(submitted["job_id"]).state is JobState.RUNNING:
+            break
+        time.sleep(0.01)
+    assert env.runtime.store.get(submitted["job_id"]).state is JobState.RUNNING
+    response = env.post("writer", f"/jobs/{submitted['job_id']}/cancel")
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "running"
+    assert response.json()["cancel_requested"] is True
+    thread.join(5)
+    assert not thread.is_alive()
+    outcome = outcome_box["outcome"]
+    assert outcome is not None and outcome.state == "cancelled"
+    detail = env.get("reader", f"/jobs/{submitted['job_id']}").json()
+    assert detail["status"] == "cancelled"
+    assert detail["render"]["status"] == "cancelled"
+    assert detail["events"][-1]["payload"]["state"] == "cancelled"
+    assert env.runtime.gpu.manager.active == {}
+    assert env.db_rows("SELECT state FROM gpu_lease WHERE target=?", (submitted["job_id"],))[0][
+        "state"
+    ] == "released"
+
+
+def test_retake_new_version_old_kept_and_seed_lineage(env):
+    env.fast_scheduler()
+    first = submit(env, key="rt-1").json()
+    assert env.run_job().state == "succeeded"
+    v1_id = first["render_id"]
+    v1_output = env.get("reader", f"/renders/{v1_id}").json()["output_path"]
+    v1_sidecar = env.runtime.output_dir / f"{v1_id}.sidecar.json"
+    assert v1_sidecar.is_file()
+
+    retake = env.post("writer", "/shots/s/retake", key="rt-2", json={})
+    assert retake.status_code == 202, retake.text
+    body = retake.json()
+    assert body["is_redo"] is True and body["render_version"] == 2
+    assert body["seed"] == 8 and body["superseded"] == [v1_id]
+    v2_id = body["render_id"]
+    assert v2_id != v1_id
+    old = env.get("reader", f"/renders/{v1_id}").json()
+    assert old["status"] == "succeeded" and old["stale"] is True
+    assert old["stale_reason"] == "superseded" and old["superseded_by"] == v2_id
+    assert old["output_path"] == v1_output
+    assert v1_output and env.runtime.output_dir.joinpath(f"{v1_id}.mp4").is_file()
+    assert v1_sidecar.is_file()  # old files are never deleted
+    assert env.db_rows("SELECT status FROM render WHERE id=?", (v1_id,))[0]["status"] == "stale"
+
+    assert env.run_job().state == "succeeded"
+    v2 = env.get("reader", f"/renders/{v2_id}").json()
+    assert v2["status"] == "succeeded" and v2["version"] == 2 and v2["seed"] == 8
+    assert v2["stale"] is False and v2["engine_sidecar_path"]
+    v2_sidecar = env.render_sidecar(v2_id)
+    assert v2_sidecar["version"] == 2 and v2_sidecar["seed"] == 8
+    assert v2_sidecar["prompt"] == VIDEO["prompt"]
+    versions = env.get("reader", "/shots/s/renders").json()
+    assert [(v["id"], v["version"], v["stale"]) for v in versions] == [
+        (v1_id, 1, True),
+        (v2_id, 2, False),
+    ]
+
+    # explicit base_render_id: version 3 derives a fresh, unused seed (v1 seed 7
+    # -> 8 is taken by v2, so it bumps to 9)
+    third = env.post(
+        "writer", "/shots/s/retake", key="rt-3", json={"base_render_id": v1_id}
+    ).json()
+    assert third["render_version"] == 3 and third["seed"] == 9
+    # only the then-current version (v2) becomes stale; v1 stays stale as before
+    assert third["superseded"] == [v2_id]
+
+    # explicit seed is honoured verbatim
+    fourth = env.post(
+        "writer", "/shots/s/retake", key="rt-4", json={"seed": 42, "prompt": "new prompt"}
+    ).json()
+    assert fourth["render_version"] == 4 and fourth["seed"] == 42
+    v4 = env.get("reader", f"/renders/{fourth['render_id']}").json()
+    assert v4["prompt"] == "new prompt"
+
+    # retake errors
+    assert env.post("writer", "/shots/missing/retake", json={}).status_code == 404
+    no_base = env.post("writer", "/shots/s2/retake", json={})
+    assert no_base.status_code == 409 and no_base.json()["code"] == "retake_no_base"
+    missing_base = env.post(
+        "writer", "/shots/s/retake", json={"base_render_id": "r_missing"}
+    )
+    assert missing_base.status_code == 404
+    mismatch = env.post(
+        "writer", "/shots/s2/retake", json={"base_render_id": v1_id}
+    )
+    assert mismatch.status_code == 409 and mismatch.json()["code"] == "render_shot_mismatch"
+    assert env.post("reader", "/shots/s/retake", json={}).status_code == 403
+    assert env.post("other", "/shots/s/retake", json={}).status_code == 403
+
+    # redo jobs outrank ordinary queued jobs in the scheduler ranking
+    env.fast_scheduler()
+    retake_pending = fourth  # queued v4 retake (is_redo)
+    ordinary = submit(env, body={**VIDEO, "seed": 5, "prompt": "ordinary"}, key="rt-5").json()
+    ranked = env.runtime.queue.ranked()
+    assert [j.is_redo for j in ranked] == [True, True, False]
+    assert ranked[-1].id == ordinary["job_id"]
+    assert retake_pending["job_id"] in {j.id for j in ranked[:2]}
+    assert env.runtime.queue.effective_priority(
+        env.runtime.queue.store.get(retake_pending["job_id"]), time.time()
+    ) > env.runtime.queue.effective_priority(
+        env.runtime.queue.store.get(ordinary["job_id"]), time.time()
+    )
+
+
+def test_first_frame_retake_invalidates_video(env):
+    env.fast_scheduler()
+    ff = submit(env, body={"type": "first_frame", "prompt": "a fox face"}, key="ff-1").json()
+    assert env.run_job().state == "succeeded"
+    video = submit(env, body=VIDEO, key="vid-1").json()
+    assert env.run_job().state == "succeeded"
+    assert env.get("reader", f"/renders/{ff['render_id']}").json()["stale"] is False
+    assert env.get("reader", f"/renders/{video['render_id']}").json()["stale"] is False
+
+    retake = env.post("writer", "/shots/s/retake", key="ff-2", json={"type": "first_frame"})
+    assert retake.status_code == 202, retake.text
+    body = retake.json()
+    assert body["render_type"] == "first_frame" and body["render_version"] == 2
+    assert body["seed"] == ff["seed"] + 1
+    new_ff = body["render_id"]
+    assert sorted(body["superseded"]) == sorted([ff["render_id"], video["render_id"]])
+
+    old_ff = env.get("reader", f"/renders/{ff['render_id']}").json()
+    assert old_ff["stale"] is True and old_ff["stale_reason"] == "superseded"
+    old_video = env.get("reader", f"/renders/{video['render_id']}").json()
+    assert old_video["stale"] is True
+    assert old_video["stale_reason"] == "first_frame_replaced"
+    assert old_video["superseded_by"] == new_ff
+    # core render mirror marks both stale; old output retained on disk
+    assert {
+        r["id"]: r["status"] for r in env.db_rows("SELECT id,status FROM render")
+    }[video["render_id"]] == "stale"
+    assert env.runtime.output_dir.joinpath(f"{video['render_id']}.mp4").is_file()
+    assert env.runtime.output_dir.joinpath(f"{video['render_id']}.sidecar.json").is_file()
+    assert env.run_job().state == "succeeded"
+    assert env.get("reader", f"/renders/{new_ff}").json()["status"] == "succeeded"
+
+
+def test_free_render_without_shot(env):
+    env.fast_scheduler()
+    response = env.post(
+        "writer",
+        "/renders",
+        key="free-1",
+        json={"prompt": "free render fox", "seed": 11, "frames": 96, "fps": 24},
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["shot_id"] is None and body["series_id"] is None
+    assert body["render_type"] == "video" and body["render_version"] == 1
+    assert body["events"] == "/api/v1/events?since=0"
+    assert env.post("writer", "/renders", json={"prompt": "free render fox", "seed": 11, "frames": 96, "fps": 24}, key="free-1").json() == body
+    assert env.post("writer", "/renders", json={"prompt": "free render fox", "seed": 11, "frames": 96, "fps": 24}, key="free-1").status_code == 202
+    assert env.post("writer", "/renders", json={"prompt": "changed"}, key="free-1").status_code == 409
+    assert env.post("writer", "/renders", json={"type": "video"}).status_code == 422
+
+    outcome = env.run_job()
+    assert outcome is not None and outcome.state == "succeeded"
+    render = env.get("models", f"/renders/{body['render_id']}").json()
+    assert render["status"] == "succeeded" and render["shot_id"] is None
+    assert render["frames"] == 96 and render["output_exists"] and render["sidecar_exists"]
+    sidecar = env.render_sidecar(body["render_id"])
+    assert sidecar["shot_id"] is None and sidecar["seed"] == 11 and sidecar["frames"] == 96
+    job_row = env.db_rows("SELECT * FROM job WHERE id=?", (body["job_id"],))[0]
+    assert job_row["status"] == "succeeded" and job_row["series_id"] is None
+    assert job_row["target"] == "free"
+    event_rows = env.db_rows(
+        "SELECT type, series_id FROM event WHERE target=? ORDER BY cursor", (body["job_id"],)
+    )
+    assert [e["type"] for e in event_rows] == ["job.queued", "job.started", "job.done"]
+    assert all(e["series_id"] is None for e in event_rows)
+
+    # series-scoped tokens never see free-render jobs/events/renders
+    assert env.get("other", "/jobs").json() == []
+    assert env.get("reader", f"/renders/{body['render_id']}").status_code == 403
+    assert env.get("reader", f"/jobs/{body['job_id']}").status_code == 403
+    sse = env.client.get(
+        BASE + "/events", params={"since": 0, "timeout": 0}, headers=env.headers("reader")
+    )
+    items, _ = parse_sse(sse)
+    assert all(item["target"] != body["job_id"] for item in items)
+    # an unrestricted token sees them through the API
+    env.provision("root", ["produce", "read"], None)
+    assert body["job_id"] in {j["id"] for j in env.get("root", "/jobs").json()}
+    assert env.get("root", f"/renders/{body['render_id']}").status_code == 200
+    root_sse = env.client.get(
+        BASE + "/events", params={"since": 0, "timeout": 0}, headers=env.headers("root")
+    )
+    root_items, _ = parse_sse(root_sse)
+    assert [i["type"] for i in root_items if i["target"] == body["job_id"]] == [
+        "job.queued",
+        "job.started",
+        "job.done",
+    ]
+    assert env.get("reader", "/renders/missing").status_code == 404
+
+
+def test_idempotency_key_is_scoped_per_endpoint(env):
+    first = submit(env, key="shared-key")
+    assert first.status_code == 202
+    other = env.post(
+        "writer", "/renders", key="shared-key", json={"prompt": "different endpoint"}
+    )
+    assert other.status_code == 409
+    assert other.json()["code"] == "idempotency_conflict"
+    # empty key rejected
+    blank = env.post("writer", "/renders", key="   ", json={"prompt": "x"})
+    assert blank.status_code in (422,)
+
+
+def test_event_cursor_replay_across_jobs(env):
+    env.fast_scheduler()
+    one = submit(env, body={**VIDEO, "prompt": "first"}, key="ev-1").json()
+    assert env.run_job().state == "succeeded"
+    sse = env.client.get(
+        BASE + "/events", params={"since": 0, "timeout": 0}, headers=env.headers("reader")
+    )
+    items, ids = parse_sse(sse)
+    first_cursor = ids[-1]
+    assert [i["type"] for i in items if i["target"] == one["job_id"]] == [
+        "job.queued",
+        "job.started",
+        "job.done",
+    ]
+
+    two = submit(env, body={**VIDEO, "prompt": "second"}, key="ev-2").json()
+    assert env.run_job().state == "succeeded"
+    tail = env.client.get(
+        BASE + "/events",
+        params={"since": first_cursor, "timeout": 0},
+        headers=env.headers("reader"),
+    )
+    tail_items, tail_ids = parse_sse(tail)
+    assert [i["target"] for i in tail_items] == [two["job_id"]] * 3
+    assert [i["type"] for i in tail_items] == ["job.queued", "job.started", "job.done"]
+    assert tail_ids == sorted(tail_ids) and tail_ids[0] > first_cursor
+    # Last-Event-ID works like core: reconnects resume from the cursor
+    resumed = env.client.get(
+        BASE + "/events",
+        params={"since": 0, "timeout": 0},
+        headers={**env.headers("reader"), "Last-Event-ID": str(first_cursor)},
+    )
+    resumed_items, _ = parse_sse(resumed)
+    assert [i["target"] for i in resumed_items] == [two["job_id"]] * 3
