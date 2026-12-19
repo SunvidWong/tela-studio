@@ -3406,3 +3406,129 @@ tr.row-active td {
     grid-template-columns: 1fr 1fr;
   }
 }
+
+/* ── Live API wiring：狀態、表單與 SSE ─────────────────────── */
+
+.live-state {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.live-loading {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-2);
+  border-color: color-mix(in srgb, var(--tone-info) 32%, var(--border));
+  background: color-mix(in srgb, var(--tone-info) 7%, var(--surface));
+}
+
+.live-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-top-color: var(--accent);
+  animation: live-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes live-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.live-error {
+  border-color: color-mix(in srgb, var(--tone-danger) 42%, var(--border));
+  background: color-mix(in srgb, var(--tone-danger) 8%, var(--surface));
+}
+
+.live-error-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.live-error-message {
+  color: var(--text);
+}
+
+.live-error-hint {
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.live-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px 12px;
+  margin-bottom: 10px;
+}
+
+.live-form-grid.live-form-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.live-form-grid.live-form-3 {
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+}
+
+.live-form-grid.live-form-4 {
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+}
+
+.live-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  min-width: 0;
+}
+
+.live-form-field.live-form-wide {
+  grid-column: 1 / -1;
+}
+
+.live-form-inline {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.live-inline-input {
+  width: 170px;
+  min-width: 120px;
+}
+
+.live-token-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0;
+}
+
+@media (max-width: 720px) {
+  .live-inline-input {
+    width: 100%;
+  }
+}
+
+.result-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

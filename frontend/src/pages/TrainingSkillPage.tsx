@@ -276,6 +276,9 @@ export function TrainingSkillPage({ onNavigate }: PageProps) {
         }
       />
       <NoticeBar notice={notice} />
+      <InfoNote tone="info">
+        後端待接（P1）：此頁保留 mock 展示（live 模式亦然）；後端尚未提供 /training/* 端點。
+      </InfoNote>
 
       <InfoNote tone="warn">
         <strong>P1 模組</strong>：MVP 先做資料集快照／匯出 hook；訓練服務在 P1 落地。所有資料只來自核准素材（<span className="mono">dataset_item.source_review_id</span>、排除 pass-flagged 與重做過的片、已退回片另存負樣本評估集）；trainer 在 <span className="mono"><tela-root>\tools</span> 獨立 venv 執行並鎖定版本／checksum。

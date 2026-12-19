@@ -16,6 +16,8 @@ import { EP07_CUT_CLIPS, EP07_SHOTS, EP07_TRACKS, EPISODE_SECONDS, SHOT_FRAMES, 
 import type { PageProps } from '../lib/nav';
 import type { CutTrack, Shot } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api } from '../lib/api';
+import { LiveEpisodeDetailPage } from './live/LiveEpisodeDetailPage';
 
 const SHOT_PALETTE: [string, string][] = [
   ['#f6c453', '#f08a5d'],
@@ -46,7 +48,11 @@ const REVIEW_LABEL: Record<Shot['review'], string> = {
   stale: '判定 stale',
 };
 
-export function EpisodeDetailPage({ onNavigate }: PageProps) {
+export function EpisodeDetailPage(props: PageProps) {
+  return api.mode === 'live' ? <LiveEpisodeDetailPage {...props} /> : <MockEpisodeDetailPage {...props} />;
+}
+
+function MockEpisodeDetailPage({ onNavigate }: PageProps) {
   const [selectedId, setSelectedId] = useState('EP07-03');
   const [tracks, setTracks] = useState<CutTrack[]>(EP07_TRACKS.map((t) => ({ ...t })));
   const [impactOpen, setImpactOpen] = useState(false);

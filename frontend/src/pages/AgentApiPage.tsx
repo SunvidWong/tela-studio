@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ActionRow,
   Badge,
@@ -23,6 +23,10 @@ import {
 import type { PageProps } from '../lib/nav';
 import type { AgentConnection, AgentToken, ApprovalRequest, McpTool } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api, streamTelaEvents } from '../lib/api';
+import type { EventItemOut } from '../lib/backendTypes';
+import { ApiConnectionPanel } from '../components/ApiConnectionPanel';
+import { ErrorBlock } from '../components/LiveStates';
 
 type TabId = 'mcp' | 'tokens' | 'approvals' | 'api';
 
@@ -74,6 +78,48 @@ export function AgentApiPage({ onNavigate }: PageProps) {
   const [tokens, setTokens] = useState<AgentToken[]>(AGENT_TOKENS.map((t) => ({ ...t })));
   const [approvals, setApprovals] = useState<ApprovalRequest[]>(APPROVALS);
   const [notice, pushNotice] = useNotice();
+  const [sseRunning, setSseRunning] = useState(false);
+  const [sseEvents, setSseEvents] = useState<EventItemOut[]>([]);
+  const [sseError, setSseError] = useState<Error | null>(null);
+  const [sseSince, setSseSince] = useState(0);
+  const sseAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(
+    () => () => {
+      sseAbortRef.current?.abort();
+    },
+    [],
+  );
+
+  const startSse = () => {
+    if (api.mode !== 'live') {
+      pushNotice('SSE 模擬：已連線 GET /events?since=evt_88210，等待事件（mock，不發真實請求）');
+      return;
+    }
+    sseAbortRef.current?.abort();
+    const controller = new AbortController();
+    sseAbortRef.current = controller;
+    setSseRunning(true);
+    setSseError(null);
+    void streamTelaEvents({
+      since: sseSince,
+      signal: controller.signal,
+      onEvent: (event) => {
+        setSseEvents((prev) => [event, ...prev].slice(0, 50));
+        if (typeof event.cursor === 'number') setSseSince(event.cursor);
+      },
+      onCursor: (cursor) => setSseSince(cursor),
+      onError: (error) => setSseError(error),
+    }).finally(() => {
+      if (sseAbortRef.current === controller) setSseRunning(false);
+    });
+  };
+
+  const stopSse = () => {
+    sseAbortRef.current?.abort();
+    sseAbortRef.current = null;
+    setSseRunning(false);
+  };
 
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
 
@@ -257,6 +303,11 @@ export function AgentApiPage({ onNavigate }: PageProps) {
         }
       />
       <NoticeBar notice={notice} />
+      {api.mode === 'live' && (
+        <InfoNote tone="warn">
+          後端待接：此頁 MCP 工具清單、agent 連線（/agents/connections）、token 管理（/api-keys）與審批佇列（/approvals）目前為 mock／說明資料；live 模式實際接後端的是 API 連線與 token 輸入、REST 資訊與 SSE（GET /events）。
+        </InfoNote>
+      )}
 
       <div className="stat-grid stat-grid-4">
         <StatTile label="MVP MCP 工具" value="7 個" hint="studio_status、list_models、next_prompt_task、heartbeat_prompt_task、submit_prompt、get_job、wait_for_event" tone="p0mvp" icon="⚙" />
@@ -381,6 +432,7 @@ export function AgentApiPage({ onNavigate }: PageProps) {
 
       {tab === 'api' && (
         <>
+          <ApiConnectionPanel />
           <div className="grid-2">
             <Panel title="REST API（前綴 /api/v1）" subtitle="預設 http://127.0.0.1:7860，請求頭 Authorization: Bearer <key>；所有寫入支援 Idempotency-Key。">
               <div className="kv-grid kv-single">
@@ -444,16 +496,61 @@ PUT  /api/v1/prompt-tasks/pt_8812                   # Idempotency-Key + lease_to
                 ))}
               </div>
               <ActionRow>
-                <button type="button" className="btn btn-sm" onClick={() => pushNotice('SSE 模擬：已連線 GET /events?since=evt_88210，等待事件（mock，不發真實請求）')}>
-                  模擬訂閱 SSE
-                </button>
-                <button type="button" className="btn btn-sm" onClick={() => pushNotice('wait_for_event 回應範例：{ events: [job.progress], cursor: "evt_88211" }（mock）')}>
-                  模擬 wait_for_event
-                </button>
+                {api.mode === 'live' ? (
+                  <>
+                    <button type="button" className={`btn btn-sm ${sseRunning ? 'btn-danger' : 'btn-primary'}`} onClick={sseRunning ? stopSse : startSse}>
+                      {sseRunning ? '停止 SSE 訂閱' : `開始 SSE 訂閱（since=${sseSince}）`}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setSseSince(0);
+                        setSseEvents([]);
+                        setSseError(null);
+                        pushNotice('已重設 SSE 游標 since=0，並清空事件列表');
+                      }}
+                    >
+                      重設游標
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button type="button" className="btn btn-sm" onClick={startSse}>
+                      模擬訂閱 SSE
+                    </button>
+                    <button type="button" className="btn btn-sm" onClick={() => pushNotice('wait_for_event 回應範例：{ events: [job.progress], cursor: "evt_88211" }（mock）')}>
+                      模擬 wait_for_event
+                    </button>
+                  </>
+                )}
                 <button type="button" className="btn btn-sm" onClick={() => onNavigate('models')}>
                   查看模型路由與預算 →
                 </button>
               </ActionRow>
+              {api.mode === 'live' && (
+                <div className="stack">
+                  <InfoNote tone={sseRunning ? 'ok' : sseError ? 'danger' : 'info'}>
+                    SSE：<span className="mono">GET {api.baseUrl}/events?since={sseSince}&amp;timeout=25</span>{' '}
+                    {sseRunning ? '訂閱中（fetch stream，帶 Authorization Bearer）' : '未訂閱'}。
+                    瀏覽器 EventSource 無法自訂 Authorization header，因此使用 fetch stream；若跨來源，後端需允許 CORS（含 Authorization 與 text/event-stream），否則會連線失敗。
+                  </InfoNote>
+                  {sseError && <ErrorBlock error={sseError} title="SSE 連線失敗" />}
+                  {sseEvents.length === 0 ? (
+                    <div className="cell-sub">尚未收到事件（wait_for_event ≤25 秒；有事件時 cursor 會遞增）。</div>
+                  ) : (
+                    <ul className="action-log">
+                      {sseEvents.map((event, index) => (
+                        <li key={`${event.cursor}-${event.type}-${index}`}>
+                          <span className="mono">#{event.cursor}</span> <Badge tone="neutral">{event.type}</Badge>{' '}
+                          <span className="mono small">{event.target}</span>{' '}
+                          <span className="cell-sub">{event.created_at ?? ''}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
             </Panel>
           </div>
         </>

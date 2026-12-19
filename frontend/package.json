@@ -2,13 +2,14 @@
   "name": "tela-studio-frontend",
   "private": true,
   "version": "0.1.0",
-  "description": "Tela Studio 本地影片生產工作台 — 前端工作台骨架（15 頁 mock UI）",
+  "description": "Tela Studio 本地影片生產工作台 — 前端工作台（15 頁 mock UI＋Live /api/v1 wired API client）",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit -p tsconfig.json && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "smoke": "node scripts/smoke-ssr.mjs"
   },
   "dependencies": {
     "react": "18.3.1",

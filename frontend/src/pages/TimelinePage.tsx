@@ -139,6 +139,9 @@ export function TimelinePage({ onNavigate }: PageProps) {
         }
       />
       <NoticeBar notice={notice} />
+      <InfoNote tone="info">
+        後端待接：此頁保留 mock 展示（live 模式亦然）；後端尚未提供 /episodes/{'{ep}'}/cuts、/cuts/{'{id}'}/*、/episodes/{'{ep}'}/tracks 與 assemble／deliver 端點。
+      </InfoNote>
 
       <div className="stat-grid stat-grid-5">
         <StatTile label="選片集" value="EP07-cut v4" hint={cutFrozen ? '已凍結（唯一輸入）' : '未凍結（示範中）'} tone={cutFrozen ? 'ok' : 'warn'} icon="▬" />

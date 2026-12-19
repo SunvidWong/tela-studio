@@ -23,6 +23,8 @@ import {
 import type { PageProps } from '../lib/nav';
 import type { AudioPolicy, EnvGuardItem, PathSetting } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api, describeApiError } from '../lib/api';
+import { ApiConnectionPanel } from '../components/ApiConnectionPanel';
 
 type TabId = 'paths' | 'guard' | 'rules' | 'license';
 
@@ -41,6 +43,21 @@ export function SettingsPage({ onNavigate }: PageProps) {
   const [audioPolicy, setAudioPolicy] = useState<AudioPolicy>(AUDIO_DEFAULT_POLICY);
   const [toggles, setToggles] = useState({ strictGuard: true, autoBackup: true, scanDaily: true });
   const [notice, pushNotice] = useNotice();
+
+  const runHealthCheck = async () => {
+    if (api.mode !== 'live') {
+      pushNotice('健康檢查完成：tela /health 200、Ollama 200、ffmpeg 9.0、CUDA 13.3、sm_120、P: 可讀寫（mock）');
+      return;
+    }
+    try {
+      const health = await api.health();
+      const host = await api.systemHost();
+      pushNotice(`健康檢查成功：GET /health → ${health.status}；host ${host.system}/${host.machine} · Python ${host.python}`);
+    } catch (err) {
+      const info = describeApiError(err);
+      pushNotice(`健康檢查失敗：${info.title} — ${info.message}`);
+    }
+  };
 
   const pathColumns: Column<PathSetting>[] = [
     { key: 'key', header: '用途', render: (p) => <span className="mono cell-strong">{p.key}</span> },
@@ -79,7 +96,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
         subtitle="引擎與 GPU、路徑 <tela-root>、env／C: 零寫入守衛、音訊政策、備份與授權資訊。"
         actions={
           <>
-            <button type="button" className="btn" onClick={() => pushNotice('健康檢查完成：tela /health 200、Ollama 200、ffmpeg 9.0、CUDA 13.3、sm_120、P: 可讀寫（mock）')}>
+            <button type="button" className="btn" onClick={runHealthCheck}>
               執行健康檢查
             </button>
             <button type="button" className="btn" onClick={() => pushNotice('capability probe 完成：0.5.20 / abi v5 能力表已鎖定（mock；升版先跑回歸）')}>
@@ -92,6 +109,12 @@ export function SettingsPage({ onNavigate }: PageProps) {
         }
       />
       <NoticeBar notice={notice} />
+      <ApiConnectionPanel />
+      {api.mode === 'live' && (
+        <InfoNote tone="info">
+          Live 模式：本頁路徑規劃、C: 零寫入守衛、備份狀態與審核規則屬靜態規劃資料，後端目前無對應查詢端點（後端待接），僅作設定參考；API base、token 與連線測試見上方「API 連線與認證」。
+        </InfoNote>
+      )}
 
       <div className="stat-grid stat-grid-4">
         <StatTile label="根目錄" value="<tela-root>" hint="剩餘 1.86 TB；唯一開發／執行根目錄，不使用 C:" tone="ok" icon="◈" />

@@ -11,11 +11,12 @@ import {
   Tabs,
   type Column,
 } from '../components/ui';
-import { validatePromptText } from '../lib/api';
+import { api, validatePromptText } from '../lib/api';
 import { PROMPT_TASKS } from '../lib/mock';
 import type { PageProps } from '../lib/nav';
 import type { PromptSections, PromptTask } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { LivePromptWorkshopPage } from './live/LivePromptWorkshopPage';
 
 type SectionKey = keyof PromptSections;
 
@@ -44,7 +45,11 @@ const STATUS_LABEL: Record<PromptTask['status'], string> = {
   ready: '校驗通過 ready',
 };
 
-export function PromptWorkshopPage({ onNavigate }: PageProps) {
+export function PromptWorkshopPage(props: PageProps) {
+  return api.mode === 'live' ? <LivePromptWorkshopPage {...props} /> : <MockPromptWorkshopPage {...props} />;
+}
+
+function MockPromptWorkshopPage({ onNavigate }: PageProps) {
   const [tasks, setTasks] = useState<PromptTask[]>(PROMPT_TASKS.map((t) => ({ ...t })));
   const [selectedId, setSelectedId] = useState(PROMPT_TASKS[0].id);
   const [section, setSection] = useState<SectionKey>('integrated_multimodal_description');

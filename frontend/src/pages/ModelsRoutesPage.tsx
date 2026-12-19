@@ -22,12 +22,18 @@ import {
 import type { PageProps } from '../lib/nav';
 import type { LocalModel, ModelRoute, OutboundWhitelist, UsageEntry } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api } from '../lib/api';
+import { LiveModelsRoutesPage } from './live/LiveModelsRoutesPage';
 
 const DAILY_CAP_USD = 5;
 const DAILY_USED_USD = 1.84;
 const PREAUTH_USD = 0.12;
 
-export function ModelsRoutesPage(_props: PageProps) {
+export function ModelsRoutesPage(props: PageProps) {
+  return api.mode === 'live' ? <LiveModelsRoutesPage {...props} /> : <MockModelsRoutesPage {...props} />;
+}
+
+function MockModelsRoutesPage(_props: PageProps) {
   const [models, setModels] = useState<LocalModel[]>(LOCAL_MODELS.map((m) => ({ ...m })));
   const [routes, setRoutes] = useState<ModelRoute[]>(MODEL_ROUTES.map((r) => ({ ...r })));
   const [whitelist, setWhitelist] = useState<OutboundWhitelist[]>(OUTBOUND_WHITELIST.map((w) => ({ ...w })));

@@ -16,8 +16,14 @@ import { APPROVALS, C_GUARD, ENGINE_STATUS, GPU_LEASES, GPU_LIST, JOBS, REVIEW_Q
 import type { PageProps } from '../lib/nav';
 import type { ApprovalRequest, GpuLease } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api } from '../lib/api';
+import { LiveOverviewPage } from './live/LiveOverviewPage';
 
-export function OverviewPage({ onNavigate }: PageProps) {
+export function OverviewPage(props: PageProps) {
+  return api.mode === 'live' ? <LiveOverviewPage {...props} /> : <MockOverviewPage {...props} />;
+}
+
+function MockOverviewPage({ onNavigate }: PageProps) {
   const [paused, setPaused] = useState(false);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>(APPROVALS);
   const [notice, pushNotice] = useNotice();

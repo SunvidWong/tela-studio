@@ -170,6 +170,9 @@ export function MusicSfxPage({ onNavigate }: PageProps) {
         }
       />
       <NoticeBar notice={notice} />
+      <InfoNote tone="info">
+        後端待接：此頁保留 mock 展示（live 模式亦然）；後端尚未提供 /audio/music:generate、/audio/sfx:generate、/audio/generations/{'{id}'}、/library/music、/episodes/{'{ep}'}/music:select 端點。
+      </InfoNote>
 
       <div className="stat-grid stat-grid-4">
         <StatTile label="候選" value={`${candidates.length} 首`} hint={`已選用 1 首：${selectedCandidate?.title ?? '—'}`} tone="info" icon="♪" />

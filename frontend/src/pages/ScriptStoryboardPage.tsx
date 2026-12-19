@@ -24,10 +24,16 @@ import {
 import type { PageProps } from '../lib/nav';
 import type { Beat, RuleCheck, ScriptVersion } from '../lib/types';
 import { NoticeBar, useNotice } from '../lib/useNotice';
+import { api } from '../lib/api';
+import { LiveScriptStoryboardPage } from './live/LiveScriptStoryboardPage';
 
 type TabId = 'editor' | 'beats' | 'rules' | 'versions';
 
-export function ScriptStoryboardPage({ onNavigate }: PageProps) {
+export function ScriptStoryboardPage(props: PageProps) {
+  return api.mode === 'live' ? <LiveScriptStoryboardPage {...props} /> : <MockScriptStoryboardPage {...props} />;
+}
+
+function MockScriptStoryboardPage({ onNavigate }: PageProps) {
   const [tab, setTab] = useState<TabId>('beats');
   const [script, setScript] = useState(EP07_SCRIPT_TEXT);
   const [shotFilter, setShotFilter] = useState<'all' | string>('all');
