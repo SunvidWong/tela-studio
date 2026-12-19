@@ -2,8 +2,8 @@
 
 `backend/app/mcp_server` 是 Tela Studio 的 MCP／Agent Control 層：透過 HTTP 呼叫後端 REST `/api/v1`
 （不直接寫 DB、不 import 後端 core、不發外部網路請求），提供第 1 週 MVP 的 7 個工具，以及 W3 擴充的
-80 個工具（series／劇本、生成／引擎／providers、審核、後期／交付、音訊／聲音／配音、訓練 Skill、
-審批），共 **87 個工具**，並支援 **stdio** 與 **Streamable HTTP** 兩種傳輸。
+82 個工具（series／劇本、生成／引擎／providers、審核、後期／交付、音訊／聲音／配音、訓練 Skill、
+審批），共 **89 個工具**，並支援 **stdio** 與 **Streamable HTTP** 兩種傳輸。
 
 - 傳輸：stdio（本機子行程；token 由環境變數讀取）＋ Streamable HTTP（每個 request 的
   `Authorization: Bearer <token>` 會傳入 client）。
@@ -152,7 +152,7 @@ fallback JSON-RPC（`initialize` / `tools/list` / `tools/call`），`--transport
   scope，而計劃書規定 admin token 只允許本機 REST、不暴露在 MCP；工具存在是為了介面完整，接上非
   admin token 會回 403 `forbidden`，正式部署不要把 admin token 設給 MCP client。
 
-## 4. 工具目錄（87）
+## 4. 工具目錄（89）
 
 ### 4.1 MVP 7 工具（保留原名稱／行為）
 
@@ -171,7 +171,7 @@ handler 時則 clamp 到 25 並在結果標 `timeout_clamped: true`。`event_typ
 cursor 仍會前進到本批所有事件的最大 cursor，避免重播。`wait_for_event` 逾時（無事件）不是錯誤：
 `ok: true, status: "timeout", data.events: [], data.timed_out: true`。
 
-### 4.2 W3 擴充 80 工具（`/api/v1`）
+### 4.2 W3 擴充 82 工具（`/api/v1`）
 
 所有擴充工具都經 `StudioApiClient.call_api()` 打後端（httpx transport 可注入；Bearer token 只放
 header），完整參數 schema 以 `tools/list` 回傳的 JSON schema 為準；下表列必填參數與對應 REST，
@@ -189,6 +189,7 @@ header），完整參數 schema 以 `tools/list` 回傳的 JSON schema 為準；
 | `validate_script` | `POST /episodes/{episode_id}/script:validate` | `episode_id`, `script` | —（讀取／動作） |
 | `generate_script` | `POST /episodes/{episode_id}/script:generate` | `episode_id`, `expected_version`, `target_sentences` | 必要 `idempotency_key` |
 | `create_prompt_tasks` | `POST /episodes/{episode_id}/prompt-tasks` | `episode_id` | 必要 `idempotency_key` |
+| `produce_episode` | `POST /episodes/{episode_id}/produce` | `episode_id` | 必要 `idempotency_key`（202 planned stub：驗證 episode／script 後回 planned，不排 job） |
 
 ### 生成／引擎／Providers（generation）
 
@@ -216,6 +217,7 @@ header），完整參數 schema 以 `tools/list` 回傳的 JSON schema 為準；
 | --- | --- | --- | --- |
 | `list_reviews` | `GET /reviews/queue` | — | —（讀取／動作） |
 | `get_review` | `GET /reviews/{review_id}` | `review_id` | —（讀取／動作） |
+| `create_review` | `POST /reviews` | `subject_type`, `subject_id`, `expected_version`, `gate` | 必要 `idempotency_key`（只開 pending review，verdict 仍走 `submit_verdict`） |
 | `submit_verdict` | `POST /reviews/{review_id}/verdict` | `review_id`, `expected_version`, `verdict`, `reviewer` | 必要 `idempotency_key` |
 | `vlm_review` | `POST /renders/{render_id}/vlm-review` | `render_id` | 必要 `idempotency_key` |
 
@@ -402,7 +404,7 @@ SQLite tmp_path，透過 MCP 工具跑 `list_series`／`validate_script`／`writ
   - 7 MVP 工具原有 53 測試（成功／empty／partial／unknown／上游失敗／409 stale／422 validation／
     idempotency header／wait timeout/since/cursor/event_types/cursor_expired／schema strict／
     header Bearer 覆寫 base token／stdio env token／fallback stdio JSON-RPC）。
-  - W3 擴充 41+1 測試：所有 80 工具 schema 嚴格性（`additionalProperties: false`、required／properties
+  - W3 擴充 41+1 測試：所有 82 工具 schema 嚴格性（`additionalProperties: false`、required／properties
     與 REST spec 一致、寫入必填 `idempotency_key`、GET 不帶冪等鍵）、所有工具路徑／方法對真
     `create_app()` 路由存在性驗證（含 `get_model_routes` 分支）、全工具參數→REST
     method/path/query/body/header 對映 smoke、每個寫入工具缺 idempotency_key 在本地被拒且不打後端、
@@ -412,19 +414,16 @@ SQLite tmp_path，透過 MCP 工具跑 `list_series`／`validate_script`／`writ
     in-process ASGI E2E。
 
 實際結果（本 worktree，`mcp 2.4.0`、Python 3.15.2 venv）：`tests/test_mcp_*.py` **95 passed**；
-完整 backend pytest **558 passed, 7 xfailed**；`python -m compileall app tests` 通過（見 PR 回報）。
+完整 backend pytest（整合分支）**603 passed, 0 xfailed**；`python -m compileall app tests` 通過（見 PR 回報）。
 
 ## 7. 已知限制與主線整合點
 
-- **未新增／不存在的 REST 端點**（依 fetch 到的 `SunvidWong/w2-integration` 為準，之後合併再補）：
-  - `create_review`：reviews router 只有 `GET /reviews/queue`、`GET /reviews/{id}`、
-    `POST /reviews/{id}/verdict`、`POST /renders/{id}/vlm-review`、`GET /episodes/{ep}/audit-report`，
-    **沒有** public `POST /reviews`，所以沒有這個工具。
-  - `produce_episode`（`POST /episodes/{ep}/produce`）：pipeline router 目前沒有此路由（一鍵跑完一集
-    尚未 merge），列待後續。
+- **未新增／不存在的 REST 端點**（依 `SunvidWong/w2-integration` 為準）：
   - `lipsync`（`POST /audio/lipsync` 目前固定回 501 `lipsync_planned`，P1）未暴露成工具。
-  - `GET /agents/connections`、`POST /api-keys`、`POST /webhooks`、`GET /assets/{id}`（二進位）、
-    `GET /episodes/{ep}/artifacts/{id}/content`（二進位下載）未暴露；MCP 只回 JSON metadata／URL。
+  - `POST /api-keys`、`GET /agents/connections`、`GET /assets/{id}`（admin／二進位）、`POST /webhooks`、
+    `GET /episodes/{ep}/artifacts/{id}/content`（二進位下載）未暴露；admin 路由不進 MCP（計劃書規定
+    admin token 只允許本機 REST），二進位下載請走 REST；MCP 只回 JSON metadata／URL。
+  - `POST /episodes/{ep}/produce` 已整合到 `produce_episode`，但目前是 202 `planned` stub，尚未排 job。
   - 未單獨暴露但 REST 已存在：`create_series`／`create_episode`／`GET /series/{id}`、
     `POST /episodes/{ep}/storyboard`、`POST /episodes/{ep}/dub`（等價 `dubbing_start`）、
     `GET /library/music`（可用 `list_audio_tracks` 過濾）、`POST /audio/dialogue-strategy`、

@@ -8,9 +8,9 @@ One compact specification per tool drives everything:
 
 Every path/method pair below was verified against the routers mounted by
 ``backend/app/main.py`` on ``SunvidWong/w2-integration`` (pipeline, generation,
-reviews, delivery, audio_api, training). Tools whose REST endpoint does not
-exist (for example a public ``POST /reviews`` or ``POST /api-keys`` admin
-route) are intentionally not defined here.
+reviews, delivery, audio_api, training, admin_api). Tools whose REST endpoint
+does not exist (for example ``POST /api-keys`` admin routes) are intentionally
+not defined here.
 
 Writes (``idempotency == "required"``) always take a required
 ``idempotency_key`` argument that is sent as the ``Idempotency-Key`` HTTP
@@ -470,6 +470,22 @@ add(
     idempotency="required",
 )
 
+add(
+    "produce_episode",
+    "POST",
+    "/episodes/{episode_id}/produce",
+    "Validate an episode and its current script version and return 202 planned "
+    "(the full produce orchestrator is not implemented yet; no jobs are queued).",
+    [
+        P("episode_id", "Episode id."),
+        B("until", "Optional target stage (<=40 chars).", max_len=40),
+        B("review", "Optional review mode (<=40 chars).", max_len=40),
+        B("priority", "Optional queue priority.", kind="integer", minimum=-100, maximum=1000, default=0, nullable=False),
+        B("expected_script_version", "Optional expected script version.", kind="integer", minimum=0),
+    ],
+    idempotency="required",
+)
+
 # ============================================================================
 # Generation / engines / jobs / providers / routes / usage
 # ============================================================================
@@ -654,6 +670,30 @@ add(
     "/reviews/{review_id}",
     "Fetch one review record (includes contact sheet URLs when present).",
     [P("review_id", "Review id.")],
+)
+
+add(
+    "create_review",
+    "POST",
+    "/reviews",
+    "Open a pending manual review row for one prompt/render/cut version "
+    "(verdicts still require submit_verdict).",
+    [
+        R("subject_type", "Review subject type.", enum=REVIEW_SUBJECT_TYPES),
+        R("subject_id", "Subject id.", min_len=1, max_len=200),
+        R("expected_version", "Optimistic lock version (subject current version).", kind="integer", minimum=1),
+        R("gate", "Review gate.", enum=REVIEW_GATES),
+        B("reason_code", "Optional structured reason code.", max_len=120),
+        B("tags", "Optional review tags.", kind="array", items="string", max_items=50, item_min_len=1, item_max_len=64),
+        B("notes", "Optional reviewer notes.", max_len=4000),
+        B("confidence", "Optional confidence 0..1.", kind="number", minimum=0, maximum=1),
+        B("evidence", "Optional evidence object.", kind="object"),
+        B("reviewer", "Optional reviewer identity.", max_len=200),
+        B("agent_name", "Optional agent name for provenance.", max_len=200),
+        B("model_name", "Optional model name for provenance.", max_len=200),
+        B("contact_sheet_url", "Optional contact sheet URL.", max_len=1024),
+    ],
+    idempotency="required",
 )
 
 add(

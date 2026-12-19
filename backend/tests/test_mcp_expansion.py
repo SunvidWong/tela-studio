@@ -197,6 +197,7 @@ def test_catalog_extends_mvp_without_renaming():
         "generate_script",
         "validate_script",
         "create_prompt_tasks",
+        "produce_episode",
         "list_engines",
         "probe_engine",
         "free_engine",
@@ -214,6 +215,7 @@ def test_catalog_extends_mvp_without_renaming():
         "get_usage",
         "list_reviews",
         "get_review",
+        "create_review",
         "submit_verdict",
         "vlm_review",
         "list_cuts",
@@ -260,8 +262,9 @@ def test_catalog_extends_mvp_without_renaming():
     ):
         assert name in TOOL_SCHEMAS
         assert name in REST_TOOLS
-    # No REST endpoint exists for public review creation on w2-integration.
-    assert "create_review" not in TOOL_SCHEMAS
+    # Public POST /reviews and POST /episodes/{ep}/produce now exist.
+    assert "create_review" in TOOL_SCHEMAS
+    assert "produce_episode" in TOOL_SCHEMAS
 
 
 def test_rest_specs_match_schemas_and_strictness():

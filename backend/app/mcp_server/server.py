@@ -47,7 +47,7 @@ INSTRUCTIONS = (
     "get_script, write_script, generate_script, validate_script, create_prompt_tasks), "
     "generation tools (list_engines, probe_engine, free_engine, render_shot, "
     "retake_shot, produce_render, list_jobs, cancel_job, set_job_priority, providers, "
-    "model routes, usage), review tools (list_reviews, get_review, submit_verdict, "
+    "model routes, usage), review tools (list_reviews, get_review, create_review, submit_verdict, "
     "vlm_review), delivery tools (cuts, tracks, assemble_episode, subtitles_episode, "
     "dialogue_check, deliver_episode, resolve_export, get_audit_report, artifacts) and "
     "audio/voice/dubbing/training/approval tools map one-to-one onto REST /api/v1. "
@@ -626,7 +626,7 @@ def create_server(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tela-studio-mcp",
-        description="Tela Studio MCP server (87 tools). Tokens are read from TELA_STUDIO_TOKEN, never CLI args.",
+        description="Tela Studio MCP server (89 tools). Tokens are read from TELA_STUDIO_TOKEN, never CLI args.",
     )
     parser.add_argument(
         "--transport",
