@@ -167,6 +167,23 @@ def add_review(
     return review_id
 
 
+def delivery_audit_report(client, ep=EP):
+    """Invoke Delivery's audit-report handler directly.
+
+    In the integrated app the reviews module owns GET /episodes/{ep}/audit-report
+    (include_delivery_router keeps the existing route), so delivery tests that
+    inspect the delivery audit document call the handler with app.state wired.
+    """
+
+    from types import SimpleNamespace
+
+    from app.delivery.routes import audit_report_route
+
+    user = SimpleNamespace(check=lambda _series_id: None)
+    request = SimpleNamespace(app=client.app)
+    return audit_report_route(request, ep, user)
+
+
 def seed_render(client, render_id, *, shot_id=SHOT, path=None, version=1, status="rendered"):
     with client.app.state.db.write() as db:
         db.execute(

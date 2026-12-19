@@ -4,6 +4,7 @@ from fastapi import FastAPI
 
 from .api.routes import router
 from .audio_api import include_audio_router
+from .delivery import include_delivery_router
 from .reviews.routes import router as reviews_router
 from .core.config import Settings, load_settings
 from .core.db import Database
@@ -42,6 +43,9 @@ def create_app(settings: Settings | None = None):
     app.include_router(router)
     app.include_router(pipeline_router)
     app.include_router(reviews_router)
+    # Reviews owns GET /episodes/{ep}/audit-report, so mount delivery after it
+    # (include_delivery_router only adds the delivery audit route when free).
+    include_delivery_router(app)
     include_audio_router(app)
     return app
 

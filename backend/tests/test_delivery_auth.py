@@ -1,5 +1,5 @@
 import pytest
-from fastapi import APIRouter
+from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 from test_delivery_support import (
     BASE,
@@ -11,9 +11,7 @@ from test_delivery_support import (
     provision_token,
 )
 
-from app.core.config import Settings
 from app.delivery import include_delivery_router
-from app.main import create_app
 
 
 @pytest.fixture
@@ -184,8 +182,11 @@ def test_rate_limit_and_daily_write_limit(dclient):
     assert blocked.json()["code"] == "rate_limited"
 
 
-def test_include_delivery_router_does_not_clobber_existing_audit_route(tmp_path):
-    app = create_app(Settings(data_root=tmp_path))
+def test_include_delivery_router_does_not_clobber_existing_audit_route():
+    # Test the conditional mount in isolation: any app that already owns
+    # GET /episodes/{ep}/audit-report (for example the reviews router mounted
+    # by create_app in the integrated app) keeps that route.
+    app = FastAPI()
     dummy = APIRouter(prefix="/api/v1")
 
     @dummy.get("/episodes/{ep}/audit-report")
@@ -198,5 +199,7 @@ def test_include_delivery_router_does_not_clobber_existing_audit_route(tmp_path)
         response = client.get(f"{BASE}/episodes/{EP}/audit-report")
         assert response.status_code == 200
         assert response.json() == {"source": "reviews", "episode_id": EP}
-        # Delivery routes are still mounted (401 without auth proves mounting, not 404).
-        assert client.get(f"{BASE}/episodes/{EP}/cuts").status_code == 401
+        spec_paths = client.get("/openapi.json").json()["paths"]
+    assert "get" in spec_paths["/api/v1/episodes/{ep}/audit-report"]
+    # Delivery routes are still mounted even when its audit route is skipped.
+    assert "/api/v1/episodes/{ep}/cuts" in spec_paths

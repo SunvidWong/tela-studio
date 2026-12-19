@@ -475,9 +475,19 @@ def _get_route_paths(app) -> set[str]:
 
 
 def include_delivery_router(app):
-    """Mount Delivery routes; skip audit-report if another router already owns it."""
+    """Mount Delivery routes; skip audit-report if another router already owns it.
 
+    Idempotent: calling it again on an app that already mounted Delivery (for
+    example the test fixtures that call ``include_delivery_router`` on an app
+    returned by ``create_app``) does not register duplicate routes.
+    """
+
+    state = getattr(app, "state", None)
+    if getattr(state, "delivery_router_mounted", False):
+        return app
     app.include_router(router)
     if "/api/v1/episodes/{ep}/audit-report" not in _get_route_paths(app):
         app.include_router(audit_router)
+    if state is not None:
+        state.delivery_router_mounted = True
     return app

@@ -11,6 +11,7 @@ from test_delivery_support import (
     approve_cut,
     create_approved_cut,
     create_cut,
+    delivery_audit_report,
     make_delivery_client,
     make_file,
     seed_audio_asset,
@@ -505,9 +506,7 @@ def test_deliver_injected_review_querier_and_audit_report(dclient):
     assert contexts[0]["series_id"] == SERIES
     assert body["audit_report"]["reviews"]["reviewers"] == ["fake-reviewer"]
 
-    report = dclient.get(f"{BASE}/episodes/{EP}/audit-report")
-    assert report.status_code == 200, report.text
-    doc = report.json()
+    doc = delivery_audit_report(dclient)
     assert doc["read_only"] is True
     assert doc["episode_id"] == EP
     assert doc["cut"]["id"] == cut["id"]
@@ -532,7 +531,7 @@ def test_deliver_injected_review_querier_and_audit_report(dclient):
 
     dclient.app.state.review_querier = None
     dclient.app.state.review_store = Store()
-    report2 = dclient.get(f"{BASE}/episodes/{EP}/audit-report").json()
+    report2 = delivery_audit_report(dclient)
     assert report2["reviews"]["q3"]["reviewer"] == "store-reviewer"
     assert report2["reviews"]["source"] == "injected"
     # Audit report is read-only: no new delivery receipts/events are created repeatedly.
@@ -584,9 +583,12 @@ def test_deliver_review_summary_from_core_review_table(dclient):
     assert review["by_gate"]["Q3"]["fail"] == 1
     assert review["by_gate"]["Q3"]["pass"] == 1
     assert review["by_gate"]["Q2"]["pass"] == 1
-    audit = dclient.get(f"{BASE}/episodes/{EP}/audit-report").json()
+    audit = delivery_audit_report(dclient)
     assert audit["reviews"]["reject_count"] == 1
     assert any(r["verdict"] == "fail" for r in audit["reviews"]["records"])
+    # The reviews module keeps ownership of the public audit-report route.
+    canonical = dclient.get(f"{BASE}/episodes/{EP}/audit-report").json()
+    assert isinstance(canonical["reviews"], list)
 
 
 def test_review_summary_tolerates_reviews_module_columns(dclient):
