@@ -45,6 +45,7 @@ $relativeDirs = @(
     'cache',
     'cache\pip',            # PIP_CACHE_DIR
     'cache\npm',            # npm_config_cache
+    'cache\node-compile-cache',  # NODE_COMPILE_CACHE（Node 24 npm 的編譯快取）
     'cache\hf',             # HF_HOME
     'cache\torch',          # TORCH_HOME
     'cache\cuda',           # CUDA_CACHE_PATH
