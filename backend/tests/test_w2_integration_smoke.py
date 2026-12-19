@@ -1,0 +1,426 @@
+"""Cross-module W2 integration smoke test (W1 core stack + pipeline + reviews).
+
+The W1 smoke test already covers core/providers/audio/engine/jobs. This file
+adds the W2 integration surface:
+
+1. the single FastAPI app mounts core, pipeline and reviews routers together
+   (no duplicate operation ids, no shadowed routes) and imports every module;
+2. the core ``0001_initial.sql`` migration, the pipeline ``ALTER``/new-table
+   helper and the reviews ``ALTER``/index helper compose in any order and stay
+   idempotent when re-run;
+3. a deterministic cross-module flow without any real LLM/VLM:
+   series -> episode -> script -> validate -> prompt tasks -> core
+   claim/submit -> reviews Q0 gate -> reviews Q2 queue -> verdict (optimistic
+   lock + idempotency) -> audit report -> shared event log.
+
+Only mocks/fakes are used; no ffmpeg, Ollama or tela binary is required.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from app.core.auth import provision
+from app.core.db import Database
+from app.pipeline import migrations as pipeline_migrations
+from app.reviews import migrations as review_migrations
+from app.reviews import repository
+from app.reviews.q0 import run_q0_gate
+from test_pipeline_support import make_valid_storyboard
+
+BASE = "/api/v1"
+
+GOOD_PROMPT = (
+    "integrated_multimodal_description:\n"
+    "3dsrx, Ollie hops across the sunny beach and spots a shell.\n"
+    "overall_soundscape: gentle ocean waves and seagulls.\n"
+    "non_diegetic_music: playful ukulele melody.\n"
+    "timeline: beats 0-4s, 4-8s, 8-12.25s."
+)
+
+
+def _token(client, agent, scopes, series):
+    holder = {}
+
+    with client.app.state.db.write() as db:
+        provision(
+            db,
+            agent,
+            list(scopes),
+            lambda token: holder.setdefault("token", token),
+            None if series is None else list(series),
+        )
+    return holder["token"]
+
+
+def _auth(token, **extra):
+    return {"Authorization": "Bearer " + token, **extra}
+
+
+def _columns(conn, table):
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _tables(conn):
+    return {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+
+
+def _indexes(conn, table):
+    return {row[1] for row in conn.execute(f"PRAGMA index_list({table})")}
+
+
+def _sse_events(response):
+    items = []
+    for line in response.text.splitlines():
+        if line.startswith("data: "):
+            items.append(json.loads(line[len("data: ") :]))
+    return items
+
+
+def _assert_composed_schema(db):
+    with db.connect() as conn:
+        tables = _tables(conn)
+        assert {"series", "episode", "shot", "prompt_task", "review"} <= tables
+        assert {"script_version", "reviews_schema"} <= tables
+
+        assert {"aspect", "style_lora", "rule_set_version", "sampling_preset",
+                "segment_count", "characters_json", "version"} <= _columns(conn, "series")
+        assert {"number", "title", "target_sentences_json", "priority",
+                "current_script_version"} <= _columns(conn, "episode")
+        assert {"position", "mode", "characters_json"} <= _columns(conn, "shot")
+        assert "payload_json" in _columns(conn, "prompt_task")
+
+        assert {"series_id", "status", "mode", "authoritative", "notes",
+                "agent_name", "model_name", "contact_sheet_url", "supersedes_id",
+                "updated_at"} <= _columns(conn, "review")
+        assert {"author_agent", "author_model"} <= _columns(conn, "render")
+        assert {"author_agent", "author_model"} <= _columns(conn, "episode_cut")
+
+        assert {"episode_series_number"} <= _indexes(conn, "episode")
+        assert {"review_queue_idx", "review_subject_idx", "review_series_idx"} <= _indexes(conn, "review")
+        assert "script_version_episode" in _indexes(conn, "script_version")
+
+        assert [row["name"] for row in conn.execute("SELECT name FROM migrations")] == [
+            "0001_initial.sql"
+        ]
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM reviews_schema WHERE name=?",
+                (review_migrations.SCHEMA_VERSION,),
+            ).fetchone()[0]
+            == 1
+        )
+
+
+def test_w2_app_mounts_core_pipeline_and_reviews(client):
+    response = client.get("/openapi.json")
+    assert response.status_code == 200
+    paths = response.json()["paths"]
+
+    # Core, pipeline and reviews routes are all present on the same app.
+    for path in (
+        BASE + "/health",
+        BASE + "/prompt-tasks/{id}/claim",
+        BASE + "/prompt-tasks/{id}",
+        BASE + "/events",
+        BASE + "/jobs",
+        BASE + "/series",
+        BASE + "/series/{series_id}/episodes",
+        BASE + "/episodes/{episode_id}/script",
+        BASE + "/episodes/{episode_id}/script:validate",
+        BASE + "/episodes/{episode_id}/prompt-tasks",
+        BASE + "/reviews/queue",
+        BASE + "/reviews/{id}",
+        BASE + "/reviews/{id}/verdict",
+        BASE + "/renders/{id}/vlm-review",
+        BASE + "/episodes/{ep}/audit-report",
+    ):
+        assert path in paths, path
+
+    operation_ids = [
+        operation["operationId"]
+        for methods in paths.values()
+        for operation in methods.values()
+        if isinstance(operation, dict) and "operationId" in operation
+    ]
+    assert len(operation_ids) == len(set(operation_ids))
+
+    # Health still answers with every router mounted.
+    assert client.get(BASE + "/health").json() == {"status": "ok"}
+
+    # Every W1/W2 backend module imports cleanly alongside the others.
+    import app.audio.contracts  # noqa: F401
+    import app.engine.mock  # noqa: F401
+    import app.mcp_server.tools  # noqa: F401
+    import app.pipeline.service  # noqa: F401
+    import app.providers.fake  # noqa: F401
+    import app.reviews.audit  # noqa: F401
+
+    # M0 Windows scripts were merged as plain assets and do not affect app setup.
+    repo_root = Path(__file__).resolve().parents[2]
+    for script in (
+        "setup-p-dirs.ps1",
+        "env.ps1",
+        "acl-probe.ps1",
+        "zero-c-scan.ps1",
+    ):
+        assert (repo_root / "scripts" / "windows" / script).is_file()
+
+
+def test_w2_schema_extensions_compose_and_are_idempotent(tmp_path):
+    # Order A: core init -> pipeline -> reviews -> both again.
+    first = Database(tmp_path / "first.db")
+    first.init()
+    with first.write() as conn:
+        pipeline_migrations.ensure_schema(conn)
+    review_migrations.ensure_schema(first)
+    with first.write() as conn:
+        pipeline_migrations.ensure_schema(conn)
+    review_migrations.ensure_schema(first)
+    _assert_composed_schema(first)
+
+    # Simulate a lost reviews schema marker: the helper must re-apply safely.
+    with first.write() as conn:
+        conn.execute("DELETE FROM reviews_schema")
+    review_migrations.ensure_schema(first)
+    with first.write() as conn:
+        pipeline_migrations.ensure_schema(conn)
+    _assert_composed_schema(first)
+
+    # Order B: reviews bootstraps core first, then pipeline runs.
+    second = Database(tmp_path / "second.db")
+    review_migrations.ensure_schema(second)
+    with second.write() as conn:
+        pipeline_migrations.ensure_schema(conn)
+        pipeline_migrations.ensure_schema(conn)
+    review_migrations.ensure_schema(second)
+    _assert_composed_schema(second)
+
+
+def test_w2_cross_module_series_script_prompt_reviews_flow(client):
+    writer = _token(client, "writer-bot", ["read", "produce"], ["s1"])
+    reviewer = _token(client, "human-reviewer", ["read", "review"], ["s1"])
+    outsider = _token(client, "outside-reader", ["read"], ["other-series"])
+
+    # 1. pipeline: series -> episode -> validate -> script.
+    series = client.post(
+        BASE + "/series",
+        json={
+            "id": "s1",
+            "name": "Ollie English",
+            "characters": ["ollie", "pinch"],
+            "style_lora": "3dsrx",
+        },
+        headers=_auth(writer),
+    )
+    assert series.status_code == 201, series.text
+    assert series.json()["audio_policy"] == "native"
+
+    episode = client.post(
+        BASE + "/series/s1/episodes",
+        json={
+            "id": "EP01",
+            "number": 1,
+            "title": "Beach day",
+            "target_sentences": ["Hello, Ollie!", "Good job!"],
+        },
+        headers=_auth(writer),
+    )
+    assert episode.status_code == 201, episode.text
+    assert [shot["id"] for shot in episode.json()["shots"]] == [
+        f"EP01-{index:02d}" for index in range(1, 10)
+    ]
+
+    script = make_valid_storyboard(
+        [f"EP01-{index:02d}" for index in range(1, 10)],
+        targets=("Hello, Ollie!", "Good job!"),
+        characters=("ollie", "pinch"),
+    )
+    script_json = script.model_dump(mode="json")
+
+    validated = client.post(
+        BASE + "/episodes/EP01/script:validate",
+        json={"script": script_json},
+        headers=_auth(writer),
+    )
+    assert validated.status_code == 200, validated.text
+    assert validated.json()["valid"] is True
+    assert validated.json()["error_count"] == 0
+
+    stored = client.put(
+        BASE + "/episodes/EP01/script",
+        json={"expected_version": 0, "source": "manual", "script": script_json},
+        headers=_auth(writer),
+    )
+    assert stored.status_code == 200, stored.text
+    assert stored.json()["version"] == 1
+
+    # 2. pipeline: prompt task work orders for one shot.
+    created = client.post(
+        BASE + "/episodes/EP01/prompt-tasks",
+        json={"type": "video", "shot_ids": ["EP01-01"]},
+        headers=_auth(writer),
+    )
+    assert created.status_code == 201, created.text
+    task = created.json()["tasks"][0]
+    task_id = task["id"]
+    assert task["status"] == "open"
+    assert task["payload"]["rules"]["required_source"] == "h3-prompt-writing"
+    assert task["payload"]["rules"]["audio_policy"] == "native"
+    assert task["payload"]["rules"]["music_instruction"] == "low volume under the dialogue"
+    assert task["payload"]["timeline"]["end_frame"] == 294
+    assert task["payload"]["seconds"] == pytest.approx(12.25)
+
+    # 3. core: claim with lease and submit provenance through the same schema.
+    claim = client.post(
+        f"{BASE}/prompt-tasks/{task_id}/claim",
+        headers=_auth(writer, **{"Idempotency-Key": "w2-claim-1"}),
+    )
+    assert claim.status_code == 200, claim.text
+    grant = claim.json()
+
+    submission = {
+        "lease_token": grant["lease_token"],
+        "expected_version": grant["expected_version"],
+        "source": "h3-prompt-writing",
+        "skill_version": "2026-11",
+        "nonce": grant["nonce"],
+        "signature": grant["signature"],
+        "prompt": GOOD_PROMPT,
+        "provider": "ollama",
+        "model": "qwen3.5:27b",
+    }
+    submitted = client.put(
+        f"{BASE}/prompt-tasks/{task_id}",
+        json=submission,
+        headers=_auth(writer, **{"Idempotency-Key": "w2-submit-1"}),
+    )
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["status"] == "submitted"
+    assert submitted.json()["expected_version"] == 2
+
+    # Pipeline work-order view still sees payload/prompt after core submission.
+    listed = client.get(
+        BASE + "/episodes/EP01/prompt-tasks", headers=_auth(writer)
+    )
+    assert listed.status_code == 200, listed.text
+    listed_task = next(
+        item for item in listed.json()["tasks"] if item["id"] == task_id
+    )
+    assert listed_task["prompt"] == GOOD_PROMPT
+    assert listed_task["payload"]["script_version"] == 1
+
+    # 4. reviews: Q0 gate runs against the pipeline prompt task + core provenance.
+    q0 = run_q0_gate(client.app.state.db, task_id)
+    assert q0.passed is True and q0.blocked is False
+    assert q0.review_id
+    assert q0.evidence["series_audio_policy"] == "native"
+    assert {check.name: check.status.value for check in q0.checks}["structure"] == "pass"
+
+    # 5. reviews: open a pending Q2 review, read the queue with series scope.
+    with client.app.state.db.write() as db:
+        pending = repository.open_review(db, "prompt", task_id, "Q2")
+    assert pending.status.value == "pending"
+    assert pending.expected_version == 2
+    assert pending.series_id == "s1"
+
+    queue = client.get(
+        BASE + "/reviews/queue",
+        params={"gate": "Q2", "subject_type": "prompt"},
+        headers=_auth(reviewer),
+    )
+    assert queue.status_code == 200, queue.text
+    assert [item["id"] for item in queue.json()] == [pending.id]
+
+    # A token scoped to another series sees nothing.
+    scoped_out = client.get(
+        BASE + "/reviews/queue",
+        params={"gate": "Q2"},
+        headers=_auth(outsider),
+    )
+    assert scoped_out.status_code == 200
+    assert scoped_out.json() == []
+
+    # 6. reviews: verdict with optimistic lock + Idempotency-Key.
+    verdict = {
+        "expected_version": 2,
+        "verdict": "pass",
+        "subject_type": "prompt",
+        "subject_id": task_id,
+        "gate": "Q2",
+        "reason_code": "looks_good",
+        "tags": ["ok"],
+        "notes": "dialogue and timeline reviewed",
+        "confidence": 0.9,
+        "evidence": {"checked": ["prompt"]},
+        "reviewer": "alice",
+    }
+    decided = client.post(
+        f"{BASE}/reviews/{pending.id}/verdict",
+        json=verdict,
+        headers=_auth(reviewer, **{"Idempotency-Key": "w2-verdict-1"}),
+    )
+    assert decided.status_code == 200, decided.text
+    record = decided.json()
+    assert record["status"] == "decided"
+    assert record["verdict"] == "pass"
+    assert record["expected_version"] == 2
+    assert record["agent_name"] == "human-reviewer"
+
+    replay = client.post(
+        f"{BASE}/reviews/{pending.id}/verdict",
+        json=verdict,
+        headers=_auth(reviewer, **{"Idempotency-Key": "w2-verdict-1"}),
+    )
+    assert replay.status_code == 200
+    assert replay.json() == record
+
+    stale = client.post(
+        f"{BASE}/reviews/{pending.id}/verdict",
+        json=verdict,
+        headers=_auth(reviewer, **{"Idempotency-Key": "w2-verdict-2"}),
+    )
+    assert stale.status_code == 409
+    assert stale.json()["code"] == "already_decided"
+
+    # 7. reviews: audit report aggregates Q0 auto + Q2 human verdicts.
+    audit = client.get(
+        BASE + "/episodes/EP01/audit-report", headers=_auth(reviewer)
+    )
+    assert audit.status_code == 200, audit.text
+    report = audit.json()
+    assert report["episode_id"] == "EP01"
+    assert report["series_id"] == "s1"
+    assert report["total_reviews"] == 2
+    assert report["by_status"]["decided"] == 2
+    assert report["pending_review_ids"] == []
+    assert report["gates"]["Q0"]["total"] == 1
+    assert report["gates"]["Q0"]["verdicts"]["pass"] == 1
+    assert report["gates"]["Q2"]["total"] == 1
+    assert report["gates"]["Q2"]["verdicts"]["pass"] == 1
+    assert report["q3"]["approved"] is False
+    assert report["q3"]["delivery_blocked"] is True
+    assert {item["id"] for item in report["reviews"]} == {q0.review_id, pending.id}
+
+    # 8. shared event log: pipeline, core and reviews all append to it.
+    stream = client.get(BASE + "/events?since=0", headers=_auth(writer))
+    assert stream.status_code == 200
+    events = _sse_events(stream)
+    kinds = [item["type"] for item in events]
+    assert "episode.created" in kinds
+    assert "script.version_created" in kinds
+    assert "prompt_task.opened" in kinds
+    assert "prompt_task.claimed" in kinds
+    assert "prompt_task.submitted" in kinds
+    assert "review.recorded" in kinds
+    assert "review.needed" in kinds
+    assert "review.decided" in kinds
+    cursors = [item["cursor"] for item in events]
+    assert cursors == sorted(cursors) and len(cursors) == len(set(cursors))
+    assert all(item.get("series_id") == "s1" for item in events)
