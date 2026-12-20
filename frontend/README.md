@@ -231,6 +231,7 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 ## 已知限制
 
 - 沒有真實後端整合測試（依指示不發真 HTTP、不引入重測試框架）；`npm run smoke` 只驗 SSR／import／mock 形狀、fake fetch 的 Http client 路徑／header／body 與純函式；未啟動後端、未實際驗證 live 回應內容。
+- **無瀏覽器 E2E**：目前前端驗證僅 `npm run typecheck`、`npm run build`、`npm run smoke`（Vite SSR＋mock 形狀＋fake fetch，0 次真 HTTP）；未引入 Playwright／Cypress，也沒有真實瀏覽器 E2E 測試或 CI job。
 - 瀏覽器跨來源打後端需後端 CORS 允許（`TELA_CORS_ORIGINS`，預設只允許 localhost:5173／127.0.0.1:5173）；建議使用同源 `/api/v1`（Vite dev proxy 或後端直接提供 dist）。跨來源時 `GET /assets` 的分頁 headers 未 expose（見上節）。
 - `EventSource` 不能帶 `Authorization` header，因此 live SSE 以 fetch stream 實作；若後端需要在反向代理層終止 SSE，請確認 proxy 不緩衝 `text/event-stream`。
 - artifact 內容下載需要 `Authorization`；`<a href>` 直連不會帶 token，剪輯 artifacts 只提供路徑提示與 fetch 文字預覽；`/assets` 與 W4 `/library/assets` 的縮圖／內容皆為 fetch + Authorization → blob URL 預覽（含影片／音檔／圖片／文字／二進位下載），blob URL 生命週期由 `BlobUrlRegistry` 管理；token 永不放 URL。

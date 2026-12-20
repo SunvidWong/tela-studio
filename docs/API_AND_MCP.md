@@ -2,7 +2,7 @@
 
 本文件以**實際程式碼**為準（`backend/app/main.py` 實際掛載的 routers 與各 `router.py`／`routes_*.py` 的路由定義），整理 REST `/api/v1` 端點、認證與 scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（`tela-studio`）與前端 live 模式。設計規格見 [`tela-h3-development-plan.md`](tela-h3-development-plan.md)；完成度與仍 mock 的範圍見 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md)。
 
-> 文件掃描基準：`main` @ `e682e0e`（PR #45；含 PR #40–#45：M0 final、W4 consistency、W4 real smoke、deploy verify、W5 real adapters、M0 cleanup，以及 PR #32–#39）。實際路由統計：166 個 (method, path)、133 個 OpenAPI paths（含重複掛載／別名；`/openapi.json` 在 `main` @ `8244e66` Windows smoke 實測 133 paths）。若之後新增路由，以 `backend/app/**` 與 `/openapi.json` 為準。
+> 文件掃描基準：`origin/main` @ `e09a51e`（PR #49 驗收報告合併；**產品碼與部署提交仍為 `e682e0e`（PR #45）**；`e682e0e` 已含 PR #40–#45：M0 final、W4 consistency、W4 real smoke、deploy verify、W5 real adapters、M0 cleanup，以及 PR #32–#39；`e682e0e..main` 其後僅 docs 變更）。實際路由統計：166 個 (method, path)、133 個 OpenAPI paths（含重複掛載／別名；`/openapi.json` 在 `e682e0e` 部署驗證（`DEPLOY-VERIFY-FINAL.md` §W5）與 2026-12-20 驗收 Windows 重跑均實測 133 paths／166 個 method-path pairs）。若之後新增路由，以 `backend/app/**` 與 `/openapi.json` 為準。
 
 ## 1. 基本資訊
 

@@ -32,7 +32,7 @@
 - **前端**：15 頁工作台；`VITE_API_MODE=mock`（預設，不發網路請求）與 `live`（15 頁皆有 live 分支或明確 mock 標示；W4 已接 Library 角色卡／場景卡／模型註冊／上傳與資產／license／聲音卡 PATCH／同意 metadata／Skill PATCH／Operations 唯讀；未接區塊標示「後端待接」）。
 - **MCP**：`tela-studio` 90 工具（7 個 MVP 提示詞閉環工具＋83 個 REST 對應工具，含 `produce_episode`／`get_production`）；預設 base URL 對齊後端 8000。
 - **音訊／訓練真實 adapter（W5）**：`TELA_AUDIO_ADAPTER_MODE`／`TELA_<CAP>_ADAPTER_MODE`＝`mock|http|command`（music／sfx／tts／voice design／clone）、`TELA_TRAINING_ADAPTER`／`TELA_TRAINER_ADAPTER`／`TELA_EVALUATOR_ADAPTER`／`TELA_BAKER_ADAPTER`＝`mock|command`；未設定時仍為 deterministic fake。實際模型（ACE-Step 1.5、Qwen3-TTS、VoxCPM2、外部 trainer／`tela quantize --lora`）**尚未安裝／未真跑**，目前僅以 MockTransport／注入 runner 測試。
-- **Windows M0／部署**：`scripts/windows/**`（P: 目錄、env、工具／模型搬移、ACL 探測、C: 掃描、工具驗證、tela 探測、部署腳本、Ollama 切 P:、M0 decisions／final／cleanup），已在 `gpu-host` 實測。M0 final：H3 模型補齊（10 檔／125,762,930,583 bytes／無 symlink）、舊 C: 資料備份到 `<archive-root>` 後清理、整個 `<tela-root>` ACL 收緊、停用 17 個非必要背景排程。M0 cleanup：再備份清理 51 項殘留（468,989 檔／53,385,884,451 bytes／回收約 40.68 GB，C: free 261.53 GB）、Machine/User PATH 指向 P: 工具、allowlist 28 entries。**最新完整部署驗證紀錄**：`main` @ `8244e66`（`748 passed, 2 skipped`；見 [`scripts/windows/DEPLOY-VERIFY-FINAL.md`](scripts/windows/DEPLOY-VERIFY-FINAL.md) 最新節；PR #44／#45 之後的內容以該檔最新節為準）。
+- **Windows M0／部署**：`scripts/windows/**`（P: 目錄、env、工具／模型搬移、ACL 探測、C: 掃描、工具驗證、tela 探測、部署腳本、Ollama 切 P:、M0 decisions／final／cleanup），已在 `gpu-host` 實測。M0 final：H3 模型補齊（10 個模型／權重檔＋3 個 manifest JSON，共 13 檔／125,762,930,583 bytes／無 symlink）、舊 C: 資料備份到 `<archive-root>` 後清理、整個 `<tela-root>` ACL 收緊、停用 17 個非必要背景排程。M0 cleanup：再備份清理 51 項殘留（468,989 檔／53,385,884,451 bytes／回收約 40.68 GB，C: free 261.53 GB）、Machine/User PATH 指向 P: 工具、allowlist 28 entries。**最新完整部署驗證紀錄**：`main` @ `e682e0e`（`360 檔／6,535,744 bytes`、Windows `783 passed, 2 skipped in 212.48s`；見 [`scripts/windows/DEPLOY-VERIFY-FINAL.md`](scripts/windows/DEPLOY-VERIFY-FINAL.md) §W5；`e682e0e..main` 其後僅 docs 變更（PR #46–#49），部署 commit 仍 `e682e0e`）。
 - **真機驗證（W4 real smoke，2026-12-20）**：`tela doctor` `ok=true`、`missing_components=[]`；`tela serve`（P: preset `m0-fl2va-pruned-int8.txt`）ready 40.3–54.3s；真實首幀 512x512 PNG 4.47s；真實短影片 39 frames／1.625s／512x512 h264（SSE 69 events）；`DELETE /v1/videos/{id}` 對 queued／in_progress／completed 皆成功；`/free` 約 16.1s；Ollama `qwen3-vl:8b` chat（12.98s）與 vision（166.99s）經 `OllamaProvider`／`ProviderRouter` 成功。詳見 [`scripts/windows/REAL-SMOKE-REPORT.md`](scripts/windows/REAL-SMOKE-REPORT.md)。
 - **仍是 mock／P1／待驗證**：音訊／訓練真實模型與線上服務未安裝未真跑、`ProviderRuntime` 開機仍只註冊 `FakeProvider`（`OllamaProvider` 已真機直連驗證但未做開機自動註冊）、Resolve Bridge 腳本（`planned`）、lip sync（501）、多語言翻譯配音、Whisper 預設未配置、線上 VLM provider 未用真 key、`tela` 預設 preset 期待的 v1.3 checkpoint 與 2D Image VAE 仍缺（目前用 P: presets）、長片 12.25s／整集 render 尚未在主機跑、TelaOllama 未實機 reboot 驗證、無每日自動備份、部分 C: 資料保留（.agent-b／Agent A Agent C runtime／桌面程式等）、全局 `TELA_*` env 未設定（指令須 dot-source `env.ps1`）。完整清單見 [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md)。
 
@@ -55,7 +55,7 @@ TELA_DATA_ROOT=/tmp/tela-data python -m uvicorn app.main:app --host 127.0.0.1 --
 
 - 後端 port 預設 **8000**（`TELA_PORT` 可覆寫；計劃書舊值 7860 未採用）。`Settings.data_root` 在 Windows 預設 `<tela-root>`，其他 OS 預設 `~/.tela`，`TELA_DATA_ROOT` 可覆寫，但 **`C:` 會被拒絕**。
 - `GET /api/v1/health` 免認證（回 `{"status":"ok"}`）；其餘 `/api/v1` 端點需 `Authorization: Bearer <token>`（API key 由 admin 透過 `POST /api/v1/api-keys` 建立，或以 `app.core.auth.provision` 發放；明文只在建立回應出現一次）。FastAPI 預設另提供 `/docs` 與 `/openapi.json`。
-- 測試全部以 mock／fake 執行，不需 GPU、tela、Ollama 或網路（音訊／訓練真實 adapter 測試用 `httpx.MockTransport`／注入 runner／假 subprocess）。目前 `backend/tests` 共 86 個測試檔；W5 adapter 本機（macOS Python 3.12 venv）紀錄 **785 passed**；Windows 真機最新紀錄為 `main` @ `8244e66` **748 passed, 2 skipped**（見 `DEPLOY-VERIFY-FINAL.md` 最新節）。
+- 測試全部以 mock／fake 執行，不需 GPU、tela、Ollama 或網路（音訊／訓練真實 adapter 測試用 `httpx.MockTransport`／注入 runner／假 subprocess）。目前 `backend/tests` 共 86 個測試檔；W5 adapter 本機（macOS Python 3.12 venv）紀錄 **785 passed**（驗收 2026-12-20 獨立實跑 785 passed in 96.01s）；Windows 真機最新紀錄為 `main` @ `e682e0e` **783 passed, 2 skipped in 212.48s**（驗收獨立重跑 783 passed, 2 skipped in 214.54s；見 `DEPLOY-VERIFY-FINAL.md` §W5）。
 
 ### 2. 前端（React + Vite + TypeScript）
 
@@ -67,7 +67,7 @@ npm ci
 npm run dev          # http://127.0.0.1:5173；/api 代理到後端（預設 127.0.0.1:8000）
 npm run typecheck    # tsc --noEmit
 npm run build        # tsc --noEmit + vite build → dist/
-npm run smoke        # Vite SSR 冒煙（不發真 HTTP）
+npm run smoke        # Vite SSR 冒煙（不發真 HTTP；目前無瀏覽器 E2E／Playwright 測試）
 ```
 
 - 預設 `VITE_API_MODE=mock`（不發任何網路請求）。要連後端時在 `frontend/.env.local` 設 `VITE_API_MODE=live`、`VITE_API_BASE_URL=/api/v1`，token 於「設定」或「Agent 與 API」頁輸入（只存 localStorage，顯示遮罩）。詳見 [`frontend/README.md`](frontend/README.md)。
@@ -92,7 +92,7 @@ tela-studio-mcp --transport stdio                             # 安裝後可用�
 主機設定摘要：
 - 工作排程 `TelaOllama`（AtStartup／SYSTEM）以 `<tela-root>\tools\ollama\ollama.exe serve` 在 `127.0.0.1:11434` 提供 3 個模型；stop→start 循環已驗證，**AtStartup 實機 reboot 尚未驗證**。
 - tela CLI 在 `<tela-root>\tools\tela\bin\tela.exe`（0.5.20）；Machine PATH 已含 `<tela-root>\tools\{python,python\Scripts,node,git\cmd,ffmpeg\bin,tela\bin,ollama}`，新 session 的 `tela`／`ffmpeg`／`git`／`python`／`node`／`npm`／`ollama` 都解析到 P:。但**全域 `TELA_*` 變數未設定**，專案指令仍須先 `. '<tela-root>\scripts\windows\env.ps1' -Quiet`（否則 `tela doctor` 會讀預設 `D:\Models\ComfyUI` 並回 `ok=false`）。
-- 模型目錄 `<tela-root>\models\h3`（`TELA_MODELS`）：3 checkpoints、1 text encoder、2 VAEs、2 LoRAs（10 檔／125,762,930,583 bytes、無 symlink、`self_contained=true`）；`tela doctor --json` `ok=true`、`abi_version=5`、`missing_components=[]`。內建 default preset 指定的 `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` 全機找不到（未假造），請用 P: preset（`<tela-root>\config\tela-presets\m0-fl2va-pruned-int8.txt` 或 `m0-singularity-ref2va-v2.txt`）；2D Image VAE `minimax_h3_image_vae_fp16.safetensors` 仍缺（image 模式 fallback 3D video VAE）。
+- 模型目錄 `<tela-root>\models\h3`（`TELA_MODELS`）：3 checkpoints、1 text encoder、2 VAEs、2 LoRAs（10 個模型／權重檔＋3 個 manifest JSON，共 13 檔／125,762,930,583 bytes、無 symlink、`self_contained=true`）；`tela doctor --json` `ok=true`、`abi_version=5`、`missing_components=[]`。內建 default preset 指定的 `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` 全機找不到（未假造），請用 P: preset（`<tela-root>\config\tela-presets\m0-fl2va-pruned-int8.txt` 或 `m0-singularity-ref2va-v2.txt`）；2D Image VAE `minimax_h3_image_vae_fp16.safetensors` 仍缺（image 模式 fallback 3D video VAE）。
 - `<tela-root>` ACL 已收緊（Protected=True；只留 `gpu-host\user`、`SYSTEM`、`Administrators` FullControl），`secrets` 維持收緊未放大；C: 舊資料備份在 `<archive-root>\`（`c-drive-cleanup-20261220-0545`、`c-drive-cleanup-final-20261220-080510`），**尚未有每日自動備份**。
 - 細節、回滾與故障排查見 [`docs/OPERATIONS-P-WORKBENCH.md`](docs/OPERATIONS-P-WORKBENCH.md)。
 
@@ -176,7 +176,7 @@ docs/                  # 開發計劃書 v4.7、拓撲圖、運維／API／狀�
 - **VLM／Whisper**：VLM 僅影子模式；本地 Ollama `qwen3-vl:8b` vision 已在 real smoke 直連驗證（166.99s），但 `/renders/{id}/vlm-review` 預設未配置 route／env 時仍回 503 `vlm_not_configured`；線上 VLM 未用真 key（需白名單）。Whisper 需 `TELA_WHISPER_CMD` 或注入 provider，預設未配置，字幕／台詞核對會明確回報「無 transcript 來源」。
 - **P1**：口型同步（`POST /audio/lipsync` 固定 501 `lipsync_planned`）、多語言翻譯配音與時間重排、線上音樂／TTS／Dubbing 供應商實際 key 接入、Webhook、MCP resources/prompts、多卡 GPU、角色 embedding、A/B 盲審提交端點、artifact／render 刪除等。
 - **Windows 維運**：`TelaOllama` 的 AtStartup 尚未經實機 reboot 驗證；無每日自動備份／還原驗證（Operations API 唯讀）；C: 仍保留桌面 App 與 Agent A Agent C runtime（`C:\Users\user\AppData\Local\agent-c` 10.67 GB）、`.agent-b`、Agent B、C:\Python314 等（allowlist 28 entries 記錄，未停用）；全域 `TELA_*`／`TMP` 等未重導（專案指令須 dot-source `env.ps1`）。
-- **CI**：`backend`（Python 3.12：`ruff check .` gating lint＋安裝 ffmpeg＋compileall＋pytest）、`frontend`（Node 22：npm ci＋build）、`detect-windows-scripts`＋`windows-scripts`（PowerShell 語法＋YAML）；沒有 coverage 上傳、沒有 Windows backend/frontend 測試。PR #44／#45 與 merge 後 `main` @ `e682e0e` 的 CI run 皆成功（`gh run list`，2026-12-20）。
+- **CI**：`backend`（Python 3.12：`ruff check .` gating lint＋安裝 ffmpeg＋compileall＋pytest）、`frontend`（Node 22：npm ci＋build）、`detect-windows-scripts`＋`windows-scripts`（PowerShell 語法＋YAML）；沒有 coverage 上傳、沒有 Windows backend/frontend 測試、**沒有瀏覽器 E2E job**（前端目前僅 TypeScript／build／SSR smoke（假 fetch），無 Playwright／Cypress 依賴）。PR #44／#45 與 merge 後 `main` @ `e682e0e` 的 CI run 皆成功（`gh run list`，2026-12-20）。
 
 ## 注意事項
 
