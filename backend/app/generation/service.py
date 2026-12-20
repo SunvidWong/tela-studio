@@ -1294,13 +1294,15 @@ class GenerationService:
         self._ready()
         return self.rt.tela_serve.logs(tail)
 
-    async def tela_serve_start(self, profile: TelaServeProfile | None = None) -> dict[str, Any]:
+    def tela_serve_start(self, profile: TelaServeProfile | None = None) -> dict[str, Any]:
         self._ready()
         manager = self.rt.tela_serve
         target = manager.default_profile if profile is None else profile
         # Same profile while the process is alive and ready -> reused; a
         # changed profile or a dead process -> restarted.
-        return await manager.ensure_running(target)
+        # Runs in the background so a hanging start never blocks uvicorn
+        # shutdown / lifespan; callers poll GET /engines/tela/serve.
+        return manager.request_start(target)
 
     async def tela_serve_stop(self, reason: str = "api") -> dict[str, Any]:
         self._ready()

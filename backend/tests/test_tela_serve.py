@@ -7,6 +7,7 @@ binary or real network listener is required.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import time
@@ -69,6 +70,7 @@ class FakeProc:
         exit_code: int | None = None,
         *,
         stubborn: bool = False,
+        exit_delay: float = 0.0,
     ) -> None:
         self.pid = pid
         self.returncode = exit_code
@@ -76,6 +78,7 @@ class FakeProc:
         self.terminated = False
         self.killed = False
         self.stubborn = stubborn
+        self.exit_delay = max(0.0, float(exit_delay))
         self._done = asyncio.Event()
         if exit_code is not None:
             self._done.set()
@@ -84,19 +87,23 @@ class FakeProc:
         await self._done.wait()
         return self.returncode
 
+    def _finish(self, code: int) -> None:
+        if self.returncode is None:
+            self.returncode = code
+        self._done.set()
+
     def terminate(self) -> None:
         self.terminated = True
         if self.stubborn:
             return
-        if self.returncode is None:
-            self.returncode = -15
-        self._done.set()
+        if self.exit_delay > 0 and self.returncode is None:
+            asyncio.get_running_loop().call_later(self.exit_delay, self._finish, -15)
+            return
+        self._finish(-15)
 
     def kill(self) -> None:
         self.killed = True
-        if self.returncode is None:
-            self.returncode = -9
-        self._done.set()
+        self._finish(-9)
 
 
 class FakeJob:
@@ -1517,3 +1524,142 @@ def test_log_ring_caps_unterminated_partial_line():
     ring.feed("\n")
     line = ring.lines()[0]
     assert len(line) <= 10 and line.endswith("...")
+
+
+async def test_queued_start_is_cancelled_when_stop_arrives():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=9520 + i)
+        procs.append(proc)
+        return proc
+
+    gate = asyncio.Event()
+
+    async def blocked_probe(base_url: str) -> HealthProbe:
+        await gate.wait()
+        return HealthProbe(True, "ready")
+
+    manager, calls, _clock = make_manager(factory, probe=blocked_probe)
+    manager._terminate_grace = 0.05
+    profile = TelaServeProfile(preset="p.txt", ready_timeout=5)
+    first = asyncio.create_task(manager.start(profile))
+    await _wait_until(lambda: bool(procs))
+    second = asyncio.create_task(manager.start(profile))
+    await asyncio.sleep(0.05)
+    started_at = time.monotonic()
+    stopped = await asyncio.wait_for(manager.stop("stop"), timeout=2.0)
+    assert time.monotonic() - started_at < 1.0
+    assert stopped["state"] == "stopped"
+    for task in (first, second):
+        with pytest.raises(TelaServeError) as excinfo:
+            await asyncio.wait_for(task, timeout=1.0)
+        assert excinfo.value.code == "start_cancelled"
+    assert len(procs) == 1 and len(calls) == 1
+    assert procs[0].terminated is True
+    assert pending_serve_tasks() == []
+
+
+async def test_stop_during_profile_switch_aborts_new_start():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=9530 + i, exit_delay=0.25 if i == 1 else 0.0)
+        procs.append(proc)
+        return proc
+
+    manager, calls, _clock = make_manager(factory, probe=ready_after(0))
+    manager._terminate_grace = 2.0
+    await manager.start(TelaServeProfile(preset="a.txt", ready_timeout=5))
+    switch_task = asyncio.create_task(
+        manager.ensure_running(TelaServeProfile(preset="b.txt", ready_timeout=5))
+    )
+    await _wait_until(lambda: procs[0].terminated, timeout=1.0)
+    started_at = time.monotonic()
+    stopped = await asyncio.wait_for(manager.stop("stop"), timeout=2.0)
+    elapsed = time.monotonic() - started_at
+    assert elapsed < 1.5, f"stop waited for the new start ({elapsed:.2f}s)"
+    assert stopped["state"] == "stopped"
+    with pytest.raises(TelaServeError) as excinfo:
+        await asyncio.wait_for(switch_task, timeout=1.0)
+    assert excinfo.value.code == "start_cancelled"
+    assert len(procs) == 1 and len(calls) == 1
+    assert procs[0].returncode is not None
+    assert manager.status()["pid"] is None
+    assert pending_serve_tasks() == []
+
+
+async def test_crashed_process_without_job_does_not_signal_old_pid():
+    kill_calls: list[int] = []
+
+    async def record_kill(pid: int) -> None:
+        kill_calls.append(pid)
+
+    proc = FakeProc(pid=9545)
+
+    async def spawn(argv, env, cwd):
+        return proc, None
+
+    manager = TelaServeManager(
+        executable="tela",
+        default_profile=TelaServeProfile(preset="p.txt"),
+        spawn=spawn,
+        health_probe=ready_after(0),
+        is_port_free=lambda host, port: True,
+        platform="win32",
+        kill_tree=record_kill,
+    )
+    await manager.start()
+    proc.returncode = 7
+    proc._done.set()
+    await manager.stop("crashed")
+    assert kill_calls == []
+    assert proc.terminated is False
+    assert manager.status()["state"] == "stopped"
+
+
+def test_keyboard_interrupt_is_reraised_after_cleanup():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=9550 + i)
+        procs.append(proc)
+        return proc
+
+    manager, _calls, _clock = make_manager(factory, probe=ready_after(0))
+    manager._terminate_grace = 0.05
+
+    def interrupt_after_spawn(proc):
+        raise KeyboardInterrupt()
+
+    manager._detect_pgid = interrupt_after_spawn  # type: ignore[method-assign]
+    loop = asyncio.new_event_loop()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            loop.run_until_complete(manager.start(TelaServeProfile(preset="p.txt")))
+        assert procs[0].terminated is True
+        assert manager.status()["state"] == "stopped"
+        assert manager._start_abort is None
+        assert manager._proc is None
+    finally:
+        loop.close()
+
+
+async def test_start_failed_detail_error_is_redacted():
+    secret = "sk-detail-secret-999"
+    profile = TelaServeProfile(preset="p.txt", env=(("HF_AUTH", secret),))
+
+    def factory(i: int) -> FakeProc:
+        return FakeProc(pid=9560 + i)
+
+    async def exploding_probe(base_url: str) -> HealthProbe:
+        raise RuntimeError(f"boom with {secret}")
+
+    manager, _calls, _clock = make_manager(factory, probe=exploding_probe)
+    manager._terminate_grace = 0.05
+    with pytest.raises(TelaServeError) as excinfo:
+        await manager.start(profile)
+    err = excinfo.value
+    assert err.code == "start_failed"
+    assert secret not in json.dumps(err.to_dict(), ensure_ascii=False)
+    assert secret not in str(manager.status())

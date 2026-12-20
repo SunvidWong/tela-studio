@@ -292,8 +292,8 @@ CATALOG: tuple[TelaIssue, ...] = (
         code="lora_not_found",
         category="model",
         pattern=(
-            r"lora not found|lora[\s\S]{0,80}?(?:file )?not found|"
-            r"(?:missing|cannot find)[\s\S]{0,80}?lora"
+            r"lora(?:\s+file)?\s+not found|no such lora|missing lora|"
+            r"cannot find (?:the )?lora\b|lora[\s\S]{0,40}?(?:path|file)\s+not found"
         ),
         title="LoRA 文件找不到",
         detail="启动参数或请求里的 LoRA 路径/名称在磁盘上找不到。",
@@ -800,7 +800,8 @@ CATALOG: tuple[TelaIssue, ...] = (
         category="runtime",
         pattern=(
             r"(?:http|status|code|error)[\s_:=\-]{0,3}\(?\s*404\b|\b404\s+(?:not found|no route)\b|"
-            r"\bno route\b|unknown endpoint|model[\s\S]{0,40}?not found"
+            r"\bno route\b|unknown endpoint|(?:^|\n)\s*model not found\b|"
+            r"\bmodel not found:\s*\S+"
         ),
         title="引擎接口或模型不存在",
         detail="请求的路径/模型名在引擎上不存在，或该版本没有这个端点。",

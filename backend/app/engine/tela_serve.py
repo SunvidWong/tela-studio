@@ -1109,6 +1109,10 @@ class TelaServeManager:
         self._start_abort: asyncio.Event | None = None
         self._start_abort_reason: str | None = None
         self._start_aborted_by_stop = False
+        self._stop_generation = 0
+        self._pending_start_requests = 0
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._last_start_action: str | None = None
         self._start_ready_task: asyncio.Task[Any] | None = None
         self._start_exit_task: asyncio.Task[Any] | None = None
         self._pid: int | None = None
@@ -1156,6 +1160,17 @@ class TelaServeManager:
         self._start_abort_reason = reason
         event.set()
 
+    def _abort_if_stale(self, generation: int, stage: str) -> None:
+        """Raise start_cancelled when a stop happened since ``generation``."""
+        if self._stop_generation != generation:
+            self._start_aborted_by_stop = True
+            raise TelaServeError(
+                "start_cancelled",
+                f"tela serve start was cancelled ({stage})",
+                status=409,
+                detail={"reason": "stop", "stage": stage},
+            )
+
     def _tree_id(self, pid: int | None) -> int | None:
         if pid is None:
             return None
@@ -1167,11 +1182,22 @@ class TelaServeManager:
         if self._state is ServeState.READY and not self._alive():
             self._notify_base_url(None)
             return ServeState.FAILED
+        if self._pending_start_requests > 0 and self._state is not ServeState.STARTING:
+            return ServeState.STARTING
         return self._state
 
     @property
     def ready(self) -> bool:
         return self._effective_state() is ServeState.READY
+
+    def _is_ready_process(self) -> bool:
+        """True when the live process is ready (ignores pending start requests)."""
+        return self._state is ServeState.READY and self._alive()
+
+    @property
+    def active_profile(self) -> TelaServeProfile | None:
+        """Currently active launch profile (None while stopped/failed)."""
+        return self._active_profile
 
     @property
     def base_url(self) -> str | None:
@@ -1206,6 +1232,8 @@ class TelaServeManager:
             "platform": self._platform,
             "log_lines": len(self._logs),
             "log_capacity": self._logs.capacity,
+            "pending_starts": self._pending_start_requests,
+            "last_action": self._last_start_action,
         }
         if action:
             payload["action"] = action
@@ -1483,7 +1511,17 @@ class TelaServeManager:
             log_timeout=0.5,
         )
 
-    async def _start_locked(self, profile: TelaServeProfile) -> dict[str, Any]:
+    async def _start_locked(
+        self, profile: TelaServeProfile, *, generation: int | None = None
+    ) -> dict[str, Any]:
+        if generation is None:
+            generation = self._stop_generation
+
+        def check_stale(stage: str) -> None:
+            if self._stop_generation != generation:
+                self._start_aborted_by_stop = True
+                raise _StartAborted("stop")
+
         abort_event = asyncio.Event()
         self._start_abort = abort_event
         self._start_abort_reason = None
@@ -1492,6 +1530,7 @@ class TelaServeManager:
         proc: Any = None
         job: Any = None
         try:
+            check_stale("queued")
             if self._proc is not None:
                 if self._alive():
                     await self._stop_locked("restart")
@@ -1504,6 +1543,7 @@ class TelaServeManager:
             elif self._job_object is not None:
                 self._terminate_job(self._job_object)
                 self._job_object = None
+            check_stale("old_process_stopped")
             self._state = ServeState.STARTING
             self._last_error = None
             self._ready_at = None
@@ -1542,6 +1582,7 @@ class TelaServeManager:
                     "[serve] launch: " + " ".join(redact_command(argv)), self._secrets
                 )
             )
+            check_stale("before_spawn")
             try:
                 proc, job = await self._spawn(argv, env, self._cwd)
             except FileNotFoundError as exc:
@@ -1588,6 +1629,7 @@ class TelaServeManager:
             self._pgid = self._detect_pgid(proc)
             self._started_at = self._clock()
             self._profile_key = profile.key()
+            check_stale("after_spawn")
             self._log_task = asyncio.create_task(
                 self._read_logs(proc), name="tela-serve-logs"
             )
@@ -1690,6 +1732,15 @@ class TelaServeManager:
             self._clear_active_profile()
             self._notify_base_url(None)
             raise
+        except (KeyboardInterrupt, SystemExit):
+            await self._cancel_task(ready_task)
+            await self._cancel_task(exit_task)
+            if proc is not None and self._proc is proc:
+                await self._cleanup_resources(proc, job, capture_logs=False, log_timeout=0.2)
+            self._state = ServeState.STOPPED
+            self._clear_active_profile()
+            self._notify_base_url(None)
+            raise
         except BaseException as exc:
             await self._cancel_task(ready_task)
             await self._cancel_task(exit_task)
@@ -1716,7 +1767,7 @@ class TelaServeManager:
                     "explanation": explanation.to_dict(),
                     "hints": list(explanation.hints),
                     "logs_tail": tail,
-                    "error": f"{type(exc).__name__}: {exc}",
+                    "error": redact_text(f"{type(exc).__name__}: {exc}", self._secrets),
                 },
             )
             self._state = ServeState.FAILED
@@ -1731,28 +1782,114 @@ class TelaServeManager:
                 self._start_abort = None
                 self._start_abort_reason = None
 
-    async def start(self, profile: TelaServeProfile | None = None) -> dict[str, Any]:
+    def request_start(self, profile: TelaServeProfile | None = None) -> dict[str, Any]:
+        """Queue a start in the background and return immediately (API 202).
+
+        The returned snapshot shows ``state="starting"`` (``pending_starts``
+        >= 1) even before the task acquires the lifecycle lock; callers poll
+        :meth:`status` until ``state`` is ``ready``/``failed``/``stopped`` and
+        ``pending_starts`` is back to 0.
+        """
         target = profile or self.default_profile
         if not isinstance(target, TelaServeProfile):
             target = TelaServeProfile.from_mapping(target)  # type: ignore[arg-type]
-        async with self._get_lock():
-            return await self._start_locked(target)
+        loop = asyncio.get_running_loop()
+        generation = self._stop_generation
+        self._pending_start_requests += 1
+        task = loop.create_task(
+            self._run_background_start(target, generation),
+            name="tela-serve-bg-start",
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return {
+            **self._status_locked(action="starting"),
+            "requested_profile": target.summary(),
+        }
 
-    async def ensure_running(self, profile: TelaServeProfile | None = None) -> dict[str, Any]:
+    async def _run_background_start(
+        self, target: TelaServeProfile, generation: int
+    ) -> None:
+        try:
+            status = await self.ensure_running(target, _generation=generation)
+            self._last_start_action = status.get("action")
+        except asyncio.CancelledError:
+            self._last_start_action = "cancelled"
+            raise
+        except TelaServeError as exc:
+            if exc.code == "start_cancelled":
+                self._last_start_action = "cancelled"
+            else:
+                self._last_start_action = "failed"
+                if self._last_error is None:
+                    self._last_error = exc.to_dict()
+                    self._state = ServeState.FAILED
+                self._clear_active_profile()
+                self._notify_base_url(None)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.exception("background tela serve start failed")
+            self._last_start_action = "failed"
+            self._state = ServeState.FAILED
+            self._last_error = {
+                "code": "start_failed",
+                "message": redact_text(f"{type(exc).__name__}: {exc}", self._secrets),
+                "hints": ["查看服务日志后重试。"],
+            }
+            self._clear_active_profile()
+            self._notify_base_url(None)
+        finally:
+            self._pending_start_requests = max(0, self._pending_start_requests - 1)
+            task = asyncio.current_task()
+            if task is not None:
+                self._background_tasks.discard(task)
+
+    async def _drain_background_starts(self, timeout: float = 2.0) -> None:
+        tasks = [task for task in self._background_tasks if not task.done()]
+        if not tasks:
+            return
+        _done, pending = await asyncio.wait(tasks, timeout=timeout)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def start(
+        self,
+        profile: TelaServeProfile | None = None,
+        *,
+        _generation: int | None = None,
+    ) -> dict[str, Any]:
+        target = profile or self.default_profile
+        if not isinstance(target, TelaServeProfile):
+            target = TelaServeProfile.from_mapping(target)  # type: ignore[arg-type]
+        generation = self._stop_generation if _generation is None else _generation
+        async with self._get_lock():
+            self._abort_if_stale(generation, "queued")
+            return await self._start_locked(target, generation=generation)
+
+    async def ensure_running(
+        self,
+        profile: TelaServeProfile | None = None,
+        *,
+        _generation: int | None = None,
+    ) -> dict[str, Any]:
         """Reuse a ready process on the same profile; otherwise (re)start."""
         target = profile or self.default_profile
         if not isinstance(target, TelaServeProfile):
             target = TelaServeProfile.from_mapping(target)  # type: ignore[arg-type]
+        generation = self._stop_generation if _generation is None else _generation
         async with self._get_lock():
+            self._abort_if_stale(generation, "queued")
             alive = self._alive()
             same_profile = self._profile_key == target.key()
-            if alive and self.ready and same_profile:
+            if alive and self._is_ready_process() and same_profile:
                 return self._status_locked(action="reused")
             if alive:
                 reason = "profile_changed" if not same_profile else "restart"
                 await self._stop_locked(reason)
+                self._abort_if_stale(generation, "old_process_stopped")
                 self._restarts += 1
-                status = await self._start_locked(target)
+                status = await self._start_locked(target, generation=generation)
                 status["action"] = "restarted"
                 return status
             had_previous = (
@@ -1760,9 +1897,10 @@ class TelaServeManager:
                 or self._state is ServeState.FAILED
                 or self._proc is not None
             )
+            self._abort_if_stale(generation, "before_start")
             if had_previous:
                 self._restarts += 1
-            status = await self._start_locked(target)
+            status = await self._start_locked(target, generation=generation)
             status["action"] = "restarted" if had_previous else "started"
             return status
 
@@ -1809,15 +1947,20 @@ class TelaServeManager:
         return self._status_locked(action="stopped")
 
     async def stop(self, reason: str = "api") -> dict[str, Any]:
+        self._stop_generation += 1
         self._request_start_abort("stop")
         async with self._get_lock():
             aborted = self._start_aborted_by_stop
             self._start_aborted_by_stop = False
             if self._proc is None and self._job_object is None:
                 if aborted:
-                    return self._status_locked(action="stopped")
-                return await self._stop_locked(reason)
-            return await self._stop_locked(reason)
+                    result = self._status_locked(action="stopped")
+                else:
+                    result = await self._stop_locked(reason)
+            else:
+                result = await self._stop_locked(reason)
+        await self._drain_background_starts()
+        return self._status_locked(action=result.get("action"))
 
     shutdown = stop
 
@@ -1841,6 +1984,7 @@ class TelaServeManager:
             raise TelaServeError(
                 "invalid_request", "job_id is required", status=422, detail={"field": "job_id"}
             )
+        generation = self._stop_generation
         job_id = job_id.strip()
         cancel_fn = getattr(adapter, "cancel_video", None)
         if not callable(cancel_fn):
@@ -1894,6 +2038,7 @@ class TelaServeManager:
         if not force_restart:
             return failure
         async with self._get_lock():
+            self._abort_if_stale(generation, "cancel_restart")
             active = self._active_profile
             if not self._alive() or active is None:
                 return {
@@ -1901,9 +2046,10 @@ class TelaServeManager:
                     "note": "no running tela serve process to restart; API cancel was not confirmed",
                 }
             await self._stop_locked("cancel_fallback")
+            self._abort_if_stale(generation, "cancel_old_stopped")
             self._restarts += 1
             try:
-                await self._start_locked(active)
+                await self._start_locked(active, generation=generation)
                 restarted = True
                 restart_error = None
             except TelaServeError as exc:

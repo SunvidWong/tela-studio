@@ -96,7 +96,7 @@ def tela_serve_logs(request: Request, user: Reader, tail: int = Query(default=10
     return _rt(request).service.tela_serve_logs(tail)
 
 
-@router.post("/engines/tela/serve/start")
+@router.post("/engines/tela/serve/start", status_code=202)
 async def tela_serve_start(
     request: Request,
     user: AdminOnly,
@@ -105,7 +105,7 @@ async def tela_serve_start(
     service = _rt(request).service
     try:
         profile = None if body is None else TelaServeProfile.from_mapping(body.model_dump())
-        return await service.tela_serve_start(profile)
+        return service.tela_serve_start(profile)
     except TelaServeError as exc:
         raise _serve_error(exc) from exc
     except ValueError as exc:
