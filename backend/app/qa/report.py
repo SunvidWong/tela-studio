@@ -263,6 +263,17 @@ def build_report_dict(run: Any, *, artifacts: dict[str, str] | None = None) -> d
     layers[config.LAYER_BASELINE]["baseline"] = baseline_info
     spec = run.spec
     media = run.media
+    # Manifest/export specs can point at an expected subtitle file instead of
+    # inline cues; the structure pass loads those cues into events.subtitles.
+    # Report the effective expected count rather than only len(spec.subtitles)
+    # (which is 0 for file-backed expected subtitles).
+    expected_subtitle_count = len(spec.subtitles)
+    if not expected_subtitle_count:
+        subtitle_events = events.get("subtitles") if isinstance(events, dict) else None
+        if isinstance(subtitle_events, dict):
+            loaded_expected = subtitle_events.get("expected")
+            if isinstance(loaded_expected, list):
+                expected_subtitle_count = len(loaded_expected)
     report: dict[str, Any] = {
         "schema_version": config.QA_SCHEMA_VERSION,
         "tool": {"name": config.TOOL_NAME, "version": config.TOOL_VERSION},
@@ -288,7 +299,7 @@ def build_report_dict(run: Any, *, artifacts: dict[str, str] | None = None) -> d
             "duration_sec": spec.resolved_duration_sec(),
             "notes": list(run.spec_info.get("notes") or []),
             "shots": len(spec.shots),
-            "subtitles": len(spec.subtitles),
+            "subtitles": expected_subtitle_count,
             "audio_events": len(spec.audio_events),
             "dialogue": len(spec.dialogue),
             "subtitles_file": spec.subtitles_file,

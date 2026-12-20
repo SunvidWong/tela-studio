@@ -207,6 +207,15 @@ class Scheduler:
             with self._lock:
                 self._tokens.pop(job.id, None)
 
+    @staticmethod
+    def _rollback_prepared(prepared: Any) -> None:
+        rollback = getattr(prepared, "rollback", None) if prepared is not None else None
+        if callable(rollback):
+            try:
+                rollback()
+            except Exception:
+                pass
+
     def _engine_for(self, job: Job) -> EngineAdapter:
         name = job.payload.get("engine") or self.default_engine
         if name is None and len(self.engines) == 1:
@@ -311,6 +320,9 @@ class Scheduler:
                 except NotFound:
                     pass
             if barrier_lost:
+                if not barrier_done.is_set():
+                    barrier_done.wait(cfg.cancel_grace)
+                self._rollback_prepared(box2.get("prepared"))
                 self._free(engine)
                 return RunOutcome(
                     self.queue.store.get(job.id),
@@ -320,6 +332,7 @@ class Scheduler:
             if barrier_timed_out:
                 if not barrier_done.is_set():
                     barrier_done.wait(cfg.cancel_grace)
+                self._rollback_prepared(box2.get("prepared"))
                 self._free(engine)
                 barrier_still_running = not barrier_done.is_set()
                 failed = self.queue.fail(
@@ -346,12 +359,7 @@ class Scheduler:
             except NotFound:
                 cancelled_now = True
             if cancel.cancelled or cancelled_now:
-                rollback = getattr(prepared, "rollback", None) if prepared is not None else None
-                if callable(rollback):
-                    try:
-                        rollback()
-                    except Exception:
-                        pass
+                self._rollback_prepared(prepared)
                 self._free(engine)
                 return RunOutcome(self.queue.mark_cancelled(job.id, token), "cancelled", result)
         rollback = getattr(prepared, "rollback", None) if prepared is not None else None
@@ -361,6 +369,33 @@ class Scheduler:
             result_payload.update(updates)
         try:
             done_job = self.queue.complete(job.id, token, result_payload)
+        except VersionConflict:
+            # A cancel request (or another metadata update) raced with
+            # complete()'s compare-and-set even after its internal retries.
+            # Re-check the stored flag and settle the job instead of leaving
+            # it stuck in running.
+            try:
+                current = self.queue.store.get(job.id)
+            except NotFound:
+                current = None
+            if (
+                current is not None
+                and current.state is JobState.RUNNING
+                and current.cancel_requested
+            ):
+                self._rollback_prepared(prepared)
+                self._free(engine)
+                return RunOutcome(
+                    self.queue.mark_cancelled(job.id, token),
+                    "cancelled",
+                    result,
+                )
+            if callable(rollback):
+                try:
+                    rollback()
+                except Exception:
+                    pass
+            raise
         except Exception:
             if callable(rollback):
                 try:
@@ -368,6 +403,12 @@ class Scheduler:
                 except Exception:
                     pass
             raise
+        if done_job.state is JobState.CANCELLED:
+            # complete() found a pending cancel_requested and settled the job
+            # as cancelled: roll back any prepared sidecar/artifacts.
+            self._rollback_prepared(prepared)
+            self._free(engine)
+            return RunOutcome(done_job, "cancelled", result)
         self._last_group = job.group_key or spec.group_key
         return RunOutcome(done_job, "succeeded", result)
 

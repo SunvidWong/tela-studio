@@ -141,6 +141,12 @@ FFPROBE_ENV: Final = "TELA_FFPROBE"
 WHISPER_MODEL_ENV: Final = "TELA_QA_WHISPER_MODEL"
 WHISPER_DEFAULT_MODEL: Final = "base"
 
+# Input sanity bounds --------------------------------------------------------
+# Reject absurd manifest/spec frame counts (e.g. a 400-digit integer that would
+# overflow float conversion) with a clear QAError instead of a traceback.
+# 10,000,000 frames is ~115 hours at 24 fps: far beyond any real deliverable.
+MAX_SANE_FRAME_COUNT: Final = 10_000_000
+
 # Tool timeouts --------------------------------------------------------------
 DEFAULT_TIMEOUT_SEC: Final = 120.0
 MAX_TIMEOUT_SEC: Final = 3600.0

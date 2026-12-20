@@ -140,7 +140,7 @@ tela-video-qa ../path/to/EP01_full_subs.mp4 --expected expected.yaml --json --ou
 2. **Tela delivery manifest**（`delivery_id`／`video`／`deliverables`）：
    - 讀 `video.expected_duration_sec`（或 `duration_sec`）、`expected_frames`（或 `frame_count`）、`has_audio`、`burned_in`；
    - 交付物路徑優先解析 manifest 同目錄下的 `relative`（驗證解析後仍在交付包內，拒絕絕對路徑與逃出包外的 `..`／symlink），其次才退回舊 `path`；搬移交付包後不會誤讀舊機原路徑。
-   - 讀 `deliverables.full_subs.path`（作為建議影片路徑）、`deliverables.srt.path`（設成**期望** `subtitles_file`，不寫內聯 cues，保持 `expected_source=file`；要對帳交付 sidecar 請另給不同路徑的 `--subtitles`／`observed_subtitles_file`，若把 manifest 同一份 SRT 再傳給 `--subtitles` 會觸發同源檢查而只給 `WARN`，不會自比 PASS）；manifest 列出的 SRT 缺失、損壞或空檔時不再 `SKIP`（非燒錄模式為硬 `FAIL`；`burned_in` 模式至少 `WARN` 待人工並註明）；若 manifest 的 `deliverables` 含 `srt` 但解析不出可用路徑（相對路徑非法／無 `path`），也記為字幕來源錯誤（非燒錄模式 `FAIL`、燒錄模式 `WARN`）。manifest 的數值欄位（`expected_frames`／`expected_duration_sec` 等）非有限數（`Infinity`／`NaN`）或型別錯誤時視為輸入錯誤（CLI 退出碼 `2`），不會 traceback。
+   - 讀 `deliverables.full_subs.path`（作為建議影片路徑）、`deliverables.srt.path`（設成**期望** `subtitles_file`，不寫內聯 cues，保持 `expected_source=file`；要對帳交付 sidecar 請另給不同路徑的 `--subtitles`／`observed_subtitles_file`，若把 manifest 同一份 SRT 再傳給 `--subtitles` 會觸發同源檢查而只給 `WARN`，不會自比 PASS）；manifest 列出的 SRT 缺失、損壞或空檔時不再 `SKIP`（非燒錄模式為硬 `FAIL`；`burned_in` 模式至少 `WARN` 待人工並註明）；若 manifest 的 `deliverables` 含 `srt` 但解析不出可用路徑（相對路徑非法／無 `path`），也記為字幕來源錯誤（非燒錄模式 `FAIL`、燒錄模式 `WARN`）。manifest 的數值欄位（`expected_frames`／`expected_duration_sec` 等）非有限數（`Infinity`／`NaN`）、型別錯誤、或 `expected_frames`／`frame_count` 超出合理上界（`MAX_SANE_FRAME_COUNT = 10,000,000` 幀，包含超大整數如 400 位數，避免 `OverflowError`）時視為輸入錯誤（CLI 退出碼 `2`），不會 traceback。
    - `burned_in=true` 時 `subtitles_mode=burned_in`；manifest 沒有每顆鏡頭 offset，因此會加註「無法對帳切點位置，請提供 Resolve export timeline」。
 3. **通用 schema**：其餘 JSON／YAML。
 
@@ -171,7 +171,7 @@ tela-video-qa ../path/to/EP01_full_subs.mp4 --expected expected.yaml --json --ou
 | `audio_event_tolerance_sec` | `0.15` | 音訊事件可量測邊界容差 |
 | `hard_fail_audio_events` | `true` | 音訊事件缺失／越界是否硬失敗 |
 | `audio_sync_tolerance_sec` / `audio_sync_window_sec` | `0.1` / `0.5` | 配音起始偏移容差／尋找 onset 的窗口 |
-| `dialogue_similarity_threshold` / `dialogue_offset_tolerance_sec` | `0.6` / `0.75` | ASR 句相似度與起始偏移容差 |
+| `dialogue_similarity_threshold` / `dialogue_offset_tolerance_sec` | `0.6` / `0.75` | ASR 句相似度與起始偏移容差；對齊以時間單調（非交叉）且總距離最小的全域配對為準，整段字幕提前超過句距一半且相鄰句相似時仍選對行 |
 | `hard_fail_asr` | `false` | ASR 對齊預設只 WARN（可改 true） |
 | `vmaf_regression_tolerance` / `psnr_regression_tolerance_db` | `2.0` / `1.0` | 有基線每段數值時的退化容差 |
 | `baseline_min_vmaf` / `baseline_min_psnr_db` | `90.0` / `30.0` | 以基線影片為參考計算時的相似度下限 |
@@ -300,7 +300,7 @@ python -m pytest -q tests/test_qa_*.py
 python -m pytest -q
 ```
 
-- 測試檔案：`test_qa_support.py`（lavfi 合成影片輔助）、`test_qa_technical.py`、`test_qa_structure.py`、`test_qa_spec.py`、`test_qa_report_baseline.py`、`test_qa_cli.py`、`test_qa_robustness.py`（PR #51 複核 P1 迴歸：切點幀容差、強制字幕來源、基線參考摘要、部分輸出失敗）、`test_qa_round2.py`（第二輪 N1 無音軌基線／空基線、N2 顯式參考自比拒絕、N3 逐幀查詢失敗硬 FAIL）、`test_qa_p2.py`（N4 逾時可配置、N5 manifest SRT 缺失／損壞、N6 空字幕、N7 cut_count None、N8 重複台詞、N9 非 UTF-8 spec、多音軌固定 stream、0 時長／單幀／非零 PTS、交付包相對路徑、MOV/MP4 與 WebM/MKV 細分、VLM WARN 與 `--fail-on-warn`）、`test_qa_round3.py`（第三輪 R1 manifest SRT 同源、R2 宣告 SRT 無可用路徑、R3 近似重複台詞、R4 雙視頻軌＋雙音軌全項流映射、R5 timeout 非法值與 VMAF/PSNR 180 秒下限、R6 無時間戳裸流、R7 manifest 非有限數值）。
+- 測試檔案：`test_qa_support.py`（lavfi 合成影片輔助）、`test_qa_technical.py`、`test_qa_structure.py`、`test_qa_spec.py`、`test_qa_report_baseline.py`、`test_qa_cli.py`、`test_qa_robustness.py`（PR #51 複核 P1 迴歸：切點幀容差、強制字幕來源、基線參考摘要、部分輸出失敗）、`test_qa_round2.py`（第二輪 N1 無音軌基線／空基線、N2 顯式參考自比拒絕、N3 逐幀查詢失敗硬 FAIL）、`test_qa_p2.py`（N4 逾時可配置、N5 manifest SRT 缺失／損壞、N6 空字幕、N7 cut_count None、N8 重複台詞、N9 非 UTF-8 spec、多音軌固定 stream、0 時長／單幀／非零 PTS、交付包相對路徑、MOV/MP4 與 WebM/MKV 細分、VLM WARN 與 `--fail-on-warn`）、`test_qa_round3.py`（第三輪 R1 manifest SRT 同源、R2 宣告 SRT 無可用路徑、R3 近似重複台詞、R4 雙視頻軌＋雙音軌全項流映射、R5 timeout 非法值與 VMAF/PSNR 180 秒下限、R6 無時間戳裸流、R7 manifest 非有限數值）、`test_qa_round4.py`（第四輪 S1 整段提前且相鄰句相似的單調對齊、S2 manifest 報告 `expected.subtitles` 計數、S3 manifest 超大 `expected_frames` 上界與 CLI 退出碼 2）。
 - 全部媒體素材由 `ffmpeg -f lavfi`（`testsrc2`／`testsrc`／`mandelbrot`／`sine`／`anullsrc` 等）現場合成，**不依賴外部素材**；每段 2–6 秒、`ultrafast` 編碼，整套約 15–20 秒。
 - 沒有 ffmpeg／ffprobe 的環境，所有需要真實媒體的測試以 `@real_ffmpeg`（`pytest.mark.skipif`）跳過；純邏輯測試（schema 驗證、文字相似度／WER、SRT／ASS 解析、spec adapter、CLI 錯誤路徑）仍會執行。
 - 測試不需要 `scenedetect`、`faster-whisper`、VLM API key 或網路；VLM 以注入 fake reviewer 測試，ASR 以注入 fake transcriber 測試。

@@ -217,6 +217,40 @@ def test_retry_attempt_has_no_sidecar_until_success(env):
     ]
 
 
+def test_cancel_landing_during_complete_rolls_back_sidecar_and_settles(env):
+    """N2/N1: cancel racing complete() settles cancelled and removes sidecar."""
+    env.fast_scheduler()
+    submitted = _submit(env, key="race-cancel-complete").json()
+    job_id, render_id = submitted["job_id"], submitted["render_id"]
+    sidecar_path = env.runtime.output_dir / f"{render_id}.sidecar.json"
+    store = env.runtime.store
+    original = store.compare_and_set
+    injected = {"n": 0}
+
+    def racy(target_job, expected_version):
+        if target_job.state is JobState.SUCCEEDED and injected["n"] == 0:
+            injected["n"] += 1
+            current = store.get(target_job.id)
+            original(current.evolve(cancel_requested=True), current.version)
+        return original(target_job, expected_version)
+
+    store.compare_and_set = racy
+    outcome = env.run_job()
+    assert injected["n"] == 1
+    assert outcome is not None and outcome.state == "cancelled"
+    assert not sidecar_path.exists()
+    detail = env.get("reader", f"/jobs/{job_id}").json()
+    assert detail["status"] == "cancelled"
+    assert detail["render"]["status"] == "cancelled"
+    assert [e["type"] for e in detail["events"]] == [
+        "job.queued",
+        "job.started",
+        "job.failed",
+    ]
+    assert detail["events"][-1]["payload"]["state"] == "cancelled"
+    assert detail["events"][-1]["payload"]["cancelled"] is True
+
+
 def test_sidecar_invariant_stress_loop(env, monkeypatch):
     """Repeat the render/complete cycle and check the invariant every time."""
     env.fast_scheduler()

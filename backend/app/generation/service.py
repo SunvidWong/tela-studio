@@ -268,6 +268,20 @@ class GenerationService:
         doc = self._sidecar_doc(render, job, outcome.result)
         self._write_sidecar(path, doc)
 
+    def _cancel_pending(self, job: Job) -> bool:
+        """True when the scheduler token or stored job has a cancel pending."""
+        scheduler = getattr(self.rt, "scheduler", None)
+        if scheduler is not None and hasattr(scheduler, "cancel_requested"):
+            try:
+                if scheduler.cancel_requested(str(job.id)):
+                    return True
+            except Exception:
+                pass
+        try:
+            return bool(self.store.get(job.id).cancel_requested)
+        except Exception:
+            return False
+
     def prepare_sidecar(self, job: Job, result: RenderResult) -> PreparedSidecar | None:
         """Durably write the generation sidecar while the job is still running.
 
@@ -297,6 +311,11 @@ class GenerationService:
             existed = False
             previous = None
         mastering = self._master_render_audio(render, job, result)
+        if self._cancel_pending(job):
+            # A timeout / lease loss / cancel aborted the completion barrier
+            # while mastering ran. The file was not replaced: do not write a
+            # succeeded sidecar and do not leave an "applied" mastering result.
+            return None
         doc = self._sidecar_doc(render, job, result, audio_mastering=mastering)
         artifact = self._write_sidecar(path, doc)
         if artifact is None:
@@ -312,7 +331,7 @@ class GenerationService:
             if not data:
                 raise SidecarError(f"sidecar empty after write: {path}")
             digest, size = hashlib.sha256(data).hexdigest(), len(data)
-        return PreparedSidecar(
+        prepared = PreparedSidecar(
             path=str(path),
             sha256=digest,
             size=size,
@@ -321,6 +340,15 @@ class GenerationService:
             service=self,
             audio_mastering=mastering,
         )
+        if self._cancel_pending(job):
+            # Cancellation landed while the sidecar was written: roll it back
+            # immediately so an aborted job never leaves a succeeded sidecar.
+            try:
+                prepared.rollback()
+            except Exception:
+                pass
+            return None
+        return prepared
 
     def _master_render_audio(
         self,

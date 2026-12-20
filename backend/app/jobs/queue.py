@@ -163,17 +163,43 @@ class JobQueue:
     def complete(
         self, job_id: str, lease_token: str, result: Mapping[str, Any] | None = None, *, expected_version: int | None = None
     ) -> Job:
-        job = self._running(job_id, lease_token, expected_version)
-        done = job.evolve(
-            state=JobState.SUCCEEDED,
-            result=dict(result or {}),
-            consecutive_failures=0,
-            finished_at=self.clock(),
-            lease_token=None,
-            lease_expires_at=None,
-            cancel_requested=False,
-        )
-        return self.store.compare_and_set(done, job.version)
+        # A cancel_requested flag update (or another metadata update) may bump
+        # the document version between reading the running job and the CAS.
+        # Retry on the fresh document when no explicit expected_version pins
+        # the caller's snapshot; if a cancel request is pending, settle the
+        # job as cancelled instead of overwriting it with succeeded.
+        for attempt in range(3):
+            job = self._running(job_id, lease_token, expected_version)
+            if job.cancel_requested:
+                cancelled = job.evolve(
+                    state=JobState.CANCELLED,
+                    finished_at=self.clock(),
+                    lease_token=None,
+                    lease_expires_at=None,
+                    last_error="cancelled",
+                )
+                try:
+                    return self.store.compare_and_set(cancelled, job.version)
+                except VersionConflict:
+                    if expected_version is not None or attempt >= 2:
+                        raise
+                    continue
+            done = job.evolve(
+                state=JobState.SUCCEEDED,
+                result=dict(result or {}),
+                consecutive_failures=0,
+                finished_at=self.clock(),
+                lease_token=None,
+                lease_expires_at=None,
+                cancel_requested=False,
+            )
+            try:
+                return self.store.compare_and_set(done, job.version)
+            except VersionConflict:
+                if expected_version is not None or attempt >= 2:
+                    raise
+                continue
+        raise VersionConflict(f"{job_id}: complete conflict")
 
     def fail(
         self,

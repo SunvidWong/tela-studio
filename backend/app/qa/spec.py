@@ -22,6 +22,7 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
+from . import config
 from .models import (
     ExpectedSpec,
     QAError,
@@ -157,13 +158,45 @@ def _from_delivery_manifest(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
     def _manifest_number(value: Any, field_name: str) -> float | None:
         if value is None:
             return None
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(float(value))
-        ):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise QAError(f"invalid delivery manifest: {field_name} must be a finite number")
-        return float(value)
+        if isinstance(value, int):
+            try:
+                number = float(value)
+            except OverflowError:
+                raise QAError(
+                    f"invalid delivery manifest: {field_name} is out of range"
+                ) from None
+        else:
+            number = float(value)
+        if not math.isfinite(number):
+            raise QAError(f"invalid delivery manifest: {field_name} must be a finite number")
+        return number
+
+    def _manifest_frame_count(value: Any, field_name: str) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise QAError(f"invalid delivery manifest: {field_name} must be a finite number")
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise QAError(f"invalid delivery manifest: {field_name} must be a finite number")
+            if value <= 0:
+                return None
+            if value > config.MAX_SANE_FRAME_COUNT:
+                raise QAError(
+                    f"invalid delivery manifest: {field_name} {value:g} exceeds the maximum sane "
+                    f"frame count of {config.MAX_SANE_FRAME_COUNT}"
+                )
+            return int(value)
+        if value <= 0:
+            return None
+        if value > config.MAX_SANE_FRAME_COUNT:
+            raise QAError(
+                f"invalid delivery manifest: {field_name} exceeds the maximum sane frame count "
+                f"of {config.MAX_SANE_FRAME_COUNT} frames"
+            )
+        return int(value)
 
     duration_values = [
         _manifest_number(video_info.get(field_name), field_name)
@@ -177,7 +210,7 @@ def _from_delivery_manifest(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
         payload["duration_sec"] = duration
     video_payload: dict[str, Any] = {}
     frame_count_values = [
-        _manifest_number(video_info.get(field_name), field_name)
+        _manifest_frame_count(video_info.get(field_name), field_name)
         for field_name in ("expected_frames", "frame_count")
     ]
     frame_count = next(
