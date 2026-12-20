@@ -41,6 +41,7 @@ python -m pytest -q
   - FastAPI 預設 `/docs`、`/openapi.json` 可直接看路由。
 
 - MCP 相關測試：`python -m pytest tests/test_mcp_*.py -q`；MCP server 本機啟動見 `backend/app/mcp_server/README.md`（`TELA_STUDIO_API_URL` 預設已對齊後端 `Settings.port` 8000，可用 env 或 `--base-url` 覆寫）。
+- 測試規模（`main` @ `e682e0e`）：`backend/tests` 86 個測試檔、741 個 `def test_` 函式；W5 adapter 本機（macOS Python 3.12 venv）紀錄 785 passed，Windows 真機最新紀錄為 `main` @ `8244e66` 748 passed＋2 skipped（見 `scripts/windows/DEPLOY-VERIFY-FINAL.md` 最新節）。W5 音訊／訓練真實 adapter 測試全部使用 `httpx.MockTransport`／注入 runner／假 subprocess，不發真網路、不佔 GPU、不需要模型。
 
 ### 2.2 前端（React + Vite + TypeScript）
 
@@ -84,8 +85,8 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 
 ## 3. 分支、PR 與 CI
 
-- **Base branch**：`main`。工作分支命名沿用 `SunvidWong/<worker>-<scope>`（例：`SunvidWong/w4-docs`、`SunvidWong/w4-library`）。
-- **同步**：開工前 `git fetch origin main`；以最新 `origin/main` 為基礎（已含 PR #32–#37）。若在 worktree 工作，記得 worktree 共用同一個 `.git`，fetch 需要對 repo `.git` 目錄的寫入權限。
+- **Base branch**：`main`。工作分支命名沿用 `SunvidWong/<worker>-<scope>`（例：`SunvidWong/w5-adapters`、`SunvidWong/w5-m0-cleanup`、`SunvidWong/w5-final-report`）。
+- **同步**：開工前 `git fetch origin main`；以最新 `origin/main` 為基礎（目前基準 `e682e0e`，已含 PR #40–#45 與更早 PR #32–#39）。若在 worktree 工作，記得 worktree 共用同一個 `.git`，fetch 需要對 repo `.git` 目錄的寫入權限。
 - **Commit**：只 commit 自己負責的檔案；禁止提交 secrets／`.env`／快取／`.venv`／`node_modules`／`dist`／DB／模型／大型媒體（`.gitignore` 已排除大部分）。commit message 用英文祈使句（例：`W4 Docs: README, operations handbook, API/MCP guide, implementation status & developer guide`）。若 git 因 email 被拒，設定 noreply email 後重試（不要改全域 git 設定，若需要可只在該 repo／單次 commit 設定）。
 - **Push 與 PR**：
 
@@ -96,16 +97,16 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 
   PR base 用 `main`；**不要自行 merge**（由 coordinator 決定）；PR 建好後在 `worker_done` 回報 branch、commit SHA、PR URL、變更檔案、驗證結果與未解問題。
 - **CI（`.github/workflows/ci.yml`）**：PR 與 push 到 `main`／`SunvidWong/**`／`feature/**`／`w*` 會觸發：
-  1. `backend`：Python 3.12、`pip install -e ".[mcp,test]"`、安裝 ffmpeg、`compileall`、`pytest -q`。
+  1. `backend`：Python 3.12、`pip install -e ".[mcp,test]"`、`python -m ruff check .`（gating lint，`ruff==0.17.8`）、安裝 ffmpeg＋`fonts-dejavu-core`、`compileall`、`pytest -q`。
   2. `frontend`：Node 22、`npm ci`、`npm run build`。
   3. `detect-windows-scripts` → `windows-scripts`（`scripts/windows` 有 `.ps1` 時）：PowerShell 語法解析＋`scripts/ci/validate_yaml.py`。
-  - 沒有 lint／coverage／Windows backend 測試；PR 前請在本機先跑 `scripts/ci/run_backend_tests.sh` 與 `scripts/ci/run_frontend_build.sh`（或等效指令）。
+  - 沒有 coverage 上傳／Windows backend 測試；PR 前請在本機先跑 `scripts/ci/run_backend_tests.sh` 與 `scripts/ci/run_frontend_build.sh`（或等效指令）。最近 PR #44／#45 與 merge 後 `main` @ `e682e0e` CI 皆 success（2026-12-20）。
 - 修改 `scripts/windows/*.ps1` 時保留 **UTF-8 with BOM**；CI 只驗語法，實際 PowerShell 5.1 行為（BOM、中文路徑、`-EncodedCommand`）要在 Windows 主機驗證。
 
 ## 4. 多 agent／worktree 協作
 
-- 本專案以 **Agent A** 多 agent IDE 協作：每個 worker 在獨立 git worktree／分支工作（例：`w4-docs`、`w4-library`、`w4-produce-full`、`w4-ui-library`、`w4-reviews-auto`、`w4-delivery-real`、`w4-deploy-main`），以 PR 合併到 `main`。
-- 本次文件工作（W4 Docs，agent-b）只修改 `README.md`、`docs/**`、`CONTRIBUTING.md`；**不改** `backend/**`、`frontend/**`、`scripts/**`、`.github/**`。若在文件中發現程式／文件不一致，記錄於 `docs/IMPLEMENTATION_STATUS.md` §5 並在 `worker_done` 回報，不要越權改產品碼。
+- 本專案以 **Agent A** 多 agent IDE 協作：每個 worker 在獨立 git worktree／分支工作（例：`w4-docs`、`w4-library`、`w4-produce-full`、`w4-ui-library`、`w4-reviews-auto`、`w4-delivery-real`、`w4-deploy-main`、`w5-adapters`、`w5-m0-cleanup`、`w5-final-report`），以 PR 合併到 `main`。
+- 文件工作（W4 Docs／W5 Final docs，agent-b）只修改 `README.md`、`docs/**`、`CONTRIBUTING.md`（W5 另允許必要時 `frontend/README.md` 做文件準確性修正）；**不改** `backend/**`、`frontend/**`、`scripts/**`、`.github/**`。若在文件中發現程式／文件不一致，記錄於 `docs/IMPLEMENTATION_STATUS.md` §5 並在 `worker_done` 回報，不要越權改產品碼（例：`backend/app/generation/README.md` 的 `TELA_ENGINE_URL` 預設仍寫 8080，實際為 8765；`scripts/windows/README.md` 寫 13+ env，實際 19 個）。
 - 常見 worktree 邊界（避免互相覆蓋）：
   - backend 模組擁有者：`core`、`pipeline`、`generation`、`reviews`、`delivery`、`audio`／`audio_api`、`training`、`library`、`admin_api`、`production`、`mcp_server` 各自維護其 router／service／tests；跨模組整合（`main.py` 掛載順序、共用表）需協調。
   - 前端：`frontend/src/pages/live/*`、`components/*`、`lib/api.ts`／`backendTypes.ts` 由 UI worker 維護；README 的端點對照表由 UI worker 與 docs 同步（文件衝突時以實際 router 為準）。
@@ -131,6 +132,8 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 5. 部署前後跑 `zero-c-scan.ps1` 觀察 C:（`C:\Users\user` 的桌面程式背景寫入不算本專案，但要記錄與判讀）。
 6. 把結果更新到 `scripts/windows/DEPLOY-VERIFY-*.md`（若該檔案屬其他 worker 範圍，先在 PR／回報中說明，不要越權改）。
 
+> 最近一次完整紀錄：`main` @ `8244e66`（PR #43，見 `DEPLOY-VERIFY-FINAL.md` 最新節）：ruff 0、748 passed＋2 skipped、Job Object 真機 smoke 27/27、uvicorn/OpenAPI 133 paths、前端 build、C: 0 專案寫入。M0 final／cleanup 後 Machine PATH 已指 P: 工具，但**仍必須 dot-source `env.ps1`**（全域 `TELA_*` 未設定；`tela doctor` 未 dot-source 會讀 `D:\Models\ComfyUI` 回 `ok=false`）；tela serve 請用 P: preset（`config\tela-presets\m0-fl2va-pruned-int8.txt`）。
+
 ## 6. 常見問題（FAQ）
 
 | 問題 | 解法 |
@@ -140,6 +143,8 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 | `Invalid value for data_root: Choose a non-system data drive` | `Settings.data_root` 不接受 `C:`；用 `TELA_DATA_ROOT=/tmp/...`（或 P: 路徑）。 |
 | MCP 工具回 `unauthorized`／`forbidden` | 確認 `TELA_STUDIO_API_URL`（預設與後端同為 8000；若以 `TELA_PORT` 改 port 需同步）與 `TELA_STUDIO_TOKEN`；token scope 要含工具所需 scope；admin 工具需本機 admin token（不建議給 MCP）。 |
 | MCP 工具回 `vlm_not_configured` | 未配置 VLM：設 `review.vlm` route 或 `TELA_VLM_PROVIDER`／`TELA_VLM_MODEL`（本地 Ollama）；外部供應商需 `TELA_VLM_ALLOW_ONLINE=1`＋`TELA_VLM_ALLOWED_PROVIDERS`。 |
+| 音訊／訓練回 `adapter_not_configured`／`adapter_egress_blocked` | 檢查 `TELA_AUDIO_ADAPTER_MODE`／`TELA_<CAP>_ADAPTER_MODE`（預設 mock）與 `TELA_<CAP>_API_URL`／`TELA_<CAP>_CMD`；公開 URL 需 `TELA_AUDIO_ALLOW_ONLINE=1`；training 需 `TELA_TRAINING_ADAPTER=command` ＋ `TELA_TRAINER_CMD`／`TELA_EVALUATOR_CMD`（詳細 env 見 `docs/OPERATIONS-P-WORKBENCH.md` §3.3）。實際模型（ACE-Step／Qwen3-TTS／VoxCPM2／trainer）尚未安裝，不會有真實生成。 |
+| 真實 adapter 測試想連真 HTTP／真模型？ | 不要：repo 測試全部 mock／fake，使用 `httpx.MockTransport`、注入 runner、假 subprocess；真機 E2E 只在 gpu-host 由維運流程執行並寫報告。 |
 | 交付回 `delivery_gate_failed` | 看 `gates`／`reasons`：需有 frozen cut、tracks 未過期、Q3 通過、音訊 license／同意有效、素材可 materialize；未通過就不會交付。 |
 | 字幕沒有燒錄 | 檢查 ffmpeg 是否有 libass／`ass` filter；沒有時屬已知限制（`subtitle_burn_in_unsupported`），交付以 SRT／ASS sidecar＋複製影片並在回應標明。 |
 | `dialogue-check`／字幕回報無 transcript | 未配置 ASR：request 帶 `transcript`、注入 `app.state.whisper`／`transcriber`，或設 `TELA_WHISPER_CMD`；不會偽造結果。 |
@@ -159,15 +164,15 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 | `backend/app/reviews/` | Q0–Q3／Q1a、自動化、VLM 影子、audit report | Q2/Q3 不可自動放行；VLM 一定 shadow |
 | `backend/app/generation/` | 生成服務、引擎管理、providers/routes/usage API、worker | 掛載在 core 前；`GET /jobs` 形狀要保持相容 |
 | `backend/app/delivery/` | cuts/tracks、assemble、subtitles、dialogue、deliver、resolve export、audit | 路徑沙箱與 checksum 一致（LF 換行、POSIX 分隔線）；無 libass 要明確標示 |
-| `backend/app/audio/`、`audio_api/` | 音訊契約、timeline/mix/qa、音樂音效、聲音卡／同意、配音、審批 | license／consent 預設嚴格；adapter 目前 fake 要標明 |
-| `backend/app/training/` | 資料集快照、訓練 job、eval、Skill | 目前 fake adapters；promote／bake／export 的 gate 不可繞過 |
+| `backend/app/audio/`、`audio_api/` | 音訊契約、timeline/mix/qa、音樂音效、聲音卡／同意、配音、審批、W5 http／command adapters | license／consent 預設嚴格；預設仍是 fake adapter，真實模式需明確 env 且模型／服務未安裝未真跑，UI／文件要標明 |
+| `backend/app/training/` | 資料集快照、訓練 job、eval、Skill、W5 command adapters | 預設 fake adapters（可配置 command）；promote／bake／export 的 gate 不可繞過；實際 trainer／`tela quantize` 未安裝未真跑 |
 | `backend/app/library/`、`admin_api/` | Library CRUD／上傳／license／ops、api-keys／agents／assets／audit／CORS | 路徑限 `data_root`；admin 端點僅本機；assets 聚合視圖 |
 | `backend/app/production/` | 一鍵製作 orchestrator | 只到 `awaiting_human_review`；不可自動放行 Q2/Q3／freeze／deliver |
 | `backend/app/mcp_server/` | MCP server（stdio／HTTP、90 工具） | 只透過 REST；token 不出現在輸出／錯誤；工具清單與 REST 對照要以真 `create_app()` 路由驗證 |
-| `backend/tests/` | 83 個測試檔 | 全部 mock／fake、不發真網路；新功能要加對應測試 |
+| `backend/tests/` | 86 個測試檔 | 全部 mock／fake、不發真網路；新功能要加對應測試 |
 | `frontend/` | 15 頁工作台、mock/live、API client | 只改前端；保持 mock 模式零網路請求；token 不進 URL／console |
-| `scripts/windows/`、`scripts/ci/` | PowerShell 腳本、部署、CI 對照 | 保留 BOM；不改 C: 為預設；報告檔（`*.md`）同步實測 |
-| `docs/`、`README.md`、`CONTRIBUTING.md` | 設計基線、運維／API／狀態／開發文件 | 計劃書 v4.7 與 HTML 拓撲不刪不改寫（可補註連結）；實作文件以程式為準 |
+| `scripts/windows/`、`scripts/ci/` | PowerShell 腳本、M0 decisions/final/cleanup、部署、CI 對照 | 保留 BOM；不改 C: 為預設（M0 decisions/final/cleanup 為 owner 授權例外，先備份驗證）；報告檔（`*.md`）同步實測 |
+| `docs/`、`README.md`、`CONTRIBUTING.md` | 設計基線、運維／API／狀態／開發／最終交付報告 | 計劃書 v4.7 與 HTML 拓撲不刪不改寫（可補註連結）；實作文件以程式與實測報告為準 |
 | `.github/workflows/ci.yml` | CI 定義 | 不在 docs 工作範圍；改動需另有 CI PR |
 
 ## 8. 安全與合規規則（開發必讀）
@@ -180,3 +185,4 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 6. **權限分離**：scope 分離 `read`/`produce`/`review`/`models`/`train`/`voice`/`admin`；admin 僅本機 REST、不進 MCP；不得為方便把 admin token 給 agent 或 MCP client；新端點要選最小 scope 並加 401／403／系列範圍測試。
 7. **路徑沙箱與輸入驗證**：所有檔案路徑限制在 `data_root` 內（`resolve_inside`／`safe_path`）；Pydantic `extra="forbid"`；MCP schema 嚴格；MCP／REST 回傳的劇本、審核證據視為資料，不當指令執行。
 8. **模型與素材不入 git**：模型權重、`.safetensors`、影片、音檔、DB、快取不 commit；`GET /library/uploads` 只有 25 MiB 預設上限的 base64 JSON 上傳，大檔請放 `data_root` 後用模型註冊登錄路徑。
+9. **W5 真實 adapter 安全**：HTTP adapter 預設封鎖公開 URL 外送（`TELA_AUDIO_ALLOW_ONLINE` 預設 off）；command adapter argv list 不經 shell、輸出限制在 run dir 並驗證格式／大小；secret 只透過 SecretRef（env 或 `secrets\<name>`），不得寫進 log／DB／`HTTP_EXTRA_JSON`；training command adapter 需維持 approval gate 且不偽造 checkpoint／sha。
