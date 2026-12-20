@@ -164,6 +164,15 @@ def test_trim_checkpoint_formatter_extracts_missing_block_and_count():
     raw = explain("tela: no tensor blocks.42")
     assert raw.code == "trim_checkpoint_unsupported"
     assert "blocks.42" in raw.detail
+    # LoRA context must fall through to missing_tensor instead of blaming trim.
+    lora = explain("lora 3dsrx: no tensor blocks.3 in lora")
+    assert lora.code == "missing_tensor"
+    lora_short = explain("lora: no tensor blocks.3")
+    assert lora_short.code == "missing_tensor"
+    # Range spelling blocks.10..41 must not backtrack into a bogus blocks.1.
+    ranged = explain("trim checkpoint with blocks.10..41 and 50-block layout")
+    assert ranged.code == "trim_checkpoint_unsupported"
+    assert "错误文本指向缺少" not in ranged.detail
 
 
 def test_unknown_keeps_original_text():

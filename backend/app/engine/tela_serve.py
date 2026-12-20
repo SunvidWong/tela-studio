@@ -1399,15 +1399,31 @@ class TelaServeManager:
             reserved_ranges=self._reserved_ranges,
         )
 
-    def _run_preflight(self, profile: TelaServeProfile) -> Any:
+    def _preflight_disabled(self, profile: TelaServeProfile) -> bool:
+        disabled_values = {"0", "off", "false", "no", "disable", "disabled"}
+        sources: list[Mapping[str, Any]] = [os.environ]
+        if self._base_env:
+            sources.append(self._base_env)
+        if getattr(profile, "env", None):
+            sources.append(dict(profile.env))
+        for source in sources:
+            value = source.get("TELA_SERVE_PREFLIGHT")
+            if value is not None and str(value).strip().lower() in disabled_values:
+                return True
+        return False
+
+    async def _run_preflight(self, profile: TelaServeProfile) -> Any:
         fn = self._preflight
         if fn is None:
             from .tela_preflight import preflight_serve_profile
 
             fn = preflight_serve_profile
         try:
-            return fn(profile)
-        except Exception as exc:  # pragma: no cover - defensive
+            result = await asyncio.to_thread(fn, profile)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        except Exception as exc:
             logger.warning("tela serve preflight skipped: %s", exc)
             return None
 
@@ -1598,7 +1614,14 @@ class TelaServeManager:
             self._port = None
             self._secrets = ()
             self._logs.clear()
-            preflight_result = self._run_preflight(profile)
+            if self._preflight_disabled(profile):
+                self._logs.append_line(
+                    "[serve] preflight disabled via TELA_SERVE_PREFLIGHT"
+                )
+                preflight_result = None
+            else:
+                preflight_result = await self._run_preflight(profile)
+                check_stale("preflight")
             if preflight_result is not None and not bool(
                 getattr(preflight_result, "ok", True)
             ):

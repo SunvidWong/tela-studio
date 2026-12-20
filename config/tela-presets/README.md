@@ -26,7 +26,13 @@ loads H3 as **50 blocks** (`blocks.0..49`) and fails with
 `no tensor blocks.42`, sometimes hanging in loading. It is not supported by
 tela 0.5.20 (no trim/block-count flag); the preflight now detects it from the
 safetensors header and fails fast with `trim_checkpoint_unsupported` before
-serve is spawned. Use a 50-block checkpoint such as
+serve is spawned. The real file on gpu-host was header-checked on 2026-12-21
+(header 97,720 bytes, 930 tensors, 42 main blocks `0..41`, `adaln_t_table`
+present) and maps to `trim_checkpoint_unsupported` with `block_count=42`,
+`missing_block=42`. Serve preflight is fail-open for unreadable/corrupt/`.gguf`
+headers, missing files, invalid presets and unknown model families (the
+engine reports those); set `TELA_SERVE_PREFLIGHT=0` to disable the gate as an
+escape hatch. Use a 50-block checkpoint such as
 `minimax_h3_fl2va_pruned_int8_convrot.safetensors` or
 `minimax_h3_ref2va_pruned_int8_convrot.safetensors` instead. For the
 production 3dsrx LoRA, a tela-compatible preset can be:

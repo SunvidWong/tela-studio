@@ -38,6 +38,7 @@ FAMILY_COMFY_UNKNOWN = "h3-comfy-unknown"
 ADALN_T_TABLE_MARKER = "adaln_t_table"
 TIME_EMBEDDER_MARKER = "time_embedder"
 EXPECTED_H3_BLOCKS = 50
+MIN_TRIM_BLOCK_EVIDENCE = 4
 COMPATIBLE_FL2VA_CHECKPOINT_HINT = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
 COMPATIBLE_CHECKPOINT_HINT = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
 COMPATIBLE_PRESET_HINT = "m0-ref2va-pruned-int8.txt"
@@ -260,25 +261,54 @@ def detect_trim_block_count(
     return len(present)
 
 
+def detect_missing_block(
+    block_indices: Sequence[int],
+    *,
+    expected: int = EXPECTED_H3_BLOCKS,
+    min_blocks: int = 2,
+) -> int | None:
+    """Return the first missing main block index in ``0..expected-1``.
+
+    Minimal probe headers with fewer than ``min_blocks`` block indices are
+    left alone so tiny fixtures do not trigger false positives.
+    """
+    if len(block_indices) < min_blocks:
+        return None
+    present = {int(value) for value in block_indices}
+    for index in range(expected):
+        if index not in present:
+            return index
+    return None
+
+
 def trim_checkpoint_error(
     *,
     preset_name: str,
     checkpoint: str,
     block_indices: Sequence[int],
     block_count: int,
+    missing_block: int,
 ) -> str:
     first = block_indices[0]
     last = block_indices[-1]
-    missing = block_count
+    contiguous = tuple(block_indices) == tuple(range(block_count))
+    if contiguous:
+        layout = f"只有 {block_count} 个主 blocks（blocks.{first}..{last}）"
+        fix_suffix = (
+            f"或改用支持 {block_count}-block trim checkpoint 的引擎/ComfyUI 配置"
+            "（tela 0.5.20 没有 trim/block-count 参数）。"
+        )
+    else:
+        layout = f"主 blocks 不完整：只有 {block_count} 个主 blocks（范围 blocks.{first}..{last}）"
+        fix_suffix = "或换回完整的 50-block checkpoint（tela 0.5.20 没有跳过缺失 block 的参数）。"
     return (
         f"不支持该 trim checkpoint：preset={preset_name} checkpoint={checkpoint} "
-        f"只有 {block_count} 个主 blocks（blocks.{first}..{last}），"
+        f"{layout}，"
         f"而 tela 0.5.20 serve 按 {EXPECTED_H3_BLOCKS}-block H3 加载"
-        f"（预期 blocks.0..{EXPECTED_H3_BLOCKS - 1}），缺少 blocks.{missing}；"
-        f"加载会报 'no tensor blocks.{missing}' 并可能一直卡在 loading。"
+        f"（预期 blocks.0..{EXPECTED_H3_BLOCKS - 1}），缺少 blocks.{missing_block}；"
+        f"加载会报 'no tensor blocks.{missing_block}' 并可能一直卡在 loading。"
         f"请改用 50-block 的 {COMPATIBLE_FL2VA_CHECKPOINT_HINT}（FL2VA）或 "
-        f"{COMPATIBLE_CHECKPOINT_HINT}（Ref2VA），或改用支持 {block_count}-block trim checkpoint "
-        f"的引擎/ComfyUI 配置（tela 0.5.20 没有 trim/block-count 参数）。"
+        f"{COMPATIBLE_CHECKPOINT_HINT}（Ref2VA），{fix_suffix}"
     )
 
 
@@ -297,11 +327,21 @@ def _checkpoint_diagnosis(
     )
     block_indices = collect_block_indices(header.tensor_names)
     block_count = len(block_indices) if block_indices else None
-    trim_blocks = (
-        detect_trim_block_count(block_indices)
-        if family == EXPECTED_FAMILY
-        else None
+    contiguous_from_zero = bool(block_indices) and block_indices == tuple(
+        range(len(block_indices))
     )
+    missing_block: int | None = None
+    if family == EXPECTED_FAMILY:
+        missing_block = detect_missing_block(block_indices)
+    elif (
+        len(block_indices) >= MIN_TRIM_BLOCK_EVIDENCE
+        and contiguous_from_zero
+        and len(block_indices) < EXPECTED_H3_BLOCKS
+    ):
+        # A trim checkpoint from another H3 family may lack adaln_t_table;
+        # report the trim block layout before the family mismatch so the
+        # guidance is about the 42-block trim model instead of ref2va/adaln.
+        missing_block = len(block_indices)
     actual_detail_parts = [f"{header.tensor_count} tensors"]
     actual_detail_parts.append(
         "has time_embedder" if has_time_embedder else "no time_embedder"
@@ -311,6 +351,39 @@ def _checkpoint_diagnosis(
     )
     if block_count is not None:
         actual_detail_parts.append(f"{block_count} main blocks")
+    if missing_block is None:
+        actual_detail_parts.append("all 50 main blocks present")
+    else:
+        actual_detail_parts.append(f"missing block {missing_block}")
+    if missing_block is not None:
+        error = trim_checkpoint_error(
+            preset_name=base["preset_name"],
+            checkpoint=checkpoint,
+            block_indices=block_indices,
+            block_count=len(block_indices),
+            missing_block=missing_block,
+        )
+        explanation = explain(error)
+        hints = tuple(explanation.hints) if explanation.known else ()
+        return PreflightResult(
+            ok=False,
+            models_dir=models_text,
+            checkpoint=checkpoint,
+            checkpoint_path=str(checkpoint_path),
+            actual_family=family,
+            tensor_count=header.tensor_count,
+            has_adaln_t_table=has_adaln,
+            has_time_embedder=has_time_embedder,
+            block_indices=block_indices,
+            block_count=block_count,
+            missing_block=missing_block,
+            lora=lora_entries,
+            warnings=tuple(warnings),
+            code="trim_checkpoint_unsupported",
+            error=error,
+            hints=hints,
+            **base,
+        )
     if family != EXPECTED_FAMILY:
         actual_detail = ", ".join(actual_detail_parts)
         error = (
@@ -336,34 +409,6 @@ def _checkpoint_diagnosis(
             warnings=tuple(warnings),
             code="incompatible_model_family",
             error=error,
-            **base,
-        )
-    if trim_blocks is not None:
-        error = trim_checkpoint_error(
-            preset_name=base["preset_name"],
-            checkpoint=checkpoint,
-            block_indices=block_indices,
-            block_count=trim_blocks,
-        )
-        explanation = explain(error)
-        hints = tuple(explanation.hints) if explanation.known else ()
-        return PreflightResult(
-            ok=False,
-            models_dir=models_text,
-            checkpoint=checkpoint,
-            checkpoint_path=str(checkpoint_path),
-            actual_family=family,
-            tensor_count=header.tensor_count,
-            has_adaln_t_table=has_adaln,
-            has_time_embedder=has_time_embedder,
-            block_indices=block_indices,
-            block_count=block_count,
-            missing_block=trim_blocks,
-            lora=lora_entries,
-            warnings=tuple(warnings),
-            code="trim_checkpoint_unsupported",
-            error=error,
-            hints=hints,
             **base,
         )
     return PreflightResult(
@@ -546,11 +591,13 @@ def preflight_preset(
 def preflight_serve_profile(profile: Any) -> PreflightResult | None:
     """Best-effort preflight for a serve profile before spawning ``tela serve``.
 
-    Only inspects files that can actually be found on disk: a missing preset
-    or checkpoint is left for the engine to report (and keeps unit tests with
-    synthetic paths working).  Incompatible model families and trim block
-    checkpoints are returned as failures so the manager can fail fast instead
-    of hanging in loading.
+    Only inspects files that can actually be found on disk and only blocks
+    confirmed incompatibilities: a missing/unreadable preset or checkpoint,
+    a corrupt/non-safetensors header, an invalid preset or an unrecognised
+    model family is left for the engine to report (fail-open).  Confirmed trim
+    block layouts and clearly identified Comfy H3 family mismatches are
+    returned as failures so the manager can fail fast instead of hanging in
+    loading.
     """
     preset = getattr(profile, "preset", None)
     checkpoint = getattr(profile, "checkpoint", None)
@@ -570,23 +617,14 @@ def preflight_serve_profile(profile: Any) -> PreflightResult | None:
             result = preflight_preset(preset_path, models_dir=models_dir, env=env)
         except Exception:
             return None
-        if result.ok:
-            return result
-        if result.code in (
-            "checkpoint_not_found",
-            "preset_not_found",
-            "checkpoint_unreadable",
-            "invalid_preset_encoding",
-        ):
-            return None
-        return result
+        return _narrow_serve_preflight(result)
     if not checkpoint:
         return None
     resolved_models = _resolve_models_dir(models_dir, env)
     try:
         checkpoint_path, _searched = _resolve_checkpoint(
             str(checkpoint),
-            preset_path=Path.cwd(),
+            preset_path=Path.cwd() / "_",
             models_dir=resolved_models,
         )
     except TelaPreflightError:
@@ -604,7 +642,7 @@ def preflight_serve_profile(profile: Any) -> PreflightResult | None:
     lora_entries = tuple(lora_entries_list)
     try:
         header = read_safetensors_header(checkpoint_path)
-        return _checkpoint_diagnosis(
+        result = _checkpoint_diagnosis(
             header,
             base=base,
             models_text=models_text,
@@ -613,17 +651,23 @@ def preflight_serve_profile(profile: Any) -> PreflightResult | None:
             lora_entries=lora_entries,
             warnings=[],
         )
-    except TelaPreflightError as exc:
-        return PreflightResult(
-            ok=False,
-            models_dir=models_text,
-            checkpoint=str(checkpoint),
-            checkpoint_path=str(checkpoint_path),
-            lora=lora_entries,
-            code=exc.code,
-            error=str(exc),
-            **base,
-        )
+    except TelaPreflightError:
+        return None
+    return _narrow_serve_preflight(result)
+
+
+def _narrow_serve_preflight(result: PreflightResult) -> PreflightResult | None:
+    """Keep only confirmed serve-blocking preflight failures."""
+    if result.ok:
+        return result
+    if result.code == "trim_checkpoint_unsupported":
+        return result
+    if (
+        result.code == "incompatible_model_family"
+        and result.actual_family in (FAMILY_COMFY_REF2VA_V2, FAMILY_COMFY_UNKNOWN)
+    ):
+        return result
+    return None
 
 
 def build_serve_command(

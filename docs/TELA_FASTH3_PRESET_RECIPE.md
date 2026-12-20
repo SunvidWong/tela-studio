@@ -6,7 +6,7 @@
 2. **Tela preset／CLI 沒有 scheduler 欄位**，ComfyUI 的 `SigmaShift 12/3 + beta + euler + 8 steps` 只能部分對應；本文列出 preset 實際確認的鍵、CLI／HTTP 對應欄位與差異。
 3. **`/api/v1/renders` 的 `first_frame`／`refs` 必須是 data URI**（本機路徑會被 tela HTTP 引擎以 400 拒絕）；#57／#65 已把 refs／sampling data URI 改成 digest 儲存並在日誌／紀錄脫敏，本文整理限制與文件入口。
 
-> 事實來源：`scripts/windows/TELA-0.5.20-PROBE.md`（`tela --help` 81 個旗標、serve 旗標、doctor、binary 字串掃描）、`scripts/windows/REAL-SMOKE-REPORT.md`（真實 serve 日誌與 `/v1/videos` schema 探測）、`scripts/windows/M0-FINAL-REPORT.md`（`default.txt` 內容與模型清單）、`config/tela-presets/`、`backend/app/engine/tela.py`、`backend/app/engine/tela_preflight.py`、`backend/app/engine/tela_messages.py`。本文沒有在 macOS 開發機上執行真 `tela.exe`；真機欄位以 repo 內的 probe／real smoke 記錄為準，未驗證處明確標示。
+> 事實來源：`scripts/windows/TELA-0.5.20-PROBE.md`（`tela --help` 81 個旗標、serve 旗標、doctor、binary 字串掃描）、`scripts/windows/REAL-SMOKE-REPORT.md`（真實 serve 日誌與 `/v1/videos` schema 探測）、`scripts/windows/M0-FINAL-REPORT.md`（`default.txt` 內容與模型清單）、`config/tela-presets/`、`backend/app/engine/tela.py`、`backend/app/engine/tela_preflight.py`、`backend/app/engine/tela_messages.py`。本文沒有在 macOS 開發機上執行真 `tela.exe`；真機欄位以 repo 內的 probe／real smoke 記錄為準，未驗證處明確標示。127.0.0.1 上的真實 FastH3 trim 檔案已於 2026-12-21 做過只讀 safetensors header 檢查（見 §1.4）。
 
 ---
 
@@ -28,36 +28,45 @@
 
 - `collect_block_indices(tensor_names)`：用 `^(?:model\.diffusion_model\.|diffusion_model\.)?blocks\.(\d+)(?:\.|$)` 收集主擴散 blocks 編號；**不把 `token_refiner.blocks.0/1` 算進去**。
 - `detect_trim_block_count(block_indices)`：若主 blocks 是從 0 開始的連續區間、至少 2 個、且最大值小於 50（`EXPECTED_H3_BLOCKS = 50`），就是 trim checkpoint，回傳實際 block 數（例如 42）。
+- `detect_missing_block(block_indices)`：tela-layout 下只要 `blocks.0..49` 有任何缺失（至少 2 個主 block）就回傳第一個缺失 index；因此中間缺塊（例如缺 `blocks.7`）也會快速失敗，不再只限連續 0..N-1 的 trim。其他模型族若是連續 `0..N-1`、`4 <= N < 50`，即使沒有 `adaln_t_table` 也會先報 trim（避免把沒有 adaln 的 trim 誤報成 `incompatible_model_family`）。
   - 單一 block 的極簡測試 header（既有 `blocks.0` 測試夾具）不會被誤判。
   - 50-block（`blocks.0..49`）正常通過。
 - 觸發點：
   1. CLI：`python -m app.engine.tela_preflight --preset <preset.txt> --models <models/h3>`（或 `--serve` 先預檢再啟動）。
-  2. `TelaServeManager.start()`／`ensure_running()`：在 spawn 任何 `tela serve` 子進程**之前**呼叫 `preflight_serve_profile(profile)`（支援 `--preset` 與 `--checkpoint` 兩種 profile）。preset 檔或 checkpoint 在磁碟上找不到時略過預檢（交給引擎自行報錯）；能讀到 header 就檢查模型族與 trim block。
+  2. `TelaServeManager.start()`／`ensure_running()`：在 spawn 任何 `tela serve` 子進程**之前**呼叫 `preflight_serve_profile(profile)`（支援 `--preset` 與 `--checkpoint` 兩種 profile；經 `asyncio.to_thread` 讀 header，不阻塞 event loop，`await` 後會再檢查停止代次）。
+  - **serve 預檢是 fail-open（只擋確認的問題）**：只有確認的 trim／缺主 block 佈局（`trim_checkpoint_unsupported`）或明確識別的 Comfy H3 模型族不相容（`incompatible_model_family` 且 `actual_family` 是 `h3-comfy-ref2va-v2`／`h3-comfy-unknown`）才拒絕啟動。preset／checkpoint 找不到、preset 格式錯誤（`invalid_preset`）、header 損壞／非 safetensors（例如 `.gguf`）、無法讀取、或 `unknown` family 都回傳 `None` 放行，交給 tela 自己報錯。這避免預檢把本來會自行報錯的輸入變成新的啟動阻擋。
+  - **逃生開關**：設 `TELA_SERVE_PREFLIGHT=0`（也接受 `off`／`false`／`no`／`disable`／`disabled`；可放在後端環境、serve `_base_env` 或 profile `env`）可完全略過 serve 預檢，日誌記 `[serve] preflight disabled via TELA_SERVE_PREFLIGHT`。誤判時不必改程式碼即可啟動 serve。
+  - 預檢邊界：目前只涵蓋 `TelaServeManager`（`POST /api/v1/engines/tela/serve/start` 與 `TELA_SERVE_*` 預設 profile）及 `python -m app.engine.tela_preflight` CLI。legacy `tela render`（`TelaCliAdapter`）、`/v1/videos` 請求級的 `checkpoint` 欄位、以及 Windows `.ps1` 直接執行 `tela.exe serve` 不經過這個後端關卡。
 - 失敗代碼：`trim_checkpoint_unsupported`。錯誤本文（中文）包含：checkpoint 與 preset 名稱、實際 block 數（例如 `42 个主 blocks`）、範圍 `blocks.0..41`、tela 預期 `50-block`／`blocks.0..49`、缺少 `blocks.42`、原引擎錯誤 `no tensor blocks.42`、替代 checkpoint（`minimax_h3_fl2va_pruned_int8_convrot.safetensors`／`minimax_h3_ref2va_pruned_int8_convrot.safetensors`），以及「tela 0.5.20 沒有 trim/block-count 參數」。
 - 修復建議走 `backend/app/engine/tela_messages.py` 的報錯目錄：
-  - 新增目錄條目 `trim_checkpoint_unsupported`（category `model`），pattern 同時認得引擎原文 `no tensor blocks.<n>`、以及預檢錯誤字串（含 `trim checkpoint`／`blocks.0..N` 等）。
+  - 新增目錄條目 `trim_checkpoint_unsupported`（category `model`），pattern 同時認得引擎原文 `no tensor blocks.<n>`、以及預檢錯誤字串（含 `trim checkpoint`／`blocks.0..N` 等）；若文字含 `lora` 則讓位給 `missing_tensor`，避免把 LoRA 缺張量誤診成 trim。
   - `explain()`／`explain_tail()`／`GET /api/v1/engine/errors/explain` 與 serve 失敗的 `last_error.explanation` 都會回中文說明與 3 條 fix hints。
 - `TelaServeManager` 失敗行為：
   - 不 spawn 子進程；`status()` 為 `state="failed"`、`ready=false`、`pid=null`、`last_error.code="trim_checkpoint_unsupported"`、`last_error.explanation.code="trim_checkpoint_unsupported"`、`last_error.hints` 有替代方案、`last_error.preflight` 有 `block_count`／`missing_block`／`block_indices`。
   - 日誌加一行 `[serve] preflight failed [trim_checkpoint_unsupported]: ...`。
   - `/api/v1/engines/tela/serve/start` 仍是 202 背景啟動，輪詢後看到 `last_action="failed"`，不會卡在 `starting`／loading。
-- 模型族不相容（`incompatible_model_family`，例如 Singularity ref2va v2）維持原有預檢快速失敗，`preflight_serve_profile` 也會在 serve 啟動前啟用。
+- 模型族不相容（`incompatible_model_family`，例如 Singularity ref2va v2）：CLI 預檢維持原有快速失敗；serve 預檢只在明確識別為 Comfy H3 模型族（不是 `unknown`）時在 spawn 前阻擋，`unknown` 則放行給 tela 回報。
 
 ### 1.3 測試
 
-- `backend/tests/test_engine_tela_preflight.py`：用最小 fake safetensors header 建 42-block（含 `adaln_t_table`、`token_refiner.blocks.0/1` 干擾項）與 50-block checkpoint，驗證 trim 偵測、CLI `--serve` 閘門不呼叫 runner、checkpoint-only profile、缺檔略過。
-- `backend/tests/test_tela_serve.py`：`TelaServeManager.start()` 對 42-block trim 在 spawn 前拋 `TelaServeError(code="trim_checkpoint_unsupported", status=422, retryable=False)`，`spawn` 呼叫次數 0、狀態 `failed`、`last_error` 有中文訊息、`explanation`、hints、preflight 欄位；50-block 正常啟動。
+- `backend/tests/test_engine_tela_preflight.py`：用最小 fake safetensors header 建 42-block（含 `adaln_t_table`、`token_refiner.blocks.0/1` 干擾項）、缺中間 block（缺 `blocks.7`）、沒有 adaln 的 trim 與 50-block checkpoint，驗證 trim／缺塊偵測、CLI `--serve` 閘門不呼叫 runner、checkpoint-only profile、缺檔／損壞頭／`.gguf`／unknown family／invalid preset fail-open。
+- `backend/tests/test_tela_serve.py`：`TelaServeManager.start()` 對 42-block trim 在 spawn 前拋 `TelaServeError(code="trim_checkpoint_unsupported", status=422, retryable=False)`，`spawn` 呼叫次數 0、狀態 `failed`、`last_error` 有中文訊息、`explanation`、hints、preflight 欄位；50-block 正常啟動；損壞頭／unknown family／invalid preset 放行；`TELA_SERVE_PREFLIGHT=0`／profile env 逃生開關與預檢函式拋異常時放行。
 - `backend/tests/test_generation_serve_api.py`：`POST /engines/tela/serve/start` 背景啟動後輪詢到 `failed`，`last_error` 與 logs 都有 trim 診斷，`procs==[]`。
 - `backend/tests/test_tela_messages.py`：`no tensor blocks.42` 與預檢中文錯誤都命中 `trim_checkpoint_unsupported`，formatter 抽出 `blocks.42` 與 `42 个主 blocks`。
 
-### 1.4 待主機真機複核
+### 1.4 主機真機只讀 header 驗證（2026-12-21 已完成）
 
-- 本開發環境沒有 host 的 18.9 GB checkpoint；上述以 fake header 驗證。部署到 127.0.0.1 後可先跑 header-only 預檢：
+- 在 `gpu-host`（127.0.0.1）以 Python 只開檔讀 8 bytes header 長度與 JSON header（**不讀 tensor payload**）檢查 `<tela-root>\models\h3\diffusion_models\fastvideo_fasth3_trim_8step_int8_convrot.safetensors`（檔案大小 18,924,757,904 bytes）：
+  - `header_len = 97,720` bytes（約 95 KB），`tensor_count = 930`，`__metadata__` 只有 `format`。
+  - `has_adaln_t_table = true`、`has_time_embedder = false` → 模型族歸類為 `h3-tela`，不是 `incompatible_model_family`。
+  - 主 blocks：`blocks.0..41` 共 **42** 個、從 0 連續；`first_missing_in_0_49 = 42`。前綴統計主要是 `blocks`（882 個 tensor）、`token_refiner`（33）、`final_layer`（7）等，`token_refiner.blocks.*` 不計入主 blocks。
+  - 因此 `preflight_preset`／`preflight_serve_profile` 會回 `code="trim_checkpoint_unsupported"`、`block_count=42`、`missing_block=42`、`actual_family="h3-tela"`；不是 `ok`，也不是 `incompatible_model_family`。P1-2 驗證通過，PR 可維持 `Closes #63`。
+- 之後若要重跑，可用 CLI header-only 預檢（不必起 serve、不必讀權重）：
   ```powershell
   . '<tela-root>\scripts\windows\env.ps1' -Quiet
   python -m app.engine.tela_preflight --preset '<tela-root>\config\tela-presets\<trim-preset>.txt' --models '<tela-root>\models\h3'
   ```
-  預期回 `trim_checkpoint_unsupported`、列出 `block_count`／`missing_block`（若 header 確為 `blocks.0..41`）。若實際檔案的 header 結構不同（例如前綴或 block 數不是 42），保留 preflight JSON 與輸出，再調整偵測規則；不要用 `tela serve` 直接試到卡 loading。
+  預期回 `trim_checkpoint_unsupported`、列出 `block_count=42`／`missing_block=42`；不要用 `tela serve` 直接試到卡 loading。
 - 若日後 tela 版本真的支援 trim／block-count，應移除或降級此預檢，改為通過參數載入；目前 0.5.20 沒有。
 
 ---
@@ -138,9 +147,9 @@ Ref2VA 對照：`config/tela-presets/m0-ref2va-pruned-int8.txt`（`minimax_h3_re
 ## 4. 本次改動與測試指令
 
 - 新增／修改：
-  - `backend/app/engine/tela_messages.py`：`trim_checkpoint_unsupported` 目錄條目＋formatter。
-  - `backend/app/engine/tela_preflight.py`：safetensors 主 blocks 收集、42-block trim 偵測、中文錯誤＋hints、`preflight_serve_profile`（preset 或 checkpoint profile），CLI 印 hints。
-  - `backend/app/engine/tela_serve.py`：`TelaServeManager` 啟動前 preflight（可注入），失敗不 spawn、狀態 `failed`、`last_error` 帶 `explanation`／`hints`／`preflight`。
+  - `backend/app/engine/tela_messages.py`：`trim_checkpoint_unsupported` 目錄條目＋formatter（LoRA 上下文讓位給 `missing_tensor`）。
+  - `backend/app/engine/tela_preflight.py`：safetensors 主 blocks 收集、42-block trim 與缺主 block 偵測、中文錯誤＋hints、`preflight_serve_profile`（preset 或 checkpoint profile；只擋確認問題、其餘 fail-open），CLI 印 hints。
+  - `backend/app/engine/tela_serve.py`：`TelaServeManager` 啟動前非同步 preflight（`asyncio.to_thread`，可注入；`TELA_SERVE_PREFLIGHT` 逃生開關），失敗不 spawn、狀態 `failed`、`last_error` 帶 `explanation`／`hints`／`preflight`。
   - `backend/tests/test_engine_tela_preflight.py`、`test_tela_serve.py`、`test_generation_serve_api.py`、`test_tela_messages.py`：fake safetensors header 與 serve／API 測試。
   - 文件：本文件、`docs/TELA_SERVE_AND_ERRORS.md`、`docs/API_AND_MCP.md`、`docs/OPERATIONS-P-WORKBENCH.md`、`config/tela-presets/README.md`。
 - 重現：

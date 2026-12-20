@@ -16,6 +16,7 @@ from app.engine.tela_preflight import (
     build_serve_command,
     classify_h3_model_family,
     collect_block_indices,
+    detect_missing_block,
     detect_trim_block_count,
     main,
     parse_preset_text,
@@ -113,6 +114,10 @@ def test_collect_and_detect_trim_block_layout():
     assert detect_trim_block_count(indices) == 42
     assert detect_trim_block_count(tuple(range(EXPECTED_H3_BLOCKS))) is None
     assert detect_trim_block_count((0,)) is None
+    assert detect_missing_block(indices) == 42
+    assert detect_missing_block(tuple(i for i in range(50) if i != 7)) == 7
+    assert detect_missing_block(tuple(range(EXPECTED_H3_BLOCKS))) is None
+    assert detect_missing_block((0,)) is None
     # Prefixed Comfy-style block names are also inspected.
     prefixed = collect_block_indices(
         [
@@ -201,6 +206,50 @@ def test_preflight_accepts_50_block_tela_checkpoint(tmp_path):
     assert result.block_indices == tuple(range(EXPECTED_H3_BLOCKS))
 
 
+def test_preflight_rejects_missing_middle_block_and_trim_without_adaln(tmp_path):
+    models = _models(tmp_path)
+    missing_middle = _write_safetensors(
+        models / "diffusion_models" / "missing-block.safetensors",
+        ["adaln_t_table"]
+        + [
+            f"blocks.{index}.attn.qkv_proj.weight_scale"
+            for index in range(EXPECTED_H3_BLOCKS)
+            if index != 7
+        ],
+    )
+    result = preflight_preset(
+        _preset(tmp_path / "missing-middle.txt", missing_middle.name),
+        models_dir=models,
+    )
+    assert result.ok is False
+    assert result.code == "trim_checkpoint_unsupported"
+    assert result.block_count == 49
+    assert result.missing_block == 7
+    error = result.error or ""
+    assert "主 blocks 不完整" in error
+    assert "blocks.7" in error and "no tensor blocks.7" in error
+
+    # A trim checkpoint from another H3 family without adaln_t_table must
+    # report the trim layout instead of the generic incompatible family hint.
+    no_adaln = _write_safetensors(
+        models / "diffusion_models" / "trim-no-adaln.safetensors",
+        [
+            f"blocks.{index}.attn.qkv_proj.weight_scale"
+            for index in range(42)
+        ],
+    )
+    trim_result = preflight_preset(
+        _preset(tmp_path / "trim-no-adaln.txt", no_adaln.name),
+        models_dir=models,
+    )
+    assert trim_result.ok is False
+    assert trim_result.code == "trim_checkpoint_unsupported"
+    assert trim_result.actual_family == "unknown"
+    assert trim_result.block_count == 42
+    assert trim_result.missing_block == 42
+    assert "no tensor blocks.42" in (trim_result.error or "")
+
+
 def test_preflight_serve_profile_checkpoint_mode_and_missing_files(tmp_path):
     models = _models(tmp_path)
     trim = _write_safetensors(
@@ -235,6 +284,64 @@ def test_preflight_serve_profile_checkpoint_mode_and_missing_files(tmp_path):
         },
     )()
     assert preflight_serve_profile(missing) is None
+
+
+def _serve_profile(preset=None, checkpoint=None, models_dir=None):
+    return type(
+        "Profile",
+        (),
+        {
+            "preset": preset,
+            "checkpoint": checkpoint,
+            "models_dir": str(models_dir) if models_dir is not None else None,
+            "env": (),
+            "loras": (),
+        },
+    )()
+
+
+def test_preflight_serve_profile_fails_open_for_uninspectable_or_unknown(tmp_path):
+    models = _models(tmp_path)
+    corrupt = models / "diffusion_models" / "broken-or-gguf.safetensors"
+    corrupt.write_bytes(b"GGUF\x03\x00\x00\x00not-json")
+    assert (
+        preflight_serve_profile(
+            _serve_profile(checkpoint=corrupt.name, models_dir=models)
+        )
+        is None
+    )
+    assert (
+        preflight_serve_profile(
+            _serve_profile(
+                preset=str(_preset(tmp_path / "corrupt.txt", corrupt.name)),
+                models_dir=models,
+            )
+        )
+        is None
+    )
+
+    unknown = _write_safetensors(
+        models / "diffusion_models" / "unknown-family.safetensors",
+        ["foo.weight", "bar.weight"],
+    )
+    assert (
+        preflight_serve_profile(
+            _serve_profile(checkpoint=unknown.name, models_dir=models)
+        )
+        is None
+    )
+
+    invalid_preset = tmp_path / "invalid.txt"
+    invalid_preset.write_text(
+        "checkpoint=unknown-family.safetensors\nnot-a-key-value-pair\n",
+        encoding="utf-8",
+    )
+    assert (
+        preflight_serve_profile(
+            _serve_profile(preset=str(invalid_preset), models_dir=models)
+        )
+        is None
+    )
 
 
 def test_preflight_accepts_single_tensor_adapter(tmp_path):

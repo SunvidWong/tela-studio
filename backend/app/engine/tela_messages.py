@@ -77,7 +77,7 @@ def _trim_checkpoint_formatter(match: re.Match[str], text: str) -> str:
     missing = re.search(r"no tensor blocks\.(\d+)", text, re.IGNORECASE)
     if missing is None:
         # Match "blocks.42" but not a range spelling such as "blocks.0..41".
-        missing = re.search(r"blocks\.(\d+)(?!\.\.)", text, re.IGNORECASE)
+        missing = re.search(r"blocks\.(\d+)\b(?!\.\.)", text, re.IGNORECASE)
     if missing is not None:
         detail += f" 错误文本指向缺少 blocks.{missing.group(1)}。"
     blocks = re.search(r"(\d+)\s*个主\s*blocks", text, re.IGNORECASE)
@@ -100,13 +100,22 @@ class TelaIssue:
     hints: tuple[str, ...]
     retryable: bool | None = None
     formatter: Callable[[re.Match[str], str], str] | None = field(default=None, compare=False, repr=False)
+    veto_pattern: str | None = field(default=None, compare=False, repr=False, kw_only=True)
     _compiled: re.Pattern[str] = field(init=False, compare=False, repr=False, default=None)  # type: ignore[assignment]
+    _veto: re.Pattern[str] | None = field(init=False, compare=False, repr=False, default=None)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_compiled", re.compile(self.pattern, _FLAGS))
+        if self.veto_pattern:
+            object.__setattr__(self, "_veto", re.compile(self.veto_pattern, _FLAGS))
 
     def match(self, text: str) -> re.Match[str] | None:
-        return self._compiled.search(text)
+        match = self._compiled.search(text)
+        if match is None:
+            return None
+        if self._veto is not None and self._veto.search(text):
+            return None
+        return match
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -301,9 +310,11 @@ CATALOG: tuple[TelaIssue, ...] = (
             r"|trim[-_ ]?(?:checkpoint|block)"
             r"|blocks\.0\.\.\d+[\s\S]{0,160}?(?:50[- ]?block|blocks\.0\.\.49)"
         ),
-        title="不支持 trim 裁剪块 checkpoint（与 tela 0.5.20 不兼容）",
+        veto_pattern=r"\blora\b",
+        title="主 block 张量缺失（常见：trim checkpoint 与 tela 0.5.20 不兼容）",
         detail=(
-            "该 checkpoint 只保留部分主 blocks（例如 FastH3 的 42-block trim 模型），"
+            "缺少主 diffusion block 张量，常见于只保留部分主 blocks 的 trim checkpoint"
+            "（例如 FastH3 的 42-block trim 模型），也可能是主块不完整的损坏 checkpoint；"
             "而 tela 0.5.20 serve 按 50-block H3 加载（查找 blocks.0..49）；"
             "缺少 blocks.42 一类张量时会在加载阶段失败，并且可能一直卡在 loading。"
         ),

@@ -684,6 +684,94 @@ async def test_manager_preflight_accepts_50_block_checkpoint(tmp_path):
     assert len(calls) == 1
 
 
+async def test_manager_preflight_escape_switch_and_exception_fail_open(
+    tmp_path, monkeypatch
+):
+    models = tmp_path / "models" / "h3"
+    checkpoint = _write_fake_checkpoint(
+        models
+        / "diffusion_models"
+        / "fastvideo_fasth3_trim_8step_int8_convrot.safetensors",
+        42,
+    )
+    preset = tmp_path / "fasth3-trim.txt"
+    preset.write_text(f"checkpoint={checkpoint.name}\n", encoding="utf-8")
+    profile = TelaServeProfile(preset=str(preset), models_dir=str(models))
+
+    monkeypatch.setenv("TELA_SERVE_PREFLIGHT", "0")
+    manager, calls, _clock = make_manager(lambda i: FakeProc(pid=2700 + i))
+    status = await manager.start(profile)
+    assert status["state"] == "ready" and len(calls) == 1
+    assert any(
+        "preflight disabled via TELA_SERVE_PREFLIGHT" in line
+        for line in manager.logs(10)["lines"]
+    )
+    await manager.stop("test")
+
+    # Profile env also honours the escape switch.
+    monkeypatch.delenv("TELA_SERVE_PREFLIGHT", raising=False)
+    env_profile = TelaServeProfile(
+        preset=str(preset),
+        models_dir=str(models),
+        env=(("TELA_SERVE_PREFLIGHT", "off"),),
+    )
+    manager2, calls2, _clock2 = make_manager(lambda i: FakeProc(pid=2720 + i))
+    status2 = await manager2.start(env_profile)
+    assert status2["state"] == "ready" and len(calls2) == 1
+
+    # A preflight implementation that raises must not block the spawn.
+    def exploding_preflight(_profile):
+        raise RuntimeError("preflight probe failed")
+
+    manager3, calls3, _clock3 = make_manager(
+        lambda i: FakeProc(pid=2740 + i), preflight=exploding_preflight
+    )
+    status3 = await manager3.start(
+        TelaServeProfile(preset="p-does-not-exist.txt")
+    )
+    assert status3["state"] == "ready" and len(calls3) == 1
+
+
+async def test_manager_serve_preflight_fails_open_for_uninspectable_inputs(tmp_path):
+    models = tmp_path / "models" / "h3"
+    corrupt = models / "diffusion_models" / "fastvideo_fasth3_trim.gguf"
+    corrupt.parent.mkdir(parents=True, exist_ok=True)
+    corrupt.write_bytes(b"GGUF\x03\x00\x00\x00not-json")
+    corrupt_preset = tmp_path / "corrupt-preset.txt"
+    corrupt_preset.write_text(f"checkpoint={corrupt.name}\n", encoding="utf-8")
+
+    unknown = _write_fake_checkpoint(
+        models / "diffusion_models" / "unknown.safetensors", 0
+    )
+    # Replace with a non-H3 family header (no adaln_t_table, no main blocks).
+    header = {"foo.weight": {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]}}
+    raw = json.dumps(header).encode("utf-8")
+    with open(unknown, "wb") as handle:
+        handle.write(struct.pack("<Q", len(raw)))
+        handle.write(raw)
+        handle.write(b"\x00\x00")
+    unknown_preset = tmp_path / "unknown-preset.txt"
+    unknown_preset.write_text(f"checkpoint={unknown.name}\n", encoding="utf-8")
+
+    invalid_preset = tmp_path / "invalid-preset.txt"
+    invalid_preset.write_text(
+        "checkpoint=unknown.safetensors\nnot-a-key-value-pair\n", encoding="utf-8"
+    )
+
+    for index, preset_path in enumerate(
+        (corrupt_preset, unknown_preset, invalid_preset)
+    ):
+        manager, calls, _clock = make_manager(
+            lambda i, base=2800 + index * 10: FakeProc(pid=base + i)
+        )
+        status = await manager.start(
+            TelaServeProfile(preset=str(preset_path), models_dir=str(models))
+        )
+        assert status["state"] == "ready"
+        assert len(calls) == 1
+        await manager.stop("test")
+
+
 def await_wait_logs(manager: TelaServeManager, needle: str) -> list[str]:
     # The log reader runs as a task; the fake stream returns immediately, so
     # one event-loop tick is usually enough, but yield a few times defensively.
