@@ -134,3 +134,9 @@ diag = codepage_diagnostics(
   - `ruff check .`（0 issues）
   - `python -m compileall -q app tests`
   - `python -m pytest -q` 連跑 2 次全綠（環境缺 `mcp` 套件時相關測試會 skip，本任務未安裝新套件、未改 `pyproject.toml`）。
+
+## 5. 第一階段整合狀態（H3-tela-Studio 學習落地）
+
+- **P0-3 路徑 alias**：`core/guards.py` 已新增 opt-in `apply_ascii_path_env(...)` 與 `build_env(..., ascii_paths=False, alias_root=None)`；POSIX 為 no-op、不改預設 env/既有 tests，Windows 或 `force=True` 時走 `core.paths.build_ascii_env`（與 `prepare_tela_paths` 同一別名層）。真正 tela spawn 在保留檔 `engine/tela.py` / `engine/tela_serve.py`，**尚未呼叫**，列第二階段待接。
+- **P1-1 幀數規整 / P1-5 VRAM 預算**：`engine/base.py` 的 `RenderSpec` 已新增不破壞的 `is_static_image`、`validate_video_frames()`、`effective_frames()`、`needs_windowed(vram_gb)`、`window_plan(vram_gb=..., window_frames=..., overlap_frames=...)`；`__post_init__` 僅保留原有 `frames<=0`/`fps<=0` 拒絕，**不強制**所有 spec 改 `17k+5`（靜態圖 `frames=1` 仍合法），真正的自動 snap/拒絕與 `--vram-budget` 接入在 `generation/**`/`tela_serve.py`（第二階段，等 PR #62）。
+- **P1-2 分窗提示詞**：pipeline 已新增 `window_service.plan_prompt_windows`、`POST /api/v1/pipeline/window-plan`、prompt task opt-in `windowed`/`window_frames`/`window_overlap_frames`/`vram_gb`。詳細資料流、端點契約與錯誤碼見 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md)。

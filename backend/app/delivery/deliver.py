@@ -35,6 +35,11 @@ from .audit import build_episode_audit, verify_delivered_checksums
 from .ffmpeg_runner import resolve_runner
 from .licensing import evaluate_license_gate
 from .media_ops import burn_subtitles, extract_audio, media_summary
+from .metadata_flow import (
+    embed_artifact_metadata,
+    metadata_embedding_enabled,
+    metadata_payload,
+)
 from .models import AssembleRequest, DeliverRequest, SubtitlesRequest
 from .repo import (
     append_event,
@@ -737,6 +742,7 @@ def deliver_episode(
         "burned_in": False,
         "degraded_reasons": material_reasons if degraded else [],
     }
+    delivery_warnings: list[str] = []
     burn_info: dict[str, Any] = dict(materialization.get("burn_in") or {})
     assembled_path = materialization.get("assembled_path")
     if degraded or not assembled_path or not Path(assembled_path).is_file():
@@ -756,6 +762,26 @@ def deliver_episode(
         video_info["note"] = (
             "degraded placeholder: real MP4 bytes could not be produced"
         )
+        video_info["embedded_metadata"] = {
+            "full_subs": {
+                "enabled": metadata_embedding_enabled(),
+                "attempted": False,
+                "ok": False,
+                "status": "skipped",
+                "reason": "placeholder_not_media",
+                "media_type": None,
+                "schema": None,
+            },
+            "full_nosubs": {
+                "enabled": metadata_embedding_enabled(),
+                "attempted": False,
+                "ok": False,
+                "status": "skipped",
+                "reason": "placeholder_not_media",
+                "media_type": None,
+                "schema": None,
+            },
+        }
     else:
         assembled = Path(assembled_path)
         shutil.copyfile(assembled, nosubs_path)
@@ -805,6 +831,43 @@ def deliver_episode(
                 else "full_subs is the unsubtitled cut; see subtitles sidecars",
             }
         )
+        embedded_results: dict[str, Any] = {}
+        expected_frames = (materialization.get("video") or {}).get("expected_frames")
+        expected_duration = (materialization.get("video") or {}).get(
+            "expected_duration_sec"
+        )
+        for deliverable_key, target_path in (
+            ("full_subs", full_subs_path),
+            ("full_nosubs", nosubs_path),
+        ):
+            payload = metadata_payload(
+                schema_version=1,
+                artifact_kind="delivery_video",
+                deliverable=deliverable_key,
+                delivery_id=delivery_id,
+                delivery_version=delivery_version,
+                episode_id=episode_id,
+                series_id=series_id,
+                cut_id=cut_id,
+                cut_version=cut_version,
+                audio_policy=policy,
+                expected_frames=expected_frames,
+                expected_duration_sec=expected_duration,
+                burned_in=bool(video_info.get("burned_in"))
+                if deliverable_key == "full_subs"
+                else False,
+                embedded_at=now_iso(),
+            )
+            embedded = embed_artifact_metadata(
+                target_path, payload, runner=runner
+            )
+            embedded_results[deliverable_key] = embedded
+            if embedded.get("status") == "failed":
+                delivery_warnings.append(
+                    f"embedded_metadata_failed:{deliverable_key}:"
+                    f"{embedded.get('reason') or 'unknown'}"
+                )
+        video_info["embedded_metadata"] = embedded_results
         if runner is not None and full_subs_path.is_file():
             full_probe = media_summary(runner, full_subs_path)
             video_info["full_subs"] = {
@@ -1012,6 +1075,8 @@ def deliver_episode(
     }
     audit_report["materialization"]["reasons"] = material_reasons
     audit_report["video"] = video_info
+    audit_report["embedded_metadata"] = video_info.get("embedded_metadata")
+    audit_report["warnings"] = list(delivery_warnings)
     audit_report["renders"] = audit_report.get("renders") or []
     audit_report["subtitles"] = {**audit_report.get("subtitles", {}), **subtitles_summary}
     audit_report["deliverables"] = copy.deepcopy(deliverables_plan)
@@ -1138,6 +1203,7 @@ def deliver_episode(
             "reasons": material_reasons,
         },
         "video": video_info,
+        "warnings": list(delivery_warnings),
         "review": {
             "q3": q3,
             "reviewers": review_summary.get("reviewers"),
@@ -1294,6 +1360,7 @@ def deliver_episode(
             "job_id": materialization.get("job_id"),
         },
         "video": video_info,
+        "warnings": list(delivery_warnings),
         "review": manifest_data["review"],
         "license": license_result,
         "subtitles": subtitles_summary,

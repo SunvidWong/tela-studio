@@ -11,7 +11,7 @@ from ..core import idempotency
 from ..core.auth import Principal, require
 from ..core.errors import Error
 from ..core.models import ApiError, Conflict
-from . import service
+from . import service, window_service
 from .generator import DeterministicStoryboardGenerator, StoryboardGenerator
 from .migrations import ensure_schema
 from .models import (
@@ -34,6 +34,7 @@ from .models import (
     SeriesOut,
     SeriesUpdate,
     ValidationResult,
+    WindowPlanRequest,
 )
 from .provider_generator import build_provider_generator
 from .rules import RULESETS
@@ -363,6 +364,28 @@ def diff_versions(
 
 
 # --------------------------------------------------------------------------- prompt tasks
+
+
+@router.post("/pipeline/window-plan")
+def pipeline_window_plan(user: Reader, body: WindowPlanRequest):
+    """Plan tela generation windows and split/validate per-window prompts."""
+
+    del user
+    return window_service.plan_prompt_windows(
+        body.total_frames,
+        prompt=body.prompt,
+        beats=body.beats,
+        segments=body.segments,
+        source_prompt=body.source_prompt,
+        window_frames=body.window_frames,
+        overlap_frames=body.overlap_frames,
+        vram_gb=body.vram_gb,
+        fps=body.fps,
+        schema=body.prompt_schema,
+        continuation_style=body.continuation_style,
+        windowed=body.windowed,
+        include_template=body.include_template,
+    )
 
 
 @router.post(

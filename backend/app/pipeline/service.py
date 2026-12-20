@@ -42,6 +42,7 @@ from .rules import (
     get_ruleset,
     validate_storyboard,
 )
+from .window_service import plan_prompt_windows, windowing_summary
 
 
 def resolve_ruleset(version: str | None) -> RuleSet:
@@ -525,6 +526,12 @@ def create_prompt_tasks(
     }
     episode_dict = {"id": episode["id"]}
     created: list[dict] = []
+    windowed_tasks: list[dict] = []
+    window_requested = bool(
+        payload.windowed
+        or payload.window_frames is not None
+        or payload.vram_gb is not None
+    )
     for shot_id in selected_ids:
         segment = segments_by_shot.get(shot_id)
         if segment is None:
@@ -553,6 +560,33 @@ def create_prompt_tasks(
             ruleset=ruleset,
             prompt_type=payload.type,
         )
+        if window_requested and payload.type == "video":
+            window_plan = plan_prompt_windows(
+                work_order["frame_count"],
+                beats=segment.beats,
+                window_frames=payload.window_frames,
+                overlap_frames=payload.window_overlap_frames,
+                vram_gb=payload.vram_gb,
+                fps=float(work_order["fps"]),
+                schema="h3",
+            )
+            if window_plan.get("windowed"):
+                window_block = windowing_summary(window_plan)
+                work_order["windowing"] = window_block
+                validation_spec["windowing"] = {
+                    "windowed": True,
+                    "window_count": window_block["window_count"],
+                    "window_frames": window_block["window_frames"],
+                }
+                windowed_tasks.append(
+                    {
+                        "shot_id": shot_id,
+                        "window_count": window_block["window_count"],
+                        "window_frames": window_block["window_frames"],
+                        "overlap_frames": window_block["overlap_frames"],
+                        "segment_count": len(window_block["segments"]),
+                    }
+                )
         task_id = repo.new_id("pt")
         row = insert_prompt_task(
             conn,
@@ -578,13 +612,19 @@ def create_prompt_tasks(
             series["id"],
         )
         created.append(prompt_task_row_to_out(row, episode_id=episode_id))
-    return {
+    response = {
         "episode_id": episode_id,
         "script_version": current,
         "type": payload.type,
         "count": len(created),
         "tasks": created,
     }
+    if windowed_tasks:
+        response["windowing"] = {
+            "enabled": True,
+            "tasks": windowed_tasks,
+        }
+    return response
 
 
 def list_episode_prompt_tasks(

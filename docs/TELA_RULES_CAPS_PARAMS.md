@@ -369,6 +369,11 @@
   - 完整 backend `python -m pytest -q` 連跑 2 次 → **1145 passed, 10 skipped**（兩次皆 exit 0；10 skip 全為缺 `mcp` SDK 的官方 SDK 測試，無退化；main 原本 969 tests + 新增 176 = 1145）
 - 限制：本任務不 clone 上游、不複製程式碼／文案、不發真網路、不真佔 GPU、不寫 C:、不修改既有核心檔與 pyproject。
 
+### 6.0 第一階段整合狀態（H3-tela-Studio 學習落地）
+
+- `engine/base.py` 已新增 `RenderSpec.option_payload()` / `validate_options(context=None)`（套用 `tela_rules.validate_option_conflicts`，回傳純 dict、不修改 frozen spec）與 `CapabilityReport.merge_capability_hints(hints)`（合併 `tela_caps.to_capability_hints` 的 Tri 字串，既有已知值優先、`unknown` 不降級、probe 摘要放 `doctor["binary_probe"]`）。
+- 尚未接線：`generation/**`、`jobs/scheduler.py`、`engine/tela.py`/`tela_serve.py`/`tela_preflight.py`（保留檔，等 PR #62/#68 合併）：送件前 `validate_options`/`plan_chained_extras`/`suggest_retry_without`、job events 寫 corrections、`TelaAdapter.probe()` 合併 binary hints、serve 啟動參數與真實 `tela.exe` 特徵表校正（Windows 真機待驗）。清單見 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md) §6。
+
 ### 6.1 已知限制與非目標
 
 - `tela_caps` 只讀檔名與位元組特徵，不解析 PE/ELF、不執行 `tela --version`／`doctor`；版本號與特徵表可能脫節（新版移除舊字串時需更新候選表與 `SCHEME_VERSION`）。
