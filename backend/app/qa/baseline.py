@@ -61,13 +61,19 @@ def collect_metrics(
     *,
     media: ffmpeg.MediaInfo,
     frame_count: int | None,
-    cut_count: int,
+    cut_count: int | None,
     loudness: dict[str, Any] | None,
     summary: dict[str, Any] | None = None,
+    duration_sec: float | None = None,
 ) -> dict[str, Any]:
     video = media.video
+    effective_duration: float | None = None
+    if isinstance(duration_sec, (int, float)) and not isinstance(duration_sec, bool) and duration_sec > 0:
+        effective_duration = float(duration_sec)
+    elif isinstance(media.duration_sec, (int, float)) and media.duration_sec > 0:
+        effective_duration = float(media.duration_sec)
     return {
-        "duration_sec": round(media.duration_sec, 6) if media.duration_sec is not None else None,
+        "duration_sec": round(effective_duration, 6) if effective_duration is not None else None,
         "frame_count": frame_count,
         "fps": round(video.fps, 6) if video and video.fps else None,
         "cut_count": cut_count,

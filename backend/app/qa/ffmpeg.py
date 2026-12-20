@@ -103,6 +103,10 @@ def _resolve_binary(value: str | None, default_name: str) -> str | None:
     return shutil.which(default_name)
 
 
+def _effective_timeout(tooling: Tooling, timeout: float | None) -> float:
+    return float(timeout) if timeout is not None else float(tooling.timeout_sec)
+
+
 class Tooling:
     """Locates ffmpeg/ffprobe and runs argv commands with a timeout."""
 
@@ -241,6 +245,10 @@ class MediaInfo:
     duration_sec: float | None = None
     size_bytes: int | None = None
     bit_rate: int | None = None
+    format_long_name: str | None = None
+    major_brand: str | None = None
+    compatible_brands: str | None = None
+    ebml_doc_type: str | None = None
     video: MediaStreamInfo | None = None
     audio: MediaStreamInfo | None = None
     subtitle_streams: tuple[MediaStreamInfo, ...] = ()
@@ -257,6 +265,10 @@ class MediaInfo:
             "duration_sec": self.duration_sec,
             "size_bytes": self.size_bytes,
             "bit_rate": self.bit_rate,
+            "format_long_name": self.format_long_name,
+            "major_brand": self.major_brand,
+            "compatible_brands": self.compatible_brands,
+            "ebml_doc_type": self.ebml_doc_type,
             "video": self.video.to_dict() if self.video else None,
             "audio": self.audio.to_dict() if self.audio else None,
             "subtitle_streams": [stream.to_dict() for stream in self.subtitle_streams],
@@ -275,6 +287,11 @@ def _to_float(value: Any) -> float | None:
     if not math.isfinite(number):
         return None
     return number
+
+
+def _positive_float(value: Any) -> float | None:
+    number = _to_float(value)
+    return number if number is not None and number > 0 else None
 
 
 def _to_int(value: Any) -> int | None:
@@ -317,7 +334,7 @@ def _stream_info(raw: dict[str, Any]) -> MediaStreamInfo:
         avg_frame_rate=raw.get("avg_frame_rate"),
         r_frame_rate=raw.get("r_frame_rate"),
         pix_fmt=raw.get("pix_fmt"),
-        duration_sec=_to_float(raw.get("duration")),
+        duration_sec=_positive_float(raw.get("duration")),
         nb_frames=_to_int(raw.get("nb_frames")),
         sample_rate=_to_int(raw.get("sample_rate")),
         channels=_to_int(raw.get("channels")),
@@ -340,7 +357,7 @@ def probe_media(tooling: Tooling, path: str, *, timeout: float | None = None) ->
         "-show_streams",
         path,
     ]
-    result = tooling.run(cmd, timeout=timeout or 60.0)
+    result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
     if not result.ok:
         message = result.tail() or result.error or "ffprobe failed"
         return MediaInfo(path=path, ok=False, error=message)
@@ -355,11 +372,21 @@ def probe_media(tooling: Tooling, path: str, *, timeout: float | None = None) ->
     subtitles = tuple(stream for stream in streams if stream.codec_type == "subtitle")
     format_name = fmt.get("format_name")
     container_names = tuple(part for part in str(format_name or "").split(",") if part)
-    duration = _to_float(fmt.get("duration"))
+    duration = _positive_float(fmt.get("duration"))
     if duration is None:
         candidates = [s.duration_sec for s in streams if s.duration_sec is not None]
         if candidates:
             duration = max(candidates)
+    fmt_tags = fmt.get("tags") if isinstance(fmt.get("tags"), dict) else {}
+    header = _sniff_container_header(path)
+    major_brand = (
+        str(fmt_tags.get("major_brand") or fmt_tags.get("MAJOR_BRAND") or "").strip().lower()
+        or header.get("ftyp_brand")
+    )
+    compatible_brands = (
+        str(fmt_tags.get("compatible_brands") or fmt_tags.get("COMPATIBLE_BRANDS") or "").strip()
+        or None
+    )
     return MediaInfo(
         path=path,
         ok=True,
@@ -368,6 +395,10 @@ def probe_media(tooling: Tooling, path: str, *, timeout: float | None = None) ->
         duration_sec=duration,
         size_bytes=_to_int(fmt.get("size")),
         bit_rate=_to_int(fmt.get("bit_rate")),
+        format_long_name=fmt.get("format_long_name"),
+        major_brand=major_brand,
+        compatible_brands=compatible_brands,
+        ebml_doc_type=header.get("ebml_doc_type"),
         video=video,
         audio=audio,
         subtitle_streams=subtitles,
@@ -376,12 +407,45 @@ def probe_media(tooling: Tooling, path: str, *, timeout: float | None = None) ->
     )
 
 
+def _sniff_container_header(path: str) -> dict[str, str | None]:
+    """Read the first bytes to resolve ISO-BMFF brand and EBML DocType."""
+
+    result: dict[str, str | None] = {"ftyp_brand": None, "ebml_doc_type": None}
+    try:
+        with Path(path).open("rb") as handle:
+            head = handle.read(64)
+    except OSError:
+        return result
+    if head.startswith(b"\x1aE\xdf\xa3"):
+        index = head.find(b"\x42\x82")
+        if index >= 0 and index + 3 < len(head):
+            size_byte = head[index + 2]
+            if size_byte & 0x80:
+                length = size_byte & 0x7F
+                payload = head[index + 3 : index + 3 + length]
+                doc = payload.decode("ascii", "ignore").strip().lower()
+                if doc in ("webm", "matroska"):
+                    result["ebml_doc_type"] = doc
+        return result
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12].decode("ascii", "ignore").strip().lower()
+        if brand:
+            result["ftyp_brand"] = brand
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Frame timestamps / timing
 # ---------------------------------------------------------------------------
 
 
-def frame_times(tooling: Tooling, path: str, *, timeout: float | None = None) -> tuple[list[float], str | None]:
+def frame_times(
+    tooling: Tooling,
+    path: str,
+    *,
+    stream_index: int | None = None,
+    timeout: float | None = None,
+) -> tuple[list[float], str | None]:
     """Return decoded video frame timestamps (seconds) or a structured error."""
 
     if not tooling.ffprobe_available:
@@ -407,14 +471,14 @@ def frame_times(tooling: Tooling, path: str, *, timeout: float | None = None) ->
             "-v",
             "error",
             "-select_streams",
-            "v:0",
+            str(stream_index) if stream_index is not None else "v:0",
             "-show_entries",
             f"frame={field_name}",
             "-of",
             "csv=p=0",
             path,
         ]
-        result = tooling.run(cmd, timeout=timeout or 120.0)
+        result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
         if not result.ok:
             partial_count = len(_parse_times(result.stdout))
             return [], process_failure(result, "ffprobe frame query", partial_count=partial_count)
@@ -439,6 +503,7 @@ def detect_black(
     *,
     min_duration_sec: float,
     pixel_threshold: float,
+    video_stream_index: int | None = None,
     duration_sec: float | None = None,
     timeout: float | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
@@ -447,8 +512,11 @@ def detect_black(
     if not supports_filter(tooling, "blackdetect"):
         return [], f"{_UNAVAILABLE_PREFIX}ffmpeg blackdetect filter unavailable"
     vf = f"blackdetect=d={min_duration_sec:.3f}:pix_th={pixel_threshold:.3f}"
-    cmd = [*_ffmpeg_base(tooling), "-i", path, "-vf", vf, "-an", "-f", "null", "-"]
-    result = tooling.run(cmd, timeout=timeout or 120.0)
+    cmd = [*_ffmpeg_base(tooling), "-i", path]
+    if video_stream_index is not None:
+        cmd += ["-map", f"0:{int(video_stream_index)}"]
+    cmd += ["-vf", vf, "-an", "-f", "null", "-"]
+    result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
     segments: list[dict[str, Any]] = []
     for match in _BLACK_RE.finditer(result.stderr):
         start = float(match.group(1))
@@ -466,6 +534,7 @@ def detect_freeze(
     *,
     min_duration_sec: float,
     noise: float,
+    video_stream_index: int | None = None,
     duration_sec: float | None = None,
     timeout: float | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
@@ -474,8 +543,11 @@ def detect_freeze(
     if not supports_filter(tooling, "freezedetect"):
         return [], f"{_UNAVAILABLE_PREFIX}ffmpeg freezedetect filter unavailable"
     vf = f"freezedetect=n={noise:.4f}:d={min_duration_sec:.3f}"
-    cmd = [*_ffmpeg_base(tooling), "-i", path, "-vf", vf, "-an", "-f", "null", "-"]
-    result = tooling.run(cmd, timeout=timeout or 120.0)
+    cmd = [*_ffmpeg_base(tooling), "-i", path]
+    if video_stream_index is not None:
+        cmd += ["-map", f"0:{int(video_stream_index)}"]
+    cmd += ["-vf", vf, "-an", "-f", "null", "-"]
+    result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
     segments, _ = _parse_freeze(result.stderr, duration_sec)
     if not result.ok:
         return [], process_failure(result, "freezedetect", partial_count=len(segments))
@@ -516,6 +588,7 @@ def detect_cuts_scdet(
     path: str,
     *,
     threshold: float,
+    video_stream_index: int | None = None,
     timeout: float | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     if not tooling.ffmpeg_available:
@@ -523,8 +596,11 @@ def detect_cuts_scdet(
     if not supports_filter(tooling, "scdet"):
         return [], f"{_UNAVAILABLE_PREFIX}ffmpeg scdet filter unavailable"
     vf = f"scdet=threshold={threshold:.3f}"
-    cmd = [*_ffmpeg_base(tooling), "-i", path, "-vf", vf, "-an", "-f", "null", "-"]
-    result = tooling.run(cmd, timeout=timeout or 120.0)
+    cmd = [*_ffmpeg_base(tooling), "-i", path]
+    if video_stream_index is not None:
+        cmd += ["-map", f"0:{int(video_stream_index)}"]
+    cmd += ["-vf", vf, "-an", "-f", "null", "-"]
+    result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
     cuts: list[dict[str, Any]] = []
     for match in _SCDET_RE.finditer(result.stderr):
         cuts.append(
@@ -582,6 +658,7 @@ def detect_silence(
     start_sec: float | None = None,
     end_sec: float | None = None,
     duration_sec: float | None = None,
+    audio_stream_index: int | None = None,
     timeout: float | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     if not tooling.ffmpeg_available:
@@ -603,8 +680,11 @@ def detect_silence(
         trim_end = float(end_sec) if end_sec is not None else 1e9
         filter_parts.append(f"atrim=start={trim_start:.6f}:end={trim_end:.6f},asetpts=PTS-STARTPTS")
     filter_parts.append(f"silencedetect=noise={noise_db:.1f}dB:d={min_duration_sec:.4f}")
-    cmd = [*_ffmpeg_base(tooling), "-i", path, "-vn", "-af", ",".join(filter_parts), "-f", "null", "-"]
-    result = tooling.run(cmd, timeout=timeout or 120.0)
+    cmd = [*_ffmpeg_base(tooling), "-i", path]
+    if audio_stream_index is not None:
+        cmd += ["-map", f"0:{int(audio_stream_index)}"]
+    cmd += ["-vn", "-af", ",".join(filter_parts), "-f", "null", "-"]
+    result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
     segments = _parse_silence(result.stderr, local_duration)
     if start_sec is not None:
         # Silence filter timestamps are relative to the trimmed window.
@@ -617,7 +697,11 @@ def detect_silence(
 
 
 def measure_loudness(
-    tooling: Tooling, path: str, *, timeout: float | None = None
+    tooling: Tooling,
+    path: str,
+    *,
+    audio_stream_index: int | None = None,
+    timeout: float | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Measure integrated LUFS, LRA and true peak (EBU R128)."""
 
@@ -635,6 +719,7 @@ def measure_loudness(
             *_ffmpeg_base(tooling),
             "-i",
             path,
+            *(["-map", f"0:{int(audio_stream_index)}"] if audio_stream_index is not None else []),
             "-vn",
             "-af",
             "ebur128=peak=true",
@@ -642,7 +727,7 @@ def measure_loudness(
             "null",
             "-",
         ]
-        result = tooling.run(cmd, timeout=timeout or 120.0)
+        result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
         if result.ok:
             text = result.stderr
             summary = text.rsplit("Summary:", 1)[-1] if "Summary:" in text else text
@@ -668,6 +753,7 @@ def measure_loudness(
             *_ffmpeg_base(tooling),
             "-i",
             path,
+            *(["-map", f"0:{int(audio_stream_index)}"] if audio_stream_index is not None else []),
             "-vn",
             "-af",
             "loudnorm=print_format=json",
@@ -675,7 +761,7 @@ def measure_loudness(
             "null",
             "-",
         ]
-        fb = tooling.run(fallback_cmd, timeout=timeout or 120.0)
+        fb = tooling.run(fallback_cmd, timeout=_effective_timeout(tooling, timeout))
         payload: dict[str, Any] | None = None
         if fb.ok:
             for match in _LOUDNORM_JSON_RE.finditer(fb.stderr):
@@ -723,6 +809,7 @@ def extract_jpeg(
     video_path: str,
     time_sec: float,
     *,
+    stream_index: int | None = None,
     width: int = config.THUMBNAIL_WIDTH,
     timeout: float | None = None,
 ) -> bytes | None:
@@ -736,6 +823,7 @@ def extract_jpeg(
         f"{max(0.0, time_sec):.3f}",
         "-i",
         video_path,
+        *(["-map", f"0:{int(stream_index)}"] if stream_index is not None else []),
         "-frames:v",
         "1",
         "-vf",
@@ -746,7 +834,7 @@ def extract_jpeg(
         "mjpeg",
         "-",
     ]
-    result = tooling.run(cmd, timeout=timeout or 30.0)
+    result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
     if not result.ok or not result.stdout_bytes:
         return None
     return result.stdout_bytes
@@ -771,7 +859,7 @@ def extract_subtitle_stream(
         "srt",
         "-",
     ]
-    result = tooling.run(cmd, timeout=timeout or 60.0)
+    result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
     if not result.ok or not result.stdout.strip():
         return None, result.tail() or result.error or "subtitle extraction returned no data"
     return result.stdout, None
@@ -788,7 +876,10 @@ def supports_filter(tooling: Tooling, name: str) -> bool:
     if not tooling.ffmpeg_available:
         tooling._filters_cache[name] = False
         return False
-    result = tooling.run([str(tooling.ffmpeg), "-hide_banner", "-filters"], timeout=30.0)
+    result = tooling.run(
+        [str(tooling.ffmpeg), "-hide_banner", "-filters"],
+        timeout=_effective_timeout(tooling, None),
+    )
     available = result.ok and re.search(rf"(^|\s){re.escape(name)}(\s|$)", result.stdout) is not None
     tooling._filters_cache[name] = available
     return available
@@ -851,7 +942,7 @@ def segment_similarity_metrics(
                 "null",
                 "-",
             ]
-            result = tooling.run(cmd, timeout=timeout or 180.0)
+            result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
             if not result.ok:
                 partial = 1 if (_VMAF_RE.search(result.stderr) if metric == "vmaf" else _PSNR_RE.search(result.stderr)) else 0
                 entry[f"{metric}_error"] = process_failure(result, metric, partial_count=partial)

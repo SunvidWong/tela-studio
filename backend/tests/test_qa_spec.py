@@ -158,7 +158,7 @@ def test_tela_delivery_manifest_adapter(tmp_path):
     assert spec.video.has_audio is True
     assert spec.video.container == "mp4"
     assert spec.subtitles_mode == "burned_in"
-    assert spec.subtitles_file is None
+    assert spec.subtitles_file == str(srt)
     assert spec.observed_subtitles_file is None
     assert len(spec.subtitles) == 1
     assert spec.subtitles[0].text == "Hello world"

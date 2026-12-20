@@ -183,6 +183,8 @@ def reconcile_subtitles(
         expected_source = "file"
         if error:
             expected_error = error
+        elif not cues:
+            expected_error = f"expected subtitle file is empty: {spec.subtitles_file}"
         else:
             expected = [
                 SubtitleSpec(
@@ -369,15 +371,25 @@ def reconcile_subtitles(
 
     if not expected:
         events["presence_only"] = True
-        events["notes"].append(
-            f"{actual_source} subtitle source present and parsed ({len(actual_cues)} cue(s)); "
-            "no expected subtitles to reconcile"
+        explicit_source = mode in ("sidecar", "embedded") or (
+            mode == "auto" and configured_sidecar
         )
-        status = QAStatus.PASS if actual_cues else QAStatus.WARN
-        message = (
-            f"{actual_source} subtitle source present ({len(actual_cues)} cue(s)); "
-            + ("no expected subtitles to reconcile" if actual_cues else "parsed 0 cues")
-        )
+        if actual_cues:
+            events["notes"].append(
+                f"{actual_source} subtitle source present and parsed ({len(actual_cues)} cue(s)); "
+                "no expected subtitles to reconcile"
+            )
+            status = QAStatus.PASS
+            hard_fail = False
+            message = (
+                f"{actual_source} subtitle source present ({len(actual_cues)} cue(s)); "
+                "no expected subtitles to reconcile"
+            )
+        else:
+            message = f"{actual_source} subtitle source is empty (parsed 0 cues)"
+            events["notes"].append(message)
+            status = QAStatus.FAIL if explicit_source else QAStatus.WARN
+            hard_fail = explicit_source
         return [
             make_check(
                 "subtitle_timing",
@@ -388,6 +400,7 @@ def reconcile_subtitles(
                 actual={"cues": len(actual_cues), "source": actual_source, "path": actual_path},
                 tolerance={"time_sec": tolerance, "similarity": similarity_threshold},
                 message=message,
+                hard_fail=hard_fail,
                 details={"notes": events["notes"], "presence_only": True},
             )
         ], events

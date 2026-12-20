@@ -70,6 +70,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--true-peak-max", type=float, help="override max true peak (dBTP)")
     parser.add_argument("--ffmpeg", help="ffmpeg binary path (default: TELA_FFMPEG or PATH)")
     parser.add_argument("--ffprobe", help="ffprobe binary path (default: TELA_FFPROBE or PATH)")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="per-command ffmpeg/ffprobe timeout in seconds (default 120; raise it for long videos)",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {config.TOOL_VERSION}")
     return parser
 
@@ -132,8 +138,15 @@ def main(argv: list[str] | None = None) -> int:
     except ValidationError as exc:
         print(f"error: invalid threshold override: {exc}", file=sys.stderr)
         return config.EXIT_ERROR
+    if args.timeout is not None and args.timeout <= 0:
+        print("error: --timeout must be a positive number of seconds", file=sys.stderr)
+        return config.EXIT_ERROR
 
-    tooling = Tooling(ffmpeg=args.ffmpeg, ffprobe=args.ffprobe)
+    tooling = Tooling(
+        ffmpeg=args.ffmpeg,
+        ffprobe=args.ffprobe,
+        timeout_sec=args.timeout if args.timeout is not None else 120.0,
+    )
     try:
         run = run_qa(
             video_path,

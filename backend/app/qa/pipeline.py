@@ -68,13 +68,20 @@ def _generate_thumbnails(
     video_path: str,
     duration_sec: float | None,
     count: int,
+    *,
+    video_stream_index: int | None = None,
 ) -> list[dict[str, Any]]:
     if not duration_sec or duration_sec <= 0 or count <= 0 or not tooling.ffmpeg_available:
         return []
     thumbnails: list[dict[str, Any]] = []
     for index in range(count):
         timestamp = duration_sec * (index + 0.5) / count
-        jpeg = ffmpeg.extract_jpeg(tooling, video_path, timestamp)
+        jpeg = ffmpeg.extract_jpeg(
+            tooling,
+            video_path,
+            timestamp,
+            stream_index=video_stream_index,
+        )
         if not jpeg:
             continue
         thumbnails.append(
@@ -165,12 +172,14 @@ def run_qa(
     checks: list[CheckResult] = list(technical_checks) + list(structure_checks)
 
     # Layer 4: baseline comparison (uses metrics from L1/L2 measurements)
+    cut_count_metric: int | None = None if (events.get("cuts") or {}).get("error") else len(detected_cuts)
     current_metrics_core = baseline_mod.collect_metrics(
         media=media,
         frame_count=measurements.frame_count,
-        cut_count=len(detected_cuts),
+        cut_count=cut_count_metric,
         loudness=measurements.loudness,
         summary=None,
+        duration_sec=measurements.duration_sec,
     )
     if baseline_path:
         width = media.video.width if media.video else None
@@ -201,7 +210,13 @@ def run_qa(
 
     # Layer 3: thumbnails + optional VLM shadow review
     thumbnails = (
-        _generate_thumbnails(resolved_tooling, resolved_video, measurements.duration_sec, thumbnail_count)
+        _generate_thumbnails(
+            resolved_tooling,
+            resolved_video,
+            measurements.duration_sec,
+            thumbnail_count,
+            video_stream_index=media.video.index if media.video else None,
+        )
         if enable_thumbnails
         else []
     )
@@ -265,9 +280,10 @@ def run_qa(
         metrics = baseline_mod.collect_metrics(
             media=media,
             frame_count=measurements.frame_count,
-            cut_count=len(detected_cuts),
+            cut_count=cut_count_metric,
             loudness=measurements.loudness,
             summary=summary,
+            duration_sec=measurements.duration_sec,
         )
         payload = baseline_mod.build_baseline_save_payload(
             video_path=resolved_video,

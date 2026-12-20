@@ -464,7 +464,7 @@ def test_delivery_manifest_srt_is_expected_only_not_actual(red_white_video, tmp_
     }
     manifest_path = write_json(tmp_path / "manifest.json", manifest)
     loaded = load_spec(manifest_path)
-    assert loaded.spec.subtitles_file is None
+    assert loaded.spec.subtitles_file == str(srt)
     assert loaded.spec.observed_subtitles_file is None
     assert len(loaded.spec.subtitles) == 1
     run = run_qa(str(red_white_video), loaded.spec, thumbnail_count=0, run_asr=False)
@@ -757,7 +757,7 @@ class StubDetector:
     def available(self, tooling):
         return self._available, None if self._available else "not installed"
 
-    def detect(self, tooling, path, fps, thresholds):
+    def detect(self, tooling, path, fps, thresholds, *, video_stream_index=None):
         return self._result
 
 

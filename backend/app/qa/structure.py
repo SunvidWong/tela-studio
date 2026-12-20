@@ -99,7 +99,14 @@ def _reconcile_cuts(
     tolerance = float(default_tolerance["seconds"])
     events["tolerance"] = default_tolerance
     events["tolerance_sec"] = round(tolerance, 6)
-    detection = detect_cuts(tooling, video_path, fps, thresholds, mode=cut_detector_mode)
+    detection = detect_cuts(
+        tooling,
+        video_path,
+        fps,
+        thresholds,
+        mode=cut_detector_mode,
+        video_stream_index=media.video.index,
+    )
     events["detector"] = detection.detector
     events["attempts"] = detection.attempts
     events["detected"] = detection.cuts
@@ -458,6 +465,7 @@ def _reconcile_audio_events(
         noise_db=thresholds.silence_noise_db,
         min_duration_sec=0.05,
         duration_sec=duration,
+        audio_stream_index=media.audio.index if media.audio else None,
     )
     if error:
         error_kind = ffmpeg.error_kind(error)
@@ -703,6 +711,7 @@ def _reconcile_audio_sync(
             start_sec=window_start,
             end_sec=window_end,
             duration_sec=duration,
+            audio_stream_index=media.audio.index if media.audio else None,
         )
         if error:
             error_kind = ffmpeg.error_kind(error)

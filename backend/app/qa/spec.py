@@ -51,7 +51,7 @@ def _resolve_path(value: Any, base_dir: Path) -> str | None:
 def _parse_document(path: Path) -> Any:
     try:
         text = path.read_text(encoding="utf8")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise QAError(f"cannot read expected spec {path}: {exc}") from exc
     suffix = path.suffix.lower()
     if suffix == ".json":
@@ -101,14 +101,49 @@ def _extract_timeline(data: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _deliverable_path(deliverables: dict[str, Any], key: str) -> str | None:
+def _package_relative_path(relative: str, base_dir: Path) -> tuple[str | None, str | None]:
+    text = relative.strip()
+    if (
+        not text
+        or _WINDOWS_PATH_RE.match(text)
+        or Path(text).is_absolute()
+        or text.startswith(("/", "\\"))
+    ):
+        return None, f"rejected absolute or unsafe relative path: {relative!r}"
+    base_resolved = base_dir.resolve()
+    candidate = (base_resolved / text).resolve()
+    try:
+        candidate.relative_to(base_resolved)
+    except ValueError:
+        return None, f"rejected relative path escaping delivery package: {relative!r}"
+    return str(candidate), None
+
+
+def _deliverable_path(
+    deliverables: dict[str, Any],
+    key: str,
+    base_dir: Path,
+    notes: list[str] | None = None,
+) -> str | None:
     item = deliverables.get(key)
+    relative: str | None = None
+    legacy: str | None = None
     if isinstance(item, dict):
+        rel = item.get("relative")
+        if isinstance(rel, str) and rel.strip():
+            relative = rel.strip()
         path = item.get("path")
-        return str(path) if isinstance(path, str) and path.strip() else None
-    if isinstance(item, str) and item.strip():
-        return item
-    return None
+        if isinstance(path, str) and path.strip():
+            legacy = path.strip()
+    elif isinstance(item, str) and item.strip():
+        legacy = item.strip()
+    if relative:
+        resolved, note = _package_relative_path(relative, base_dir)
+        if note and notes is not None:
+            notes.append(note)
+        if resolved:
+            return resolved
+    return _resolve_path(legacy, base_dir) if legacy else None
 
 
 def _from_delivery_manifest(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
@@ -129,17 +164,20 @@ def _from_delivery_manifest(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
     if isinstance(video_info.get("has_audio"), bool):
         video_payload["has_audio"] = bool(video_info["has_audio"])
     suggested_video = (
-        _deliverable_path(deliverables, "full_subs")
-        or _deliverable_path(deliverables, "full_nosubs")
-        or video_info.get("source_path")
+        _deliverable_path(deliverables, "full_subs", base_dir, notes)
+        or _deliverable_path(deliverables, "full_nosubs", base_dir, notes)
+        or _resolve_path(video_info.get("source_path"), base_dir)
     )
-    suggested_video = _resolve_path(suggested_video, base_dir) if suggested_video else None
     if isinstance(suggested_video, str):
         suffix = Path(suggested_video).suffix.lower().lstrip(".")
         if suffix:
             video_payload["container"] = suffix
-    srt_path = _resolve_path(_deliverable_path(deliverables, "srt"), base_dir)
+    srt_path = _deliverable_path(deliverables, "srt", base_dir, notes)
     subtitles: list[SubtitleSpec] = []
+    if srt_path:
+        payload["subtitles_file"] = srt_path
+        if not Path(srt_path).is_file():
+            notes.append(f"declared sidecar SRT missing: {srt_path}")
     if srt_path and Path(srt_path).is_file():
         from .subtitles import parse_subtitle_file  # local import avoids module cycles
 

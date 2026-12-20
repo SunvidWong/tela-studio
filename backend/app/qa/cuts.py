@@ -36,7 +36,13 @@ class CutDetector(Protocol):
         ...
 
     def detect(
-        self, tooling: ffmpeg.Tooling, path: str, fps: float, thresholds: Thresholds
+        self,
+        tooling: ffmpeg.Tooling,
+        path: str,
+        fps: float,
+        thresholds: Thresholds,
+        *,
+        video_stream_index: int | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
         ...
 
@@ -53,7 +59,13 @@ class PySceneDetectDetector:
         return True, None
 
     def detect(
-        self, tooling: ffmpeg.Tooling, path: str, fps: float, thresholds: Thresholds
+        self,
+        tooling: ffmpeg.Tooling,
+        path: str,
+        fps: float,
+        thresholds: Thresholds,
+        *,
+        video_stream_index: int | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
         try:
             from scenedetect import ContentDetector, SceneManager, open_video
@@ -100,9 +112,20 @@ class FfmpegScdetDetector:
         return True, None
 
     def detect(
-        self, tooling: ffmpeg.Tooling, path: str, fps: float, thresholds: Thresholds
+        self,
+        tooling: ffmpeg.Tooling,
+        path: str,
+        fps: float,
+        thresholds: Thresholds,
+        *,
+        video_stream_index: int | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
-        cuts, error = ffmpeg.detect_cuts_scdet(tooling, path, threshold=thresholds.scdet_threshold)
+        cuts, error = ffmpeg.detect_cuts_scdet(
+            tooling,
+            path,
+            threshold=thresholds.scdet_threshold,
+            video_stream_index=video_stream_index,
+        )
         for cut in cuts:
             cut["frame"] = round(cut["time_sec"] * fps) if fps > 0 else None
         return cuts, error
@@ -120,7 +143,13 @@ class FrameDiffDetector:
         return True, None
 
     def detect(
-        self, tooling: ffmpeg.Tooling, path: str, fps: float, thresholds: Thresholds
+        self,
+        tooling: ffmpeg.Tooling,
+        path: str,
+        fps: float,
+        thresholds: Thresholds,
+        *,
+        video_stream_index: int | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
         cmd = [
             str(tooling.ffmpeg),
@@ -130,13 +159,14 @@ class FrameDiffDetector:
             "-nostdin",
             "-i",
             path,
+            *(["-map", f"0:{int(video_stream_index)}"] if video_stream_index is not None else []),
             "-vf",
             f"scale={self.width}:{self.height},format=gray",
             "-f",
             "rawvideo",
             "-",
         ]
-        result = tooling.run(cmd, timeout=120.0)
+        result = tooling.run(cmd, timeout=tooling.timeout_sec)
         frame_size = self.width * self.height
         if not result.ok:
             partial_frames = len(result.stdout_bytes) // frame_size if result.stdout_bytes else 0
@@ -186,6 +216,7 @@ def detect_cuts(
     thresholds: Thresholds,
     *,
     mode: str = "auto",
+    video_stream_index: int | None = None,
 ) -> CutDetectionResult:
     mode = (mode or "auto").lower()
     attempts: list[str] = []
@@ -207,7 +238,13 @@ def detect_cuts(
         attempts.append(f"{name}: {'available' if available else f'unavailable ({reason})'}")
         if not available:
             continue
-        cuts, error = detector.detect(tooling, path, fps, thresholds)
+        cuts, error = detector.detect(
+            tooling,
+            path,
+            fps,
+            thresholds,
+            video_stream_index=video_stream_index,
+        )
         if error:
             kind = ffmpeg.error_kind(error) or "failed"
             attempts.append(f"{name}: {kind} ({ffmpeg.error_message(error)})")

@@ -51,9 +51,10 @@ tela-video-qa ../path/to/EP01_full_subs.mp4 --expected expected.yaml --json --ou
 | `--reference PATH` | 計算每段 VMAF／PSNR 的參考影片（基線比較未給時，預設用基線 manifest 記錄的參考或上一次渲染影片；參考影片的 SHA-256 會保存並在比較時驗證） |
 | `--vlm-review` | 啟用可選 VLM 影子複核（需 API key，見 §6） |
 | `--skip-asr` | 停用可選 ASR 台詞對齊 |
-| `--fail-on-warn` | CI 嚴格模式：任何 WARN 也回傳非 0 |
+| `--fail-on-warn` | CI 嚴格模式：任何 WARN（含 VLM 影子複核低分或錯誤的 WARN）也回傳非 0；預設模式 VLM WARN 不影響退出碼 |
 | `--duration-tolerance`／`--cut-tolerance-frames`／`--cut-tolerance-sec`／`--loudness-target`／`--loudness-tolerance`／`--true-peak-max` | 覆蓋 spec 內的對應閾值 |
 | `--ffmpeg PATH`／`--ffprobe PATH` | 指定執行檔（預設讀 `TELA_FFMPEG`／`TELA_FFPROBE`，否則找 `PATH`） |
+| `--timeout SEC` | 每個 ffmpeg／ffprobe 子程序的逾時秒數（預設 120；長片請調高，逾時會依規則判硬失敗） |
 
 ### 2.2 退出碼
 
@@ -121,7 +122,7 @@ tela-video-qa ../path/to/EP01_full_subs.mp4 --expected expected.yaml --json --ou
 | `shots[].transition` | `cut`/`hard_cut`/`hard`/`none`（視為硬切，需被場景偵測找到）；`fade`/`dissolve`/`wipe`/`slide`/`zoom`/`custom`（柔轉場，只做 WARN 人工複核，不要求硬切） |
 | `cuts[]` | 明確覆蓋切點表（`time_sec`、`transition`、可選 `tolerance_sec`、`id`）；若為 `null`／省略，則由相鄰 `shots` 邊界推導 |
 | `subtitles[]` | 期望字幕入出點與文字（`id`、`start_sec`、`end_sec`、`text`） |
-| `subtitles_file` | **期望**字幕檔（SRT／ASS，腳本／時間表；相對 spec 檔解析）。只在 `subtitles` 內聯 cues 為空時讀取為期望 cues；不會被當成實測來源。 |
+| `subtitles_file` | **期望**字幕檔（SRT／ASS，腳本／時間表；相對 spec 檔解析）。只在 `subtitles` 內聯 cues 為空時讀取為期望 cues；不會被當成實測來源。檔案不存在、無法解析或解析出 0 條 cues 時視為錯誤（硬 `FAIL`）。 |
 | `observed_subtitles_file` | **實測** sidecar 字幕檔（交付包內的 SRT／ASS，相對 spec 檔解析）；等價於 CLI `--subtitles`（CLI 優先）。與 `subtitles_file` 分離，避免同源自比。 |
 | `subtitles_mode` | 先按 mode 決定實測來源：`auto`（預設；有 `observed_subtitles_file` 用它、否則有內嵌字幕軌抽軌、否則 WARN 待人工）；`embedded`（**強制**內嵌字幕軌；無內嵌軌或缺檔即 FAIL，忽略 sidecar）；`sidecar`（**強制** `observed_subtitles_file`；未提供或缺失即 FAIL，不回退內嵌軌）；`burned_in`（燒錄字幕，無法自動 OCR → WARN 人工）；`none`（跳過）。沒有獨立期望 cues 時，只回報指定來源的存在性／解析 cue 數，不做時間對帳；同一檔案同時當期望與實測時不做自比，改為 WARN／僅報告存在性。 |
 | `audio_events[]` | 音效／配樂／配音入出點：`id`、`kind`（`dialogue`/`voice`/`music`/`sfx`/`ambient`/`other`）、`start_sec`、`end_sec`、可選 `text`、可選 `onset_sec`（配音起始校準點，預設 `start_sec`） |
@@ -138,7 +139,8 @@ tela-video-qa ../path/to/EP01_full_subs.mp4 --expected expected.yaml --json --ou
    - 轉成 `shots`（`start = offset_frames / fps`、`end = (offset_frames + effective_frames) / fps`，`transition: cut`）與期望 fps／幀數／總長；`timeline.tracks` 僅記錄備註（tracks 無時間偏移）。
 2. **Tela delivery manifest**（`delivery_id`／`video`／`deliverables`）：
    - 讀 `video.expected_duration_sec`（或 `duration_sec`）、`expected_frames`（或 `frame_count`）、`has_audio`、`burned_in`；
-   - 讀 `deliverables.full_subs.path`（作為建議影片路徑）、`deliverables.srt.path`（解析成**期望**字幕 cues，不會同時當成實測 sidecar；要對帳交付 sidecar 請另給 `--subtitles`／`observed_subtitles_file`）；
+   - 交付物路徑優先解析 manifest 同目錄下的 `relative`（驗證解析後仍在交付包內，拒絕絕對路徑與逃出包外的 `..`／symlink），其次才退回舊 `path`；搬移交付包後不會誤讀舊機原路徑。
+   - 讀 `deliverables.full_subs.path`（作為建議影片路徑）、`deliverables.srt.path`（解析成**期望**字幕 cues，不會同時當成實測 sidecar；要對帳交付 sidecar 請另給 `--subtitles`／`observed_subtitles_file`）；manifest 列出的 SRT 缺失或損壞時不再 `SKIP`（非燒錄模式為硬 `FAIL`；`burned_in` 模式至少 `WARN` 待人工並註明）。
    - `burned_in=true` 時 `subtitles_mode=burned_in`；manifest 沒有每顆鏡頭 offset，因此會加註「無法對帳切點位置，請提供 Resolve export timeline」。
 3. **通用 schema**：其餘 JSON／YAML。
 
@@ -193,18 +195,22 @@ VLM rubric（`config.VLM_RUBRIC`，1–5 分，每個項目）：
 
 `container`、`video_stream`（含 codec 比對）、`resolution`、`fps`、`frame_count`、`frame_timing`（gap／duplicate 異常計數與首個時間碼）、`black_frames`、`freeze_frames`、`audio_stream`（存在性＋codec／sample rate／channels）、`duration`、`silence`、`loudness_lufs`、`true_peak`。每列檢查包含 `status`（pass/fail/warn/skip）、`expected`、`actual`、`tolerance`、`timecode`、`message`、`hard_fail`。
 
+- 容器比對會用 ISO-BMFF `major_brand`（如 `qt` 判為 MOV、`isom` 判為 MP4）與 EBML `DocType`（`webm`／`matroska`）細分具體格式；MOV 不會被當成 MP4、WebM 不會被當成 MKV。無法取得品牌／DocType 時只驗證家族並標 `WARN`（`match_level=family_only`）。
+- 所有媒體子程序都固定使用探針選中的 stream index（`-map 0:{index}`／ffprobe `-select_streams {index}`）；多音軌時響度、靜音、聲道數都來自同一個首軌音訊，不會被預設軌選擇換掉。長片可用 `--timeout` 調高逾時。
+
 - 黑場／凍結／靜音各自列出偵測到的區段（起止秒數與長度），`timecode` 取第一個區段。
 - 無音軌時相關檢查為 `FAIL`（若 spec 期望有音軌）或 `SKIP`；spec 可設 `video.has_audio: false` 反過來驗證「不應有音軌」。
 - 若 ffmpeg 缺少某些 filter（舊版），該項以 `WARN` 標示工具不可用，不中斷其他檢查；若濾鏡程序已啟動但逾時／非零退出（含只印出部分結果），則丟棄部分輸出並判 `FAIL` 硬失敗。
 - 逐幀時間戳查詢（ffprobe `frame=best_effort_timestamp_time`／`pts_time`）逾時或非零退出時，同樣丟棄部分輸出並判 `frame_count`、`frame_timing` 硬 `FAIL`；此時不會拿容器聲明的 `nb_frames` 當成實測幀數（只在 `actual.declared_nb_frames` 作診斷）。無音軌影片在基線比較時，響度／true peak 因無值而為 `SKIP`（不會崩潰）。
+- 媒體時長優先取有效的正容器／流時長；容器時長為 0 或缺失時，以「末幀時間 + 幀週期 − 首幀時間」由逐幀時間戳推算（支援單幀與非零起始 PTS，不會把末幀起點當片長）。若仍無有效時長或完全無可解碼幀，`duration`、`frame_count`、`frame_timing` 會顯式硬 `FAIL`。
 
 ### L2 結構對帳（events 表）
 
-- `events.cuts`：`detector`、`attempts`、`expected`、`detected`、逐條 `rows`（expected/detected 時間碼與幀、offset 秒與幀、tolerance_mode／frames／sec、transition、status、message）。幀容差模式（預設 ±1 幀）以 CFR 幀座標 `round(time×fps)` 比對，避免 `scdet` 六位小數輸出（如 `1.041667`）造成恰差一幀誤報；明確設定 `cut_tolerance_sec` 或 `cuts[].tolerance_sec` 時改按秒比對。缺切點或非期望切點為 `FAIL`；柔轉場列為 `WARN` 並加一個 `transitions` 檢查提醒人工複核。spec 未提供 `shots`／`cuts` 時只回報偵測結果（`scene_cuts` 為 `SKIP`）。有期望切點時偵測程序失敗（回退耗盡）為 `FAIL` 硬失敗；沒有可用的可選偵測器才是 `WARN`。
-- `events.subtitles`：`source`（實測來源 sidecar／embedded／none）、`expected_source`（inline／file／none）、`observed_file`、`comparison_performed`、`presence_only`、`rows`（期望／實際時間碼、文字、起訖偏移、文字相似度、status）。`sidecar`／`embedded` 為強制來源，缺失或解析失敗是 `FAIL`（不會被另一種來源替換）；`burned_in` 是 `WARN` 待人工；`none` 是 `SKIP`；`auto` 找不到來源時 `WARN` 待人工（燒錄字幕無法在無 OCR 下自動讀取）。期望 cues 可來自內聯 `subtitles` 或獨立的 `subtitles_file`；若兩者指向同一檔案則不做自比。
+- `events.cuts`：`detector`、`attempts`、`expected`、`detected`、逐條 `rows`（expected/detected 時間碼與幀、offset 秒與幀、tolerance_mode／frames／sec、transition、status、message）。幀容差模式（預設 ±1 幀）以 CFR 幀座標 `round(time×fps)` 比對，避免 `scdet` 六位小數輸出（如 `1.041667`）造成恰差一幀誤報；明確設定 `cut_tolerance_sec` 或 `cuts[].tolerance_sec` 時改按秒比對。缺切點或非期望切點為 `FAIL`；柔轉場列為 `WARN` 並加一個 `transitions` 檢查提醒人工複核。spec 未提供 `shots`／`cuts` 時只回報偵測結果（`scene_cuts` 為 `SKIP`）。有期望切點時偵測程序失敗（回退耗盡）為 `FAIL` 硬失敗；沒有可用的可選偵測器才是 `WARN`。偵測失敗時管線的 `cut_count` 指標記為 `null`（不是 0），基線比較該項為 `SKIP`、存基線不會寫入錯誤的 0。
+- `events.subtitles`：`source`（實測來源 sidecar／embedded／none）、`expected_source`（inline／file／none）、`observed_file`、`comparison_performed`、`presence_only`、`rows`（期望／實際時間碼、文字、起訖偏移、文字相似度、status）。`sidecar`／`embedded` 為強制來源，缺失、解析失敗或空檔（0 cues）是硬 `FAIL`（不會被另一種來源替換）；`burned_in` 是 `WARN` 待人工；`none` 是 `SKIP`；`auto` 找不到來源時 `WARN` 待人工（燒錄字幕無法在無 OCR 下自動讀取）。期望 cues 可來自內聯 `subtitles` 或獨立的 `subtitles_file`；期望檔為空（0 cues）是硬 `FAIL`，不再被當成沒有期望；若期望與實測指向同一檔案則不做自比。
 - `events.audio_events`：每條期望音效／配樂／配音事件的實際音訊活動重疊、可量測的起訖邊界與偏移、`start_boundary_verified`／`end_boundary_verified`。若事件區間完全靜音 → `FAIL`（可用 `hard_fail_audio_events=false` 降 WARN）；若為連續混音導致邊界無法隔離，只備註「boundary not isolatable」不判失敗。
 - `events.audio_sync`：對每條配音／旁白事件，在期望起始 ±`audio_sync_window_sec` 內用局部 `silencedetect` 找音訊活動起始（onset），輸出 `onset_sec`、`offset_sec`、是否在 ±`audio_sync_tolerance_sec` 內；無活動 → `FAIL`，連續音訊無法隔離 onset → `WARN`。
-- `events.asr`：`status`（ok／skipped／error）、`reason`、`model`、`segments`、`rows`（期望／實際台詞、offset、similarity、WER）、`summary`（average_wer、max_abs_offset_sec）。`faster-whisper` 未安裝時 `SKIP`；執行失敗為 `WARN`（可選依賴不應讓 QA 崩潰）；`hard_fail_asr=true` 時不符為 `FAIL`，預設只 `WARN`。
+- `events.asr`：`status`（ok／skipped／error）、`reason`、`model`、`segments`、`rows`（期望／實際台詞、offset、similarity、WER）、`summary`（average_wer、max_abs_offset_sec）。對齊時每條轉寫 segment 只會分配一次，相似度相同時取時間最接近者（重複台詞不會都配到第一句而誤報偏移）。`faster-whisper` 未安裝時 `SKIP`；執行失敗為 `WARN`（可選依賴不應讓 QA 崩潰）；`hard_fail_asr=true` 時不符為 `FAIL`，預設只 `WARN`。
 
 ### L3 審片報告
 
@@ -235,10 +241,10 @@ python -m app.qa render_v2.mp4 --expected expected.json --baseline baseline.json
 | PySceneDetect 切點 | `pip install -e ".[qa]"`（`scenedetect`）；或 `--cut-detector scenedetect` | 自動回退 ffmpeg `scdet`，再回退自算幀差；嘗試紀錄在 `events.cuts.attempts` |
 | ASR 對齊 | `pip install -e ".[qa]"`（`faster-whisper`）；`TELA_QA_WHISPER_MODEL`（預設 `base`） | `asr_alignment` 標 `SKIP` 並註明未安裝；不影響其他檢查 |
 | VMAF／PSNR | ffmpeg 需帶 `libvmaf`／`psnr` filter | 缺失的指標略過並註明；不崩潰 |
-| VLM 影子複核 | `--vlm-review` ＋ `TELA_QA_VLM_API_KEY`（或 `OPENAI_API_KEY`）；可選 `TELA_QA_VLM_BASE_URL`（預設 `https://api.openai.com/v1`）、`TELA_QA_VLM_MODEL`（預設 `gpt-4o-mini`） | 無 key 自動 `SKIP` 並在報告註明；永不硬失敗（shadow only）；只有明確加 `--vlm-review` 且有 key 才會外送影格 |
+| VLM 影子複核 | `--vlm-review` ＋ `TELA_QA_VLM_API_KEY`（或 `OPENAI_API_KEY`）；可選 `TELA_QA_VLM_BASE_URL`（預設 `https://api.openai.com/v1`）、`TELA_QA_VLM_MODEL`（預設 `gpt-4o-mini`） | 無 key 自動 `SKIP` 並在報告註明；永不硬失敗（shadow only，低分、解析失敗或逾時為 `WARN`）：預設模式不影響退出碼，但加 `--fail-on-warn` 時 WARN 會回傳 `1`；只有明確加 `--vlm-review` 且有 key 才會外送影格 |
 | ffmpeg／ffprobe | `TELA_FFMPEG`／`TELA_FFPROBE` 或 `PATH`；或 CLI `--ffmpeg`／`--ffprobe` | 缺少任一時 CLI 回退出碼 2 並給明確錯誤（L1 必須；其餘可選依賴才降級） |
 
-VLM 外送政策：預設不連網；只有使用者明確加 `--vlm-review` 且環境有 key 才會把每段抽樣 JPEG（預設每段 2 張、最多 3 段）送到設定的 OpenAI-compatible `/chat/completions`。回應解析失敗或逾時記為 `WARN`（不影響退出碼）。rubric 與提示詞集中在 `config.VLM_RUBRIC`／`config.VLM_SYSTEM_PROMPT`。
+VLM 外送政策：預設不連網；只有使用者明確加 `--vlm-review` 且環境有 key 才會把每段抽樣 JPEG（預設每段 2 張、最多 3 段）送到設定的 OpenAI-compatible `/chat/completions`。回應解析失敗或逾時記為 `WARN`：**預設模式不影響退出碼**（退出碼 0，整體狀態 `warn`），但 `--fail-on-warn` 嚴格模式會把任何 WARN（含 VLM 影子複核）視為 CI 失敗（退出碼 1）；VLM 始終不會是硬 `FAIL`。rubric 與提示詞集中在 `config.VLM_RUBRIC`／`config.VLM_SYSTEM_PROMPT`。
 
 ## 7. CI 接入範例
 
@@ -274,7 +280,7 @@ python -m pytest -q tests/test_qa_*.py
 python -m pytest -q
 ```
 
-- 測試檔案：`test_qa_support.py`（lavfi 合成影片輔助）、`test_qa_technical.py`、`test_qa_structure.py`、`test_qa_spec.py`、`test_qa_report_baseline.py`、`test_qa_cli.py`、`test_qa_robustness.py`（PR #51 複核 P1 迴歸：切點幀容差、強制字幕來源、基線參考摘要、部分輸出失敗）、`test_qa_round2.py`（第二輪 N1 無音軌基線／空基線、N2 顯式參考自比拒絕、N3 逐幀查詢失敗硬 FAIL）。
+- 測試檔案：`test_qa_support.py`（lavfi 合成影片輔助）、`test_qa_technical.py`、`test_qa_structure.py`、`test_qa_spec.py`、`test_qa_report_baseline.py`、`test_qa_cli.py`、`test_qa_robustness.py`（PR #51 複核 P1 迴歸：切點幀容差、強制字幕來源、基線參考摘要、部分輸出失敗）、`test_qa_round2.py`（第二輪 N1 無音軌基線／空基線、N2 顯式參考自比拒絕、N3 逐幀查詢失敗硬 FAIL）、`test_qa_p2.py`（N4 逾時可配置、N5 manifest SRT 缺失／損壞、N6 空字幕、N7 cut_count None、N8 重複台詞、N9 非 UTF-8 spec、多音軌固定 stream、0 時長／單幀／非零 PTS、交付包相對路徑、MOV/MP4 與 WebM/MKV 細分、VLM WARN 與 `--fail-on-warn`）。
 - 全部媒體素材由 `ffmpeg -f lavfi`（`testsrc2`／`testsrc`／`mandelbrot`／`sine`／`anullsrc` 等）現場合成，**不依賴外部素材**；每段 2–6 秒、`ultrafast` 編碼，整套約 15–20 秒。
 - 沒有 ffmpeg／ffprobe 的環境，所有需要真實媒體的測試以 `@real_ffmpeg`（`pytest.mark.skipif`）跳過；純邏輯測試（schema 驗證、文字相似度／WER、SRT／ASS 解析、spec adapter、CLI 錯誤路徑）仍會執行。
 - 測試不需要 `scenedetect`、`faster-whisper`、VLM API key 或網路；VLM 以注入 fake reviewer 測試，ASR 以注入 fake transcriber 測試。
@@ -285,10 +291,12 @@ python -m pytest -q
 - **音訊事件入出點**：只有在事件邊界旁存在靜音時才能量測；連續混音（例如整段背景音樂）只驗證事件區間內有音訊能量，邊界標「not isolatable」不判失敗。
 - **A/V sync**：以期望配音起始附近首個音訊活動點作粗檢（預設 ±0.1 s），不是脣形同步分析器；連續音訊或環境音會讓 onset 無法隔離而標 `WARN`。
 - **ASR**：需 `faster-whisper`；未安裝即 `SKIP`。預設只 `WARN`（`hard_fail_asr=true` 才硬失敗）；WER 為詞／字級編輯距離近似值。
-- **VLM 複核**：僅影子建議，永不作為硬門檻；外送需明確 `--vlm-review` 與 API key；沒有實作 provider 白名單／預算控制（與 backend `app/providers` 的正式路由分開，屬 CLI 審片輔助）。
+- **VLM 複核**：僅影子建議，永不作為硬門檻（WARN，不是 FAIL）；預設模式不影響退出碼，`--fail-on-warn` 嚴格模式會讓任何 WARN（含 VLM）回傳非 0；外送需明確 `--vlm-review` 與 API key；沒有實作 provider 白名單／預算控制（與 backend `app/providers` 的正式路由分開，屬 CLI 審片輔助）。
 - **轉場**：自動偵測只驗證硬切；fade／dissolve／wipe 等柔轉場列 `WARN` 待人工。
 - **基線 VMAF／PSNR 與參考片**：需要參考影片與 ffmpeg `libvmaf`／`psnr` filter；VMAF 計算對長片較慢，每段最多 `max_metric_segments`（預設 8）段，超出時改等分取樣；解析度不同時參考影片會縮放到當前影片尺寸再比對。基線/參考影片請保存為不可變檔案（每次渲染用新路徑），否則內容一變就會被 SHA-256 檢查判為基線失效；`libvmaf`／`psnr` 已啟動但程序失敗（逾時／非零退出）時不接受部分分數，該段記為指標失敗而非 PASS。
 - **程序失敗與部分輸出**：ffmpeg 濾鏡或 ffprobe 逐幀查詢程序一旦啟動但逾時／非零退出，即使已印出部分切點、黑場、靜音、分數或時間戳，也會丟棄部分結果並回報錯誤；可選濾鏡本身不存在才算 `unavailable`（可降級 WARN），已啟動的必檢任務（含逐幀查詢的 `frame_count`／`frame_timing`）在回退耗盡後為硬失敗（非 0 退出碼）。
+- **逾時與長片**：所有子程序逾時預設 120 秒，可用 CLI `--timeout SEC` 調高（逾時屬硬失敗）；4K 長片的 `freezedetect`／逐幀查詢可能較慢，正式長片驗收請提高逾時或分段驗收。
+- **輸入編碼**：expected spec 必須是 UTF-8；非 UTF-8 檔案、空基線或錯誤型別基線都會以輸入錯誤（退出碼 2）結束，不會 traceback 或靜默通過。
 - **時間碼**：報告統一使用 `HH:MM:SS.mmm`；切點幀數僅由偵測 fps 換算，不處理 drop-frame timecode 或 VFR 變動幀率剪輯（VFR 會被 `frame_timing` 判異常，需在 spec 調整或視為已知限制）。
 - **Windows 路徑**：與 repo 其他工具一致，Windows 執行時暫存與輸出請放 `<tela-root>`（例如 `--out-dir <tela-root>\qa\EP01`），不要輸出到 `C:`。
 - 本工具是**成片驗收**，不取代 Q0–Q3 人工審核關卡，也不改動 delivery gates / reviews 流程；報告與基線可作為交付前／CI 的自動化品質閘門與回歸證據。

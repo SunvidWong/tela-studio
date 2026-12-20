@@ -34,6 +34,32 @@ _CONTAINER_ALIASES: dict[str, frozenset[str]] = {
     "ts": frozenset({"mpegts"}),
     "avi": frozenset({"avi"}),
 }
+_MP4_BRANDS: frozenset[str] = frozenset(
+    {
+        "isom",
+        "iso2",
+        "iso3",
+        "iso4",
+        "iso5",
+        "iso6",
+        "mp41",
+        "mp42",
+        "avc1",
+        "m4v",
+        "m4v ",
+        "m4a",
+        "m4b",
+        "f4v",
+        "f4v ",
+        "dash",
+        "msdh",
+        "msix",
+        "3gp4",
+        "3gp5",
+        "3gp6",
+        "3gp7",
+    }
+)
 
 
 @dataclass
@@ -50,12 +76,34 @@ class TechnicalMeasurements:
 
     @property
     def duration_sec(self) -> float | None:
-        if self.media.duration_sec is not None:
-            return self.media.duration_sec
+        candidates = [self.media.duration_sec]
+        if self.media.video is not None:
+            candidates.append(self.media.video.duration_sec)
+        if self.media.audio is not None:
+            candidates.append(self.media.audio.duration_sec)
+        for candidate in candidates:
+            if isinstance(candidate, (int, float)) and candidate > 0:
+                return float(candidate)
         if self.frame_times:
-            return max(self.frame_times)
-        if self.media.video and self.media.video.duration_sec is not None:
-            return self.media.video.duration_sec
+            ordered = sorted(self.frame_times)
+            period: float | None = None
+            fps = self.media.video.fps if self.media.video else None
+            if fps and fps > 0:
+                period = 1.0 / fps
+            elif len(ordered) >= 2:
+                deltas = [
+                    ordered[index] - ordered[index - 1]
+                    for index in range(1, len(ordered))
+                    if ordered[index] - ordered[index - 1] > 0
+                ]
+                if deltas:
+                    deltas.sort()
+                    period = deltas[len(deltas) // 2]
+            if period is None or period <= 0:
+                return None
+            estimated = (ordered[-1] + period) - ordered[0]
+            if estimated > 0:
+                return estimated
         return None
 
     def to_dict(self) -> dict[str, Any]:
@@ -88,11 +136,127 @@ def _codec_matches(expected: str, actual: str | None) -> bool:
 
 def _container_matches(expected: str, media: ffmpeg.MediaInfo) -> bool:
     key = expected.strip().lower().lstrip(".")
+    family = _container_family(media)
+    if key in ("mp4", "mov", "m4v", "quicktime"):
+        return family == "mov_mp4"
+    if key in ("mkv", "matroska", "webm"):
+        return family == "matroska"
+    if key in ("ts", "mpegts"):
+        return family == "mpegts"
+    if key == "avi":
+        return family == "avi"
     names = {name.lower() for name in media.container_names}
     if key in names:
         return True
     aliases = _CONTAINER_ALIASES.get(key)
     return bool(aliases and names & aliases)
+
+
+def _container_family(media: ffmpeg.MediaInfo) -> str:
+    names = {name.lower() for name in media.container_names}
+    if media.ebml_doc_type in ("webm", "matroska") or "matroska" in names:
+        return "matroska"
+    if names & _CONTAINER_ALIASES["mp4"]:
+        return "mov_mp4"
+    if "mpegts" in names:
+        return "mpegts"
+    if "avi" in names:
+        return "avi"
+    return "unknown"
+
+
+def _iso_bmff_format(media: ffmpeg.MediaInfo) -> str | None:
+    brand = (media.major_brand or "").strip().lower()
+    if not brand:
+        return None
+    if brand == "qt" or brand.startswith("qt"):
+        return "mov"
+    if brand in _MP4_BRANDS or brand.startswith(
+        ("mp4", "iso", "avc", "m4v", "f4v", "dash", "msdh", "msix", "3gp", "3g2", "m4a")
+    ):
+        return "mp4"
+    return None
+
+
+def _evaluate_container(expected: str, media: ffmpeg.MediaInfo) -> dict[str, Any]:
+    key = expected.strip().lower().lstrip(".")
+    family = _container_family(media)
+    brand = media.major_brand
+    doc_type = media.ebml_doc_type
+    if key in ("mp4", "mov", "m4v", "quicktime"):
+        norm = "mov" if key in ("mov", "quicktime") else "mp4"
+        if family != "mov_mp4":
+            return {
+                "status": QAStatus.FAIL,
+                "match_level": "mismatch",
+                "message": f"expected container {key}, got {media.format_name or 'unknown'}",
+            }
+        actual = _iso_bmff_format(media)
+        if actual is None:
+            return {
+                "status": QAStatus.WARN,
+                "match_level": "family_only",
+                "message": (
+                    "container matches mov/mp4 family only; exact "
+                    f"{norm} format could not be verified (major_brand unavailable)"
+                ),
+            }
+        if actual == norm:
+            return {
+                "status": QAStatus.PASS,
+                "match_level": "exact",
+                "message": f"container matches {norm} (major_brand {brand})",
+            }
+        if actual == "mov":
+            return {
+                "status": QAStatus.FAIL,
+                "match_level": "mismatch",
+                "message": f"expected {norm}, got QuickTime MOV (major_brand {brand})",
+            }
+        return {
+            "status": QAStatus.FAIL,
+            "match_level": "mismatch",
+            "message": f"expected {norm}, got MP4/ISO-BMFF (major_brand {brand})",
+        }
+    if key in ("mkv", "matroska", "webm"):
+        norm = "webm" if key == "webm" else "mkv"
+        if family != "matroska":
+            return {
+                "status": QAStatus.FAIL,
+                "match_level": "mismatch",
+                "message": f"expected container {key}, got {media.format_name or 'unknown'}",
+            }
+        if doc_type is None:
+            return {
+                "status": QAStatus.WARN,
+                "match_level": "family_only",
+                "message": (
+                    "container matches matroska/webm family only; exact "
+                    f"{norm} format could not be verified (EBML DocType unavailable)"
+                ),
+            }
+        expected_doc = "webm" if norm == "webm" else "matroska"
+        if doc_type == expected_doc:
+            return {
+                "status": QAStatus.PASS,
+                "match_level": "exact",
+                "message": f"container matches {norm} (EBML DocType {doc_type})",
+            }
+        return {
+            "status": QAStatus.FAIL,
+            "match_level": "mismatch",
+            "message": f"expected {norm}, got EBML DocType {doc_type}",
+        }
+    passed = _container_matches(expected, media)
+    return {
+        "status": QAStatus.PASS if passed else QAStatus.FAIL,
+        "match_level": "exact" if passed else "mismatch",
+        "message": (
+            f"container matches {expected}"
+            if passed
+            else f"expected container {expected}, got {media.format_name or 'unknown'}"
+        ),
+    }
 
 
 def _apply_allowed_ranges(
@@ -161,21 +325,26 @@ def run_technical(
     # 1. container -----------------------------------------------------------
     expected_container = spec.video.container
     if expected_container:
-        passed = _container_matches(expected_container, media)
+        evaluation = _evaluate_container(expected_container, media)
+        status = evaluation["status"]
         checks.append(
             make_check(
                 "container",
                 layer,
                 "Container format",
-                QAStatus.PASS if passed else QAStatus.FAIL,
+                status,
                 expected={"container": expected_container},
-                actual={"format_name": media.format_name, "containers": list(media.container_names)},
-                message=(
-                    f"container matches {expected_container}"
-                    if passed
-                    else f"expected container {expected_container}, got {media.format_name}"
-                ),
-                hard_fail=not passed,
+                actual={
+                    "format_name": media.format_name,
+                    "containers": list(media.container_names),
+                    "major_brand": media.major_brand,
+                    "compatible_brands": media.compatible_brands,
+                    "ebml_doc_type": media.ebml_doc_type,
+                    "match_level": evaluation["match_level"],
+                },
+                message=evaluation["message"],
+                hard_fail=status is QAStatus.FAIL,
+                details={"match_level": evaluation["match_level"]},
             )
         )
     else:
@@ -186,7 +355,13 @@ def run_technical(
                 "Container format",
                 QAStatus.PASS,
                 expected={"container": None},
-                actual={"format_name": media.format_name, "containers": list(media.container_names)},
+                actual={
+                    "format_name": media.format_name,
+                    "containers": list(media.container_names),
+                    "major_brand": media.major_brand,
+                    "compatible_brands": media.compatible_brands,
+                    "ebml_doc_type": media.ebml_doc_type,
+                },
                 message=f"no expected container; actual {media.format_name}",
             )
         )
@@ -325,16 +500,16 @@ def run_technical(
         effective_fps = actual_fps or spec.video.fps or 0.0
 
         # Frame timestamps (used by frame count + timing checks)
-        times, timing_error = ffmpeg.frame_times(tooling, video_path)
+        times, timing_error = ffmpeg.frame_times(tooling, video_path, stream_index=video.index)
         timing_error_kind = ffmpeg.error_kind(timing_error) if timing_error else None
         if timing_error:
             measurements.errors["frame_times"] = timing_error
         measurements.frame_times = times
-        measured_frames = None if timing_error else (len(times) if times else video.nb_frames)
+        measured_frames = None if timing_error else (len(times) if times else None)
         measurements.frame_count = measured_frames
-        frame_count_source = (
-            "decoded" if times else ("declared_nb_frames" if measured_frames is not None else None)
-        )
+        frame_count_source = "decoded" if times else None
+        if not timing_error and not times:
+            measurements.errors["frame_times"] = "no decodable video frames"
         if times and effective_fps > 0:
             measurements.timing_anomalies = _analyze_frame_timing(times, effective_fps, thresholds)
 
@@ -392,6 +567,30 @@ def run_technical(
                         "declared_nb_frames": video.nb_frames,
                         "error_kind": timing_error_kind,
                         "optional": True,
+                    },
+                )
+            )
+        elif not times:
+            checks.append(
+                make_check(
+                    "frame_count",
+                    layer,
+                    "Frame count",
+                    QAStatus.FAIL,
+                    expected={"frame_count": expected_frames},
+                    actual={
+                        "frame_count": None,
+                        "declared_nb_frames": video.nb_frames,
+                        "error": "no decodable video frames",
+                    },
+                    message=(
+                        f"no decodable video frames; declared nb_frames {video.nb_frames} "
+                        "is diagnostic only, not accepted as measured"
+                    ),
+                    hard_fail=True,
+                    details={
+                        "declared_nb_frames": video.nb_frames,
+                        "error": "no decodable video frames",
                     },
                 )
             )
@@ -482,6 +681,20 @@ def run_technical(
                     details={"optional": not failed, "error_kind": timing_error_kind},
                 )
             )
+        elif not times:
+            checks.append(
+                make_check(
+                    "frame_timing",
+                    layer,
+                    "Frame timing",
+                    QAStatus.FAIL,
+                    expected={"max_anomalies": thresholds.max_frame_timing_anomalies},
+                    actual={"frames": 0, "declared_nb_frames": video.nb_frames},
+                    message="no decodable video frames; cannot analyse frame timing",
+                    hard_fail=True,
+                    details={"declared_nb_frames": video.nb_frames},
+                )
+            )
         elif len(times) < 2:
             checks.append(
                 make_check(
@@ -533,6 +746,7 @@ def run_technical(
                 video_path,
                 min_duration_sec=thresholds.black_min_duration_sec,
                 pixel_threshold=thresholds.black_pixel_threshold,
+                video_stream_index=video.index,
                 duration_sec=measurements.duration_sec,
             )
         if black_error:
@@ -604,6 +818,7 @@ def run_technical(
             video_path,
             min_duration_sec=thresholds.freeze_min_duration_sec,
             noise=thresholds.freeze_noise,
+            video_stream_index=video.index,
             duration_sec=measurements.duration_sec,
         )
         if freeze_error:
@@ -667,19 +882,7 @@ def run_technical(
     # Duration (container / frame based) --------------------------------------
     expected_duration = spec.resolved_duration_sec()
     actual_duration = measurements.duration_sec
-    if expected_duration is None:
-        checks.append(
-            make_check(
-                "duration",
-                layer,
-                "Duration",
-                QAStatus.SKIP,
-                expected={"duration_sec": None},
-                actual={"duration_sec": actual_duration},
-                message="no expected duration in spec",
-            )
-        )
-    elif actual_duration is None:
+    if actual_duration is None:
         checks.append(
             make_check(
                 "duration",
@@ -689,8 +892,23 @@ def run_technical(
                 expected={"duration_sec": expected_duration},
                 actual={"duration_sec": None},
                 tolerance={"tolerance_sec": thresholds.duration_tolerance_sec},
-                message="video duration unavailable",
+                message=(
+                    "invalid or unavailable media duration (container and stream durations are missing/zero "
+                    "and no decodable frame timestamps are available)"
+                ),
                 hard_fail=True,
+            )
+        )
+    elif expected_duration is None:
+        checks.append(
+            make_check(
+                "duration",
+                layer,
+                "Duration",
+                QAStatus.SKIP,
+                expected={"duration_sec": None},
+                actual={"duration_sec": actual_duration},
+                message="no expected duration in spec",
             )
         )
     else:
@@ -788,6 +1006,7 @@ def run_technical(
             noise_db=thresholds.silence_noise_db,
             min_duration_sec=thresholds.silence_min_duration_sec,
             duration_sec=measurements.duration_sec,
+            audio_stream_index=audio.index,
         )
         if silence_error:
             measurements.errors["silencedetect"] = silence_error
@@ -856,7 +1075,9 @@ def run_technical(
                 make_check(check_id, layer, title, QAStatus.SKIP, message="no audio stream")
             )
     else:
-        loudness, loudness_error = ffmpeg.measure_loudness(tooling, video_path)
+        loudness, loudness_error = ffmpeg.measure_loudness(
+            tooling, video_path, audio_stream_index=audio.index
+        )
         measurements.loudness = loudness
         if loudness_error:
             measurements.errors["loudness"] = loudness_error

@@ -108,15 +108,22 @@ def align_dialogue(
     rows: list[dict[str, Any]] = []
     similarity_threshold = thresholds.dialogue_similarity_threshold
     offset_tolerance = thresholds.dialogue_offset_tolerance_sec
+    unused_segments: set[int] = set(range(len(segments)))
     for index, line in enumerate(lines):
         label = line.id or f"line_{index + 1}"
         best_segment: dict[str, Any] | None = None
+        best_index: int | None = None
         best_score = -1.0
-        for segment in segments:
+        best_distance = float("inf")
+        for seg_index in sorted(unused_segments):
+            segment = segments[seg_index]
             score = text_similarity(line.text, segment["text"])
-            if score > best_score:
+            distance = abs(float(segment["start_sec"]) - line.start_sec)
+            if score > best_score or (score == best_score and distance < best_distance):
                 best_score = score
                 best_segment = segment
+                best_index = seg_index
+                best_distance = distance
         row: dict[str, Any] = {
             "id": label,
             "expected_start_sec": line.start_sec,
@@ -148,9 +155,14 @@ def align_dialogue(
                     f"no confident match (best similarity {best_score:.2f} < {similarity_threshold:.2f})"
                 )
             else:
-                row["message"] = "no speech transcription available"
+                if segments:
+                    row["message"] = "no confident match (no unused transcription segment available)"
+                else:
+                    row["message"] = "no speech transcription available"
             rows.append(row)
             continue
+        if best_index is not None:
+            unused_segments.discard(best_index)
         offset = round(best_segment["start_sec"] - line.start_sec, 4)
         end_offset = round(best_segment["end_sec"] - line.end_sec, 4)
         similarity = round(best_score, 4)
