@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 from app.core import events
 from app.core.auth import Principal
 from app.core.errors import Error
-from app.engine.base import AudioMode, RenderResult, RenderSpec
+from app.engine.base import AudioMode, CancelToken, RenderResult, RenderSpec
 from app.jobs.gpu import RENDER_TAG, LeaseRequest
 from app.jobs.models import (
     TERMINAL,
@@ -268,8 +268,10 @@ class GenerationService:
         doc = self._sidecar_doc(render, job, outcome.result)
         self._write_sidecar(path, doc)
 
-    def _cancel_pending(self, job: Job) -> bool:
-        """True when the scheduler token or stored job has a cancel pending."""
+    def _cancel_pending(self, job: Job, cancel: CancelToken | None = None) -> bool:
+        """True when this run's token, the scheduler, or the stored job is cancelled."""
+        if cancel is not None and cancel.cancelled:
+            return True
         scheduler = getattr(self.rt, "scheduler", None)
         if scheduler is not None and hasattr(scheduler, "cancel_requested"):
             try:
@@ -282,7 +284,9 @@ class GenerationService:
         except Exception:
             return False
 
-    def prepare_sidecar(self, job: Job, result: RenderResult) -> PreparedSidecar | None:
+    def prepare_sidecar(
+        self, job: Job, result: RenderResult, *, cancel: CancelToken | None = None
+    ) -> PreparedSidecar | None:
         """Durably write the generation sidecar while the job is still running.
 
         Called by the scheduler as its pre-completion barrier: a failure here
@@ -310,8 +314,8 @@ class GenerationService:
         except OSError:
             existed = False
             previous = None
-        mastering = self._master_render_audio(render, job, result)
-        if self._cancel_pending(job):
+        mastering = self._master_render_audio(render, job, result, cancel_token=cancel)
+        if self._cancel_pending(job, cancel):
             # A timeout / lease loss / cancel aborted the completion barrier
             # while mastering ran. The file was not replaced: do not write a
             # succeeded sidecar and do not leave an "applied" mastering result.
@@ -340,13 +344,18 @@ class GenerationService:
             service=self,
             audio_mastering=mastering,
         )
-        if self._cancel_pending(job):
+        if self._cancel_pending(job, cancel):
             # Cancellation landed while the sidecar was written: roll it back
             # immediately so an aborted job never leaves a succeeded sidecar.
             try:
                 prepared.rollback()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "failed to rollback generation sidecar for job %s (%s): %s",
+                    job.id,
+                    path,
+                    exc,
+                )
             return None
         return prepared
 
@@ -355,6 +364,8 @@ class GenerationService:
         render: Mapping[str, Any],
         job: Job,
         result: RenderResult,
+        *,
+        cancel_token: CancelToken | None = None,
     ) -> dict[str, Any] | None:
         """Master exported video audio to the project loudness target.
 
@@ -381,11 +392,11 @@ class GenerationService:
             from app.audio.mastering import AudioMasteringSettings, master_media_loudness
 
             settings = AudioMasteringSettings.from_env(data_root=self.rt.settings.data_root)
-            scheduler = getattr(self.rt, "scheduler", None)
-            cancel_check = None
-            if scheduler is not None and hasattr(scheduler, "cancel_requested"):
-                def cancel_check() -> bool:
-                    return bool(scheduler.cancel_requested(str(job.id)))
+            def cancel_check() -> bool:
+                # Prefer the scheduler's live CancelToken for this run: it
+                # stays valid even after the scheduler gives up waiting.
+                return self._cancel_pending(job, cancel_token)
+
             outcome = master_media_loudness(
                 target,
                 settings=settings,

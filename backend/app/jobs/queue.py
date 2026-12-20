@@ -160,6 +160,16 @@ class JobQueue:
         raise VersionConflict(f"{job_id}: heartbeat conflict")
 
     # -- completion ------------------------------------------------------
+    def _settle_cancelled(self, job: Job) -> Job:
+        cancelled = job.evolve(
+            state=JobState.CANCELLED,
+            finished_at=self.clock(),
+            lease_token=None,
+            lease_expires_at=None,
+            last_error="cancelled",
+        )
+        return self.store.compare_and_set(cancelled, job.version)
+
     def complete(
         self, job_id: str, lease_token: str, result: Mapping[str, Any] | None = None, *, expected_version: int | None = None
     ) -> Job:
@@ -171,15 +181,8 @@ class JobQueue:
         for attempt in range(3):
             job = self._running(job_id, lease_token, expected_version)
             if job.cancel_requested:
-                cancelled = job.evolve(
-                    state=JobState.CANCELLED,
-                    finished_at=self.clock(),
-                    lease_token=None,
-                    lease_expires_at=None,
-                    last_error="cancelled",
-                )
                 try:
-                    return self.store.compare_and_set(cancelled, job.version)
+                    return self._settle_cancelled(job)
                 except VersionConflict:
                     if expected_version is not None or attempt >= 2:
                         raise
@@ -210,8 +213,25 @@ class JobQueue:
         retryable: bool = True,
         expected_version: int | None = None,
     ) -> Job:
-        job = self._running(job_id, lease_token, expected_version)
-        return self.record_failure(job, error, retryable)
+        # Same race as complete(): a concurrent cancel flag update or metadata
+        # patch bumps the version between read and CAS.  Retry on the fresh
+        # document and settle a pending cancel as cancelled.
+        for attempt in range(3):
+            job = self._running(job_id, lease_token, expected_version)
+            if job.cancel_requested:
+                try:
+                    return self._settle_cancelled(job)
+                except VersionConflict:
+                    if expected_version is not None or attempt >= 2:
+                        raise
+                    continue
+            try:
+                return self.record_failure(job, error, retryable)
+            except VersionConflict:
+                if expected_version is not None or attempt >= 2:
+                    raise
+                continue
+        raise VersionConflict(f"{job_id}: fail conflict")
 
     def record_failure(self, job: Job, error: str, retryable: bool) -> Job:
         now = self.clock()
@@ -239,11 +259,17 @@ class JobQueue:
         return self.store.compare_and_set(nxt, job.version)
 
     def mark_cancelled(self, job_id: str, lease_token: str) -> Job:
-        job = self._running(job_id, lease_token, None)
-        nxt = job.evolve(
-            state=JobState.CANCELLED, finished_at=self.clock(), lease_token=None, lease_expires_at=None, last_error="cancelled"
-        )
-        return self.store.compare_and_set(nxt, job.version)
+        # Retry on a concurrent cancel_requested flag update (e.g. the user
+        # clicks cancel again while the scheduler settles the job).
+        for attempt in range(3):
+            job = self._running(job_id, lease_token, None)
+            try:
+                return self._settle_cancelled(job)
+            except VersionConflict:
+                if attempt >= 2:
+                    raise
+                continue
+        raise VersionConflict(f"{job_id}: cancel conflict")
 
     def cancel(self, job_id: str, *, expected_version: int | None = None) -> Job:
         """Queued/parked -> cancelled now; running -> flag set (scheduler stops the engine)."""

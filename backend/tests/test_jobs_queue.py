@@ -274,6 +274,74 @@ def test_complete_retries_after_concurrent_cancel_and_settles_cancelled(store):
     assert stored.lease_token is None
 
 
+def test_mark_cancelled_retries_after_concurrent_cancel_flag(store):
+    q, _ = make(store)
+    _j, _ = q.submit({})
+    c = q.claim_next("w")
+    original = store.compare_and_set
+    injected = {"n": 0}
+
+    def racy(job, expected_version):
+        if job.state is JobState.CANCELLED and injected["n"] == 0:
+            injected["n"] += 1
+            current = store.get(job.id)
+            original(current.evolve(cancel_requested=True), current.version)
+        return original(job, expected_version)
+
+    store.compare_and_set = racy
+    settled = q.mark_cancelled(c.id, c.lease_token)
+    assert injected["n"] == 1
+    assert settled.state is JobState.CANCELLED
+    stored = store.get(c.id)
+    assert stored.state is JobState.CANCELLED and stored.lease_token is None
+
+
+def test_fail_retries_after_concurrent_cancel_and_settles_cancelled(store):
+    q, _ = make(store)
+    _j, _ = q.submit({})
+    c = q.claim_next("w")
+    original = store.compare_and_set
+    injected = {"n": 0}
+
+    def racy(job, expected_version):
+        if job.state is not JobState.RUNNING and injected["n"] == 0:
+            injected["n"] += 1
+            current = store.get(job.id)
+            original(current.evolve(cancel_requested=True), current.version)
+        return original(job, expected_version)
+
+    store.compare_and_set = racy
+    failed = q.fail(c.id, c.lease_token, "boom", retryable=False)
+    assert injected["n"] == 1
+    assert failed.state is JobState.CANCELLED
+    stored = store.get(c.id)
+    assert stored.state is JobState.CANCELLED
+    assert stored.last_error == "cancelled"
+    assert stored.lease_token is None
+
+
+def test_fail_retries_after_concurrent_metadata_update(store):
+    q, clock = make(store, backoff_base=1)
+    _j, _ = q.submit({})
+    c = q.claim_next("w")
+    original = store.compare_and_set
+    injected = {"n": 0}
+
+    def racy(job, expected_version):
+        if job.state is not JobState.RUNNING and injected["n"] == 0:
+            injected["n"] += 1
+            current = store.get(job.id)
+            original(current.evolve(priority=5), current.version)
+        return original(job, expected_version)
+
+    store.compare_and_set = racy
+    failed = q.fail(c.id, c.lease_token, "boom", retryable=True)
+    assert injected["n"] == 1
+    assert failed.state is JobState.QUEUED
+    assert failed.available_at == clock() + 1
+    assert store.get(c.id).state is JobState.QUEUED
+
+
 def test_invalid_transition():
     j = Job(id="x", state=JobState.SUCCEEDED)
     with pytest.raises(InvalidTransition):

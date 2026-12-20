@@ -340,6 +340,44 @@ def test_complete_cancel_race_settles_cancelled_and_rolls_back(tmp_path):
     assert "cancelled" in (stored.last_error or "")
 
 
+def test_rollback_failure_logs_warning_with_job_and_path(tmp_path, caplog):
+    """P2-7: a failing rollback must not be swallowed silently."""
+    cfg = SchedulerConfig(
+        poll_interval=0.005,
+        heartbeat_interval=0.02,
+        job_timeout=0.05,
+        cancel_grace=1.0,
+    )
+    q, sched, *_ = build(tmp_path, MockEngine(render_seconds=0.0), cfg=cfg)
+    started = threading.Event()
+
+    class Prepared:
+        path = "/tmp/render.sidecar.json"
+
+        def rollback(self):
+            raise OSError("simulated rollback disk failure")
+
+    def barrier(job, result):
+        started.set()
+        time.sleep(0.15)
+        return Prepared()
+
+    sched.before_complete = barrier
+    job, _ = q.submit(payload())
+    with caplog.at_level("WARNING", logger="app.jobs.scheduler"):
+        out = sched.run_once()
+    assert started.is_set()
+    assert out.state == "timeout"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "rollback" in message
+        and job.id in message
+        and "/tmp/render.sidecar.json" in message
+        and "simulated rollback disk failure" in message
+        for message in messages
+    )
+
+
 def test_gpu_gate_defers_and_releases(tmp_path):
     gpu = FakeGpuLeaseClient()
     q, sched, eng, clock = build(tmp_path, gpu=gpu)

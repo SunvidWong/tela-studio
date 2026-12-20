@@ -251,6 +251,40 @@ def test_cancel_landing_during_complete_rolls_back_sidecar_and_settles(env):
     assert detail["events"][-1]["payload"]["cancelled"] is True
 
 
+def test_prepare_sidecar_rollback_failure_logs_warning(env, monkeypatch, caplog):
+    """P2-7: sidecar rollback failure during prepare_sidecar is logged."""
+    env.fast_scheduler()
+    submitted = _submit(env, key="race-rollback-log").json()
+    job_id, render_id = submitted["job_id"], submitted["render_id"]
+    original_write = env.service._write_sidecar
+
+    def writing_then_cancel(path, doc):
+        artifact = original_write(path, doc)
+        env.runtime.scheduler.request_cancel(job_id)
+        return artifact
+
+    monkeypatch.setattr(env.service, "_write_sidecar", writing_then_cancel)
+
+    import app.generation.service as service_module
+
+    def failing_rollback(self):
+        raise OSError("simulated sidecar rollback failure")
+
+    monkeypatch.setattr(service_module.PreparedSidecar, "rollback", failing_rollback)
+    with caplog.at_level("WARNING", logger="app.generation.service"):
+        outcome = env.run_job()
+    assert outcome is not None and outcome.state == "cancelled"
+    messages = [record.getMessage() for record in caplog.records]
+    sidecar_path = str(env.runtime.output_dir / f"{render_id}.sidecar.json")
+    assert any(
+        "rollback" in message
+        and job_id in message
+        and sidecar_path in message
+        and "simulated sidecar rollback failure" in message
+        for message in messages
+    )
+
+
 def test_sidecar_invariant_stress_loop(env, monkeypatch):
     """Repeat the render/complete cycle and check the invariant every time."""
     env.fast_scheduler()

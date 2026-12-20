@@ -1281,7 +1281,7 @@ def test_scheduler_timeout_during_mastering_leaves_no_succeeded_sidecar(
     )
     entered = threading.Event()
 
-    def slow_mastering(render, job, result):
+    def slow_mastering(render, job, result, *, cancel_token=None):
         entered.set()
         # Simulate mastering still running when the scheduler job timeout hits;
         # the child would be cancelled by N3 and returns a non-applied result.
@@ -1314,3 +1314,67 @@ def test_scheduler_timeout_during_mastering_leaves_no_succeeded_sidecar(
         "status"
     ] != "succeeded"
     assert env.db_rows("SELECT status FROM job WHERE id=?", (job_id,))[0]["status"] != "succeeded"
+
+
+def test_late_barrier_after_cancel_grace_does_not_write_succeeded_sidecar(
+    generation_env, monkeypatch
+):
+    """P2-3: barrier still running past cancel_grace must see the run token."""
+    env = generation_env
+    env.fast_scheduler()
+    env.runtime.scheduler.config = replace(
+        env.runtime.scheduler.config,
+        job_timeout=0.05,
+        heartbeat_interval=0.02,
+        poll_interval=0.005,
+        cancel_grace=0.05,
+    )
+    entered = threading.Event()
+    cancel_checked = threading.Event()
+
+    def slow_mastering(render, job, result, *, cancel_token=None):
+        entered.set()
+        time.sleep(0.3)
+        return {"status": "skipped", "reason": "cancelled"}
+
+    monkeypatch.setattr(env.service, "_master_render_audio", slow_mastering)
+    original_write = env.service._write_sidecar
+    writes = {"n": 0}
+
+    def spy_write(path, doc):
+        writes["n"] += 1
+        return original_write(path, doc)
+
+    monkeypatch.setattr(env.service, "_write_sidecar", spy_write)
+    original_cancel_pending = env.service._cancel_pending
+
+    def spy_cancel_pending(job, cancel=None):
+        cancel_checked.set()
+        return original_cancel_pending(job, cancel)
+
+    monkeypatch.setattr(env.service, "_cancel_pending", spy_cancel_pending)
+    submitted = env.post(
+        "writer",
+        "/renders",
+        key="late-barrier-sidecar",
+        json={
+            "type": "video",
+            "prompt": "late barrier sidecar test",
+            "seed": 4,
+            "frames": 24,
+            "fps": 24,
+            "audio": "generate",
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    render_id = submitted.json()["render_id"]
+    job_id = submitted.json()["job_id"]
+    outcome = env.run_job()
+    assert entered.is_set()
+    assert outcome is not None and outcome.state == "timeout"
+    assert cancel_checked.wait(2)
+    time.sleep(0.05)
+    assert writes["n"] == 0
+    sidecar_path = env.runtime.output_dir / f"{render_id}.sidecar.json"
+    assert not sidecar_path.exists()
+    assert env.db_rows("SELECT status FROM job WHERE id=?", (job_id,))[0]["status"] == "failed"

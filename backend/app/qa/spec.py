@@ -63,14 +63,14 @@ def _parse_document(path: Path) -> Any:
     if suffix in (".yaml", ".yml"):
         try:
             return yaml.safe_load(text)
-        except yaml.YAMLError as exc:
+        except (yaml.YAMLError, ValueError) as exc:
             raise QAError(f"invalid YAML in expected spec {path}: {exc}") from exc
     try:
         return json.loads(text)
     except ValueError:
         try:
             return yaml.safe_load(text)
-        except yaml.YAMLError as exc:
+        except (yaml.YAMLError, ValueError) as exc:
             raise QAError(f"expected spec {path} is neither valid JSON nor YAML: {exc}") from exc
 
 
@@ -80,6 +80,71 @@ def _validation_error(exc: ValidationError) -> QAError:
         for error in exc.errors()[:8]
     )
     return QAError(f"expected spec failed validation: {details}")
+
+
+_MANIFEST_PREFIX = "invalid delivery manifest"
+_TIMELINE_PREFIX = "invalid Tela export timeline"
+
+
+def _bounded_number(value: Any, field_name: str, *, prefix: str) -> float | None:
+    """Convert a finite JSON number without OverflowError on huge ints."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise QAError(f"{prefix}: {field_name} must be a finite number")
+    if isinstance(value, int):
+        try:
+            number = float(value)
+        except OverflowError:
+            raise QAError(f"{prefix}: {field_name} is out of range") from None
+    else:
+        number = float(value)
+    if not math.isfinite(number):
+        raise QAError(f"{prefix}: {field_name} must be a finite number")
+    return number
+
+
+def _bounded_frame_value(value: Any, field_name: str, *, prefix: str) -> int | None:
+    """Validate an integer frame count/offset against MAX_SANE_FRAME_COUNT."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise QAError(f"{prefix}: {field_name} must be a finite number")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise QAError(f"{prefix}: {field_name} must be a finite number")
+        if abs(value) > config.MAX_SANE_FRAME_COUNT:
+            raise QAError(
+                f"{prefix}: {field_name} exceeds the maximum sane frame count "
+                f"of {config.MAX_SANE_FRAME_COUNT} frames"
+            )
+        return int(value)
+    if abs(value) > config.MAX_SANE_FRAME_COUNT:
+        raise QAError(
+            f"{prefix}: {field_name} exceeds the maximum sane frame count "
+            f"of {config.MAX_SANE_FRAME_COUNT} frames"
+        )
+    return int(value)
+
+
+def _bounded_frame_count(value: Any, field_name: str, *, prefix: str = _MANIFEST_PREFIX) -> int | None:
+    parsed = _bounded_frame_value(value, field_name, prefix=prefix)
+    if parsed is None or parsed <= 0:
+        return None
+    return parsed
+
+
+def _coerced_frame_value(value: Any, field_name: str, *, prefix: str) -> int | None:
+    """Timeline clip fields: keep old numeric-string/skip tolerance, bound ints."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return _bounded_frame_value(value, field_name, prefix=prefix)
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return _bounded_frame_value(number, field_name, prefix=prefix)
 
 
 def _looks_like_delivery_manifest(data: dict[str, Any]) -> bool:
@@ -155,51 +220,8 @@ def _from_delivery_manifest(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
         "schema_version": 1,
         "name": str(data.get("delivery_id") or data.get("episode_id") or "tela_delivery_manifest"),
     }
-    def _manifest_number(value: Any, field_name: str) -> float | None:
-        if value is None:
-            return None
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise QAError(f"invalid delivery manifest: {field_name} must be a finite number")
-        if isinstance(value, int):
-            try:
-                number = float(value)
-            except OverflowError:
-                raise QAError(
-                    f"invalid delivery manifest: {field_name} is out of range"
-                ) from None
-        else:
-            number = float(value)
-        if not math.isfinite(number):
-            raise QAError(f"invalid delivery manifest: {field_name} must be a finite number")
-        return number
-
-    def _manifest_frame_count(value: Any, field_name: str) -> int | None:
-        if value is None:
-            return None
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise QAError(f"invalid delivery manifest: {field_name} must be a finite number")
-        if isinstance(value, float):
-            if not math.isfinite(value):
-                raise QAError(f"invalid delivery manifest: {field_name} must be a finite number")
-            if value <= 0:
-                return None
-            if value > config.MAX_SANE_FRAME_COUNT:
-                raise QAError(
-                    f"invalid delivery manifest: {field_name} {value:g} exceeds the maximum sane "
-                    f"frame count of {config.MAX_SANE_FRAME_COUNT}"
-                )
-            return int(value)
-        if value <= 0:
-            return None
-        if value > config.MAX_SANE_FRAME_COUNT:
-            raise QAError(
-                f"invalid delivery manifest: {field_name} exceeds the maximum sane frame count "
-                f"of {config.MAX_SANE_FRAME_COUNT} frames"
-            )
-        return int(value)
-
     duration_values = [
-        _manifest_number(video_info.get(field_name), field_name)
+        _bounded_number(video_info.get(field_name), field_name, prefix=_MANIFEST_PREFIX)
         for field_name in ("expected_duration_sec", "duration_sec")
     ]
     duration = next(
@@ -210,7 +232,7 @@ def _from_delivery_manifest(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
         payload["duration_sec"] = duration
     video_payload: dict[str, Any] = {}
     frame_count_values = [
-        _manifest_frame_count(video_info.get(field_name), field_name)
+        _bounded_frame_count(video_info.get(field_name), field_name, prefix=_MANIFEST_PREFIX)
         for field_name in ("expected_frames", "frame_count")
     ]
     frame_count = next(
@@ -275,29 +297,47 @@ def _from_delivery_manifest(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
 def _from_export(data: dict[str, Any], timeline: dict[str, Any]) -> LoadedSpec:
     notes: list[str] = []
     clips = [item for item in timeline.get("clips") or [] if isinstance(item, dict)]
-    total_frames = timeline.get("total_frames")
-    total_duration = timeline.get("total_duration_sec")
-    fps = timeline.get("fps")
-    try:
-        fps_value = float(fps) if fps is not None else 0.0
-    except (TypeError, ValueError):
-        fps_value = 0.0
-    if fps_value <= 0 and isinstance(total_frames, (int, float)) and isinstance(total_duration, (int, float)):
-        if total_duration > 0 and total_frames > 0:
-            fps_value = float(total_frames) / float(total_duration)
+    total_frames_raw = timeline.get("total_frames")
+    total_frames: int | None = None
+    if isinstance(total_frames_raw, (int, float)) and not isinstance(total_frames_raw, bool):
+        total_frames = _bounded_frame_count(
+            total_frames_raw, "total_frames", prefix=_TIMELINE_PREFIX
+        )
+    total_duration_raw = timeline.get("total_duration_sec")
+    total_duration: float | None = None
+    if isinstance(total_duration_raw, (int, float)) and not isinstance(total_duration_raw, bool):
+        total_duration = _bounded_number(
+            total_duration_raw, "total_duration_sec", prefix=_TIMELINE_PREFIX
+        )
+    fps_raw = timeline.get("fps")
+    fps_value = 0.0
+    if isinstance(fps_raw, (int, float)) and not isinstance(fps_raw, bool):
+        parsed_fps = _bounded_number(fps_raw, "fps", prefix=_TIMELINE_PREFIX)
+        fps_value = float(parsed_fps) if parsed_fps is not None else 0.0
+    if (
+        fps_value <= 0
+        and total_frames is not None
+        and total_frames > 0
+        and total_duration is not None
+        and total_duration > 0
+    ):
+        fps_value = float(total_frames) / float(total_duration)
     if fps_value <= 0:
         raise QAError("Tela export timeline is missing a usable fps value")
     shots: list[dict[str, Any]] = []
     for index, clip in enumerate(clips):
-        try:
-            offset = float(clip.get("offset_frames", 0) or 0)
-            effective = float(clip.get("effective_frames", 0) or 0)
-        except (TypeError, ValueError):
+        offset_frames = _coerced_frame_value(
+            clip.get("offset_frames", 0), "offset_frames", prefix=_TIMELINE_PREFIX
+        )
+        effective_frames = _coerced_frame_value(
+            clip.get("effective_frames", 0), "effective_frames", prefix=_TIMELINE_PREFIX
+        )
+        if offset_frames is None:
+            offset_frames = 0
+        if effective_frames is None or effective_frames <= 0:
             continue
-        if effective <= 0:
-            continue
-        start = max(0.0, offset / fps_value)
-        end = max(start, (offset + effective) / fps_value)
+        start = max(0.0, offset_frames / fps_value)
+        end = max(start, (offset_frames + effective_frames) / fps_value)
         if end <= start:
             continue
         shots.append(
@@ -310,22 +350,18 @@ def _from_export(data: dict[str, Any], timeline: dict[str, Any]) -> LoadedSpec:
         )
     if not shots:
         raise QAError("Tela export timeline contains no usable clips")
+    video_payload: dict[str, Any] = {"fps": fps_value}
+    if total_frames is not None and total_frames > 0:
+        video_payload["frame_count"] = total_frames
     payload: dict[str, Any] = {
         "schema_version": 1,
         "name": str(data.get("name") or timeline.get("name") or "tela_export"),
         "shots": shots,
-        "video": {
-            "fps": fps_value,
-            **(
-                {"frame_count": int(total_frames)}
-                if isinstance(total_frames, (int, float)) and total_frames > 0
-                else {}
-            ),
-        },
+        "video": video_payload,
     }
-    if isinstance(total_duration, (int, float)) and total_duration > 0:
+    if total_duration is not None and total_duration > 0:
         payload["duration_sec"] = float(total_duration)
-    elif isinstance(total_frames, (int, float)) and total_frames > 0:
+    elif total_frames is not None and total_frames > 0:
         payload["duration_sec"] = float(total_frames) / fps_value
     tracks = timeline.get("tracks")
     if isinstance(tracks, list) and tracks:
@@ -335,7 +371,6 @@ def _from_export(data: dict[str, Any], timeline: dict[str, Any]) -> LoadedSpec:
     except ValidationError as exc:
         raise _validation_error(exc) from exc
     return LoadedSpec(spec=spec, source_format="tela_export", notes=notes)
-
 
 def _from_generic(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
     if "spec" in data and isinstance(data.get("spec"), dict) and "schema_version" not in data:

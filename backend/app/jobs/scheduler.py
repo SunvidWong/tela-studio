@@ -1,7 +1,9 @@
 """Single-step scheduler: claim -> GPU gate -> render -> heartbeat/cancel/timeout -> finish."""
 from __future__ import annotations
 
+import inspect
 import json
+import logging
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -15,6 +17,8 @@ from .gpu import RENDER_TAG, FakeGpuLeaseClient, GpuLease, GpuLeaseClient, Lease
 from .memory_store import InMemoryJobStore  # noqa: F401
 from .models import Job, JobState, JobStore, LeaseError, NotFound, VersionConflict
 from .queue import JobFilter, JobQueue, QueuePolicy
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["FakeGpuLeaseClient", "GpuLeaseClient", "ReconcileReport", "RunOutcome", "Scheduler", "SchedulerConfig", "reconcile_orphans"]
 
@@ -208,13 +212,37 @@ class Scheduler:
                 self._tokens.pop(job.id, None)
 
     @staticmethod
-    def _rollback_prepared(prepared: Any) -> None:
+    def _rollback_prepared(prepared: Any, job_id: str) -> None:
         rollback = getattr(prepared, "rollback", None) if prepared is not None else None
         if callable(rollback):
             try:
                 rollback()
-            except Exception:
-                pass
+            except Exception as exc:
+                path = getattr(prepared, "path", None)
+                logger.warning(
+                    "failed to rollback prepared completion artifacts for job %s (%s): %s",
+                    job_id,
+                    path,
+                    exc,
+                )
+
+    def _invoke_before_complete(
+        self, job: Job, result: RenderResult, cancel: CancelToken
+    ) -> Any:
+        callback = self.before_complete
+        if callback is None:
+            return None
+        try:
+            parameters = inspect.signature(callback).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        supports_cancel = "cancel" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+        if supports_cancel:
+            return callback(job, result, cancel=cancel)
+        return callback(job, result)
 
     def _engine_for(self, job: Job) -> EngineAdapter:
         name = job.payload.get("engine") or self.default_engine
@@ -267,7 +295,8 @@ class Scheduler:
         if timed_out:
             self._free(engine)
             failed = self.queue.fail(job.id, token, f"timeout after {cfg.job_timeout}s")
-            return RunOutcome(failed, "timeout", detail=f"-> {failed.state.value}")
+            state = "cancelled" if failed.state is JobState.CANCELLED else "timeout"
+            return RunOutcome(failed, state, detail=f"-> {failed.state.value}")
 
         error = box.get("error")
         result = box.get("result")
@@ -287,7 +316,14 @@ class Scheduler:
 
             def barrier_target() -> None:
                 try:
-                    box2["prepared"] = self.before_complete(job, result)
+                    prepared_result = self._invoke_before_complete(job, result, cancel)
+                    if cancel.cancelled and prepared_result is not None:
+                        # The scheduler may already have returned (timeout or
+                        # lost lease) and dropped its token map: a late barrier
+                        # must not leave a succeeded sidecar behind.
+                        self._rollback_prepared(prepared_result, job.id)
+                        prepared_result = None
+                    box2["prepared"] = prepared_result
                 except Exception as exc:
                     box2["error"] = exc
                 finally:
@@ -322,7 +358,7 @@ class Scheduler:
             if barrier_lost:
                 if not barrier_done.is_set():
                     barrier_done.wait(cfg.cancel_grace)
-                self._rollback_prepared(box2.get("prepared"))
+                self._rollback_prepared(box2.get("prepared"), job.id)
                 self._free(engine)
                 return RunOutcome(
                     self.queue.store.get(job.id),
@@ -332,7 +368,7 @@ class Scheduler:
             if barrier_timed_out:
                 if not barrier_done.is_set():
                     barrier_done.wait(cfg.cancel_grace)
-                self._rollback_prepared(box2.get("prepared"))
+                self._rollback_prepared(box2.get("prepared"), job.id)
                 self._free(engine)
                 barrier_still_running = not barrier_done.is_set()
                 failed = self.queue.fail(
@@ -341,7 +377,8 @@ class Scheduler:
                     f"timeout after {cfg.job_timeout}s during completion barrier",
                     retryable=not barrier_still_running,
                 )
-                return RunOutcome(failed, "timeout", detail=f"-> {failed.state.value}")
+                state = "cancelled" if failed.state is JobState.CANCELLED else "timeout"
+                return RunOutcome(failed, state, detail=f"-> {failed.state.value}")
             error = box2.get("error")
             if error is not None:
                 # The sidecar/artifact was not durably produced: never mark
@@ -359,10 +396,9 @@ class Scheduler:
             except NotFound:
                 cancelled_now = True
             if cancel.cancelled or cancelled_now:
-                self._rollback_prepared(prepared)
+                self._rollback_prepared(prepared, job.id)
                 self._free(engine)
                 return RunOutcome(self.queue.mark_cancelled(job.id, token), "cancelled", result)
-        rollback = getattr(prepared, "rollback", None) if prepared is not None else None
         result_payload = result.to_dict()
         updates = getattr(prepared, "result_updates", None) if prepared is not None else None
         if isinstance(updates, Mapping):
@@ -383,30 +419,22 @@ class Scheduler:
                 and current.state is JobState.RUNNING
                 and current.cancel_requested
             ):
-                self._rollback_prepared(prepared)
+                self._rollback_prepared(prepared, job.id)
                 self._free(engine)
                 return RunOutcome(
                     self.queue.mark_cancelled(job.id, token),
                     "cancelled",
                     result,
                 )
-            if callable(rollback):
-                try:
-                    rollback()
-                except Exception:
-                    pass
+            self._rollback_prepared(prepared, job.id)
             raise
         except Exception:
-            if callable(rollback):
-                try:
-                    rollback()
-                except Exception:
-                    pass
+            self._rollback_prepared(prepared, job.id)
             raise
         if done_job.state is JobState.CANCELLED:
             # complete() found a pending cancel_requested and settled the job
             # as cancelled: roll back any prepared sidecar/artifacts.
-            self._rollback_prepared(prepared)
+            self._rollback_prepared(prepared, job.id)
             self._free(engine)
             return RunOutcome(done_job, "cancelled", result)
         self._last_group = job.group_key or spec.group_key
