@@ -68,6 +68,26 @@ def _vram_formatter(match: re.Match[str], text: str) -> str:
     return detail
 
 
+def _trim_checkpoint_formatter(match: re.Match[str], text: str) -> str:
+    detail = (
+        "该 checkpoint 是只保留部分主 blocks 的 trim（裁剪块）模型，"
+        "而 tela 0.5.20 serve 按 50-block H3 加载（查找 blocks.0..49）；"
+        "后面的 block 找不到时会在加载阶段报缺张量并可能一直卡在 loading。"
+    )
+    missing = re.search(r"no tensor blocks\.(\d+)", text, re.IGNORECASE)
+    if missing is None:
+        # Match "blocks.42" but not a range spelling such as "blocks.0..41".
+        missing = re.search(r"blocks\.(\d+)(?!\.\.)", text, re.IGNORECASE)
+    if missing is not None:
+        detail += f" 错误文本指向缺少 blocks.{missing.group(1)}。"
+    blocks = re.search(r"(\d+)\s*个主\s*blocks", text, re.IGNORECASE)
+    if blocks is None:
+        blocks = re.search(r"(\d+)\s*-\s*block\s*trim", text, re.IGNORECASE)
+    if blocks is not None:
+        detail += f" 检测到该模型只有 {blocks.group(1)} 个主 blocks。"
+    return detail
+
+
 @dataclass(frozen=True)
 class TelaIssue:
     """One catalog entry: symptom pattern -> code + Chinese explanation + hints."""
@@ -272,6 +292,33 @@ CATALOG: tuple[TelaIssue, ...] = (
             "用 tela doctor --json 核对模型清单，必要时换回配套的 checkpoint/VAE。",
         ),
         retryable=False,
+    ),
+    TelaIssue(
+        code="trim_checkpoint_unsupported",
+        category="model",
+        pattern=(
+            r"no tensor blocks\.\d+"
+            r"|trim[-_ ]?(?:checkpoint|block)"
+            r"|blocks\.0\.\.\d+[\s\S]{0,160}?(?:50[- ]?block|blocks\.0\.\.49)"
+        ),
+        title="不支持 trim 裁剪块 checkpoint（与 tela 0.5.20 不兼容）",
+        detail=(
+            "该 checkpoint 只保留部分主 blocks（例如 FastH3 的 42-block trim 模型），"
+            "而 tela 0.5.20 serve 按 50-block H3 加载（查找 blocks.0..49）；"
+            "缺少 blocks.42 一类张量时会在加载阶段失败，并且可能一直卡在 loading。"
+        ),
+        hints=(
+            "改用 50-block 的 tela 布局 checkpoint：minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+            "（FL2VA）或 minimax_h3_ref2va_pruned_int8_convrot.safetensors（Ref2VA），"
+            "并搭配 config/tela-presets/ 里对应的 preset。",
+            "不要用 fastvideo_fasth3_trim_8step_int8_convrot.safetensors 启动 tela 0.5.20 serve；"
+            "trim 模型需要支持 42-block 的引擎/加载方式（例如原 ComfyUI FastH3 配置），"
+            "当前 0.5.20 没有 trim/block-count 参数。",
+            "启动前可跑 `python -m app.engine.tela_preflight --preset <preset.txt> --models <models/h3>` 检查；"
+            "后端 serve 启动前也会自动预检并快速失败，不再挂在 loading。",
+        ),
+        retryable=False,
+        formatter=_trim_checkpoint_formatter,
     ),
     TelaIssue(
         code="missing_tensor",

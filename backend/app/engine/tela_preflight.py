@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -29,14 +30,21 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from .tela_messages import explain
+
 EXPECTED_FAMILY = "h3-tela"
 FAMILY_COMFY_REF2VA_V2 = "h3-comfy-ref2va-v2"
 FAMILY_COMFY_UNKNOWN = "h3-comfy-unknown"
 ADALN_T_TABLE_MARKER = "adaln_t_table"
 TIME_EMBEDDER_MARKER = "time_embedder"
+EXPECTED_H3_BLOCKS = 50
+COMPATIBLE_FL2VA_CHECKPOINT_HINT = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
 COMPATIBLE_CHECKPOINT_HINT = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
 COMPATIBLE_PRESET_HINT = "m0-ref2va-pruned-int8.txt"
 MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+_BLOCK_INDEX_RE = re.compile(
+    r"^(?:model\.diffusion_model\.|diffusion_model\.)?blocks\.(\d+)(?:\.|$)"
+)
 
 
 class TelaPreflightError(ValueError):
@@ -71,15 +79,22 @@ class PreflightResult:
     tensor_count: int | None = None
     has_adaln_t_table: bool | None = None
     has_time_embedder: bool | None = None
+    block_indices: tuple[int, ...] = ()
+    block_count: int | None = None
+    expected_block_count: int = EXPECTED_H3_BLOCKS
+    missing_block: int | None = None
     lora: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     code: str | None = None
     error: str | None = None
+    hints: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         doc = asdict(self)
+        doc["block_indices"] = list(self.block_indices)
         doc["lora"] = list(self.lora)
         doc["warnings"] = list(self.warnings)
+        doc["hints"] = list(self.hints)
         return doc
 
 
@@ -208,6 +223,166 @@ def classify_h3_model_family(
     return "unknown", has_adaln, has_time_embedder
 
 
+def collect_block_indices(tensor_names: Sequence[str]) -> tuple[int, ...]:
+    """Return sorted main-diffusion block indices (``blocks.N``), ignoring refiner blocks."""
+    indices: set[int] = set()
+    for raw in tensor_names:
+        match = _BLOCK_INDEX_RE.match(str(raw))
+        if match is not None:
+            indices.add(int(match.group(1)))
+    return tuple(sorted(indices))
+
+
+def detect_trim_block_count(
+    block_indices: Sequence[int],
+    *,
+    expected: int = EXPECTED_H3_BLOCKS,
+) -> int | None:
+    """Return the contiguous block count when a checkpoint is a trim H3.
+
+    tela 0.5.20 loads a 50-block H3 (``blocks.0..49``).  A trim checkpoint
+    such as FastH3 ``fastvideo_fasth3_trim_8step_int8_convrot.safetensors``
+    keeps only ``blocks.0..41`` (42 blocks) and fails with
+    ``no tensor blocks.42``.  Minimal probe headers with fewer than two block
+    indices are not classified as trim.
+    """
+    if len(block_indices) < 2:
+        return None
+    present = {int(value) for value in block_indices}
+    if min(present) < 0 or min(present) != 0:
+        return None
+    if all(index in present for index in range(expected)):
+        return None
+    if max(present) >= expected:
+        return None
+    if present != set(range(max(present) + 1)):
+        return None
+    return len(present)
+
+
+def trim_checkpoint_error(
+    *,
+    preset_name: str,
+    checkpoint: str,
+    block_indices: Sequence[int],
+    block_count: int,
+) -> str:
+    first = block_indices[0]
+    last = block_indices[-1]
+    missing = block_count
+    return (
+        f"不支持该 trim checkpoint：preset={preset_name} checkpoint={checkpoint} "
+        f"只有 {block_count} 个主 blocks（blocks.{first}..{last}），"
+        f"而 tela 0.5.20 serve 按 {EXPECTED_H3_BLOCKS}-block H3 加载"
+        f"（预期 blocks.0..{EXPECTED_H3_BLOCKS - 1}），缺少 blocks.{missing}；"
+        f"加载会报 'no tensor blocks.{missing}' 并可能一直卡在 loading。"
+        f"请改用 50-block 的 {COMPATIBLE_FL2VA_CHECKPOINT_HINT}（FL2VA）或 "
+        f"{COMPATIBLE_CHECKPOINT_HINT}（Ref2VA），或改用支持 {block_count}-block trim checkpoint "
+        f"的引擎/ComfyUI 配置（tela 0.5.20 没有 trim/block-count 参数）。"
+    )
+
+
+def _checkpoint_diagnosis(
+    header: SafetensorsHeader,
+    *,
+    base: Mapping[str, str],
+    models_text: str | None,
+    checkpoint: str,
+    checkpoint_path: Path,
+    lora_entries: tuple[str, ...],
+    warnings: Sequence[str],
+) -> PreflightResult:
+    family, has_adaln, has_time_embedder = classify_h3_model_family(
+        header.tensor_names
+    )
+    block_indices = collect_block_indices(header.tensor_names)
+    block_count = len(block_indices) if block_indices else None
+    trim_blocks = (
+        detect_trim_block_count(block_indices)
+        if family == EXPECTED_FAMILY
+        else None
+    )
+    actual_detail_parts = [f"{header.tensor_count} tensors"]
+    actual_detail_parts.append(
+        "has time_embedder" if has_time_embedder else "no time_embedder"
+    )
+    actual_detail_parts.append(
+        "has adaln_t_table" if has_adaln else "missing adaln_t_table"
+    )
+    if block_count is not None:
+        actual_detail_parts.append(f"{block_count} main blocks")
+    if family != EXPECTED_FAMILY:
+        actual_detail = ", ".join(actual_detail_parts)
+        error = (
+            f"incompatible H3 checkpoint model family for tela 0.5.20 serve: "
+            f"preset={base['preset_name']} checkpoint={checkpoint}; "
+            f"expected model family '{EXPECTED_FAMILY}' "
+            f"(tensor '{ADALN_T_TABLE_MARKER}', e.g. {COMPATIBLE_CHECKPOINT_HINT}), "
+            f"actual model family '{family}' ({actual_detail}). "
+            f"Use a tela-layout checkpoint and preset {COMPATIBLE_PRESET_HINT}."
+        )
+        return PreflightResult(
+            ok=False,
+            models_dir=models_text,
+            checkpoint=checkpoint,
+            checkpoint_path=str(checkpoint_path),
+            actual_family=family,
+            tensor_count=header.tensor_count,
+            has_adaln_t_table=has_adaln,
+            has_time_embedder=has_time_embedder,
+            block_indices=block_indices,
+            block_count=block_count,
+            lora=lora_entries,
+            warnings=tuple(warnings),
+            code="incompatible_model_family",
+            error=error,
+            **base,
+        )
+    if trim_blocks is not None:
+        error = trim_checkpoint_error(
+            preset_name=base["preset_name"],
+            checkpoint=checkpoint,
+            block_indices=block_indices,
+            block_count=trim_blocks,
+        )
+        explanation = explain(error)
+        hints = tuple(explanation.hints) if explanation.known else ()
+        return PreflightResult(
+            ok=False,
+            models_dir=models_text,
+            checkpoint=checkpoint,
+            checkpoint_path=str(checkpoint_path),
+            actual_family=family,
+            tensor_count=header.tensor_count,
+            has_adaln_t_table=has_adaln,
+            has_time_embedder=has_time_embedder,
+            block_indices=block_indices,
+            block_count=block_count,
+            missing_block=trim_blocks,
+            lora=lora_entries,
+            warnings=tuple(warnings),
+            code="trim_checkpoint_unsupported",
+            error=error,
+            hints=hints,
+            **base,
+        )
+    return PreflightResult(
+        ok=True,
+        models_dir=models_text,
+        checkpoint=checkpoint,
+        checkpoint_path=str(checkpoint_path),
+        actual_family=family,
+        tensor_count=header.tensor_count,
+        has_adaln_t_table=has_adaln,
+        has_time_embedder=has_time_embedder,
+        block_indices=block_indices,
+        block_count=block_count,
+        lora=lora_entries,
+        warnings=tuple(warnings),
+        **base,
+    )
+
+
 def _resolve_models_dir(
     models_dir: str | os.PathLike[str] | None,
     env: Mapping[str, str] | None,
@@ -331,9 +506,6 @@ def preflight_preset(
             models_dir=resolved_models,
         )
         header = read_safetensors_header(checkpoint_path)
-        family, has_adaln, has_time_embedder = classify_h3_model_family(
-            header.tensor_names
-        )
         warnings: list[str] = []
         if resolved_models is not None:
             for entry in lora_entries:
@@ -352,55 +524,102 @@ def preflight_preset(
                     warnings.append(
                         f"lora not found: {lora_name} (searched: {searched})"
                     )
-        actual_detail_parts = [f"{header.tensor_count} tensors"]
-        actual_detail_parts.append(
-            "has time_embedder" if has_time_embedder else "no time_embedder"
-        )
-        actual_detail_parts.append(
-            "has adaln_t_table" if has_adaln else "missing adaln_t_table"
-        )
-        if family != EXPECTED_FAMILY:
-            actual_detail = ", ".join(actual_detail_parts)
-            error = (
-                f"incompatible H3 checkpoint model family for tela 0.5.20 serve: "
-                f"preset={resolved_preset.name} checkpoint={checkpoint}; "
-                f"expected model family '{EXPECTED_FAMILY}' "
-                f"(tensor '{ADALN_T_TABLE_MARKER}', e.g. {COMPATIBLE_CHECKPOINT_HINT}), "
-                f"actual model family '{family}' ({actual_detail}). "
-                f"Use a tela-layout checkpoint and preset {COMPATIBLE_PRESET_HINT}."
-            )
-            return PreflightResult(
-                ok=False,
-                models_dir=models_text,
-                checkpoint=checkpoint,
-                checkpoint_path=str(checkpoint_path),
-                actual_family=family,
-                tensor_count=header.tensor_count,
-                has_adaln_t_table=has_adaln,
-                has_time_embedder=has_time_embedder,
-                lora=lora_entries,
-                warnings=tuple(warnings),
-                code="incompatible_model_family",
-                error=error,
-                **base,
-            )
-        return PreflightResult(
-            ok=True,
-            models_dir=models_text,
+        return _checkpoint_diagnosis(
+            header,
+            base=base,
+            models_text=models_text,
             checkpoint=checkpoint,
             checkpoint_path=str(checkpoint_path),
-            actual_family=family,
-            tensor_count=header.tensor_count,
-            has_adaln_t_table=has_adaln,
-            has_time_embedder=has_time_embedder,
-            lora=lora_entries,
-            warnings=tuple(warnings),
-            **base,
+            lora_entries=lora_entries,
+            warnings=warnings,
         )
     except TelaPreflightError as exc:
         return PreflightResult(
             ok=False,
             models_dir=str(resolved_models) if resolved_models is not None else None,
+            code=exc.code,
+            error=str(exc),
+            **base,
+        )
+
+
+def preflight_serve_profile(profile: Any) -> PreflightResult | None:
+    """Best-effort preflight for a serve profile before spawning ``tela serve``.
+
+    Only inspects files that can actually be found on disk: a missing preset
+    or checkpoint is left for the engine to report (and keeps unit tests with
+    synthetic paths working).  Incompatible model families and trim block
+    checkpoints are returned as failures so the manager can fail fast instead
+    of hanging in loading.
+    """
+    preset = getattr(profile, "preset", None)
+    checkpoint = getattr(profile, "checkpoint", None)
+    models_dir = getattr(profile, "models_dir", None)
+    env: dict[str, str] = dict(os.environ)
+    for pair in getattr(profile, "env", ()) or ():
+        try:
+            key, value = pair
+        except (TypeError, ValueError):
+            continue
+        env[str(key)] = str(value)
+    if preset:
+        preset_path = Path(str(preset)).expanduser()
+        if not preset_path.is_file():
+            return None
+        try:
+            result = preflight_preset(preset_path, models_dir=models_dir, env=env)
+        except Exception:
+            return None
+        if result.ok:
+            return result
+        if result.code in (
+            "checkpoint_not_found",
+            "preset_not_found",
+            "checkpoint_unreadable",
+            "invalid_preset_encoding",
+        ):
+            return None
+        return result
+    if not checkpoint:
+        return None
+    resolved_models = _resolve_models_dir(models_dir, env)
+    try:
+        checkpoint_path, _searched = _resolve_checkpoint(
+            str(checkpoint),
+            preset_path=Path.cwd(),
+            models_dir=resolved_models,
+        )
+    except TelaPreflightError:
+        return None
+    base = {"preset": "", "preset_name": ""}
+    models_text = str(resolved_models) if resolved_models is not None else None
+    lora_entries_list: list[str] = []
+    for item in getattr(profile, "loras", ()) or ():
+        if isinstance(item, (tuple, list)) and item:
+            lora_entries_list.append(str(item[0]))
+        elif hasattr(item, "name"):
+            lora_entries_list.append(str(item.name))
+        else:
+            lora_entries_list.append(str(item))
+    lora_entries = tuple(lora_entries_list)
+    try:
+        header = read_safetensors_header(checkpoint_path)
+        return _checkpoint_diagnosis(
+            header,
+            base=base,
+            models_text=models_text,
+            checkpoint=str(checkpoint),
+            checkpoint_path=checkpoint_path,
+            lora_entries=lora_entries,
+            warnings=[],
+        )
+    except TelaPreflightError as exc:
+        return PreflightResult(
+            ok=False,
+            models_dir=models_text,
+            checkpoint=str(checkpoint),
+            checkpoint_path=str(checkpoint_path),
+            lora=lora_entries,
             code=exc.code,
             error=str(exc),
             **base,
@@ -491,6 +710,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"tela serve preflight failed [{result.code}]: {result.error}",
             file=sys.stderr,
         )
+        for hint in result.hints:
+            print(f"hint: {hint}", file=sys.stderr)
         return 2 if code == 0 else code
     if not args.json:
         print(

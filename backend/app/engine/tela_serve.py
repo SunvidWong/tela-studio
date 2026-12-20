@@ -50,7 +50,7 @@ from typing import Any
 from app.core import jobobject
 from app.core.jobobject import CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED
 
-from .tela_messages import TelaExplanation, error_detail, explain_tail
+from .tela_messages import TelaExplanation, error_detail, explain, explain_tail
 
 logger = logging.getLogger(__name__)
 
@@ -1071,6 +1071,7 @@ class TelaServeManager:
         poll_cap: float = READY_POLL_MAX,
         terminate_grace: float = TERMINATE_GRACE,
         on_base_url_change: Callable[[str | None], None] | None = None,
+        preflight: Callable[[TelaServeProfile], Any] | None = None,
     ) -> None:
         self.executable = str(executable).strip() if executable else default_serve_executable()
         if default_profile is None:
@@ -1100,6 +1101,7 @@ class TelaServeManager:
         self._poll_cap = float(poll_cap)
         self._terminate_grace = max(0.0, float(terminate_grace))
         self._on_base_url_change = on_base_url_change
+        self._preflight = preflight
         self._notified_base_url: str | None = None
         self._logs = LogRing(log_capacity)
         self._state = ServeState.STOPPED
@@ -1397,6 +1399,49 @@ class TelaServeManager:
             reserved_ranges=self._reserved_ranges,
         )
 
+    def _run_preflight(self, profile: TelaServeProfile) -> Any:
+        fn = self._preflight
+        if fn is None:
+            from .tela_preflight import preflight_serve_profile
+
+            fn = preflight_serve_profile
+        try:
+            return fn(profile)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("tela serve preflight skipped: %s", exc)
+            return None
+
+    def _preflight_error(self, result: Any, profile: TelaServeProfile) -> TelaServeError:
+        message = redact_text(
+            str(getattr(result, "error", None) or "tela serve preflight failed"),
+            profile_secrets(profile),
+        )
+        code = str(getattr(result, "code", None) or "preflight_failed")
+        explanation = explain(message)
+        hints = tuple(str(item) for item in (getattr(result, "hints", ()) or ()))
+        if not hints:
+            hints = tuple(explanation.hints)
+        detail: dict[str, Any] = {
+            "explanation": explanation.to_dict(),
+            "hints": list(hints),
+            "logs_tail": [],
+        }
+        try:
+            preflight_doc = result.to_dict() if hasattr(result, "to_dict") else result
+        except Exception:  # pragma: no cover - defensive
+            preflight_doc = None
+        if isinstance(preflight_doc, Mapping):
+            doc = dict(preflight_doc)
+            doc["hints"] = list(hints)
+            detail["preflight"] = doc
+        return TelaServeError(
+            code,
+            message,
+            status=422,
+            detail=detail,
+            retryable=False,
+        )
+
     async def _cleanup_resources(
         self, proc: Any, job: Any, *, capture_logs: bool = True, log_timeout: float = 0.3
     ) -> list[str]:
@@ -1553,6 +1598,22 @@ class TelaServeManager:
             self._port = None
             self._secrets = ()
             self._logs.clear()
+            preflight_result = self._run_preflight(profile)
+            if preflight_result is not None and not bool(
+                getattr(preflight_result, "ok", True)
+            ):
+                error = self._preflight_error(preflight_result, profile)
+                self._state = ServeState.FAILED
+                self._last_error = error.to_dict()
+                self._clear_active_profile()
+                self._notify_base_url(None)
+                self._logs.append_line(
+                    redact_text(
+                        f"[serve] preflight failed [{error.code}]: {error.message}",
+                        profile_secrets(profile),
+                    )
+                )
+                raise error
             try:
                 port = self._pick_port(profile)
             except TelaServeError as exc:

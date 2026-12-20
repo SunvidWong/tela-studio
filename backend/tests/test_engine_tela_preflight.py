@@ -8,14 +8,19 @@ from pathlib import Path
 import pytest
 
 from app.engine.tela_preflight import (
+    COMPATIBLE_FL2VA_CHECKPOINT_HINT,
     COMPATIBLE_PRESET_HINT,
     EXPECTED_FAMILY,
+    EXPECTED_H3_BLOCKS,
     FAMILY_COMFY_REF2VA_V2,
     build_serve_command,
     classify_h3_model_family,
+    collect_block_indices,
+    detect_trim_block_count,
     main,
     parse_preset_text,
     preflight_preset,
+    preflight_serve_profile,
     read_safetensors_header,
     run_preflight_serve,
 )
@@ -81,6 +86,155 @@ def test_classify_h3_model_family():
     assert classify_h3_model_family(
         ["model.diffusion_model.foo.weight"]
     ) == ("h3-comfy-unknown", False, False)
+
+
+def _trim_tensor_names(blocks: int = 42) -> list[str]:
+    names = ["adaln_t_table"]
+    for index in range(blocks):
+        names.append(f"blocks.{index}.attn.qkv_proj.weight_scale")
+        names.append(f"blocks.{index}.mlp.fc1.weight_scale")
+    # Refiner blocks must not be mistaken for main diffusion blocks.
+    names.append("token_refiner.blocks.0.attn.qkv_proj.weight_scale")
+    names.append("token_refiner.blocks.1.attn.qkv_proj.weight_scale")
+    return names
+
+
+def _h3_tensor_names(blocks: int = EXPECTED_H3_BLOCKS) -> list[str]:
+    names = ["adaln_t_table"]
+    for index in range(blocks):
+        names.append(f"blocks.{index}.attn.tag.weight_scale")
+    return names
+
+
+def test_collect_and_detect_trim_block_layout():
+    names = _trim_tensor_names(42)
+    indices = collect_block_indices(names)
+    assert indices == tuple(range(42))
+    assert detect_trim_block_count(indices) == 42
+    assert detect_trim_block_count(tuple(range(EXPECTED_H3_BLOCKS))) is None
+    assert detect_trim_block_count((0,)) is None
+    # Prefixed Comfy-style block names are also inspected.
+    prefixed = collect_block_indices(
+        [
+            "model.diffusion_model.blocks.0.attn.weight",
+            "model.diffusion_model.blocks.41.attn.weight",
+        ]
+    )
+    assert prefixed == (0, 41)
+    assert detect_trim_block_count(prefixed) is None  # non-contiguous
+
+
+def test_preflight_rejects_42_block_trim_checkpoint(tmp_path):
+    models = _models(tmp_path)
+    checkpoint = _write_safetensors(
+        models / "diffusion_models" / "fastvideo_fasth3_trim_8step_int8_convrot.safetensors",
+        _trim_tensor_names(42),
+    )
+    preset = _preset(
+        tmp_path / "fasth3-trim.txt",
+        checkpoint.name,
+        lora="3dsrx_3d_animation_style_h3.safetensors:1",
+    )
+    result = preflight_preset(preset, models_dir=models)
+    assert result.ok is False
+    assert result.code == "trim_checkpoint_unsupported"
+    assert result.actual_family == EXPECTED_FAMILY
+    assert result.block_count == 42
+    assert result.expected_block_count == EXPECTED_H3_BLOCKS
+    assert result.missing_block == 42
+    assert result.block_indices[-1] == 41
+    error = result.error or ""
+    assert "42 个主 blocks" in error and "blocks.42" in error
+    assert "50-block" in error and "trim checkpoint" in error
+    assert COMPATIBLE_FL2VA_CHECKPOINT_HINT in error
+    assert "no tensor blocks.42" in error
+    assert result.hints
+    assert any(COMPATIBLE_FL2VA_CHECKPOINT_HINT in hint for hint in result.hints)
+
+    doc = result.to_dict()
+    assert doc["block_indices"] == list(range(42))
+    assert doc["missing_block"] == 42
+    assert doc["hints"]
+
+    calls: list[list[str]] = []
+    bad_result, bad_code = run_preflight_serve(
+        preset,
+        models_dir=models,
+        runner=lambda argv: calls.append(list(argv)) or 0,
+    )
+    assert bad_result.ok is False and bad_code == 2
+    assert calls == []
+
+    serve_result = preflight_serve_profile(
+        type(
+            "Profile",
+            (),
+            {
+                "preset": str(preset),
+                "checkpoint": None,
+                "models_dir": str(models),
+                "env": (),
+                "loras": (),
+            },
+        )()
+    )
+    assert serve_result is not None
+    assert serve_result.ok is False
+    assert serve_result.code == "trim_checkpoint_unsupported"
+
+
+def test_preflight_accepts_50_block_tela_checkpoint(tmp_path):
+    models = _models(tmp_path)
+    checkpoint = _write_safetensors(
+        models / "diffusion_models" / "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        _h3_tensor_names(EXPECTED_H3_BLOCKS),
+    )
+    preset = _preset(
+        tmp_path / "m0-fl2va-pruned-int8.txt",
+        checkpoint.name,
+        lora="3dsrx_3d_animation_style_h3.safetensors:1",
+    )
+    result = preflight_preset(preset, models_dir=models)
+    assert result.ok is True and result.error is None
+    assert result.block_count == EXPECTED_H3_BLOCKS
+    assert result.missing_block is None
+    assert result.block_indices == tuple(range(EXPECTED_H3_BLOCKS))
+
+
+def test_preflight_serve_profile_checkpoint_mode_and_missing_files(tmp_path):
+    models = _models(tmp_path)
+    trim = _write_safetensors(
+        models / "diffusion_models" / "fastvideo_fasth3_trim_8step_int8_convrot.safetensors",
+        _trim_tensor_names(42),
+    )
+    profile = type(
+        "Profile",
+        (),
+        {
+            "preset": None,
+            "checkpoint": trim.name,
+            "models_dir": str(models),
+            "env": (),
+            "loras": (),
+        },
+    )()
+    result = preflight_serve_profile(profile)
+    assert result is not None and result.ok is False
+    assert result.code == "trim_checkpoint_unsupported"
+    assert result.missing_block == 42
+
+    missing = type(
+        "Profile",
+        (),
+        {
+            "preset": "D:/does/not/exist/preset.txt",
+            "checkpoint": "not-on-disk.safetensors",
+            "models_dir": str(models),
+            "env": (),
+            "loras": (),
+        },
+    )()
+    assert preflight_serve_profile(missing) is None
 
 
 def test_preflight_accepts_single_tensor_adapter(tmp_path):

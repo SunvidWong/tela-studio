@@ -65,6 +65,13 @@ def test_catalog_shape_and_uniqueness():
             "shape_mismatch_checkpoint",
         ),
         ("RuntimeError: weight has shape [1, 2], expected [1, 3]", "shape_mismatch_checkpoint"),
+        ("RuntimeError: no tensor blocks.42", "trim_checkpoint_unsupported"),
+        (
+            "不支持该 trim checkpoint：checkpoint=fastvideo_fasth3_trim_8step_int8_convrot.safetensors "
+            "只有 42 个主 blocks（blocks.0..41），而 tela 0.5.20 serve 按 50-block H3 加载"
+            "（预期 blocks.0..49），缺少 blocks.42",
+            "trim_checkpoint_unsupported",
+        ),
         ("RuntimeError: No tensor named blocks.0.attn.weight in checkpoint", "missing_tensor"),
         ("ValueError: LoRA not found: 3dsrx.safetensors", "lora_not_found"),
         ("RuntimeError: lora 3dsrx incompatible rank 64 vs base 32", "lora_incompatible"),
@@ -140,6 +147,23 @@ def test_vram_formatter_extracts_free_and_total():
     assert "4.50" in result.detail and "83.20" in result.detail
     no_numbers = explain("CUDA out of memory")
     assert "GiB / 总量" not in no_numbers.detail
+
+
+def test_trim_checkpoint_formatter_extracts_missing_block_and_count():
+    result = explain(
+        "不支持该 trim checkpoint：checkpoint=fastvideo_fasth3_trim_8step_int8_convrot.safetensors "
+        "只有 42 个主 blocks（blocks.0..41），而 tela 0.5.20 serve 按 50-block H3 加载"
+        "（预期 blocks.0..49），缺少 blocks.42"
+    )
+    assert result.code == "trim_checkpoint_unsupported"
+    assert result.known is True
+    assert "blocks.42" in result.detail
+    assert "42 个主 blocks" in result.detail
+    assert any("minimax_h3_fl2va_pruned_int8_convrot.safetensors" in hint for hint in result.hints)
+    assert "tela_preflight" in " ".join(result.hints)
+    raw = explain("tela: no tensor blocks.42")
+    assert raw.code == "trim_checkpoint_unsupported"
+    assert "blocks.42" in raw.detail
 
 
 def test_unknown_keeps_original_text():
