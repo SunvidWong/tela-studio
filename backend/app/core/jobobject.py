@@ -19,6 +19,8 @@ from contextlib import contextmanager, suppress
 
 CREATE_SUSPENDED = 0x00000004
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+JobObjectExtendedLimitInformation = 9
 
 
 class WindowsJobObject:
@@ -37,6 +39,11 @@ class WindowsJobObject:
             raise OSError("CreateJobObjectW failed")
         self._closed = False
         self.terminated = False
+        enable_kill = getattr(api, "enable_kill_on_close", None)
+        if callable(enable_kill):
+            # Closing the last handle then terminates every process in the
+            # job, so a killed backend cannot leave tela (and its VRAM) behind.
+            enable_kill(self.handle)
 
     @property
     def closed(self) -> bool:
@@ -94,7 +101,43 @@ def _load_windows_api():
     assign = bind(kernel.AssignProcessToJobObject, BOOL, HANDLE, HANDLE)
     terminate = bind(kernel.TerminateJobObject, BOOL, HANDLE, DWORD)
     close = bind(kernel.CloseHandle, BOOL, HANDLE)
+    set_info = bind(
+        kernel.SetInformationJobObject, BOOL, HANDLE, ct.c_int, ct.c_void_p, DWORD
+    )
     resume = bind(ct.WinDLL("ntdll").NtResumeProcess, ct.c_long, HANDLE)
+
+    class _BasicLimitInformation(ct.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ct.c_longlong),
+            ("PerJobUserTimeLimit", ct.c_longlong),
+            ("LimitFlags", DWORD),
+            ("MinimumWorkingSetSize", ct.c_size_t),
+            ("MaximumWorkingSetSize", ct.c_size_t),
+            ("ActiveProcessLimit", DWORD),
+            ("Affinity", ct.c_size_t),
+            ("PriorityClass", DWORD),
+            ("SchedulingClass", DWORD),
+        ]
+
+    class _IoCounters(ct.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ct.c_ulonglong),
+            ("WriteOperationCount", ct.c_ulonglong),
+            ("OtherOperationCount", ct.c_ulonglong),
+            ("ReadTransferCount", ct.c_ulonglong),
+            ("WriteTransferCount", ct.c_ulonglong),
+            ("OtherTransferCount", ct.c_ulonglong),
+        ]
+
+    class _ExtendedLimitInformation(ct.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimitInformation),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ct.c_size_t),
+            ("JobMemoryLimit", ct.c_size_t),
+            ("PeakProcessMemoryUsed", ct.c_size_t),
+            ("PeakJobMemoryUsed", ct.c_size_t),
+        ]
 
     class _KernelApi:
         @staticmethod
@@ -123,6 +166,19 @@ def _load_windows_api():
         @staticmethod
         def close(job):
             return bool(close(job))
+
+        @staticmethod
+        def enable_kill_on_close(job):
+            info = _ExtendedLimitInformation()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not set_info(
+                job,
+                JobObjectExtendedLimitInformation,
+                ct.byref(info),
+                ct.sizeof(info),
+            ):
+                raise ct.WinError(ct.get_last_error())
+            return True
 
     return _KernelApi()
 

@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -28,7 +30,9 @@ from app.engine.tela_serve import (
     merge_env,
     parse_windows_excluded_port_ranges,
     pick_serve_port,
+    profile_secrets,
     redact_command,
+    redact_text,
     serve_profile_from_env,
     strip_ansi,
     wait_for_ready,
@@ -58,12 +62,20 @@ class FakeStream:
 
 
 class FakeProc:
-    def __init__(self, pid: int = 1234, chunks: list[bytes] | None = None, exit_code: int | None = None) -> None:
+    def __init__(
+        self,
+        pid: int = 1234,
+        chunks: list[bytes] | None = None,
+        exit_code: int | None = None,
+        *,
+        stubborn: bool = False,
+    ) -> None:
         self.pid = pid
         self.returncode = exit_code
         self.stdout = FakeStream(chunks or [])
         self.terminated = False
         self.killed = False
+        self.stubborn = stubborn
         self._done = asyncio.Event()
         if exit_code is not None:
             self._done.set()
@@ -74,6 +86,8 @@ class FakeProc:
 
     def terminate(self) -> None:
         self.terminated = True
+        if self.stubborn:
+            return
         if self.returncode is None:
             self.returncode = -15
         self._done.set()
@@ -83,6 +97,38 @@ class FakeProc:
         if self.returncode is None:
             self.returncode = -9
         self._done.set()
+
+
+class FakeJob:
+    """Minimal Windows Job Object double for lifecycle assertions."""
+
+    def __init__(self, *, fail_assign: bool = False, procs: list[FakeProc] | None = None) -> None:
+        self.fail_assign = fail_assign
+        self.procs = list(procs or [])
+        self.assign_calls: list[int] = []
+        self.resume_calls: list[int] = []
+        self.terminated = 0
+        self.closed = 0
+        self.handle = 1
+
+    def assign(self, handle: int) -> None:
+        if self.fail_assign:
+            raise OSError("assign failed")
+        self.assign_calls.append(handle)
+
+    def resume(self, handle: int) -> None:
+        self.resume_calls.append(handle)
+
+    def terminate(self, exit_code: int = 1) -> bool:
+        self.terminated += 1
+        for proc in self.procs:
+            if proc.returncode is None:
+                proc.returncode = -exit_code
+            proc._done.set()
+        return True
+
+    def close(self) -> None:
+        self.closed += 1
 
 
 def make_spawner(factory):
@@ -105,6 +151,11 @@ def ready_after(polls_needed: int, status: str = "loading"):
         return HealthProbe(False, status, "not ready yet")
 
     return probe
+
+
+async def noop_kill_tree(pid: int) -> None:
+    """Never signal a real PID from tests that use FakeProc pids."""
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -150,7 +201,9 @@ def test_profile_validation_and_key():
     summary = TelaServeProfile(
         preset="p.txt", env=(("FOO", "1"), ("TELA_API_KEY", "secret-value"))
     ).summary()
-    assert summary["env"] == {"FOO": "1", "TELA_API_KEY": "***"}
+    assert summary["env_keys"] == ["FOO", "TELA_API_KEY"]
+    assert "secret-value" not in str(summary)
+    assert "env" not in summary
 
 
 def test_profile_from_mapping_normalises_quant_loras_env():
@@ -487,6 +540,7 @@ def make_manager(
         wait_sleep=sleep,
         is_port_free=port_free or (lambda host, port: True),
         base_env={"BASE": "1"},
+        kill_tree=kwargs.pop("kill_tree", noop_kill_tree),
         **kwargs,
     )
     return manager, calls, fake_clock
@@ -869,3 +923,597 @@ async def test_manager_real_subprocess_log_capture_and_stop():
     stopped = await manager.stop("test")
     assert stopped["state"] == "stopped" and stopped["pid"] is None
     assert manager.status()["last_stop"]["reason"] == "test"
+
+
+# ---------------------------------------------------------------------------
+# P1 regressions: lifecycle / process tree / redaction / misdiagnosis
+# ---------------------------------------------------------------------------
+def pending_serve_tasks() -> list[asyncio.Task]:
+    current = asyncio.current_task()
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if task is not current
+        and not task.done()
+        and task.get_name().startswith("tela-serve-")
+    ]
+
+
+async def _wait_until(predicate, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not met in time")
+        await asyncio.sleep(0.01)
+
+
+async def test_stop_during_start_returns_promptly_and_kills_process():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=9000 + i)
+        procs.append(proc)
+        return proc
+
+    gate = asyncio.Event()
+
+    async def blocked_probe(base_url: str) -> HealthProbe:
+        await gate.wait()
+        return HealthProbe(True, "ready")
+
+    manager, _calls, _clock = make_manager(factory, probe=blocked_probe)
+    manager._terminate_grace = 0.05
+    manager._poll_initial = 0.02
+    manager._poll_cap = 0.05
+    start_task = asyncio.create_task(
+        manager.start(TelaServeProfile(preset="p.txt", ready_timeout=30))
+    )
+    await _wait_until(lambda: bool(procs))
+    started_at = time.monotonic()
+    stopped = await asyncio.wait_for(manager.stop("stop"), timeout=2.0)
+    elapsed = time.monotonic() - started_at
+    assert elapsed < 1.0, f"stop waited for the in-flight start ({elapsed:.2f}s)"
+    assert stopped["state"] == "stopped" and stopped["ready"] is False
+    assert procs[0].terminated is True and procs[0].returncode is not None
+    with pytest.raises(TelaServeError) as excinfo:
+        await asyncio.wait_for(start_task, timeout=1.0)
+    assert excinfo.value.code == "start_cancelled"
+    assert manager.status()["state"] == "stopped"
+    assert pending_serve_tasks() == []
+
+
+async def test_cancelled_start_task_cleans_process_state_and_tasks():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=9100 + i)
+        procs.append(proc)
+        return proc
+
+    gate = asyncio.Event()
+
+    async def blocked_probe(base_url: str) -> HealthProbe:
+        await gate.wait()
+        return HealthProbe(True, "ready")
+
+    manager, _calls, _clock = make_manager(factory, probe=blocked_probe)
+    manager._terminate_grace = 0.05
+    manager._poll_initial = 0.02
+    manager._poll_cap = 0.05
+    start_task = asyncio.create_task(
+        manager.start(TelaServeProfile(preset="p.txt", ready_timeout=30))
+    )
+    await _wait_until(lambda: bool(procs))
+    start_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(start_task, timeout=2.0)
+    assert procs[0].terminated is True
+    status = manager.status()
+    assert status["state"] == "stopped"
+    assert status["last_stop"]["reason"] == "task_cancelled"
+    assert manager._proc is None and manager._log_task is None
+    assert manager._start_abort is None
+    assert pending_serve_tasks() == []
+
+
+async def test_concurrent_ensure_running_is_serialized_by_lock():
+    gate = asyncio.Event()
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=9200 + i)
+        procs.append(proc)
+        return proc
+
+    async def gated_probe(base_url: str) -> HealthProbe:
+        if not gate.is_set():
+            await gate.wait()
+        return HealthProbe(True, "ready")
+
+    manager, calls, _clock = make_manager(factory, probe=gated_probe)
+    profile = TelaServeProfile(preset="p.txt")
+    first = asyncio.create_task(manager.ensure_running(profile))
+    await _wait_until(lambda: len(calls) == 1)
+    second = asyncio.create_task(manager.ensure_running(profile))
+    await asyncio.sleep(0.05)
+    # Without the manager lock the second call would spawn another process
+    # while the first one is still waiting for /health.
+    assert len(calls) == 1
+    gate.set()
+    first_status, second_status = await asyncio.gather(first, second)
+    assert len(calls) == 1 and len(procs) == 1
+    assert first_status["pid"] == second_status["pid"] == 9201
+    assert sorted([first_status["action"], second_status["action"]]) == ["reused", "started"]
+    await manager.stop("test")
+
+
+async def test_job_object_is_terminated_and_closed_on_stop_and_exit():
+    proc_stop = FakeProc(pid=9301)
+    job_stop = FakeJob(procs=[proc_stop])
+    procs = [proc_stop]
+
+    async def spawn_stop(argv, env, cwd):
+        return procs.pop(0), job_stop
+
+    async def probe_ready(base_url: str) -> HealthProbe:
+        return HealthProbe(True, "ready")
+
+    manager = TelaServeManager(
+        executable="tela",
+        default_profile=TelaServeProfile(preset="p.txt"),
+        spawn=spawn_stop,
+        health_probe=probe_ready,
+        is_port_free=lambda host, port: True,
+        platform="win32",
+        job_factory=lambda: FakeJob(),
+    )
+    await manager.start()
+    await manager.stop("test")
+    assert proc_stop.returncode is not None
+    assert job_stop.terminated >= 1 and job_stop.closed == 1
+
+    job_exit = FakeJob()
+    proc_exit = FakeProc(pid=9302, chunks=[b"fatal: boom\n"], exit_code=1)
+
+    async def spawn_exit(argv, env, cwd):
+        return proc_exit, job_exit
+
+    manager2 = TelaServeManager(
+        executable="tela",
+        default_profile=TelaServeProfile(preset="p.txt"),
+        spawn=spawn_exit,
+        health_probe=never_ready_probe,
+        is_port_free=lambda host, port: True,
+        platform="win32",
+    )
+    with pytest.raises(TelaServeError) as excinfo:
+        await manager2.start()
+    assert excinfo.value.code == "process_exited"
+    assert job_exit.terminated >= 1 and job_exit.closed == 1
+
+
+async def never_ready_probe(base_url: str) -> HealthProbe:
+    return HealthProbe(False, "starting", "never polled")
+
+
+async def test_windows_fallback_kills_tree_and_crashed_stop_skips_old_pid():
+    kill_calls: list[int] = []
+
+    async def record_kill(pid: int) -> None:
+        kill_calls.append(pid)
+
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=9400 + i)
+        procs.append(proc)
+        return proc
+
+    manager, _calls, _clock = make_manager(
+        factory, probe=ready_after(0), platform="win32", kill_tree=record_kill
+    )
+    await manager.start(TelaServeProfile(preset="p.txt"))
+    await manager.stop("test")
+    # Windows without a Job Object must run taskkill /F /T while the parent
+    # PID is still alive, even though terminate() makes the parent exit.
+    assert kill_calls == [9401]
+    assert procs[0].terminated is True
+
+    # Crashed process + stop: never signal the old PID, but clean job handles.
+    job = FakeJob()
+    proc_crashed = FakeProc(pid=9410)
+
+    async def spawn_with_job(argv, env, cwd):
+        return proc_crashed, job
+
+    kill_calls.clear()
+    manager2 = TelaServeManager(
+        executable="tela",
+        default_profile=TelaServeProfile(preset="p.txt"),
+        spawn=spawn_with_job,
+        health_probe=ready_after(0),
+        is_port_free=lambda host, port: True,
+        platform="win32",
+        kill_tree=record_kill,
+    )
+    await manager2.start()
+    proc_crashed.returncode = 27  # simulate crash
+    proc_crashed._done.set()
+    await manager2.stop("crashed")
+    assert kill_calls == []
+    assert job.terminated >= 1 and job.closed == 1
+    assert manager2.status()["state"] == "stopped"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process group test")
+async def test_posix_stop_kills_grandchild_process_group(tmp_path):
+    pid_file = tmp_path / "child.pid"
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+        "print('child:' + str(child.pid), flush=True)\n"
+        "time.sleep(30)\n"
+    )
+
+    async def real_spawn(argv, env, cwd):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+            env=dict(env),
+        )
+        return proc, None
+
+    async def probe_ready(base_url: str) -> HealthProbe:
+        return HealthProbe(True, "ready")
+
+    manager = TelaServeManager(
+        executable="tela",
+        default_profile=TelaServeProfile(preset="p.txt"),
+        spawn=real_spawn,
+        health_probe=probe_ready,
+        is_port_free=lambda host, port: True,
+        terminate_grace=1.0,
+    )
+    status = await manager.start()
+    assert status["ready"] is True
+    await _wait_until(pid_file.exists, timeout=3.0)
+    grandchild_pid = int(pid_file.read_text().strip())
+    try:
+        await manager.stop("test")
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            await asyncio.sleep(0.05)
+        assert alive is False, "grandchild survived stop (process group was not killed)"
+    finally:
+        try:
+            os.kill(grandchild_pid, 9)
+        except OSError:
+            pass
+
+
+async def test_restart_after_crash_cleans_old_job_handle_and_log_task():
+    old_job = FakeJob()
+    old_proc = FakeProc(pid=9440, chunks=[b"old output\\n"])
+    new_proc = FakeProc(pid=9441)
+    queue = [(old_proc, old_job), (new_proc, None)]
+
+    async def spawn(argv, env, cwd):
+        return queue.pop(0)
+
+    async def probe_ready(base_url: str) -> HealthProbe:
+        return HealthProbe(True, "ready")
+
+    manager = TelaServeManager(
+        executable="tela",
+        default_profile=TelaServeProfile(preset="p.txt"),
+        spawn=spawn,
+        health_probe=probe_ready,
+        is_port_free=lambda host, port: True,
+        platform="win32",
+        kill_tree=noop_kill_tree,
+    )
+    profile = TelaServeProfile(preset="p.txt")
+    await manager.start(profile)
+    old_log_task = manager._log_task
+    assert old_log_task is not None
+    old_proc.returncode = 13  # crash after ready
+    old_proc._done.set()
+    assert manager.ready is False
+    restarted = await manager.ensure_running(profile)
+    assert restarted["action"] == "restarted" and restarted["pid"] == 9441
+    assert old_job.terminated >= 1 and old_job.closed == 1
+    assert manager._log_task is not None and manager._log_task is not old_log_task
+    await manager.stop("test")
+    assert pending_serve_tasks() == []
+
+
+async def test_start_timeout_kills_stubborn_process_and_cleans_tasks():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=9500 + i, stubborn=True, chunks=[b"loading weights\n"])
+        procs.append(proc)
+        return proc
+
+    kill_calls: list[int] = []
+
+    async def record_kill(pid: int) -> None:
+        kill_calls.append(pid)
+
+    async def never_ready(base_url: str) -> HealthProbe:
+        return HealthProbe(False, "loading", "still loading")
+
+    manager, _calls, _clock = make_manager(
+        factory,
+        probe=never_ready,
+        platform="linux",
+        kill_tree=record_kill,
+        terminate_grace=0.05,
+    )
+    with pytest.raises(TelaServeError) as excinfo:
+        await manager.start(TelaServeProfile(preset="p.txt", ready_timeout=2))
+    err = excinfo.value
+    assert err.code == "ready_timeout"
+    proc = procs[0]
+    assert proc.terminated is True
+    assert proc.killed is True and proc.returncode is not None
+    assert kill_calls == [9501]
+    assert manager.status()["state"] == "failed"
+    assert manager._proc is None and manager._log_task is None
+    assert pending_serve_tasks() == []
+
+
+async def test_generic_exception_during_start_cleans_up_and_reports():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=9600 + i)
+        procs.append(proc)
+        return proc
+
+    async def exploding_probe(base_url: str) -> HealthProbe:
+        raise RuntimeError("probe exploded")
+
+    manager, _calls, _clock = make_manager(factory, probe=exploding_probe)
+    manager._terminate_grace = 0.05
+    with pytest.raises(TelaServeError) as excinfo:
+        await manager.start(TelaServeProfile(preset="p.txt"))
+    assert excinfo.value.code == "start_failed"
+    assert procs[0].terminated is True
+    assert manager.status()["state"] == "failed"
+    assert manager._proc is None and manager._start_abort is None
+    assert pending_serve_tasks() == []
+
+    async def bad_spawn(argv, env, cwd):
+        raise ValueError("embedded null byte")
+
+    manager2 = TelaServeManager(
+        executable="tela",
+        default_profile=TelaServeProfile(preset="p.txt"),
+        spawn=bad_spawn,
+        health_probe=ready_after(0),
+        is_port_free=lambda host, port: True,
+    )
+    with pytest.raises(TelaServeError) as bad:
+        await manager2.start()
+    assert bad.value.code == "start_failed"
+    assert manager2.status()["state"] == "failed"
+    assert manager2._start_abort is None
+    assert pending_serve_tasks() == []
+
+
+async def test_base_url_callback_publishes_fallback_and_clears_on_stop():
+    published: list[str | None] = []
+
+    def factory(i: int) -> FakeProc:
+        return FakeProc(pid=9700 + i)
+
+    manager, _calls, _clock = make_manager(
+        factory,
+        probe=ready_after(0),
+        port_free=lambda host, port: port == 8766,
+        on_base_url_change=published.append,
+    )
+    status = await manager.start(TelaServeProfile(preset="p.txt", port=8765))
+    assert status["base_url"] == "http://127.0.0.1:8766"
+    assert published == ["http://127.0.0.1:8766"]
+    await manager.stop("test")
+    assert published == ["http://127.0.0.1:8766", None]
+
+
+async def test_start_failure_does_not_misdiagnose_launch_or_loading_noise():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(
+            pid=9800 + i,
+            chunks=[b"loading weights\n", b"Fatal: wobbleflux exploded\n"],
+            exit_code=1,
+        )
+        procs.append(proc)
+        return proc
+
+    manager, _calls, _clock = make_manager(factory, probe=never_ready_probe)
+    with pytest.raises(TelaServeError) as excinfo:
+        await manager.start(
+            TelaServeProfile(preset="D:/models/int4-rtx50/preset.txt")
+        )
+    err = excinfo.value
+    explanation = err.detail["explanation"]
+    assert explanation["code"] == "unknown"
+    assert "[serve]" not in explanation["original"]
+    assert "int4-rtx50" not in explanation["original"]
+    assert err.detail["hints"] and any("日志" in hint for hint in err.detail["hints"])
+
+    def factory2(i: int) -> FakeProc:
+        return FakeProc(pid=9810 + i, chunks=[b"failed to load config\n"], exit_code=1)
+
+    manager2, _calls2, _clock2 = make_manager(factory2, probe=never_ready_probe)
+    with pytest.raises(TelaServeError) as excinfo2:
+        await manager2.start(TelaServeProfile(preset="D:/models/int4-rtx50.txt"))
+    code = excinfo2.value.detail["explanation"]["code"]
+    assert code not in ("engine_loading", "preset_not_found", "quant_requires_blackwell")
+
+
+async def test_manager_redacts_logs_tails_and_summary():
+    secret = "sk-verysecret-123456"
+    env_secret = "hf_auth_secret_value"
+    profile = TelaServeProfile(
+        preset="p.txt",
+        extra_args=("--api-key", secret, "--api-key-file", "/secret/path/key.txt"),
+        env=(("HF_AUTH", env_secret), ("HF_HOME", "/models")),
+    )
+    summary = profile.summary()
+    assert summary["extra_args"] == ["--api-key", "***", "--api-key-file", "***"]
+    assert summary["env_keys"] == ["HF_AUTH", "HF_HOME"]
+    assert "env" not in summary
+    assert secret not in str(summary) and env_secret not in str(summary)
+    secrets = profile_secrets(profile)
+    assert secret in secrets and env_secret in secrets and "/secret/path/key.txt" in secrets
+    redacted = redact_text(
+        f"key {secret} token {env_secret} Authorization: Bearer abcdef123456 sk-othersecret",
+        secrets,
+    )
+    assert secret not in redacted and env_secret not in redacted
+    assert "abcdef123456" not in redacted and "sk-othersecret" not in redacted
+
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(
+            pid=9900 + i,
+            chunks=[
+                f"using key {secret}\n".encode(),
+                f"auth {env_secret}\n".encode(),
+                b"Authorization: Bearer abcdef123456\n",
+            ],
+        )
+        procs.append(proc)
+        return proc
+
+    manager, _calls, _clock = make_manager(factory, probe=ready_after(0))
+    status = await manager.start(profile)
+    assert secret not in str(status) and env_secret not in str(status)
+    await _wait_until(lambda: any("using key" in line for line in manager.logs(50)["lines"]))
+    lines = manager.logs(50)["lines"]
+    text = "\n".join(lines)
+    assert secret not in text and env_secret not in text
+    assert "Bearer abcdef123456" not in text and "sk-othersecret" not in text
+    assert any("using key ***" in line for line in lines)
+    await manager.stop("test")
+
+    # Failure tails / explanations must be redacted too.
+    def failing_factory(i: int) -> FakeProc:
+        return FakeProc(
+            pid=9910 + i,
+            chunks=[f"fatal with {env_secret} and {secret}\n".encode()],
+            exit_code=1,
+        )
+
+    manager2, _calls2, _clock2 = make_manager(failing_factory, probe=never_ready_probe)
+    with pytest.raises(TelaServeError) as excinfo:
+        await manager2.start(profile)
+    err = excinfo.value
+    dump = str(err.to_dict()) + str(manager2.status())
+    assert secret not in dump and env_secret not in dump
+    assert any("***" in line for line in err.detail["logs_tail"])
+
+
+async def test_default_spawn_uses_windows_job_object_and_fallback(monkeypatch):
+    from app.core.jobobject import CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED
+
+    created: list[tuple] = []
+
+    def make_proc(pid: int, handle: int) -> FakeProc:
+        proc = FakeProc(pid=pid)
+        proc._transport = SimpleNamespace(_proc=SimpleNamespace(_handle=handle))
+        return proc
+
+    proc1 = make_proc(101, 77)
+    async def exec_job(*args, **kwargs):
+        created.append((args, kwargs))
+        return proc1
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_job)
+    job = FakeJob()
+    manager = TelaServeManager(
+        executable="tela",
+        default_profile=TelaServeProfile(),
+        platform="win32",
+        job_factory=lambda: job,
+    )
+    proc, out_job = await manager._default_spawn(["tela", "serve"], {"NO_COLOR": "1"}, None)
+    assert proc is proc1 and out_job is job
+    assert created[0][1]["creationflags"] & CREATE_SUSPENDED
+    assert not (created[0][1]["creationflags"] & CREATE_NEW_PROCESS_GROUP)
+    assert job.assign_calls == [77] and job.resume_calls == [77]
+    assert created[0][1]["env"] == {"NO_COLOR": "1"}
+
+    # Attach failure: kill the suspended child, close the job, spawn without it.
+    created.clear()
+    good_job = FakeJob(fail_assign=True)
+    first = make_proc(102, 88)
+    second = make_proc(103, 89)
+    queue = [first, second]
+
+    async def exec_attach_fail(*args, **kwargs):
+        created.append((args, kwargs))
+        return queue.pop(0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_attach_fail)
+    manager2 = TelaServeManager(
+        executable="tela",
+        default_profile=TelaServeProfile(),
+        platform="win32",
+        job_factory=lambda: good_job,
+    )
+    proc_fallback, job_fallback = await manager2._default_spawn(["tela", "serve"], {}, None)
+    assert proc_fallback is second and job_fallback is None
+    assert first.killed is True
+    assert good_job.closed >= 1
+    assert len(created) == 2
+    assert created[0][1]["creationflags"] & CREATE_SUSPENDED
+    assert created[1][1]["creationflags"] & CREATE_NEW_PROCESS_GROUP
+    assert not (created[1][1]["creationflags"] & CREATE_SUSPENDED)
+
+    # No Job Object available: plain CREATE_NEW_PROCESS_GROUP spawn.
+    created.clear()
+    third = make_proc(104, 90)
+
+    async def exec_plain(*args, **kwargs):
+        created.append((args, kwargs))
+        return third
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_plain)
+    manager3 = TelaServeManager(
+        executable="tela",
+        default_profile=TelaServeProfile(),
+        platform="win32",
+        job_factory=lambda: (_ for _ in ()).throw(OSError("no job objects")),
+    )
+    proc_plain, job_plain = await manager3._default_spawn(["tela", "serve"], {}, None)
+    assert proc_plain is third and job_plain is None
+    assert created[0][1]["creationflags"] & CREATE_NEW_PROCESS_GROUP
+    assert not (created[0][1]["creationflags"] & CREATE_SUSPENDED)
+
+
+def test_log_ring_caps_unterminated_partial_line():
+    ring = LogRing(capacity=3, max_line_chars=10)
+    ring.feed("x" * 5000)
+    assert len(ring._partial) <= 10
+    ring.feed("y" * 5000)
+    assert len(ring._partial) <= 10
+    ring.feed("\n")
+    line = ring.lines()[0]
+    assert len(line) <= 10 and line.endswith("...")

@@ -169,7 +169,11 @@ class GenerationRuntime:
         self.gpu = CoreGpuLeaseClient(self.gpu_manager, database)
         # Optional local `tela serve` child-process lifecycle manager. It does
         # no I/O until an endpoint explicitly starts it.
-        self.tela_serve = TelaServeManager(executable=self.engines.tela_executable or None)
+        serve_executable = (os.getenv("TELA_SERVE_EXECUTABLE") or "").strip() or None
+        self.tela_serve = TelaServeManager(
+            executable=serve_executable or self.engines.tela_executable or None,
+            on_base_url_change=self.engines.set_tela_base_url,
+        )
         self.scheduler = Scheduler(
             self.queue,
             self.engines.adapters,

@@ -182,7 +182,7 @@ def _map_http_error(resp: Any, *, secret: str | None = None) -> TelaError:
     if envelope.get("type") is None and status in (401, 403):
         message = f"tela auth error ({status})"
     diagnosis_text = body_msg or raw_text
-    explanation = explain(diagnosis_text) if diagnosis_text else None
+    explanation = explain(_scrub(diagnosis_text, secret)) if diagnosis_text else None
     return TelaError(
         _scrub(message, secret),
         code=str(code),
@@ -780,6 +780,13 @@ class TelaAdapter:
     @property
     def base_url(self) -> str:
         return self._base_url
+
+    def set_base_url(self, base_url: str) -> None:
+        """Rebind this adapter to a different engine origin (e.g. port fallback)."""
+        value = str(base_url).strip()
+        if not value:
+            raise ValueError("base_url must not be empty")
+        self._base_url = value.rstrip("/")
 
     @property
     def allow_legacy_render(self) -> bool:

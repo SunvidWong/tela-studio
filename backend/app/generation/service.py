@@ -1306,18 +1306,83 @@ class GenerationService:
         self._ready()
         return await self.rt.tela_serve.stop(reason)
 
-    async def tela_cancel_render(self, job_id: str, *, force_restart: bool = False) -> dict[str, Any]:
-        """Cancel via ``DELETE /v1/videos/{id}``; optional restart as last resort."""
+    def _studio_job_engine_id(self, job_id: str) -> str | None:
+        """Resolve the engine video job id recorded for a Studio job, if any."""
+        with self.db.connect() as db:
+            row = db.execute(
+                "SELECT data_json FROM gen_job WHERE id=?", (job_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["data_json"])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(data, Mapping):
+            return None
+        result = data.get("result")
+        candidates: list[Any] = []
+        if isinstance(result, Mapping):
+            candidates.append(result.get("job_id"))
+            metadata = result.get("metadata")
+            if isinstance(metadata, Mapping):
+                candidates.append(metadata.get("job_id"))
+        payload = data.get("payload")
+        if isinstance(payload, Mapping):
+            candidates.append(payload.get("engine_job_id"))
+        for candidate in candidates:
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        return None
+
+    async def tela_cancel_render(
+        self, user: Principal, job_id: str, *, force_restart: bool = False
+    ) -> dict[str, Any]:
+        """Cancel via ``DELETE /v1/videos/{id}``; optional restart as last resort.
+
+        ``job_id`` may be a Studio job id (series ownership is enforced) or a
+        raw engine job id (admin only). ``force_restart`` always requires
+        admin because it interrupts every job on the shared engine.
+        """
         self._ready()
+        raw_job_id = str(job_id or "").strip()
+        if not raw_job_id:
+            raise Error("invalid_request", 422, field="job_id")
+        if force_restart and not user.has_scope("admin"):
+            raise Error("forbidden", 403, reason="force_restart_requires_admin")
+        with self.db.connect() as db:
+            row = db.execute(
+                "SELECT series_id FROM job WHERE id=?", (raw_job_id,)
+            ).fetchone()
+        engine_job_id = raw_job_id
+        if row is not None:
+            user.check(row["series_id"])
+            resolved = self._studio_job_engine_id(raw_job_id)
+            if not resolved:
+                raise Error(
+                    "engine_job_unknown",
+                    409,
+                    job=raw_job_id,
+                    hint="该 Studio job 尚无已记录的引擎 job id；请改用 POST /jobs/{job_id}/cancel。",
+                )
+            engine_job_id = resolved
+        elif not user.has_scope("admin"):
+            raise Error("forbidden", 403, reason="raw_engine_job_requires_admin")
         manager = self.rt.tela_serve
         base_url = manager.base_url or self.rt.engines.tela_url
         adapter = self.rt.engines.tela_adapter(base_url=base_url)
         try:
-            return await manager.cancel_render(job_id, adapter, force_restart=force_restart)
+            result = await manager.cancel_render(
+                engine_job_id, adapter, force_restart=force_restart
+            )
         finally:
             close = getattr(adapter, "close", None)
             if callable(close):
                 close()
+        result["engine_job_id"] = engine_job_id
+        if engine_job_id != raw_job_id:
+            result["studio_job_id"] = raw_job_id
+        return result
 
     # ------------------------------------------------------------------
     # jobs

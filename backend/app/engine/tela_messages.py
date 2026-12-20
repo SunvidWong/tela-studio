@@ -29,7 +29,7 @@ Public surface
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -160,7 +160,9 @@ CATALOG: tuple[TelaIssue, ...] = (
     TelaIssue(
         code="winerror_1455",
         category="memory",
-        pattern=r"winerror 1455|\[error 1455\]|error 1455|the paging file is too small",
+        pattern=(
+            r"(?:winerror|win32 error|\[error)\s*1455\b|error 1455\b|the paging file is too small"
+        ),
         title="Windows 页面文件太小",
         detail="Windows 虚拟内存（页面文件）不够，进程分配内存失败。",
         hints=(
@@ -171,7 +173,7 @@ CATALOG: tuple[TelaIssue, ...] = (
     TelaIssue(
         code="winerror_8",
         category="memory",
-        pattern=r"winerror 8\b|\[error 8\]|not enough memory resources",
+        pattern=r"(?:winerror|win32 error|\[error)\s*8\b|not enough memory resources",
         title="系统内存资源不足",
         detail="Windows 报告内存资源不足，常见于页面文件太小或物理内存被占满。",
         hints=(
@@ -191,6 +193,33 @@ CATALOG: tuple[TelaIssue, ...] = (
         hints=(
             "关掉占内存较多的进程，确认页面文件空间充足。",
             "减少同时加载的模型/进程数量。",
+        ),
+        retryable=True,
+    ),
+    TelaIssue(
+        code="memory_allocation_failed",
+        category="memory",
+        pattern=(
+            r"memory allocation failed|failed to allocate (?:[\d.]+\s*(?:gib|gb|mib|mb)|(?:host|device)?\s*memory)|"
+            r"cannot allocate [\d.]+\s*(?:gib|gb|mib|mb)"
+        ),
+        title="内存分配失败",
+        detail="引擎或显卡驱动报告内存分配失败；显存不足、碎片化或系统内存吃紧都可能触发。",
+        hints=(
+            "降低输出尺寸或帧数，长片先改用分窗口生成。",
+            "确认同一张卡没有其它占显存的程序；检查系统内存与页面文件是否充足，必要时重启引擎。",
+        ),
+        retryable=True,
+    ),
+    TelaIssue(
+        code="scratch_overflow",
+        category="memory",
+        pattern=r"scratch (?:buffer )?overflow|scratch_overflow",
+        title="scratch 缓冲区溢出",
+        detail="推理过程中 scratch 缓冲区不足或超限，通常与本次请求的分辨率、帧数或显存余量有关。",
+        hints=(
+            "降低分辨率或帧数后重试，长片改用分窗口生成。",
+            "确认启动时给了合理的显存上限/余量，避免权重被挤到共享内存。",
         ),
         retryable=True,
     ),
@@ -233,7 +262,8 @@ CATALOG: tuple[TelaIssue, ...] = (
         category="model",
         pattern=(
             r"shape mismatch|size mismatch for|error\(s\) in loading state_dict|cannot load weights|"
-            r"weights? (?:do not|does not) match|unexpected shape for"
+            r"weights? (?:do not|does not) match|unexpected shape for|"
+            r"has shape\s*[\[(][\s\S]{0,120}?expected"
         ),
         title="模型权重形状不匹配",
         detail="加载权重时形状对不上，多见于 checkpoint 版本/量化格式与 preset 不一致，或文件被替换过。",
@@ -255,6 +285,21 @@ CATALOG: tuple[TelaIssue, ...] = (
         hints=(
             "优先使用剪枝（pruned）版本、并与引擎版本匹配的权重文件。",
             "不要手工改权重文件名来骗过 preset；换回官方命名一致的 checkpoint。",
+        ),
+        retryable=False,
+    ),
+    TelaIssue(
+        code="lora_not_found",
+        category="model",
+        pattern=(
+            r"lora not found|lora[\s\S]{0,80}?(?:file )?not found|"
+            r"(?:missing|cannot find)[\s\S]{0,80}?lora"
+        ),
+        title="LoRA 文件找不到",
+        detail="启动参数或请求里的 LoRA 路径/名称在磁盘上找不到。",
+        hints=(
+            "确认 LoRA 文件存在；0.5.18 起 LoRA 按路径识别，优先传绝对路径。",
+            "核对 --lora 的 name:strength[:fold|branch|ref] 格式与文件名大小写。",
         ),
         retryable=False,
     ),
@@ -580,7 +625,7 @@ CATALOG: tuple[TelaIssue, ...] = (
         code="port_conflict_or_reserved",
         category="paths",
         pattern=(
-            r"winerror 10013|winerror 10048|only one usage of each socket address|"
+            r"(?:winerror|win32 error|\[error)\s*(?:10013|10048)\b|only one usage of each socket address|"
             r"address already in use|permissionerror[\s\S]{0,40}?bind|failed to bind"
         ),
         title="端口被占用或被系统保留",
@@ -593,7 +638,7 @@ CATALOG: tuple[TelaIssue, ...] = (
     TelaIssue(
         code="winerror_32",
         category="paths",
-        pattern=r"winerror 32\b|\[error 32\]|being used by another process|sharing violation",
+        pattern=r"(?:winerror|win32 error|\[error)\s*32\b|being used by another process|sharing violation",
         title="文件被其它进程占用",
         detail="Windows 报告共享冲突：文件正被别的进程读写（常见是旧 tela 未退干净，或成片被播放器/转码器占用）。",
         hints=(
@@ -604,7 +649,7 @@ CATALOG: tuple[TelaIssue, ...] = (
     TelaIssue(
         code="winerror_5",
         category="paths",
-        pattern=r"winerror 5\b|\[error 5\]|access is denied|permission denied|拒绝访问",
+        pattern=r"(?:winerror|win32 error|\[error)\s*5\b|access is denied|permission denied|拒绝访问",
         title="权限不足",
         detail="当前账号对文件/目录没有读写权限，或目录 ACL 限制了访问。",
         hints=(
@@ -616,7 +661,10 @@ CATALOG: tuple[TelaIssue, ...] = (
     TelaIssue(
         code="winerror_112",
         category="paths",
-        pattern=r"winerror 112\b|\[error 112\]|disk is full|not enough space on the disk|no space left on device",
+        pattern=(
+            r"(?:winerror|win32 error|\[error)\s*112\b|disk is full|not enough space on the disk|"
+            r"no space left on device"
+        ),
         title="磁盘空间不足",
         detail="目标盘剩余空间不足，写入失败。",
         hints=(
@@ -627,7 +675,7 @@ CATALOG: tuple[TelaIssue, ...] = (
     TelaIssue(
         code="winerror_2",
         category="paths",
-        pattern=r"winerror 2\b|\[error 2\]|system cannot find the file specified",
+        pattern=r"(?:winerror|win32 error|\[error)\s*2\b|system cannot find the file specified",
         title="找不到指定文件",
         detail="文件路径不存在；常见是模型/预设/可执行文件被移动或环境变量没指对。",
         hints=(
@@ -639,7 +687,7 @@ CATALOG: tuple[TelaIssue, ...] = (
     TelaIssue(
         code="winerror_3",
         category="paths",
-        pattern=r"winerror 3\b|\[error 3\]|system cannot find the path specified",
+        pattern=r"(?:winerror|win32 error|\[error)\s*3\b|system cannot find the path specified",
         title="找不到指定路径",
         detail="目录不存在或盘符未挂载。",
         hints=(
@@ -690,11 +738,23 @@ CATALOG: tuple[TelaIssue, ...] = (
         retryable=False,
     ),
     TelaIssue(
+        code="no_weights_loaded",
+        category="runtime",
+        pattern=r"the engine has no weights loaded|no weights loaded|weights not loaded|model not loaded",
+        title="引擎尚未加载权重",
+        detail="引擎进程还在，但模型权重尚未加载完成或加载失败；也可能是启动时没有给出可用的 preset/checkpoint。",
+        hints=(
+            "检查 GET /health 是否 ready=true，并查看启动日志里的加载错误。",
+            "确认 --preset 或 --checkpoint 指向的模型文件存在且与引擎版本匹配。",
+        ),
+        retryable=True,
+    ),
+    TelaIssue(
         code="engine_loading",
         category="runtime",
         pattern=(
-            r"service unavailable|\b503\b|still loading|loading weights|not ready|ready=false|status=loading|"
-            r"model is loading"
+            r"service unavailable|(?:http|status|code|error)[\s_:=\-]{0,3}\(?\s*503\b|"
+            r"still loading|\bnot ready\b|ready=false|status=loading|model is loading|engine is loading"
         ),
         title="引擎仍在加载权重",
         detail="tela 正在加载模型（首轮常见数十秒到几分钟），此时返回 503 或 ready=false 是正常状态。",
@@ -722,7 +782,11 @@ CATALOG: tuple[TelaIssue, ...] = (
     TelaIssue(
         code="engine_auth",
         category="runtime",
-        pattern=r"\b401\b|\b403\b|unauthorized|invalid api key|authentication (?:failed|required)",
+        pattern=(
+            r"(?:http|status|code|error)[\s_:=\-]{0,3}\(?\s*(?:401|403)\b|"
+            r"\b(?:401|403)\s+(?:unauthorized|forbidden)\b|unauthorized|invalid api key|"
+            r"authentication (?:failed|required)"
+        ),
         title="引擎鉴权失败",
         detail="引擎要求 API key，而客户端没带或带的 key 不一致。",
         hints=(
@@ -734,7 +798,10 @@ CATALOG: tuple[TelaIssue, ...] = (
     TelaIssue(
         code="engine_route_not_found",
         category="runtime",
-        pattern=r"\b404\b[\s\S]{0,80}?(?:route|endpoint|model|not found)|no route|unknown endpoint",
+        pattern=(
+            r"(?:http|status|code|error)[\s_:=\-]{0,3}\(?\s*404\b|\b404\s+(?:not found|no route)\b|"
+            r"\bno route\b|unknown endpoint|model[\s\S]{0,40}?not found"
+        ),
         title="引擎接口或模型不存在",
         detail="请求的路径/模型名在引擎上不存在，或该版本没有这个端点。",
         hints=(
@@ -840,6 +907,7 @@ _ISSUES_BY_CODE: dict[str, TelaIssue] = {issue.code: issue for issue in CATALOG}
 # Lines that carry no diagnostic value in an engine log tail.
 _NOISE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\s*$"),
+    re.compile(r"^\s*\[serve\]", re.IGNORECASE),
     re.compile(r"^\s*\[tela:perf\]", re.IGNORECASE),
     re.compile(r"^\s*event=", re.IGNORECASE),
     re.compile(r"^\s*(?:progress|step|steps|tokens?|eta)\s*[=:]", re.IGNORECASE),
@@ -860,7 +928,7 @@ def _is_noise(line: str) -> bool:
     return any(pattern.search(line) for pattern in _NOISE_PATTERNS)
 
 
-def explain(text: str | None) -> TelaExplanation:
+def explain(text: str | None, *, exclude_codes: Iterable[str] = ()) -> TelaExplanation:
     """Explain one error text; unknown text keeps the original message."""
     raw = (text or "").strip()
     if not raw:
@@ -874,7 +942,10 @@ def explain(text: str | None) -> TelaExplanation:
             known=False,
             retryable=None,
         )
+    excluded = {str(code) for code in exclude_codes}
     for issue in CATALOG:
+        if issue.code in excluded:
+            continue
         match = issue.match(raw)
         if match is not None:
             detail = issue.formatter(match, raw) if issue.formatter is not None else issue.detail
@@ -903,7 +974,12 @@ def explain(text: str | None) -> TelaExplanation:
     )
 
 
-def explain_tail(text: str | None, *, lines: int = 8) -> TelaExplanation:
+def explain_tail(
+    text: str | None,
+    *,
+    lines: int = 8,
+    exclude_codes: Iterable[str] = (),
+) -> TelaExplanation:
     """Explain the meaningful lines at the end of an engine log.
 
     Scans the last ``lines`` non-noise lines from the end and returns the
@@ -911,18 +987,19 @@ def explain_tail(text: str | None, *, lines: int = 8) -> TelaExplanation:
     is matched as a whole (multi-line patterns); otherwise the unknown result
     keeps the whole tail verbatim.
     """
+    excluded = tuple(str(code) for code in exclude_codes)
     raw_lines = re.split(r"[\r\n]+", text or "")
     meaningful = [line.strip() for line in raw_lines if line.strip() and not _is_noise(line)]
     limit = max(1, int(lines))
     tail = meaningful[-limit:]
     if not tail:
-        return explain(text)
+        return explain(text, exclude_codes=excluded)
     for line in reversed(tail):
-        result = explain(line)
+        result = explain(line, exclude_codes=excluded)
         if result.known:
             return result
     joined = "\n".join(tail)
-    result = explain(joined)
+    result = explain(joined, exclude_codes=excluded)
     if result.known:
         return result
     return TelaExplanation(
@@ -937,7 +1014,17 @@ def explain_tail(text: str | None, *, lines: int = 8) -> TelaExplanation:
     )
 
 
-def error_detail(text: str | None, *, tail: bool = False, lines: int = 8) -> dict[str, Any]:
+def error_detail(
+    text: str | None,
+    *,
+    tail: bool = False,
+    lines: int = 8,
+    exclude_codes: Iterable[str] = (),
+) -> dict[str, Any]:
     """JSON-friendly diagnosis dict (``tail=True`` for raw log tails)."""
-    result = explain_tail(text, lines=lines) if tail else explain(text)
+    result = (
+        explain_tail(text, lines=lines, exclude_codes=exclude_codes)
+        if tail
+        else explain(text, exclude_codes=exclude_codes)
+    )
     return result.to_dict()

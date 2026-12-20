@@ -30,7 +30,7 @@
 | --- | --- | --- |
 | core（`api/routes.py`） | `read` | `produce`（prompt-tasks 全部，含 GET，因為含 lease） |
 | pipeline（`pipeline/router.py`） | `read` | `produce`（建立／修改系列、集數、劇本、prompt-tasks；`script:validate` 只需 `read`） |
-| generation（`generation/router.py`） | `read` | `produce`（render/retake/jobs cancel、patch、`/engines/tela/serve/cancel`）；`produce\|admin`（engine probe/free）；`models\|admin`（provider test）；`admin`（`POST /model-routes/{task}`、`PATCH /model-routes`、`/engines/tela/serve/start\|stop`） |
+| generation（`generation/router.py`） | `read` | `produce`（render/retake/jobs cancel、patch）；`produce\|admin`（engine probe/free、`/engines/tela/serve/cancel`）；`models\|admin`（provider test）；`admin`（`POST /model-routes/{task}`、`PATCH /model-routes`、`/engines/tela/serve/start\|stop`、cancel 的 `force_restart=true`） |
 | reviews（`reviews/routes.py`） | `read` | `review`（`POST /reviews`、`POST /reviews/{id}/verdict`、`POST /renders/{id}/vlm-review`） |
 | delivery（`delivery/routes.py`） | `read`；`read\|produce`（dialogue-check、impact 為 `read`） | `produce`（cuts create/patch、tracks patch、assemble、subtitles、deliver）；`produce\|review`（cut approve） |
 | audio voices（`audio_api/routes_voices.py`） | `read` | `voice\|train`（create/design/clone）；`voice`（PATCH、consent、revoke） |
@@ -148,11 +148,11 @@
 | GET | `/engines` | read | 引擎清單與 capability（預設 `mock` enabled、`tela` disabled/provisional；不假裝健康） |
 | POST | `/engines/{engine_id}/probe` | produce\|admin | 呼叫 `adapter.probe()`；disabled engine 回 409 `engine_disabled`；失敗發 `engine.down` |
 | POST | `/engines/{engine_id}/free` | produce\|admin | 呼叫 `adapter.free()` 釋放顯存 |
-| GET | `/engines/tela/serve` | read | 本機 `tela serve` 進程狀態（`state`／`ready`／`pid`／`port`／`base_url`／`profile`（secret 遮罩）／`profile_key`（sha256）／`restarts`／`last_error`／`last_stop`；初始 `stopped`） |
-| GET | `/engines/tela/serve/logs` | read | 環形日誌（`tail` 0..600，預設 100；ANSI 已剝、`\\r` 已切行；容量 600） |
-| POST | `/engines/tela/serve/start` | admin | body 可省略（用 `TELA_SERVE_*` 預設 profile）；同 profile 且 ready → `action=reused`，profile 變更或進程死亡才重啟（`action=restarted`）；profile 鍵不含偏好端口，端口被佔用時自動往後找空閒端口；`/health` ready 輪詢退避（上限 900s）；失敗回 503 `ready_timeout`／`process_exited`／`executable_not_found`／`spawn_failed`／`port_unavailable`（`details` 含 `explanation/hints/logs_tail`）或 422 `invalid_profile` |
-| POST | `/engines/tela/serve/stop` | admin | 停子進程樹（Windows Job Object／`taskkill /F /T`、POSIX process group）；body 可省略或 `{"reason": "..."}` |
-| POST | `/engines/tela/serve/cancel` | produce | `{"job_id": "...", "force_restart": false}`：先 `DELETE /v1/videos/{id}`；`deleted=true` 視為取消成功且**不重啟**；只有 `force_restart=true` 且 API 取消未確認才停掉並重啟 serve（`method=process_restart`） |
+| GET | `/engines/tela/serve` | read | 本機 `tela serve` 進程狀態（`state`／`ready`／`pid`／`port`／`base_url`／`profile`（只回 `env_keys`，`extra_args` 遮罩）／`profile_key`（sha256）／`restarts`／`last_error`／`last_stop`；初始 `stopped`） |
+| GET | `/engines/tela/serve/logs` | read | 環形日誌（`tail` 0..600，預設 100；ANSI 已剝、`\\r` 已切行、secret 已遮罩；容量 600） |
+| POST | `/engines/tela/serve/start` | admin | body 可省略（用 `TELA_SERVE_*` 預設 profile）；同 profile 且 ready → `action=reused`，profile 變更或進程死亡才重啟（`action=restarted`）；profile 鍵不含偏好端口，端口被佔用時自動往後找空閒端口，ready 後同步把實際 base_url 接到 render/probe/free（stop 後恢復 `TELA_ENGINE_URL`）；`/health` ready 輪詢退避（上限 900s）；啟動期間可被 stop／lifespan 關閉即時取消（回 409 `start_cancelled`）；失敗回 503 `ready_timeout`／`process_exited`／`executable_not_found`／`spawn_failed`／`port_unavailable`（`details` 含 `explanation/hints/logs_tail`，皆已脫敏）或 422 `invalid_profile` |
+| POST | `/engines/tela/serve/stop` | admin | 停子進程樹（Windows Job Object（`KILL_ON_JOB_CLOSE`）／`taskkill /F /T`、POSIX process group 含孫進程）；可中斷進行中的 start；body 可省略或 `{"reason": "..."}` |
+| POST | `/engines/tela/serve/cancel` | produce\|admin | `{"job_id": "...", "force_restart": false}`：`job_id` 為 Studio job id 時檢查 series 歸屬並解析已記錄的引擎 job id（無對應回 409 `engine_job_unknown`）；裸引擎 job id 只允許 admin；`force_restart=true` 只允許 admin；先 `DELETE /v1/videos/{id}`，`deleted=true` 視為取消成功且**不重啟**；只有 admin 且 API 取消未確認才停掉並重啟 serve（`method=process_restart`） |
 | GET | `/engine/errors` | read | tela 引擎報錯目錄（`count`、`categories`、`errors`：每條 `code/category/title/detail/hints/pattern/retryable`） |
 | POST | `/engine/errors/explain` | read | `{"text": "...", "tail": false, "lines": 8}` → `code/category/category_label/title/detail/hints/original/known/retryable`；`tail=true` 會過濾 perf／progress 噪聲後從尾端找第一條認得的錯；認不出時保留英文原文 |
 | POST | `/shots/{shot_id}/render` | produce | 提交鏡頭生成（`type` `first_frame`／`video`；202 job＋render）(k)；送出前先過 Q0 gate（`generation/prompt_gate.py`：pipeline 工作單被 Q0 擋下回 409 `q0_blocked`；缺提示詞回 422 `prompt_required`） |

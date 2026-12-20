@@ -2,18 +2,27 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
-from test_generation_support import BASE, admin_env, env  # noqa: F401 (fixtures)
+import httpx
+from fastapi.testclient import TestClient
+from test_generation_support import BASE, admin_env, env, mint  # noqa: F401 (fixtures)
 from test_tela_serve import (
     FakeCancelAdapter,
     FakeCancelResult,
     FakeClock,
     FakeProc,
+    noop_kill_tree,
 )
 
+from app.core.config import Settings
+from app.engine.base import RenderSpec
 from app.engine.mock import MockEngine
+from app.engine.tela import TelaAdapter
 from app.engine.tela_messages import catalog
 from app.engine.tela_serve import HealthProbe, TelaServeManager, TelaServeProfile
+from app.generation.engines import EngineManager
+from app.main import create_app
 
 VIDEO = {
     "type": "video",
@@ -27,11 +36,12 @@ VIDEO = {
 }
 
 
-def install_fake_manager(runtime):
+def install_fake_manager(runtime, *, port_free=None, chunks=None):
     procs: list[FakeProc] = []
+    proc_chunks = list(chunks) if chunks is not None else [b"loading weights\n"]
 
     async def spawn(argv, env, cwd):
-        proc = FakeProc(pid=8000 + len(procs), chunks=[b"loading weights\n"])
+        proc = FakeProc(pid=8000 + len(procs), chunks=proc_chunks)
         procs.append(proc)
         return proc, None
 
@@ -49,11 +59,13 @@ def install_fake_manager(runtime):
         default_profile=TelaServeProfile(preset="D:/presets/demo.txt"),
         spawn=spawn,
         health_probe=probe,
-        is_port_free=lambda host, port: True,
+        is_port_free=port_free or (lambda host, port: True),
         clock=clock.now,
         wait_clock=clock.now,
         wait_sleep=sleep,
         base_env={"BASE": "1"},
+        on_base_url_change=runtime.engines.set_tela_base_url,
+        kill_tree=noop_kill_tree,
     )
     runtime.tela_serve = manager
     return manager, procs
@@ -143,7 +155,8 @@ def test_serve_start_reuses_and_restarts_only_on_profile_change(admin_env):
     assert first["state"] == "ready" and first["ready"] is True
     assert first["action"] == "started" and first["pid"] == 8000
     assert first["base_url"] == "http://127.0.0.1:8765"
-    assert first["profile"]["env"]["TELA_API_KEY"] == "***"
+    assert first["profile"]["env_keys"] == ["FOO", "TELA_API_KEY"]
+    assert "env" not in first["profile"]
     assert "top-secret-value" not in started.text
     assert len(procs) == 1
 
@@ -243,7 +256,7 @@ def test_serve_cancel_endpoint_uses_delete_then_optional_restart(admin_env):
     admin_env.runtime.engines._tela_adapter_factory = lambda: ok_adapter
     cancelled = admin_env.client.post(
         BASE + "/engines/tela/serve/cancel",
-        headers=admin_env.headers("writer"),
+        headers=admin,
         json={"job_id": "v1"},
     )
     assert cancelled.status_code == 200
@@ -263,7 +276,7 @@ def test_serve_cancel_endpoint_uses_delete_then_optional_restart(admin_env):
     admin_env.runtime.engines._tela_adapter_factory = lambda: conflict
     soft = admin_env.client.post(
         BASE + "/engines/tela/serve/cancel",
-        headers=admin_env.headers("writer"),
+        headers=admin,
         json={"job_id": "v2"},
     )
     assert soft.status_code == 200
@@ -273,7 +286,7 @@ def test_serve_cancel_endpoint_uses_delete_then_optional_restart(admin_env):
 
     hard = admin_env.client.post(
         BASE + "/engines/tela/serve/cancel",
-        headers=admin_env.headers("writer"),
+        headers=admin,
         json={"job_id": "v2", "force_restart": True},
     )
     assert hard.status_code == 200
@@ -282,7 +295,7 @@ def test_serve_cancel_endpoint_uses_delete_then_optional_restart(admin_env):
 
     bad = admin_env.client.post(
         BASE + "/engines/tela/serve/cancel",
-        headers=admin_env.headers("writer"),
+        headers=admin,
         json={"job_id": ""},
     )
     assert bad.status_code == 422
@@ -312,3 +325,221 @@ def test_failed_job_exposes_error_diagnosis(env):
     assert diagnosis["hints"]
     assert "CUDA out of memory" in diagnosis["original"]
     assert detail["last_error"]
+
+
+def test_port_fallback_rebinds_render_probe_and_free_adapter(admin_env):
+    seen: list[tuple[str, int]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append((req.url.path, req.url.port))
+        return httpx.Response(503, json={"error": {"message": "loading weights"}})
+
+    adapter = TelaAdapter(
+        "http://127.0.0.1:8765",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    runtime = admin_env.runtime
+    runtime.engines._tela_adapter_factory = lambda: adapter
+    runtime.engines.enable("tela", True)
+    assert adapter.base_url == "http://127.0.0.1:8765"
+    install_fake_manager(runtime, port_free=lambda host, port: port == 8766)
+
+    headers = admin_env.headers("admin_reader")
+    started = admin_env.client.post(
+        BASE + "/engines/tela/serve/start",
+        headers=headers,
+        json={"preset": "D:/presets/demo.txt", "port": 8765},
+    )
+    assert started.status_code == 200, started.text
+    assert started.json()["base_url"] == "http://127.0.0.1:8766"
+    assert runtime.engines.tela_url == "http://127.0.0.1:8766"
+    assert adapter.base_url == "http://127.0.0.1:8766"
+
+    runtime.engines.adapter("tela").health()
+    runtime.engines.free("tela")
+    result = adapter.render(RenderSpec(prompt="x", frames=294))
+    assert result.success is False
+    paths = [path for path, _port in seen]
+    assert "/health" in paths and "/free" in paths and "/v1/videos" in paths
+    assert all(port == 8766 for _path, port in seen), seen
+
+    stopped = admin_env.client.post(BASE + "/engines/tela/serve/stop", headers=headers)
+    assert stopped.status_code == 200
+    assert runtime.engines.tela_url == "http://127.0.0.1:8765"
+    assert adapter.base_url == "http://127.0.0.1:8765"
+
+
+def test_engine_manager_tela_url_override_rebinds_lazy_and_existing_adapters():
+    engines = EngineManager(tela_url="http://127.0.0.1:8765", tela_enabled=False)
+    assert engines.tela_url == "http://127.0.0.1:8765"
+    engines.set_tela_base_url("http://127.0.0.1:8766")
+    assert engines.tela_url == "http://127.0.0.1:8766"
+    adapter = engines.adapter("tela")
+    try:
+        assert adapter.base_url == "http://127.0.0.1:8766"
+        engines.set_tela_base_url(None)
+        assert engines.tela_url == "http://127.0.0.1:8765"
+        assert adapter.base_url == "http://127.0.0.1:8765"
+    finally:
+        adapter.close()
+
+
+def test_lifespan_shutdown_stops_running_serve(tmp_path):
+    app = create_app(Settings(data_root=tmp_path / "tela"))
+    runtime = app.state.generation
+    with TestClient(app, client=("127.0.0.1", 50123)) as client:
+        _manager, procs = install_fake_manager(runtime)
+        with app.state.db.write() as db:
+            _uid, token = mint(db, "admin", ["admin", "read", "produce"], None)
+        headers = {"Authorization": f"Bearer {token}"}
+        started = client.post(
+            BASE + "/engines/tela/serve/start",
+            headers=headers,
+            json={"preset": "D:/presets/demo.txt"},
+        )
+        assert started.status_code == 200, started.text
+        assert procs and procs[0].returncode is None
+    # Leaving the TestClient context runs the lifespan shutdown hook.
+    assert procs[0].terminated is True
+    assert procs[0].returncode is not None
+    assert runtime.tela_serve.status()["state"] == "stopped"
+    assert runtime.tela_serve.status()["pid"] is None
+
+
+def _insert_studio_job(db, job_id: str, series_id: str, engine_job_id: str | None = None) -> None:
+    db.execute("INSERT OR IGNORE INTO series(id,name) VALUES(?,'Series')", (series_id,))
+    db.execute("INSERT INTO job(id,series_id) VALUES(?,?)", (job_id, series_id))
+    if engine_job_id is not None:
+        data = {
+            "id": job_id,
+            "kind": "render",
+            "state": "running",
+            "version": 1,
+            "payload": {},
+            "result": {"job_id": engine_job_id, "metadata": {"job_id": engine_job_id}},
+        }
+        db.execute(
+            "INSERT INTO gen_job(id,state,version,data_json) VALUES(?,?,?,?)",
+            (job_id, "running", 1, json.dumps(data)),
+        )
+
+
+def test_cancel_endpoint_enforces_ownership_and_admin_for_restart(admin_env):
+    runtime = admin_env.runtime
+    _manager, procs = install_fake_manager(runtime)
+    admin = admin_env.headers("admin_reader")
+    started = admin_env.client.post(
+        BASE + "/engines/tela/serve/start", headers=admin, json={"preset": "D:/presets/demo.txt"}
+    )
+    assert started.status_code == 200
+    adapter = FakeCancelAdapter(FakeCancelResult(ok=True, deleted=True, status="in_progress"))
+    runtime.engines._tela_adapter_factory = lambda: adapter
+
+    with admin_env.app.state.db.write() as db:
+        _insert_studio_job(db, "job_a1", "a", "eng-a1")
+        _insert_studio_job(db, "job_a2", "a", None)
+        _insert_studio_job(db, "job_b1", "b", "eng-b1")
+
+    writer = admin_env.headers("writer")
+    # Raw engine ids require admin.
+    raw = admin_env.client.post(
+        BASE + "/engines/tela/serve/cancel", headers=writer, json={"job_id": "v1"}
+    )
+    assert raw.status_code == 403
+    assert raw.json()["code"] == "forbidden"
+    # Studio job in another series is rejected by series scope.
+    other = admin_env.client.post(
+        BASE + "/engines/tela/serve/cancel", headers=writer, json={"job_id": "job_b1"}
+    )
+    assert other.status_code == 403
+    # Writer owns job_a1: resolves its engine job id and cancels via DELETE.
+    owned = admin_env.client.post(
+        BASE + "/engines/tela/serve/cancel", headers=writer, json={"job_id": "job_a1"}
+    )
+    assert owned.status_code == 200, owned.text
+    body = owned.json()
+    assert body["cancelled"] is True and body["engine_job_id"] == "eng-a1"
+    assert body["studio_job_id"] == "job_a1"
+    assert adapter.calls == ["eng-a1"]
+
+    # force_restart requires admin even for an owned Studio job.
+    forced = admin_env.client.post(
+        BASE + "/engines/tela/serve/cancel",
+        headers=writer,
+        json={"job_id": "job_a1", "force_restart": True},
+    )
+    assert forced.status_code == 403
+    assert forced.json()["code"] == "forbidden"
+    assert "force_restart" in json.dumps(forced.json())
+    assert adapter.calls == ["eng-a1"] and len(procs) == 1
+
+    # Owned Studio job without a recorded engine job id cannot be mapped.
+    unknown = admin_env.client.post(
+        BASE + "/engines/tela/serve/cancel", headers=writer, json={"job_id": "job_a2"}
+    )
+    assert unknown.status_code == 409
+    assert unknown.json()["code"] == "engine_job_unknown"
+
+    # Admin may force a restart even when DELETE returns a conflict.
+    conflict = FakeCancelAdapter(
+        FakeCancelResult(
+            ok=False,
+            status="in_progress",
+            error="tela error (409): cannot delete a video job while in_progress",
+        )
+    )
+    runtime.engines._tela_adapter_factory = lambda: conflict
+    restarted = admin_env.client.post(
+        BASE + "/engines/tela/serve/cancel",
+        headers=admin,
+        json={"job_id": "job_a1", "force_restart": True},
+    )
+    assert restarted.status_code == 200, restarted.text
+    assert restarted.json()["cancelled"] is True
+    assert restarted.json()["method"] == "process_restart"
+    assert restarted.json()["restarted"] is True
+    assert conflict.calls == ["eng-a1"]
+    assert len(procs) == 2
+
+
+def test_serve_status_and_logs_never_expose_secrets(admin_env):
+    secret = "sk-super-secret-token-123"
+    env_secret = "hf_auth_secret_value"
+    runtime = admin_env.runtime
+    _manager, _procs = install_fake_manager(
+        runtime,
+        chunks=[
+            b"loading weights\n",
+            f"using {secret}\n".encode(),
+            f"auth {env_secret}\n".encode(),
+            b"Authorization: Bearer abcdefghijklmnop\n",
+        ],
+    )
+    admin = admin_env.headers("admin_reader")
+    started = admin_env.client.post(
+        BASE + "/engines/tela/serve/start",
+        headers=admin,
+        json={
+            "preset": "D:/presets/demo.txt",
+            "extra_args": ["--api-key", secret, "--allow-local-paths"],
+            "env": {"HF_AUTH": env_secret, "FOO": "1"},
+        },
+    )
+    assert started.status_code == 200, started.text
+    for body in (started.text,):
+        assert secret not in body and env_secret not in body
+    profile = started.json()["profile"]
+    assert profile["extra_args"] == ["--api-key", "***", "--allow-local-paths"]
+    assert profile["env_keys"] == ["FOO", "HF_AUTH"]
+    assert "env" not in profile
+
+    reader = admin_env.headers("reader")
+    for path in ("/engines/tela/serve", "/engines/tela/serve/logs"):
+        response = admin_env.client.get(BASE + path, headers=reader)
+        assert response.status_code == 200
+        assert secret not in response.text
+        assert env_secret not in response.text
+        assert "Bearer abcdefghijklmnop" not in response.text
+    logs = admin_env.client.get(BASE + "/engines/tela/serve/logs", headers=reader).json()["lines"]
+    assert any("using ***" in line for line in logs)
+    assert any("auth ***" in line for line in logs)

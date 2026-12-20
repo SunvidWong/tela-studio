@@ -177,6 +177,24 @@ def test_windows_job_object_wrapper_lifecycle_is_idempotent():
         job.terminate()
 
 
+def test_windows_job_object_enables_kill_on_job_close_when_supported():
+    class _KillApi(_FakeApi):
+        def __init__(self):
+            super().__init__()
+            self.kill_on_close = []
+
+        def enable_kill_on_close(self, job):
+            self.kill_on_close.append(job)
+            self.calls.append(("enable_kill_on_close", job))
+            return True
+
+    api = _KillApi()
+    job = WindowsJobObject(api)
+    assert api.kill_on_close == [123]
+    assert ("enable_kill_on_close", 123) in api.calls
+    assert job.handle == 123
+
+
 def test_create_job_object_never_touches_win32_off_windows(monkeypatch):
     if sys.platform == "win32":  # pragma: no cover - Linux/macOS CI
         pytest.skip("non-Windows guard test")

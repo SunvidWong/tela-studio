@@ -129,11 +129,11 @@ async def tela_serve_stop(
 async def tela_serve_cancel(
     request: Request,
     body: ServeCancelRequest,
-    user: Producer,
+    user: ProduceOrAdmin,
 ):
     try:
         return await _rt(request).service.tela_cancel_render(
-            body.job_id, force_restart=body.force_restart
+            user, body.job_id, force_restart=body.force_restart
         )
     except TelaServeError as exc:
         raise _serve_error(exc) from exc

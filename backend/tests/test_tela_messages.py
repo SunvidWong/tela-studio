@@ -47,6 +47,9 @@ def test_catalog_shape_and_uniqueness():
         ),
         ("RuntimeError: CUDA out of memory", "vram_oom"),
         ("MemoryError: unable to allocate array", "system_ram_oom"),
+        ("RuntimeError: Memory Allocation failed while mapping weights", "memory_allocation_failed"),
+        ("Failed to allocate 403 MiB for tensor", "memory_allocation_failed"),
+        ("RuntimeError: scratch overflow while allocating workspace", "scratch_overflow"),
         (
             "OSError: [WinError 1455] The paging file is too small for this operation to complete",
             "winerror_1455",
@@ -61,7 +64,9 @@ def test_catalog_shape_and_uniqueness():
             "Error(s) in loading state_dict for UNet: size mismatch for blocks.0.weight",
             "shape_mismatch_checkpoint",
         ),
+        ("RuntimeError: weight has shape [1, 2], expected [1, 3]", "shape_mismatch_checkpoint"),
         ("RuntimeError: No tensor named blocks.0.attn.weight in checkpoint", "missing_tensor"),
+        ("ValueError: LoRA not found: 3dsrx.safetensors", "lora_not_found"),
         ("RuntimeError: lora 3dsrx incompatible rank 64 vs base 32", "lora_incompatible"),
         ("ValueError: nvfp4 weights require Blackwell (RTX 50) GPU", "quant_requires_blackwell"),
         ("FileNotFoundError: checkpoint minimax-h3.pt not found", "checkpoint_not_found"),
@@ -94,12 +99,19 @@ def test_catalog_shape_and_uniqueness():
         ("OSError: [WinError 112] There is not enough space on the disk", "winerror_112"),
         ("OSError: [WinError 2] The system cannot find the file specified", "winerror_2"),
         ("OSError: [WinError 3] The system cannot find the path specified", "winerror_3"),
+        ("OSError: (win32 error 2) The system cannot find the file specified", "winerror_2"),
+        ("OSError: (win32 error 5) Access is denied", "winerror_5"),
+        ("OSError: (win32 error 32) The process cannot access the file", "winerror_32"),
+        ("OSError: (win32 error 112) There is not enough space on the disk", "winerror_112"),
+        ("OSError: (win32 error 1455) The paging file is too small", "winerror_1455"),
+        ("OSError: (win32 error 10013) forbidden socket access", "port_conflict_or_reserved"),
         (
             "OSError: [WinError 10013] An attempt was made to access a socket in a way forbidden",
             "port_conflict_or_reserved",
         ),
         ("httpx.ConnectError: [Errno 61] Connection refused", "engine_unreachable"),
         ("HTTP 503: Service Unavailable (still loading weights)", "engine_loading"),
+        ("RuntimeError: the engine has no weights loaded", "no_weights_loaded"),
         ("HTTP 401: invalid api key", "engine_auth"),
         ("HTTP 404: no route /v1/unknown", "engine_route_not_found"),
         (
@@ -145,6 +157,48 @@ def test_empty_text_is_not_known():
     assert result.code == "empty"
     assert result.known is False
     assert result.original == ""
+
+
+def test_misdiagnosis_counterexamples():
+    # Normal startup chatter is not an error unless a real failure is present.
+    loading = explain("loading weights")
+    assert loading.known is False and loading.code == "unknown"
+    tail = explain_tail("loading weights\nFatal: unreleased failure")
+    assert tail.known is False and tail.code == "unknown"
+    # Bare numbers are not HTTP status context.
+    assert explain("seed 503 invalid").code == "unknown"
+    alloc = explain("Failed to allocate 403 MiB for tensor")
+    assert alloc.code == "memory_allocation_failed"
+    assert alloc.code not in ("engine_auth", "engine_loading")
+    # Contextual status codes are still recognised.
+    assert explain("HTTP 503: Service Unavailable (still loading weights)").code == "engine_loading"
+    assert explain("HTTP 401: unauthorized").code == "engine_auth"
+    assert explain("HTTP 404: no route /v1/unknown").code == "engine_route_not_found"
+    excluded = explain_tail(
+        "HTTP 503 service unavailable",
+        exclude_codes=("engine_loading",),
+    )
+    assert excluded.known is False and excluded.code == "unknown"
+
+
+def test_explain_tail_skips_serve_launch_lines_and_preset_names():
+    log = "\n".join(
+        [
+            "[serve] launch: tela serve --preset D:/models/int4-rtx50/preset.txt --listen 127.0.0.1:8765",
+            "loading weights",
+            "Fatal: wobbleflux exploded",
+        ]
+    )
+    result = explain_tail(log, exclude_codes=("engine_loading",))
+    assert result.known is False and result.code == "unknown"
+    assert "[serve]" not in result.original
+    assert "--preset" not in result.original
+    assert "int4-rtx50" not in result.original
+
+    # The same tail without the exclude list must still never blame loading or
+    # the launch line for a failure.
+    plain = explain_tail(log)
+    assert plain.code not in ("engine_loading", "preset_not_found", "quant_requires_blackwell")
 
 
 def test_explain_tail_skips_noise_and_picks_last_recognised_error():
