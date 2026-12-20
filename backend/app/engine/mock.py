@@ -20,6 +20,7 @@ from .base import (
     RenderSpec,
     Tri,
 )
+from .refs import summarize_ref
 
 # fail_on(spec, attempt_number) -> error message or None
 FailPolicy = Callable[[RenderSpec, int], "str | None"]
@@ -171,6 +172,8 @@ class MockEngine:
         part = out_dir / f"{stem}.mp4.part"
         part.write_bytes(b"MOCKMP4" + bytes.fromhex(digest[:32]))
         os.replace(part, video)  # video appears atomically
+        spec_doc = spec.to_dict()
+        spec_doc["refs"] = [summarize_ref(ref) for ref in spec.refs]
         sidecar_doc = {
             **meta,
             "complete": True,
@@ -179,7 +182,7 @@ class MockEngine:
             "fps": spec.fps,
             "duration": spec.duration,
             "audio": spec.audio.value,
-            "spec": spec.to_dict(),
+            "spec": spec_doc,
         }
         tmp = out_dir / f"{stem}.json.part"
         tmp.write_text(json.dumps(sidecar_doc, sort_keys=True, indent=2), encoding="utf-8")

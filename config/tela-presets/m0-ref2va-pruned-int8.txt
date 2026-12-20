@@ -1,0 +1,12 @@
+# Tela Studio M0 self-contained preset: H3 ref2va pruned INT8 (tela-layout convrot)
+# Mirrors tela built-in presets\default.txt (checkpoint/lora/knots/spark), but points at the
+# tela-architecture ref2va pruned checkpoint that exists on the host:
+#   Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors  (default.txt) -> NOT on host
+#   minimax_h3_ref2va_pruned_int8_convrot.safetensors           -> copied from S: to P: models\h3\diffusion_models
+#                                      (20,970,379,616 B, sha256 9255f52b6677845ad238f20dfaafa94727053694127ab7f255c048f0f9365779)
+# LoRA pika_h3_flex_ref2va_v1_bf16.safetensors:1: 416 tensors, targets blocks.{0..49}.{attn.qkv_proj,attn.out_proj,mlp.fc1,mlp.fc2} + token_refiner.blocks.{0,1}.*
+#   shapes match this checkpoint (qkv 21504x5376, out 5376x7168, fc1 28672x5376, fc2 5376x14336)
+checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors
+lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1
+knots=1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0
+spark=on

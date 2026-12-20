@@ -234,6 +234,7 @@ def _render_record(db, data_root: Path, row, series_cache: dict, *, from_gen: bo
             "engine": data.get("engine"),
             "engine_version": data.get("engine_version"),
             "checkpoint": data.get("checkpoint"),
+            "preset": data.get("preset"),
             "job_id": data.get("job_id"),
             "elapsed": data.get("elapsed"),
             "error": data.get("error"),

@@ -85,6 +85,14 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
   增益會把 true peak 推到約 +2.6 dBTP（超過 -1 dBTP），所以必須用帶 true-peak 限制的
   動態 loudnorm 才能同時命中響度與峰值上限。
 
+### 2.2 後續真機現象（issue #58，2026-12-21）
+
+127.0.0.1 上連續 6 個 Ref2VA render 的 linear 母帶落在 **-16.4、-16.5、-16.7、-16.5、
+-16.9、-16.8 LUFS**，其中 -16.9 距 -17.0 的 FAIL 線只剩 0.1 LU；獨立 `ebur128`
+複核一致。原因：loudnorm 的 `measured_I` 與 `ebur128` 在 32 kHz 動態素材上口徑差 0.4–0.9 LU，
+單次 linear pass 加上 -1 dBTP／0.5 dB AAC headroom 後系統性偏低；舊版把 -16.4/-16.9 當成
+±1 容差內直接接受，因此不會修正。兩次使用 dynamic 的跑次則落在 -16.5／-16.0。
+
 ## 3. 修復方式
 
 ### 3.1 可重用響度母帶模組
@@ -105,6 +113,20 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
     `major_brand`/`minor_version`/`compatible_brands` freeform tag）以保留自訂 container
     metadata，僅寫入同目錄暫存檔；`normalization_type` 記 pass 2 實際輸出的
     `Normalization Type`（Dynamic/Linear，而非 pass 1 預測值）。
+  **Closed-loop target lock（issue #58）**：若這一 pass 已符合 ±tolerance 但實測
+    `abs(after_lufs - target_lufs) > target_lock_lu`（預設 **0.5 LU**；包含偏低或偏高），
+    不直接接受，而是把 `target_lufs` 依實測 delta 修正（`target + (target - after)`）再做
+    一次修正 pass；一般第二次就落在 -16.0 附近。預設 `max_attempts=3`：前兩次用 linear
+    （第二次帶修正目標），最後一次在需要時回落 dynamic（`linear=false`、不帶 `measured_*`；
+    **從 linear 切到 dynamic 時**目標從專案目標重新起算，不沿用 linear 累積的修正量，避免
+    dynamic 偏高；但若上一次**實際已經是 dynamic**（含 ffmpeg 自行把 linear 判成 dynamic），
+    後續 dynamic pass 仍按實測 delta 修正目標，保持閉環收斂）。若 ffmpeg 在 requested linear
+    時自行判成 dynamic，後續 pass 直接維持 dynamic。若最後一次
+    已達 ±tolerance（即使未落在 ±0.5 內）仍接受，維持原本 ±1 LU 驗收契約。
+    每次**已合格**（±tolerance 且 true peak 合格、時長／幀數驗證通過）的暫存輸出都會保留為
+    候選，取代較遠的舊候選；若後續修正 pass 未鎖定、超時、ffmpeg 失敗或量測失敗，採用
+    最接近目標的候選（`accepted_attempt` 記採用哪一次、`candidate_fallback=true`），
+    不會把已合格的結果丟掉變 error；取消仍回 `cancelled` 並清掉所有暫存。
   3. 驗證暫存輸出：`ffprobe` 比對時長（預設容差 0.1 s）、視訊幀數、視訊編碼不變；
      `ebur128=peak=true` 量測輸出 integrated LUFS 與 true peak。
   4. 只有當輸出同時滿足目標與 true peak、且時長／幀數不變，才 `os.replace` 原子替換；
@@ -121,12 +143,21 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
   | `TELA_AUDIO_TRUE_PEAK_DB` | `-1` | true peak 上限（dBTP，-20..0） |
   | `TELA_AUDIO_LRA` | `11` | loudnorm LRA 參數（0..50 LU） |
   | `TELA_AUDIO_TOLERANCE_LU` | `1` | 響度容差（LU） |
+  | `TELA_AUDIO_TARGET_LOCK_LU` | `0.5` | 距目標在此 LU 內才視為鎖定；超過就做 closed-loop 修正 pass |
+  | `TELA_AUDIO_DYNAMIC_FALLBACK` | on | 最後一次嘗試是否回落 dynamic（`off` 則全部 linear） |
   | `TELA_AUDIO_TRUE_PEAK_MARGIN_DB` | `0.5` | AAC encoder headroom 邊際（dB） |
   | `TELA_AUDIO_SILENCE_SKIP_LUFS` | `-60` | 低於此電平視為近靜音，不拉噪底 |
   | `TELA_AUDIO_MAX_GAIN_DB` | `30` | 允許的最大增益（`target - input LUFS`）；超過即跳過並記 `gain_limit_exceeded` |
   | `TELA_AUDIO_MIN_DURATION_SEC` | `0.5` | 短於此長度不做 EBU R128 正規化 |
   | `TELA_AUDIO_MASTER_TIMEOUT_SEC` | `120` | 每個 ffmpeg/ffprobe 子程序逾時（秒） |
   | `TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC` | `300` | 整次母帶（含重試）總時限（秒） |
+
+  每次 pass 的 `requested_normalization_type`、實際 `normalization_type`、套用目標、
+  true-peak margin、實測 LUFS／TP、`delta_lu`、`within_tolerance`、`target_locked`、
+  `accepted` 都記在 `attempt_history[]`；結果與 sidecar 另記 `normalization_requested`、
+  `final_lufs`、`final_true_peak_db`、`target_delta_lu`、`target_locked`、`accepted_attempt`；
+  若採用先前候選則加 `candidate_fallback=true`，並在 `attempt_history` 對應項標
+  `accepted=true`／`adopted_after_retries=true`。
 
 - **邊界處理**：
   - `audio=none`（或 first_frame）：生成完成屏障直接跳過，sidecar 記
@@ -164,9 +195,10 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
   succeeded 與 `job.done` 事件之前）呼叫 `_master_render_audio()`。
 - 僅處理 video render、`audio_mode != none`、輸出為 `.mp4`/`.mov` 且檔案存在。
 - sidecar JSON 與 job result 新增 `audio_mastering`（status、reason、before/after LUFS/TP、
-  `loudnorm_input`、`normalization_type`、`required_gain_db`、duration/frames、attempts、
-  commands 等），可從 job API / sidecar 追溯；`before`/`after` 皆為 ebur128 口徑，
-  `after.normalization_type` 為 pass 2 實際類型。
+  `loudnorm_input`、`normalization_type`、`normalization_requested`、`final_lufs`、
+  `final_true_peak_db`、`target_delta_lu`、`target_locked`、`attempt_history`、
+  `required_gain_db`、duration/frames、attempts、commands 等），可從 job API / sidecar 追溯；
+  `before`/`after` 皆為 ebur128 口徑，`after.normalization_type` 為 pass 2 實際類型。
 - 原始引擎輸出檔路径不變，僅原子替換內容；sidecar 仍在替換後才寫入並計算 sha256。
 - 這代表任何引擎（tela HTTP / tela CLI / 其他未來引擎）經 `/api/v1/renders` 或
   `/shots/{id}/render` 匯出成片都會套用同一套響度口徑。
@@ -191,6 +223,15 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
 - 真實 ffmpeg 測試（3 s 低電平立體聲、48 kHz 高峰值素材、mono 32 kHz、自訂目標 -20 LUFS）：
   響度命中目標 ±1 LU、true peak ≤ -1 dBTP、視訊串流 MD5 不變、時長與幀數不變、
   無暫存殘留。
+- issue #58 closed-loop：linear 首 pass 落 -16.7（±1 內但低 0.7）→ 第二次以修正目標
+  -15.3 重跑並鎖定 -16.0；連續兩次 linear 仍 -16.8 → 第 3 次自動回落 dynamic
+  （過濾字串 `linear=false`、無 `measured_*`）；`attempt_history`／`final_lufs` 等欄位
+  隨 sidecar 與 job result 寫出（`test_linear_undershoot_triggers_closed_loop_correction_pass`、
+  `test_exhausted_linear_correction_falls_back_to_dynamic`、`test_build_commands_are_two_pass_stream_copy`）。
+- issue #58 M1 回歸：首 pass -17.0 合格但未鎖定、後兩次 -14.9／-14.5 不合格 → 仍 normalized
+  並採用首 pass（`accepted_attempt=1`、`candidate_fallback=true`）；首 pass -16.8 後第二次
+  apply 超時 → 同樣採用首 pass（`test_candidate_first_compliant_pass_is_adopted_when_retries_fail`、
+  `test_candidate_first_pass_adopted_when_second_attempt_times_out`）。
 - 邊界：近靜音（anullsrc）不拉噪底、0.3 s 短片跳過、無音軌跳過、invalid bytes 跳過、
   disabled／path outside root／already compliant 不改檔；約 -55 LUFS 粉紅噪音因
   `gain_limit_exceeded` 不改檔（並驗證 service warning），-32 LUFS 正常素材仍處理。

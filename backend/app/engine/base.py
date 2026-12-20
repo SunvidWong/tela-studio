@@ -91,6 +91,7 @@ class RenderSpec:
     lora: tuple[tuple[str, float], ...] = ()  # (name, weight)
     sampling: Mapping[str, Any] = field(default_factory=dict)
     checkpoint: str | None = None
+    preset: str | None = None
     model: str | None = None
     output_dir: str | None = None
     output_name: str | None = None

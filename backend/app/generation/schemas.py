@@ -37,6 +37,7 @@ class _RenderBase(BaseModel):
     frames: int | None = Field(default=None, gt=0, le=4096)
     fps: float | None = Field(default=None, gt=0, le=240)
     checkpoint: str | None = Field(default=None, max_length=256)
+    preset: str | None = Field(default=None, max_length=256)
     lora: list[LoraSpec] = Field(default_factory=list, max_length=32)
     sampling: dict[str, Any] = Field(default_factory=dict)
     refs: list[str] = Field(default_factory=list, max_length=16)

@@ -1183,6 +1183,42 @@ def test_cli_rejects_unsupported_fps():
     assert res.success is False and res.error_code == "unsupported_fps"
 
 
+def test_preset_is_provenance_and_cli_flag_not_http_payload():
+    cli = TelaCliAdapter(executable="tela")
+    args = cli.build_command(
+        RenderSpec(prompt="x", frames=24, preset="m0-ref2va-pruned-int8.txt")
+    )
+    assert args[args.index("--preset") + 1] == "m0-ref2va-pruned-int8.txt"
+    overridden = cli.build_command(
+        RenderSpec(
+            prompt="x",
+            frames=24,
+            preset="m0-ref2va-pruned-int8.txt",
+            extra={"preset": "other.txt"},
+        )
+    )
+    assert overridden.count("--preset") == 1
+    assert overridden[overridden.index("--preset") + 1] == "other.txt"
+    video_payload = build_video_payload(
+        RenderSpec(
+            prompt="x",
+            frames=24,
+            preset="m0-ref2va-pruned-int8.txt",
+            extra={"preset": "other.txt"},
+        )
+    )
+    assert "preset" not in video_payload
+    image_payload = build_image_payload(
+        RenderSpec(
+            prompt="x",
+            frames=1,
+            preset="m0-ref2va-pruned-int8.txt",
+            extra={"preset": "other.txt"},
+        )
+    )
+    assert "preset" not in image_payload
+
+
 def test_cli_probe_and_health_parse_doctor_json_even_on_exit_1():
     cli = TelaCliAdapter(runner=lambda a, e, t: (0, json.dumps(DOCTOR_OK), ""))
     cap = cli.probe()

@@ -92,7 +92,7 @@ tela-studio-mcp --transport stdio                             # 安裝後可用�
 主機設定摘要：
 - 工作排程 `TelaOllama`（AtStartup／SYSTEM）以 `<tela-root>\tools\ollama\ollama.exe serve` 在 `127.0.0.1:11434` 提供 3 個模型；stop→start 循環已驗證，**AtStartup 實機 reboot 尚未驗證**。
 - tela CLI 在 `<tela-root>\tools\tela\bin\tela.exe`（0.5.20）；Machine PATH 已含 `<tela-root>\tools\{python,python\Scripts,node,git\cmd,ffmpeg\bin,tela\bin,ollama}`，新 session 的 `tela`／`ffmpeg`／`git`／`python`／`node`／`npm`／`ollama` 都解析到 P:。但**全域 `TELA_*` 變數未設定**，專案指令仍須先 `. '<tela-root>\scripts\windows\env.ps1' -Quiet`（否則 `tela doctor` 會讀預設 `D:\Models\ComfyUI` 並回 `ok=false`）。
-- 模型目錄 `<tela-root>\models\h3`（`TELA_MODELS`）：3 checkpoints、1 text encoder、2 VAEs、2 LoRAs（10 個模型／權重檔＋3 個 manifest JSON，共 13 檔／125,762,930,583 bytes、無 symlink、`self_contained=true`）；`tela doctor --json` `ok=true`、`abi_version=5`、`missing_components=[]`。內建 default preset 指定的 `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` 全機找不到（未假造），請用 P: preset（`<tela-root>\config\tela-presets\m0-fl2va-pruned-int8.txt` 或 `m0-singularity-ref2va-v2.txt`）；2D Image VAE `minimax_h3_image_vae_fp16.safetensors` 仍缺（image 模式 fallback 3D video VAE）。
+- 模型目錄 `<tela-root>\models\h3`（`TELA_MODELS`）：3 checkpoints、1 text encoder、2 VAEs、2 LoRAs（10 個模型／權重檔＋3 個 manifest JSON，共 13 檔／125,762,930,583 bytes、無 symlink、`self_contained=true`）；`tela doctor --json` `ok=true`、`abi_version=5`、`missing_components=[]`。內建 default preset 指定的 `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` 全機找不到（未假造），請用 P: preset（`<tela-root>\config\tela-presets\m0-fl2va-pruned-int8.txt` 或 Ref2VA 的 `m0-ref2va-pruned-int8.txt`，repo 鏡像 `config/tela-presets/`）；`m0-singularity-ref2va-v2.txt` 的 v2 checkpoint（1035 tensors、`time_embedder`）與 tela 0.5.20 不相容（serve 前先跑 `python -m app.engine.tela_preflight --preset ...`）；2D Image VAE `minimax_h3_image_vae_fp16.safetensors` 仍缺（image 模式 fallback 3D video VAE）。
 - `<tela-root>` ACL 已收緊（Protected=True；只留 `gpu-host\user`、`SYSTEM`、`Administrators` FullControl），`secrets` 維持收緊未放大；C: 舊資料備份在 `<archive-root>\`（`c-drive-cleanup-20261220-0545`、`c-drive-cleanup-final-20261220-080510`），**尚未有每日自動備份**。
 - 細節、回滾與故障排查見 [`docs/OPERATIONS-P-WORKBENCH.md`](docs/OPERATIONS-P-WORKBENCH.md)。
 
@@ -108,7 +108,7 @@ tela-studio-mcp --transport stdio                             # 安裝後可用�
 | Windows：建立 P: 目錄 | `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\setup-p-dirs.ps1` |
 | Windows：C: 零寫入掃描 | `.\scripts\windows\zero-c-scan.ps1 -Baseline`（首次）／`.\scripts\windows\zero-c-scan.ps1`（監控；先 dot-source `env.ps1`） |
 | Windows：tela 能力探測／doctor | `.\scripts\windows\probe-tela.ps1`；`& '<tela-root>\tools\tela\bin\tela.exe' doctor --json` |
-| Windows：tela 臨時 serve（真機） | `& '<tela-root>\tools\tela\bin\tela.exe' serve --preset '<tela-root>\config\tela-presets\m0-fl2va-pruned-int8.txt' --listen 127.0.0.1:18767`（測完停止，勿佔 8765／8000／11434） |
+| Windows：tela 臨時 serve（真機） | 先 preflight：`python -m app.engine.tela_preflight --preset '<tela-root>\config\tela-presets\m0-fl2va-pruned-int8.txt' --models '<tela-root>\models\h3'`；再 `& '<tela-root>\tools\tela\bin\tela.exe' serve --preset '<tela-root>\config\tela-presets\m0-fl2va-pruned-int8.txt' --listen 127.0.0.1:18767`（Ref2VA 換 `m0-ref2va-pruned-int8.txt`；測完停止，勿佔 8765／8000／11434） |
 | Windows：部署 app | `.\scripts\windows\deploy-app.ps1 -Source '<tela-root>\temp\<archive>' -Branch main -CommitSha <sha>` |
 | Windows：M0 final／cleanup（owner 授權；先備份） | `.\scripts\windows\apply-owner-m0-final.ps1`／`.\scripts\windows\apply-owner-m0-cleanup.ps1`（詳見 `docs/OPERATIONS-P-WORKBENCH.md` §4） |
 
