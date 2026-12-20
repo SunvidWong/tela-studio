@@ -59,7 +59,7 @@ from app.core.paths import (
     to_ascii_path_info,
 )
 
-from .tela_messages import TelaExplanation, error_detail, explain_tail
+from .tela_messages import TelaExplanation, error_detail, explain, explain_tail
 
 logger = logging.getLogger(__name__)
 
@@ -1453,6 +1453,7 @@ class TelaServeManager:
         alias_root: str | os.PathLike[str] | None = None,
         data_root: str | os.PathLike[str] | None = None,
         anchor_root: str | os.PathLike[str] | None = None,
+        preflight: Callable[[TelaServeProfile], Any] | None = None,
     ) -> None:
         self.executable = str(executable).strip() if executable else default_serve_executable()
         if default_profile is None:
@@ -1488,6 +1489,7 @@ class TelaServeManager:
         self._anchor_root = anchor_root
         self._last_path_aliasing: dict[str, Any] | None = None
         self._last_launch_argv: list[str] = []
+        self._preflight = preflight
         self._notified_base_url: str | None = None
         self._logs = LogRing(log_capacity)
         self._state = ServeState.STOPPED
@@ -1813,6 +1815,65 @@ class TelaServeManager:
             reserved_ranges=self._reserved_ranges,
         )
 
+    def _preflight_disabled(self, profile: TelaServeProfile) -> bool:
+        disabled_values = {"0", "off", "false", "no", "disable", "disabled"}
+        sources: list[Mapping[str, Any]] = [os.environ]
+        if self._base_env:
+            sources.append(self._base_env)
+        if getattr(profile, "env", None):
+            sources.append(dict(profile.env))
+        for source in sources:
+            value = source.get("TELA_SERVE_PREFLIGHT")
+            if value is not None and str(value).strip().lower() in disabled_values:
+                return True
+        return False
+
+    async def _run_preflight(self, profile: TelaServeProfile) -> Any:
+        fn = self._preflight
+        if fn is None:
+            from .tela_preflight import preflight_serve_profile
+
+            fn = preflight_serve_profile
+        try:
+            result = await asyncio.to_thread(fn, profile)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        except Exception as exc:
+            logger.warning("tela serve preflight skipped: %s", exc)
+            return None
+
+    def _preflight_error(self, result: Any, profile: TelaServeProfile) -> TelaServeError:
+        message = redact_text(
+            str(getattr(result, "error", None) or "tela serve preflight failed"),
+            profile_secrets(profile),
+        )
+        code = str(getattr(result, "code", None) or "preflight_failed")
+        explanation = explain(message)
+        hints = tuple(str(item) for item in (getattr(result, "hints", ()) or ()))
+        if not hints:
+            hints = tuple(explanation.hints)
+        detail: dict[str, Any] = {
+            "explanation": explanation.to_dict(),
+            "hints": list(hints),
+            "logs_tail": [],
+        }
+        try:
+            preflight_doc = result.to_dict() if hasattr(result, "to_dict") else result
+        except Exception:  # pragma: no cover - defensive
+            preflight_doc = None
+        if isinstance(preflight_doc, Mapping):
+            doc = dict(preflight_doc)
+            doc["hints"] = list(hints)
+            detail["preflight"] = doc
+        return TelaServeError(
+            code,
+            message,
+            status=422,
+            detail=detail,
+            retryable=False,
+        )
+
     async def _cleanup_resources(
         self, proc: Any, job: Any, *, capture_logs: bool = True, log_timeout: float = 0.3
     ) -> list[str]:
@@ -1979,6 +2040,29 @@ class TelaServeManager:
             self._last_path_aliasing = None
             self._last_launch_argv = []
             self._logs.clear()
+            if self._preflight_disabled(profile):
+                self._logs.append_line(
+                    "[serve] preflight disabled via TELA_SERVE_PREFLIGHT"
+                )
+                preflight_result = None
+            else:
+                preflight_result = await self._run_preflight(profile)
+                check_stale("preflight")
+            if preflight_result is not None and not bool(
+                getattr(preflight_result, "ok", True)
+            ):
+                error = self._preflight_error(preflight_result, profile)
+                self._state = ServeState.FAILED
+                self._last_error = error.to_dict()
+                self._clear_active_profile()
+                self._notify_base_url(None)
+                self._logs.append_line(
+                    redact_text(
+                        f"[serve] preflight failed [{error.code}]: {error.message}",
+                        profile_secrets(profile),
+                    )
+                )
+                raise error
             try:
                 port = self._pick_port(profile)
             except TelaServeError as exc:

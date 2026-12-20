@@ -21,6 +21,7 @@
 | 端口回退 | `pick_serve_port()`：先用偏好端口，被佔用／被保留就依次試下一個（預設最多 20 個候選）；可傳 `reserved_ports` 與 `reserved_ranges`（`parse_windows_excluded_port_ranges()` 解析 `netsh interface ipv4 show excludedportrange protocol=tcp` 輸出）。全部不可用 → `port_unavailable`（503，附已試端口與建議）。實際綁定端口會回寫 status 的 `port`／`base_url`。 |
 | 健康等待 | `wait_for_ready()` 輪詢 `GET /health`（規則與 adapter 一致：`ready is True and ok is not False` 才算可用），指數退避（初始 1s ×1.5，上限 5s），**逾時硬上限 900s**；`profile.ready_timeout` 必須在 `(0, 900]`。 |
 | 進程提前退出 | 等待期間同時監看 `proc.wait()`：若進程先退出，立刻失敗（不用等滿 900s），取日誌尾 20 行餵 `explain_tail()` 產生 `code + 說明 + fix hints`。spawn 失敗（找不到 exe／權限）也回結構化錯誤（`executable_not_found`／`spawn_failed`）。 |
+| 啟動前預檢（#63） | `_start_locked()` 在選端口／spawn 前以 `asyncio.to_thread` 呼叫可注入的 `preflight`（預設 `tela_preflight.preflight_serve_profile`，await 後再檢查停止代次）：只讀 preset 與 checkpoint 的 safetensors JSON header。**fail-open**：只有確認的 trim／缺主 block 佈局（`trim_checkpoint_unsupported`；tela-layout 0..49 任何缺失；其他 family 連續 0..N-1 且 4≤N<50）或明確 Comfy H3 模型族不相容（`incompatible_model_family` 且 family 是 `h3-comfy-ref2va-v2`／`h3-comfy-unknown`）才拒絕啟動，不 spawn 子進程、狀態 `failed`、`last_error` 帶中文 `message`／`explanation`／`hints`／`preflight`（`block_count`／`missing_block`），日誌記 `[serve] preflight failed [...]`。preset／checkpoint 找不到、preset 格式錯誤、header 損壞／非 safetensors（如 `.gguf`）、無法讀取或 `unknown` family 都回 `None` 放行，交由引擎自行回報。逃生開關：`TELA_SERVE_PREFLIGHT=0|off|false|no`（app env／`_base_env`／profile `env`）略過預檢並記 `[serve] preflight disabled via TELA_SERVE_PREFLIGHT`。legacy `tela render`、`/v1/videos` 請求級 `checkpoint`、Windows `.ps1` 直接跑 `tela.exe serve` 不在此關卡。 |
 | 日誌 | `LogRing`：合併 stdout/stderr、`\r`/`\n` 切行、剝 ANSI、每行上限 4000 字元、環形保留最後 600 行（`MAX_LOG_LINES`），記錄 dropped 數；啟動時把（已遮罩的）命令列也寫成第一行日誌。 |
 | 進程清理 | POSIX：`start_new_session=True` 並在 spawn 時記下 pgid；停止時先 terminate，之後**即使父進程已退出仍對整組 `killpg(SIGKILL)`**（孫進程不會殘留）；已崩潰（父進程在 stop 前已退出）的進程**不再按舊 PID 殺**。Windows：優先建立 Job Object（`WindowsJobObject` 設定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，後端被強殺時作業系統一併收掉 tela），以 `CREATE_SUSPENDED` 啟動、`AssignProcessToJobObject` 後 `NtResumeProcess`（失敗則清理並退回一般啟動），停止時一律 `TerminateJobObject`＋`close` 殺整棵樹；沒有 Job Object 時在父進程還活著時先 `taskkill /F /T /PID <pid>`，再 terminate/kill。崩潰後重啟前會先清理舊 Job 句柄與日誌任務，不覆蓋洩漏。 |
 | 取消渲染 | `manager.cancel_render(job_id, adapter, force_restart=False)` 先打引擎的 `DELETE /v1/videos/{id}`（`TelaAdapter.cancel_video`，經 `asyncio.to_thread`）；`deleted=true` 視為成功，**不重啟、不殺進程**；`404/not_found` 視為已結束；其他失敗（例如 409 `cannot delete a video job while in_progress`）回 `cancelled=false` 附目錄診斷，**只有 `force_restart=true` 才停掉並重啟 serve**（回傳 `method="process_restart"` 與 restart 結果）。`TelaAdapter._render_video` 在本地取消等待後也會補送 `DELETE`，並把結果記在 `metadata.cancel`。 |
@@ -37,7 +38,7 @@
 | --- | --- | --- | --- |
 | GET | `/api/v1/engines/tela/serve` | read | serve 狀態（停止時 `state=stopped`、`pid/port/profile=null`） |
 | GET | `/api/v1/engines/tela/serve/logs?tail=100` | read | 環形日誌（`tail` 0..600） |
-| POST | `/api/v1/engines/tela/serve/start` | admin | **202 + 背景啟動**：body 可省略（用 `TELA_SERVE_*` 預設 profile）；提供 body 時用 `ServeStartRequest` 建 profile；回應立即回 `state=starting`、`pending_starts>=1`、`requested_profile`（secret 遮罩），背景呼叫 `ensure_running()`（同 profile 重用、profile 變更或進程死掉才重啟）；之後輪詢 `GET /engines/tela/serve` 看 `state`（`ready`／`failed`／`stopped`）、`pending_starts`、`last_action`（`started`／`reused`／`restarted`／`cancelled`／`failed`）與 `last_error`（`code/message/explanation/hints/logs_tail`，皆脫敏；例如 `ready_timeout`／`process_exited`／`executable_not_found`／`spawn_failed`／`port_unavailable`）。如此 `/start` 不再長時間掛著，uvicorn 收到 SIGTERM 時 lifespan shutdown 可立即 abort 進行中的啟動。請求 body 驗證失敗仍回 422 `invalid_input`／`invalid_profile` |
+| POST | `/api/v1/engines/tela/serve/start` | admin | **202 + 背景啟動**：body 可省略（用 `TELA_SERVE_*` 預設 profile）；提供 body 時用 `ServeStartRequest` 建 profile；回應立即回 `state=starting`、`pending_starts>=1`、`requested_profile`（secret 遮罩），背景呼叫 `ensure_running()`（同 profile 重用、profile 變更或進程死掉才重啟）；之後輪詢 `GET /engines/tela/serve` 看 `state`（`ready`／`failed`／`stopped`）、`pending_starts`、`last_action`（`started`／`reused`／`restarted`／`cancelled`／`failed`）與 `last_error`（`code/message/explanation/hints/logs_tail`，皆脫敏；例如 `ready_timeout`／`process_exited`／`executable_not_found`／`spawn_failed`／`port_unavailable`／`trim_checkpoint_unsupported`／`incompatible_model_family`）。啟動前會先做 header-only 預檢（#63）：42-block trim checkpoint 不 spawn、立即 `failed` 並回中文說明與 fix hints。如此 `/start` 不再長時間掛著，uvicorn 收到 SIGTERM 時 lifespan shutdown 可立即 abort 進行中的啟動。請求 body 驗證失敗仍回 422 `invalid_input`／`invalid_profile` |
 | POST | `/api/v1/engines/tela/serve/stop` | admin | body 可省略；可帶 `{"reason": "..."}`，回 `action="stopped"` 或 `"noop"` |
 | POST | `/api/v1/engines/tela/serve/cancel` | produce\|admin | `{"job_id": "...", "force_restart": false}`；`job_id` 可以是 Studio job id（檢查 `series_scope` 並解析其已記錄的引擎 job id；沒有對應 id 回 409 `engine_job_unknown`）或裸引擎 job id（**只允許 admin**）；先 `DELETE /v1/videos/{id}`；`deleted=true` 視為取消成功且**不重啟**；`force_restart=true` **只允許 admin**，且只在 API 取消未確認時才重啟 serve（`method=process_restart`） |
 | GET | `/api/v1/engine/errors` | read | 報錯目錄全文（`count`、`categories`、`errors`） |
@@ -47,7 +48,7 @@
 
 ### 1.4 環境變數（`TELA_SERVE_*`）
 
-`TELA_SERVE_EXECUTABLE`（未設時退回 `TELA_DOCTOR_EXECUTABLE`；Windows 預設 `<tela-root>\tools\tela\bin\tela.exe`，其他 OS `tela`）、`TELA_SERVE_PRESET` 或 `TELA_SERVE_CHECKPOINT`（同時設定時以 preset 為準）、`TELA_SERVE_MODELS_DIR`、`TELA_SERVE_HOST`、`TELA_SERVE_PORT`、`TELA_SERVE_VRAM_BUDGET`、`TELA_SERVE_SPARK`、`TELA_SERVE_SPARK_REBLOCK_REUSE`、`TELA_SERVE_PRELOAD_CODECS`、`TELA_SERVE_ALLOW_LOCAL_PATHS`、`TELA_SERVE_GPU_LIMIT`、`TELA_SERVE_TEXT_ENCODER`、`TELA_SERVE_CRF`、`TELA_SERVE_PIX_FMT`、`TELA_SERVE_GPU_INDEX`、`TELA_SERVE_CACHE_DIR`、`TELA_SERVE_READY_TIMEOUT`。超出範圍的數字會被忽略並回到預設，不會讓 app 啟動失敗。
+`TELA_SERVE_EXECUTABLE`（未設時退回 `TELA_DOCTOR_EXECUTABLE`；Windows 預設 `<tela-root>\tools\tela\bin\tela.exe`，其他 OS `tela`）、`TELA_SERVE_PRESET` 或 `TELA_SERVE_CHECKPOINT`（同時設定時以 preset 為準）、`TELA_SERVE_MODELS_DIR`、`TELA_SERVE_HOST`、`TELA_SERVE_PORT`、`TELA_SERVE_VRAM_BUDGET`、`TELA_SERVE_SPARK`、`TELA_SERVE_SPARK_REBLOCK_REUSE`、`TELA_SERVE_PRELOAD_CODECS`、`TELA_SERVE_ALLOW_LOCAL_PATHS`、`TELA_SERVE_GPU_LIMIT`、`TELA_SERVE_TEXT_ENCODER`、`TELA_SERVE_CRF`、`TELA_SERVE_PIX_FMT`、`TELA_SERVE_GPU_INDEX`、`TELA_SERVE_CACHE_DIR`、`TELA_SERVE_READY_TIMEOUT`、`TELA_SERVE_PREFLIGHT`（預設開啟；設 `0`／`off`／`false`／`no` 可略過啟動前 trim/模型族預檢逃生）。超出範圍的數字會被忽略並回到預設，不會讓 app 啟動失敗。
 
 ## 2. 引擎報錯目錄＋修復建議（`app/engine/tela_messages.py`）
 
@@ -60,12 +61,12 @@
 - 誤診防線：HTTP 狀態碼只在有 `HTTP`／`status`／`code`／`error` 等上下文時匹配（`seed 503 invalid`、`Failed to allocate 403 MiB` 不會被當成狀態碼）；Windows 錯誤同時支援 `WinError N`、`[error N]` 與 `(win32 error N)`。
 - `catalog()`／`lookup(code)`／`CATEGORIES`：給查表 API 與測試。
 
-### 2.2 覆蓋類別（目前 52 條）
+### 2.2 覆蓋類別（目前 53 條）
 
 | 類別 | 例子（代碼） |
 | --- | --- |
 | 顯存／系統記憶體 | `vram_oom`（抓 free/total GiB）、`memory_allocation_failed`、`scratch_overflow`、`winerror_1455`、`winerror_8`、`system_ram_oom` |
-| 模型權重／LoRA／量化 | `shape_mismatch_text_encoder`、`shape_mismatch_vae`、`shape_mismatch_checkpoint`（含 `has shape […], expected […]`）、`missing_tensor`、`lora_not_found`、`lora_incompatible`、`quant_requires_blackwell`、`tokenizer_missing`、`text_encoder_missing`、`checkpoint_not_found`、`preset_not_found`、`doctor_missing_components` |
+| 模型權重／LoRA／量化 | `shape_mismatch_text_encoder`、`shape_mismatch_vae`、`shape_mismatch_checkpoint`（含 `has shape […], expected […]`）、`trim_checkpoint_unsupported`（`no tensor blocks.42`／42-block trim／缺主 block；含 `lora` 文字時讓位給 `missing_tensor`）、`missing_tensor`、`lora_not_found`、`lora_incompatible`、`quant_requires_blackwell`、`tokenizer_missing`、`text_encoder_missing`、`checkpoint_not_found`、`preset_not_found`、`doctor_missing_components` |
 | 尺寸／幀數／時長 | `frames_not_17k_plus_5`、`extend_frames_invalid`（39+51k）、`size_not_multiple_of_32`、`size_out_of_range`、`fps_invalid`、`duration_too_long` |
 | 參數互斥 | `windowed_cfg_conflict`、`guidance_requires_cfg`、`upscaler_conflict`、`speed_option_conflict`、`controlnet_conflict`、`dub_requires_video`、`payload_schema_mismatch` |
 | 路徑／Windows 系統錯誤 | `windows_non_ascii_path_1113`、`port_conflict_or_reserved`（10013/10048）、`winerror_32`、`winerror_5`、`winerror_112`、`winerror_2`、`winerror_3`、`path_not_found` |

@@ -274,7 +274,7 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 第一階段只加 helper；第二階段（本節）把 P0-3／P1-1／P1-2／P1-3／P1-4 接進
 `engine/tela.py`、`engine/tela_serve.py`、`engine/tela_preflight.py`、
 `generation/**`、`jobs/scheduler.py`、`production/**`。所有接線都保持
-**mock 引擎與既有 API 契約不變**（既有 1448+ 測試全綠）。
+**mock 引擎與既有 API 契約不變**（合併 main（PR #70/#71/#73）後 1468+ 測試全綠）。
 
 ### 8.1 新增／修改檔案
 
@@ -364,4 +364,4 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 
 - `.venv/bin/python -m ruff check .` → All checks passed
 - `.venv/bin/python -m compileall -q app tests` → OK
-- `.venv/bin/python -m pytest -q` 完整 backend 連跑 2 次 → **1448 passed, 3 skipped**（兩次相同；本階段新增 22 個整合測試；`mcp` SDK 已安裝，3 skip 為平台/環境條件 skip）。
+- `.venv/bin/python -m pytest -q` 完整 backend 連跑 2 次 → **1468 passed, 3 skipped**（兩次相同；merge `origin/main` @ `9a0b2a3` 後，含 #70/#71/#73 新測試；本階段新增 22 個整合測試；`mcp` SDK 已安裝，3 skip 為平台/環境條件 skip）。
