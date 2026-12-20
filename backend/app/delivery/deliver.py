@@ -26,6 +26,7 @@ from __future__ import annotations
 import copy
 import json
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -204,6 +205,39 @@ def _gate(gates: list, name: str, passed: bool, detail: dict[str, Any] | None = 
 
 def _check(checks: list, name: str, passed: bool, detail: dict[str, Any] | None = None) -> None:
     checks.append({"check": name, "passed": bool(passed), "detail": detail or {}})
+
+
+def _request_params(body) -> dict[str, Any]:
+    """Delivery request options that affect the receipt/deliverables."""
+
+    return {
+        "mode": body.mode,
+        "burn_in": bool(body.burn_in),
+        "include_stems": bool(body.include_stems),
+        "force_reassemble": bool(body.force_reassemble),
+        "note": body.note,
+    }
+
+
+def _stored_request_params(response: dict[str, Any]) -> dict[str, Any]:
+    """Read request options from a receipt (new explicit block or legacy fields)."""
+
+    stored = response.get("request_params")
+    if isinstance(stored, Mapping):
+        return dict(stored)
+    derived: dict[str, Any] = {}
+    if "mode" in response:
+        derived["mode"] = response.get("mode")
+    materialization = response.get("materialization")
+    if isinstance(materialization, Mapping):
+        burn = materialization.get("burn_in")
+        if isinstance(burn, Mapping) and "requested" in burn:
+            derived["burn_in"] = bool(burn.get("requested"))
+    if "include_stems" in response:
+        derived["include_stems"] = response.get("include_stems")
+    if "note" in response:
+        derived["note"] = response.get("note")
+    return derived
 
 
 def _latest_assembled_artifact(db, cut_id: str, cut_version: int) -> dict[str, Any] | None:
@@ -397,27 +431,29 @@ def _materialize(
 
     # -- stems -----------------------------------------------------------
     stems: list[dict[str, Any]] = []
+    lane_issues: list[dict[str, Any]] = []
     tracks = tracks_from_row(cut_row["tracks_json"])
-    if getattr(body, "include_stems", True):
-        stem_sources = {
-            str(item.get("track_type")): item
-            for item in (result.get("stems") or [])
-            if item.get("exists") and item.get("path") and Path(item["path"]).is_file()
-        }
-        if tracks:
-            for ref in tracks:
-                source = stem_sources.get(ref.type.value)
-                if source is None:
-                    issues.append(
-                        {
-                            "code": "stems_unavailable",
-                            "phase": "stems",
-                            "track_type": ref.type.value,
-                            "asset_id": ref.asset_id,
-                            "message": "no rendered stem for this audio lane",
-                        }
-                    )
-                    continue
+    include_stems = bool(getattr(body, "include_stems", True))
+    stem_sources = {
+        str(item.get("track_type")): item
+        for item in (result.get("stems") or [])
+        if item.get("exists") and item.get("path") and Path(item["path"]).is_file()
+    }
+    if tracks:
+        for ref in tracks:
+            source = stem_sources.get(ref.type.value)
+            if source is None:
+                lane_issues.append(
+                    {
+                        "code": "stems_unavailable",
+                        "phase": "stems",
+                        "track_type": ref.type.value,
+                        "asset_id": ref.asset_id,
+                        "message": "no rendered stem for this audio lane",
+                    }
+                )
+                continue
+            if include_stems:
                 stems.append(
                     {
                         "track_type": ref.type.value,
@@ -431,18 +467,20 @@ def _materialize(
                         "real": True,
                     }
                 )
-        elif runner is not None and assembled_path.is_file() and result["video"].get("decodable"):
-            stems.append(
-                {
-                    "track_type": "native",
-                    "asset_id": f"native:{cut_id}:v{cut_version}",
-                    "version": cut_version,
-                    "source_path": str(assembled_path),
-                    "extract": True,
-                    "placeholder": False,
-                    "real": True,
-                }
-            )
+    elif include_stems and runner is not None and assembled_path.is_file() and result["video"].get("decodable"):
+        stems.append(
+            {
+                "track_type": "native",
+                "asset_id": f"native:{cut_id}:v{cut_version}",
+                "version": cut_version,
+                "source_path": str(assembled_path),
+                "extract": True,
+                "placeholder": False,
+                "real": True,
+            }
+        )
+    if include_stems:
+        issues.extend(lane_issues)
 
     # -- subtitle burn-in -------------------------------------------------
     burn: dict[str, Any] = {"requested": bool(body.burn_in), "burned_in": False}
@@ -460,6 +498,7 @@ def _materialize(
             burn["ass_artifact_id"] = ass_artifact["id"]
     result["burn_in"] = burn
     result["stems"] = stems
+    result["lane_stem_issues"] = lane_issues
     result["reasons"] = issues
     if issues:
         result["status"] = "degraded"
@@ -480,6 +519,7 @@ def deliver_episode(
     request_id: str | None = None,
 ) -> dict[str, Any]:
     body = body or DeliverRequest()
+    request_params = _request_params(body)
     episode_id = ep_row["id"]
     series_id = ep_row["series_id"]
     series = series_row(db, series_id)
@@ -649,6 +689,29 @@ def deliver_episode(
                 mode=body.mode,
                 existing_delivery_id=response.get("delivery_id"),
             )
+        stored_params = _stored_request_params(response)
+        mismatches = {
+            key: {"receipt": stored_params[key], "requested": request_params[key]}
+            for key in request_params
+            if key in stored_params
+            and stored_params[key] is not None
+            and stored_params[key] != request_params[key]
+        }
+        if mismatches:
+            raise Error(
+                "delivery_params_mismatch",
+                409,
+                cut_id=cut_id,
+                cut_version=cut_version,
+                mismatches=mismatches,
+                requested_params=request_params,
+                receipt_params=stored_params,
+                receipt_delivery_id=response.get("delivery_id"),
+                message=(
+                    "a delivery receipt already exists for this cut version with "
+                    "different request parameters"
+                ),
+            )
         response["idempotent_replay"] = True
         return response
 
@@ -732,6 +795,38 @@ def deliver_episode(
             "assemble": materialization.get("assemble"),
         },
     )
+    lane_stem_issues = materialization.get("lane_stem_issues") or []
+    if strict and not body.include_stems and lane_stem_issues:
+        _check(
+            checks,
+            "stems",
+            False,
+            {
+                "count": 0,
+                "requested": False,
+                "lane_issues": lane_stem_issues,
+            },
+        )
+        for issue in lane_stem_issues:
+            reasons.append(
+                {
+                    "gate": "materialization",
+                    "code": issue.get("code", "stems_unavailable"),
+                    "message": issue.get("message") or issue.get("code"),
+                    "phase": issue.get("phase", "stems"),
+                    "details": issue,
+                }
+            )
+        raise Error(
+            "delivery_gate_failed",
+            409,
+            gates=gates,
+            checks=checks,
+            reasons=reasons,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            mode=body.mode,
+        )
 
     stamp = now_iso()
     delivery_version = (
@@ -848,12 +943,42 @@ def deliver_episode(
                 key: full_probe.get(key)
                 for key in ("decodable", "duration_sec", "frame_count", "has_video", "has_audio")
             }
+    burn_failed = bool(body.burn_in and not video_info["burned_in"])
+    burn_blocking = bool(strict and burn_failed)
     _check(
         checks,
         "video_deliverables",
-        video_info["real"] or degraded,
-        {"real": video_info["real"], "burned_in": video_info["burned_in"]},
+        (video_info["real"] or degraded) and not burn_blocking,
+        {
+            "real": video_info["real"],
+            "burned_in": video_info["burned_in"],
+            "burn_in_requested": bool(body.burn_in),
+            "burn_in_reason": burn_info.get("reason") if burn_failed else None,
+        },
     )
+    if burn_blocking:
+        burn_code = burn_info.get("reason") or "burn_in_failed"
+        reasons.append(
+            {
+                "gate": "materialization",
+                "code": burn_code,
+                "message": burn_info.get("message")
+                or f"subtitle burn-in failed ({burn_code})",
+                "phase": "burn_in",
+                "requested_burn_in": True,
+                "burn_in": copy.deepcopy(burn_info),
+            }
+        )
+        raise Error(
+            "delivery_gate_failed",
+            409,
+            gates=gates,
+            checks=checks,
+            reasons=reasons,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            mode=body.mode,
+        )
 
     atomic_write_text(srt_path, srt_text)
     atomic_write_text(ass_path, ass_text)
@@ -933,7 +1058,19 @@ def deliver_episode(
                 "metadata_size_bytes": len(meta_text.encode("utf8")),
             }
         )
-    _check(checks, "stems", all(not stem["placeholder"] for stem in stems_entries) or not stems_entries, {"count": len(stems_entries)})
+    stems_check_passed = (
+        all(not stem["placeholder"] for stem in stems_entries) or not stems_entries
+    ) and not lane_stem_issues
+    _check(
+        checks,
+        "stems",
+        stems_check_passed,
+        {
+            "count": len(stems_entries),
+            "requested": bool(body.include_stems),
+            "lane_issues": lane_stem_issues,
+        },
+    )
 
     def checksum_entry(path: Path) -> dict[str, Any]:
         info = file_info(path)
@@ -1046,6 +1183,7 @@ def deliver_episode(
         "degraded": degraded,
         "include_stems": bool(body.include_stems),
         "note": body.note,
+        "request_params": copy.deepcopy(request_params),
     }
     audit_report["materialization"] = {
         key: materialization.get(key)
@@ -1176,6 +1314,7 @@ def deliver_episode(
         "degraded": degraded,
         "include_stems": bool(body.include_stems),
         "note": body.note,
+        "request_params": copy.deepcopy(request_params),
         "cut": cut_summary(cut),
         "gates": gates,
         "checks": checks,
@@ -1336,6 +1475,7 @@ def deliver_episode(
         "degraded": degraded,
         "include_stems": bool(body.include_stems),
         "note": body.note,
+        "request_params": copy.deepcopy(request_params),
         "cut": cut_summary(cut),
         "gates": gates,
         "checks": checks,
@@ -1361,6 +1501,7 @@ def deliver_episode(
             "verification": {
                 "checked": verification["checked"],
                 "drifted": verification["drifted"],
+                "unverifiable_count": verification.get("unverifiable_count", 0),
                 "ok": verification["ok"],
             },
         },

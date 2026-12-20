@@ -455,12 +455,39 @@ def _latest_delivery_receipt(db, episode_id: str) -> dict[str, Any] | None:
 
 
 def verify_delivered_checksums(deliverables: dict[str, Any]) -> dict[str, Any]:
-    """Re-hash delivered files and report drift (read-only)."""
+    """Re-hash delivered files and report drift (read-only).
+
+    Entries without an ``expected_sha256`` (legacy receipts written before
+    manifest/checksums hashes were recorded, or placeholder metadata-only
+    stems) cannot be verified; they are reported under ``unverifiable`` and
+    never counted as drift.
+    """
 
     from .storage import file_info
 
     checked: list[dict[str, Any]] = []
     drifted: list[dict[str, Any]] = []
+    unverifiable: list[dict[str, Any]] = []
+
+    def verify_file(key: str, path: str, expected: Any) -> None:
+        info = file_info(path)
+        row = {
+            "key": key,
+            "path": path,
+            "exists": info["exists"],
+            "expected_sha256": expected,
+            "actual_sha256": info["sha256"],
+            "verifiable": expected is not None,
+            "matches": None,
+        }
+        checked.append(row)
+        if expected is None:
+            unverifiable.append(row)
+            return
+        row["matches"] = bool(info["exists"]) and info["sha256"] == expected
+        if not row["matches"]:
+            drifted.append(row)
+
     for key in (
         "full_subs",
         "full_nosubs",
@@ -473,55 +500,28 @@ def verify_delivered_checksums(deliverables: dict[str, Any]) -> dict[str, Any]:
         entry = deliverables.get(key)
         if not isinstance(entry, dict) or not entry.get("path"):
             continue
-        info = file_info(entry["path"])
-        row = {
-            "key": key,
-            "path": entry["path"],
-            "exists": info["exists"],
-            "expected_sha256": entry.get("sha256"),
-            "actual_sha256": info["sha256"],
-            "matches": bool(info["exists"]) and info["sha256"] == entry.get("sha256"),
-        }
-        checked.append(row)
-        if not row["matches"]:
-            drifted.append(row)
+        verify_file(key, entry["path"], entry.get("sha256"))
     for entry in deliverables.get("stems") or []:
         stem_path = entry.get("path") or entry.get("stem_path")
         if stem_path and not entry.get("placeholder"):
-            info = file_info(stem_path)
-            row = {
-                "key": f"stem:{entry.get('track_type')}",
-                "path": stem_path,
-                "exists": info["exists"],
-                "expected_sha256": entry.get("sha256"),
-                "actual_sha256": info["sha256"],
-                "matches": bool(info["exists"])
-                and info["sha256"] == entry.get("sha256"),
-            }
-            checked.append(row)
-            if not row["matches"]:
-                drifted.append(row)
+            verify_file(
+                f"stem:{entry.get('track_type')}", stem_path, entry.get("sha256")
+            )
         meta_path = entry.get("metadata_path")
         if not meta_path:
             continue
-        info = file_info(meta_path)
-        row = {
-            "key": f"stem_metadata:{entry.get('track_type')}",
-            "path": meta_path,
-            "exists": info["exists"],
-            "expected_sha256": entry.get("metadata_sha256"),
-            "actual_sha256": info["sha256"],
-            "matches": bool(info["exists"])
-            and info["sha256"] == entry.get("metadata_sha256"),
-        }
-        checked.append(row)
-        if not row["matches"]:
-            drifted.append(row)
+        verify_file(
+            f"stem_metadata:{entry.get('track_type')}",
+            meta_path,
+            entry.get("metadata_sha256"),
+        )
     return {
         "checked": len(checked),
         "drifted": len(drifted),
         "files": checked,
         "drift": drifted,
+        "unverifiable": unverifiable,
+        "unverifiable_count": len(unverifiable),
         "ok": not drifted,
     }
 

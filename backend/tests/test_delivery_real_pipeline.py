@@ -53,6 +53,37 @@ def _capabilities(client):
     return FfmpegRunner(client.tmp_path).capabilities()
 
 
+class _NoAssRunner:
+    """Delegate to a real runner but report no libass/ass filter."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.available = getattr(inner, "available", True)
+        self.ffmpeg_path = getattr(inner, "ffmpeg_path", None)
+        self.ffprobe_path = getattr(inner, "ffprobe_path", None)
+
+    def capabilities(self):
+        caps = dict(self._inner.capabilities())
+        caps["has_ass"] = False
+        caps["filters"] = [name for name in caps.get("filters") or [] if name != "ass"]
+        return caps
+
+    def supports_filter(self, name):
+        return name != "ass" and self._inner.supports_filter(name)
+
+    def run(self, argv, **kwargs):
+        return self._inner.run(argv, **kwargs)
+
+    def run_all(self, commands, **kwargs):
+        return self._inner.run_all(commands, **kwargs)
+
+    def probe(self, path):
+        return self._inner.probe(path)
+
+    def diagnostics(self):
+        return self._inner.diagnostics()
+
+
 # ---------------------------------------------------------------------------
 # Assemble: plan vs. structured unavailable vs. real execution
 # ---------------------------------------------------------------------------
@@ -494,6 +525,7 @@ def test_deliver_real_video_stems_audit_and_unified_audit_endpoint(dclient):
         assert checksum_files[deliverables[key]["relative"]] == _sha256(deliverables[key]["path"])
     assert body["checksums"]["verification"]["ok"] is True
     assert body["checksums"]["verification"]["checked"] == len(checksum_files)
+    assert body["checksums"]["verification"]["unverifiable_count"] == 0
     checks_passed = {check["check"]: check["passed"] for check in body["checks"]}
     assert checks_passed["materialization"] is True
     assert checks_passed["video_deliverables"] is True
@@ -603,12 +635,26 @@ def test_deliver_include_stems_false_omits_stems_and_persists_note(dclient):
     cut = _prepare_real_episode(dclient)
     delivered = dclient.post(
         f"{BASE}/episodes/{EP}/deliver",
-        json={"cut_id": cut["id"], "include_stems": False, "note": "video only"},
+        json={
+            "cut_id": cut["id"],
+            "mode": "strict",
+            "burn_in": False,
+            "include_stems": False,
+            "note": "video only",
+        },
     )
     assert delivered.status_code == 200, delivered.text
     body = delivered.json()
+    assert body["mode"] == "strict"
     assert body["include_stems"] is False
     assert body["note"] == "video only"
+    assert body["request_params"] == {
+        "mode": "strict",
+        "burn_in": False,
+        "include_stems": False,
+        "force_reassemble": False,
+        "note": "video only",
+    }
     deliverables = body["deliverables"]
     assert deliverables["stems"] == []
     delivery_dir = Path(deliverables["manifest"]["path"]).parent
@@ -633,6 +679,8 @@ def test_deliver_include_stems_false_omits_stems_and_persists_note(dclient):
     checks = {check["check"]: check for check in body["checks"]}
     assert checks["stems"]["passed"] is True
     assert checks["stems"]["detail"]["count"] == 0
+    assert checks["stems"]["detail"]["requested"] is False
+    assert checks["stems"]["detail"]["lane_issues"] == []
     assert checks["checksums"]["passed"] is True
     assert checks["checksums"]["detail"]["checked"] == 4
 
@@ -856,3 +904,85 @@ def test_delivery_audit_scope_auth_and_404(dclient):
     # Direct handler call (as existing delivery tests do) stays consistent.
     doc2 = delivery_audit_report(dclient)
     assert doc2["episode_id"] == EP and doc2["cut"]["id"] == cut["id"]
+
+
+def test_deliver_strict_include_stems_false_still_reports_missing_lane_stems(dclient):
+    require_ffmpeg(dclient.tmp_path)
+    cut = _prepare_real_episode(dclient)
+    assembled = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut["id"], "execute": True, "strict": True},
+    )
+    assert assembled.status_code == 200, assembled.text
+    for stem in assembled.json()["stems"]:
+        Path(stem["path"]).unlink()
+    strict = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": cut["id"], "mode": "strict", "include_stems": False},
+    )
+    assert strict.status_code == 409, strict.text
+    detail = strict.json()["details"]
+    assert detail["mode"] == "strict"
+    assert any(
+        reason["code"] == "stems_unavailable" and reason["phase"] == "stems"
+        for reason in detail["reasons"]
+    )
+    checks = {check["check"]: check for check in detail["checks"]}
+    assert checks["materialization"]["passed"] is True
+    assert checks["stems"]["passed"] is False
+    assert checks["stems"]["detail"]["requested"] is False
+    lane_issues = checks["stems"]["detail"]["lane_issues"]
+    assert {issue["track_type"] for issue in lane_issues} == {"dialogue", "music"}
+
+    # Auto mode omits stems as requested but still surfaces the missing lanes.
+    auto = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": cut["id"], "mode": "auto", "include_stems": False},
+    )
+    assert auto.status_code == 200, auto.text
+    body = auto.json()
+    assert body["deliverables"]["stems"] == []
+    checks = {check["check"]: check for check in body["checks"]}
+    assert checks["stems"]["passed"] is False
+    assert checks["stems"]["detail"]["lane_issues"]
+
+
+def test_deliver_strict_blocks_burn_in_failure_and_auto_stays_sidecar_only(dclient):
+    require_ffmpeg(dclient.tmp_path)
+    cut = _prepare_real_episode(dclient)
+    from app.delivery.ffmpeg_runner import FfmpegRunner
+
+    dclient.app.state.ffmpeg_runner = _NoAssRunner(FfmpegRunner(dclient.tmp_path))
+    strict = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": cut["id"], "mode": "strict", "burn_in": True},
+    )
+    assert strict.status_code == 409, strict.text
+    detail = strict.json()["details"]
+    assert detail["mode"] == "strict"
+    reason = detail["reasons"][0]
+    assert reason["gate"] == "materialization"
+    assert reason["code"] == "subtitle_burn_in_unsupported"
+    assert reason["phase"] == "burn_in"
+    checks = {check["check"]: check for check in detail["checks"]}
+    assert checks["materialization"]["passed"] is True
+    assert checks["video_deliverables"]["passed"] is False
+    assert checks["video_deliverables"]["detail"]["burned_in"] is False
+    assert (
+        checks["video_deliverables"]["detail"]["burn_in_reason"]
+        == "subtitle_burn_in_unsupported"
+    )
+
+    # Auto mode keeps the documented sidecar fallback and reports the reason.
+    auto = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": cut["id"], "mode": "auto", "burn_in": True},
+    )
+    assert auto.status_code == 200, auto.text
+    body = auto.json()
+    assert body["degraded"] is False
+    assert body["video"]["real"] is True
+    assert body["video"]["burned_in"] is False
+    assert body["video"]["note"] == "full_subs is the unsubtitled cut; see subtitles sidecars"
+    assert body["materialization"]["burn_in"]["reason"] == "subtitle_burn_in_unsupported"
+    assert body["deliverables"]["full_subs"]["burned_in"] is False
