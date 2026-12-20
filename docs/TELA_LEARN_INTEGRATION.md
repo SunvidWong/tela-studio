@@ -364,4 +364,4 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 
 - `.venv/bin/python -m ruff check .` → All checks passed
 - `.venv/bin/python -m compileall -q app tests` → OK
-- `.venv/bin/python -m pytest -q` 完整 backend 連跑 2 次 → **1468 passed, 3 skipped**（兩次相同；merge `origin/main` @ `9a0b2a3` 後，含 #70/#71/#73 新測試；本階段新增 22 個整合測試；`mcp` SDK 已安裝，3 skip 為平台/環境條件 skip）。
+- `.venv/bin/python -m pytest -q` 完整 backend 連跑 2 次 → **1469 passed, 3 skipped**（兩次相同；merge `origin/main` @ `9a0b2a3` 後，含 #70/#71/#73 新測試；本階段新增 23 個整合測試；`mcp` SDK 已安裝，3 skip 為平台/環境條件 skip）。
