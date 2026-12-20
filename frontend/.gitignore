@@ -31,3 +31,7 @@ pnpm-debug.log*
 
 # 測試輸出
 coverage/
+
+# Playwright
+playwright-report/
+test-results/
