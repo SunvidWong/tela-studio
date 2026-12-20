@@ -82,6 +82,7 @@ def _reconcile_cuts(
         "error": None,
         "tolerance_sec": None,
         "soft_transitions": [],
+        "near_threshold": [],
     }
     if media.video is None:
         checks.append(
@@ -110,6 +111,7 @@ def _reconcile_cuts(
     events["detector"] = detection.detector
     events["attempts"] = detection.attempts
     events["detected"] = detection.cuts
+    events["near_threshold"] = detection.near_threshold
     if detection.error:
         error_kind = detection.error_kind or ffmpeg.error_kind(detection.error) or "failed"
         error_message = ffmpeg.error_message(detection.error)
@@ -159,18 +161,48 @@ def _reconcile_cuts(
     ]
     detected = sorted(detection.cuts, key=lambda item: item["time_sec"])
     used_detected: set[int] = set()
+    near_candidates = sorted(detection.near_threshold, key=lambda item: item["time_sec"])
+    confirmed_near = [cut for cut in near_candidates if cut.get("confidence") == "confirmed"]
+    unconfirmed_near = [cut for cut in near_candidates if cut.get("confidence") != "confirmed"]
+    used_confirmed_near: set[int] = set()
+    used_unconfirmed_near: set[int] = set()
     rows: list[dict[str, Any]] = []
 
-    def _match(
+    def _find_match(
         cut_spec: Any,
+        candidates: list[dict[str, Any]],
+        used: set[int],
+        *,
+        primary_cuts: list[dict[str, Any]] | None = None,
     ) -> tuple[int | None, dict[str, Any] | None, dict[str, Any], int | None]:
         tolerance_here = _cut_tolerance(cut_spec, thresholds, fps)
         expected_frame = round(float(cut_spec.time_sec) * fps) if fps > 0 else None
         best_index: int | None = None
         best_key: tuple[float, float] | None = None
-        for index, cut in enumerate(detected):
-            if index in used_detected:
+        for index, cut in enumerate(candidates):
+            if index in used:
                 continue
+            if primary_cuts:
+                duplicate = False
+                for primary in primary_cuts:
+                    if tolerance_here["mode"] == "frames":
+                        candidate_frame = _cut_frame(cut, fps)
+                        primary_frame = _cut_frame(primary, fps)
+                        if (
+                            candidate_frame is not None
+                            and primary_frame is not None
+                            and abs(candidate_frame - primary_frame)
+                            <= float(tolerance_here["frames"]) + 1e-9
+                        ):
+                            duplicate = True
+                            break
+                    elif abs(float(cut["time_sec"]) - float(primary["time_sec"])) <= (
+                        float(tolerance_here["seconds"]) + 1e-9
+                    ):
+                        duplicate = True
+                        break
+                if duplicate:
+                    continue
             time_distance = abs(float(cut["time_sec"]) - float(cut_spec.time_sec))
             if tolerance_here["mode"] == "frames":
                 detected_frame = _cut_frame(cut, fps)
@@ -188,7 +220,12 @@ def _reconcile_cuts(
                 best_index = index
         if best_index is None:
             return None, None, tolerance_here, expected_frame
-        return best_index, detected[best_index], tolerance_here, expected_frame
+        return best_index, candidates[best_index], tolerance_here, expected_frame
+
+    def _match(
+        cut_spec: Any,
+    ) -> tuple[int | None, dict[str, Any] | None, dict[str, Any], int | None]:
+        return _find_match(cut_spec, detected, used_detected)
 
     def _row(
         label: str,
@@ -223,12 +260,17 @@ def _reconcile_cuts(
             "detected_timecode": format_timecode(float(match["time_sec"])) if match else None,
             "detected_frame": match_frame,
             "detected_score": match.get("score") if match else None,
+            "detected_confidence": match.get("confidence") if match else None,
+            "detected_near_threshold": bool(match.get("near_threshold")) if match else False,
+            "detected_confirmation": match.get("confirmation") if match else None,
             "offset_sec": round(offset, 6) if offset is not None else None,
             "offset_frames": offset_frames,
             "status": status,
             "message": message,
         }
 
+    near_rows: list[dict[str, Any]] = []
+    confirmed_near_matched = 0
     for index, cut_spec in enumerate(hard_expected):
         label = cut_spec.id or f"cut_{index + 1}"
         detected_index, match, tolerance_here, expected_frame = _match(cut_spec)
@@ -253,17 +295,66 @@ def _reconcile_cuts(
                 )
             )
         else:
-            rows.append(
-                _row(
+            near_index, near_match, _near_tol, expected_frame = _find_match(
+                cut_spec, confirmed_near, used_confirmed_near, primary_cuts=detected
+            )
+            if near_match is not None and near_index is not None:
+                used_confirmed_near.add(near_index)
+                confirmed_near_matched += 1
+                confirmation = near_match.get("confirmation") or {}
+                score = near_match.get("score")
+                score_text = f"{float(score):.3f}" if isinstance(score, (int, float)) else "n/a"
+                row = _row(
                     label,
                     cut_spec,
-                    None,
+                    near_match,
                     tolerance_here,
                     expected_frame,
-                    status=QAStatus.FAIL.value,
-                    message="expected cut not found within tolerance",
+                    status=QAStatus.PASS.value,
+                    message=(
+                        f"cut matched at frame {_cut_frame(near_match, fps)} via near-threshold "
+                        f"candidate (score {score_text}, SSIM drop {confirmation.get('ssim_drop')}, "
+                        f"frame diff {confirmation.get('frame_diff')}) confirmed by frame-change check"
+                    ),
                 )
-            )
+                row["matched_via"] = "near_threshold_confirmed"
+                rows.append(row)
+            else:
+                unconfirmed_index, unconfirmed_match, _tol, _frame = _find_match(
+                    cut_spec, unconfirmed_near, used_unconfirmed_near, primary_cuts=detected
+                )
+                if unconfirmed_match is not None and unconfirmed_index is not None:
+                    used_unconfirmed_near.add(unconfirmed_index)
+                    score = unconfirmed_match.get("score")
+                    score_text = f"{float(score):.3f}" if isinstance(score, (int, float)) else "n/a"
+                    near_row = _row(
+                        label,
+                        cut_spec,
+                        unconfirmed_match,
+                        tolerance_here,
+                        expected_frame,
+                        status=QAStatus.WARN.value,
+                        message=(
+                            f"near-threshold cut candidate at "
+                            f"{format_timecode(float(unconfirmed_match['time_sec']))} "
+                            f"(score {score_text}) could not be confirmed by frame-change check; "
+                            "manual review required (not reported as missing)"
+                        ),
+                    )
+                    near_rows.append(near_row)
+                    rows.append(near_row)
+                else:
+                    rows.append(
+                        _row(
+                            label,
+                            cut_spec,
+                            None,
+                            tolerance_here,
+                            expected_frame,
+                            status=QAStatus.FAIL.value,
+                            message="expected cut not found within tolerance",
+                        )
+                    )
     for index, cut_spec in enumerate(soft_expected):
         label = cut_spec.id or f"{cut_spec.transition}_{index + 1}"
         detected_index, match, tolerance_here, expected_frame = _match(cut_spec)
@@ -348,6 +439,11 @@ def _reconcile_cuts(
             f"{len(hard_failures)} expected cut(s) missing, {len(extras)} unexpected cut(s) "
             f"(detected {len(detected)}, expected {len(hard_expected)})"
         )
+    elif near_rows:
+        message = (
+            f"{matched} of {len(hard_expected)} hard cut(s) matched; "
+            f"{len(near_rows)} near-threshold cut candidate(s) require manual review"
+        )
     else:
         if default_tolerance["mode"] == "frames":
             message = (
@@ -356,18 +452,26 @@ def _reconcile_cuts(
             )
         else:
             message = f"all {len(hard_expected)} hard cut(s) matched within ±{tolerance * 1000:.1f} ms"
+        if confirmed_near_matched:
+            message += f" ({confirmed_near_matched} via confirmed near-threshold candidate(s))"
     checks.append(
         make_check(
             "scene_cuts",
             config.LAYER_STRUCTURE,
             "Scene cut reconciliation",
-            QAStatus.FAIL if failures else QAStatus.PASS,
+            QAStatus.FAIL if failures else (QAStatus.WARN if near_rows else QAStatus.PASS),
             expected={
                 "hard_cuts": len(hard_expected),
                 "soft_transitions": len(soft_expected),
                 "tolerance_mode": default_tolerance["mode"],
             },
-            actual={"detected_cuts": len(detected), "matched": matched, "detector": detection.detector},
+            actual={
+                "detected_cuts": len(detected),
+                "matched": matched,
+                "near_threshold_matched": confirmed_near_matched,
+                "near_threshold": len(near_rows),
+                "detector": detection.detector,
+            },
             tolerance={"cut_tolerance": default_tolerance},
             message=message,
             start_sec=first_failure.get("expected_sec") or first_failure.get("detected_sec") if first_failure else None,
@@ -376,6 +480,8 @@ def _reconcile_cuts(
             details={
                 "missing": len(hard_failures),
                 "extra": len(extras),
+                "near_threshold_matched": confirmed_near_matched,
+                "near_threshold": len(near_rows),
                 "attempts": detection.attempts,
             },
         )

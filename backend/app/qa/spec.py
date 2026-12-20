@@ -51,7 +51,10 @@ def _resolve_path(value: Any, base_dir: Path) -> str | None:
 
 def _parse_document(path: Path) -> Any:
     try:
-        text = path.read_text(encoding="utf8")
+        # ``utf-8-sig`` transparently strips a UTF-8 BOM (PowerShell 5.1 and
+        # some Windows editors write one by default) while still rejecting
+        # non-UTF-8 input such as UTF-16.
+        text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
         raise QAError(f"cannot read expected spec {path}: {exc}") from exc
     suffix = path.suffix.lower()

@@ -185,7 +185,7 @@ def load_baseline(path: str | Path) -> dict[str, Any]:
     if not source.is_file():
         raise QAError(f"baseline file not found: {source}")
     try:
-        data = json.loads(source.read_text(encoding="utf8"))
+        data = json.loads(source.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise QAError(f"cannot read baseline file {source}: {exc}") from exc
     if not isinstance(data, dict) or not isinstance(data.get("metrics"), dict):

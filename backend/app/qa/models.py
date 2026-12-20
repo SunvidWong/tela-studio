@@ -56,8 +56,21 @@ class Thresholds(BaseModel):
     cut_tolerance_frames: float = Field(default=config.DEFAULT_THRESHOLDS["cut_tolerance_frames"], ge=0)
     cut_tolerance_sec: float | None = Field(default=config.DEFAULT_THRESHOLDS["cut_tolerance_sec"], ge=0)
     scdet_threshold: float = Field(default=config.DEFAULT_THRESHOLDS["scdet_threshold"], gt=0)
+    scdet_low_threshold: float = Field(default=config.DEFAULT_THRESHOLDS["scdet_low_threshold"], gt=0)
+    cut_confirm_ssim_drop: float = Field(
+        default=config.DEFAULT_THRESHOLDS["cut_confirm_ssim_drop"], ge=0, le=1
+    )
+    cut_confirm_frame_diff: float = Field(
+        default=config.DEFAULT_THRESHOLDS["cut_confirm_frame_diff"], ge=0, le=1
+    )
+    cut_confirm_local_ratio: float = Field(
+        default=config.DEFAULT_THRESHOLDS["cut_confirm_local_ratio"], gt=0
+    )
     scenedetect_threshold: float = Field(default=config.DEFAULT_THRESHOLDS["scenedetect_threshold"], gt=0)
     frame_diff_threshold: float = Field(default=config.DEFAULT_THRESHOLDS["frame_diff_threshold"], gt=0, le=1)
+    frame_diff_low_threshold: float = Field(
+        default=config.DEFAULT_THRESHOLDS["frame_diff_low_threshold"], gt=0, le=1
+    )
     loudness_target_lufs: float = Field(default=config.DEFAULT_THRESHOLDS["loudness_target_lufs"])
     loudness_tolerance_lu: float = Field(default=config.DEFAULT_THRESHOLDS["loudness_tolerance_lu"], ge=0)
     true_peak_max_db: float = Field(default=config.DEFAULT_THRESHOLDS["true_peak_max_db"])

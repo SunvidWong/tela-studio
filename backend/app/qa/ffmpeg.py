@@ -656,6 +656,45 @@ def detect_cuts_scdet(
     return sorted(cuts, key=lambda item: item["time_sec"]), None
 
 
+def extract_gray_frames(
+    tooling: Tooling,
+    path: str,
+    *,
+    start_frame: int,
+    end_frame: int,
+    width: int = 64,
+    height: int = 36,
+    video_stream_index: int | None = None,
+    timeout: float | None = None,
+) -> tuple[list[bytes], str | None]:
+    """Decode an inclusive/exclusive frame window as tiny grayscale raw frames.
+
+    Used to confirm near-threshold cut candidates with a frame-to-frame visual
+    change metric (SSIM drop / frame difference) without shipping a heavyweight
+    image dependency.
+    """
+
+    if not tooling.ffmpeg_available:
+        return [], f"{_UNAVAILABLE_PREFIX}ffmpeg not found"
+    start = max(0, int(start_frame))
+    end = max(start + 1, int(end_frame))
+    vf = (
+        f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS,"
+        f"scale={int(width)}:{int(height)}:flags=area,format=gray"
+    )
+    cmd = [*_ffmpeg_base(tooling), "-i", path]
+    if video_stream_index is not None:
+        cmd += ["-map", f"0:{int(video_stream_index)}"]
+    cmd += ["-vf", vf, "-an", "-f", "rawvideo", "-"]
+    result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
+    frame_size = int(width) * int(height)
+    raw = result.stdout_bytes or b""
+    frames = [raw[index : index + frame_size] for index in range(0, len(raw) - frame_size + 1, frame_size)]
+    if not result.ok:
+        return [], process_failure(result, "frame confirmation", partial_count=len(frames))
+    return frames, None
+
+
 # ---------------------------------------------------------------------------
 # Audio: silence / loudness
 # ---------------------------------------------------------------------------
