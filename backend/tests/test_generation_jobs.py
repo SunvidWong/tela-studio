@@ -1346,3 +1346,205 @@ def test_serve_preset_attribution_rejects_checkpoint_mismatch(
     assert render["observed_checkpoint"] == "other_checkpoint.safetensors"
     assert render["observed_preset"] is None
     assert render["observed_lora"] is None
+
+
+def test_sampling_first_frame_data_uri_is_stored_as_digest(env):
+    env.fast_scheduler()
+    first_bytes = b"\x89PNG\r\n\x1a\n" + b"F" * 650_000
+    last_bytes = b"\xff\xd8\xff" + b"L" * 300_000
+    image_bytes = b"RIFFWEBP" + b"I" * 1024
+    first_uri = (
+        "data:image/png;name=ollie_first.png;base64,"
+        + base64.b64encode(first_bytes).decode("ascii")
+    )
+    last_uri = (
+        "data:image/jpeg;name=ollie_last.jpg;base64,"
+        + base64.b64encode(last_bytes).decode("ascii")
+    )
+    image_uri = (
+        "data:image/webp;base64," + base64.b64encode(image_bytes).decode("ascii")
+    )
+    submitted = env.post(
+        "writer",
+        "/renders",
+        key="sampling-first-frame-digest",
+        json={
+            "prompt": "I2VA first frame digest",
+            "frames": 24,
+            "fps": 24,
+            "audio": "none",
+            "sampling": {
+                "first_frame": first_uri,
+                "last_frame": last_uri,
+                "image": image_uri,
+                "steps": 6,
+                "denoise": 0.5,
+                "spark": True,
+            },
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    assert "data:image" not in submitted.text and len(submitted.text) < 5000
+    render_id, job_id = submitted.json()["render_id"], submitted.json()["job_id"]
+
+    stored_row = env.db_rows("SELECT sampling_json FROM gen_render WHERE id=?", (render_id,))[0]
+    assert "data:image" not in stored_row["sampling_json"]
+    assert len(stored_row["sampling_json"]) < 3000
+    stored_sampling = json.loads(stored_row["sampling_json"])
+    first_sha = hashlib.sha256(first_bytes).hexdigest()
+    last_sha = hashlib.sha256(last_bytes).hexdigest()
+    image_sha = hashlib.sha256(image_bytes).hexdigest()
+    assert stored_sampling["first_frame"] == {
+        "type": "data_uri",
+        "sha256": first_sha,
+        "bytes": len(first_bytes),
+        "content_type": "image/png",
+        "filename": "ollie_first.png",
+        "chars": len(first_uri),
+    }
+    assert stored_sampling["last_frame"]["sha256"] == last_sha
+    assert stored_sampling["image"]["sha256"] == image_sha
+    assert stored_sampling["steps"] == 6
+    assert stored_sampling["denoise"] == 0.5
+    assert stored_sampling["spark"] is True
+
+    job_row = env.db_rows("SELECT data_json FROM gen_job WHERE id=?", (job_id,))[0]
+    assert "data:image" not in job_row["data_json"]
+    assert "refstore://" in job_row["data_json"]
+    assert len(job_row["data_json"]) < 20_000
+
+    assert env.run_job().state == "succeeded"
+    mock = env.runtime.engines.entries["mock"].adapter
+    assert isinstance(mock, MockEngine)
+    engine_sampling = mock.specs[-1].sampling
+    assert engine_sampling["first_frame"] == first_uri
+    assert engine_sampling["last_frame"] == last_uri
+    assert engine_sampling["image"] == image_uri
+    assert engine_sampling["steps"] == 6
+    assert engine_sampling["denoise"] == 0.5
+    assert engine_sampling["spark"] is True
+
+    render_response = env.get("models", f"/renders/{render_id}")
+    assert "data:image" not in render_response.text
+    render = render_response.json()
+    assert render["sampling"] == stored_sampling
+    sidecar_path = env.runtime.output_dir / f"{render_id}.sidecar.json"
+    sidecar_text = sidecar_path.read_text(encoding="utf-8")
+    assert "data:image" not in sidecar_text
+    assert len(sidecar_text) < 12_000
+    sidecar = json.loads(sidecar_text)
+    assert sidecar["sampling"] == stored_sampling
+    engine_sidecar_text = (env.runtime.output_dir / f"{render_id}.json").read_text(
+        encoding="utf-8"
+    )
+    assert "data:image" not in engine_sidecar_text
+    assert len(engine_sidecar_text) < 12_000
+    job_response = env.get("models", f"/jobs/{job_id}")
+    assert "data:image" not in job_response.text
+    assert len(job_response.text) < 20_000
+    assert job_response.json()["render"]["sampling"] == stored_sampling
+
+    store_dir = env.runtime.output_dir / "refs"
+    assert (store_dir / f"{first_sha}.bin").read_bytes() == first_bytes
+    assert (store_dir / f"{last_sha}.bin").read_bytes() == last_bytes
+    assert (store_dir / f"{image_sha}.bin").read_bytes() == image_bytes
+    first_meta = json.loads((store_dir / f"{first_sha}.json").read_text())
+    assert first_meta["content_type"] == "image/png"
+    assert first_meta["filename"] == "ollie_first.png"
+
+
+def test_sampling_first_frame_digest_survives_retake(env):
+    env.fast_scheduler()
+    raw = b"\x89PNG\r\n\x1a\n" + b"R" * 80_000
+    uri = "data:image/png;name=first.png;base64," + base64.b64encode(raw).decode("ascii")
+    first = env.post(
+        "writer",
+        "/shots/s/render",
+        key="sampling-retake-1",
+        json={
+            "type": "video",
+            "prompt": "I2VA retake base",
+            "frames": 24,
+            "fps": 24,
+            "audio": "none",
+            "sampling": {"first_frame": uri, "steps": 6},
+        },
+    )
+    assert first.status_code == 202, first.text
+    first_id = first.json()["render_id"]
+    assert env.run_job().state == "succeeded"
+    sha = hashlib.sha256(raw).hexdigest()
+    first_render = env.get("reader", f"/renders/{first_id}").json()
+    assert first_render["sampling"]["first_frame"]["sha256"] == sha
+    mock = env.runtime.engines.entries["mock"].adapter
+    assert isinstance(mock, MockEngine)
+    assert mock.specs[-1].sampling["first_frame"] == uri
+
+    retake = env.post(
+        "writer",
+        "/shots/s/retake",
+        key="sampling-retake-2",
+        json={"type": "video", "prompt": "I2VA retake inherits first frame"},
+    )
+    assert retake.status_code == 202, retake.text
+    retake_id, retake_job_id = retake.json()["render_id"], retake.json()["job_id"]
+    new_job = env.db_rows("SELECT data_json FROM gen_job WHERE id=?", (retake_job_id,))[0]
+    job_text = new_job["data_json"]
+    assert "data:image" not in job_text
+    retake_spec_sampling = json.loads(job_text)["payload"]["spec"]["sampling"]
+    assert retake_spec_sampling["first_frame"].startswith("refstore://")
+    assert retake_spec_sampling["steps"] == 6
+    assert env.run_job().state == "succeeded"
+    assert mock.specs[-1].sampling["first_frame"] == uri
+    retake_render = env.get("reader", f"/renders/{retake_id}").json()
+    assert retake_render["sampling"] == first_render["sampling"]
+    assert env.render_sidecar(retake_id)["sampling"] == first_render["sampling"]
+
+    # Explicitly overriding sampling with a new data URI replaces the digest.
+    raw_new = b"\x89PNG\r\n\x1a\n" + b"N" * 40_000
+    new_uri = (
+        "data:image/png;name=new_first.png;base64,"
+        + base64.b64encode(raw_new).decode("ascii")
+    )
+    override = env.post(
+        "writer",
+        "/shots/s/retake",
+        key="sampling-retake-3",
+        json={
+            "type": "video",
+            "prompt": "I2VA retake new first frame",
+            "sampling": {"first_frame": new_uri, "steps": 4},
+        },
+    )
+    assert override.status_code == 202, override.text
+    override_id = override.json()["render_id"]
+    assert env.run_job().state == "succeeded"
+    assert mock.specs[-1].sampling["first_frame"] == new_uri
+    override_render = env.get("reader", f"/renders/{override_id}").json()
+    new_sha = hashlib.sha256(raw_new).hexdigest()
+    assert override_render["sampling"]["first_frame"]["sha256"] == new_sha
+    assert override_render["sampling"]["steps"] == 4
+    assert (env.runtime.output_dir / "refs" / f"{new_sha}.bin").read_bytes() == raw_new
+    assert "data:image" not in (
+        env.runtime.output_dir / f"{override_id}.sidecar.json"
+    ).read_text(encoding="utf-8")
+
+
+def test_invalid_sampling_data_uri_returns_422(env):
+    bad = env.post(
+        "writer",
+        "/renders",
+        key="bad-sampling-data-uri",
+        json={
+            "prompt": "bad first frame",
+            "frames": 24,
+            "fps": 24,
+            "refs": [],
+            "sampling": {"first_frame": "data:image/png;base64,@@@not-base64@@@"},
+        },
+    )
+    assert bad.status_code == 422, bad.text
+    payload = bad.json()
+    assert payload["code"] == "invalid_input"
+    assert "sampling" in str(payload["details"])
+    assert env.db_rows("SELECT id FROM gen_render") == []
