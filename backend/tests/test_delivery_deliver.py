@@ -19,6 +19,8 @@ from test_delivery_support import (
     seed_voice,
 )
 
+from app.delivery.audit import verify_delivered_checksums
+
 
 @pytest.fixture
 def dclient(tmp_path):
@@ -373,6 +375,13 @@ def test_deliver_success_manifest_audit_checksums_event_replay(dclient):
     )
     assert manifest_file["delivery_id"] == body["delivery_id"]
     assert manifest_file["cut"]["id"] == cut["id"]
+    assert manifest_file["request_params"] == body["request_params"] == {
+        "mode": "auto",
+        "burn_in": True,
+        "include_stems": True,
+        "force_reassemble": False,
+        "note": "ship it",
+    }
     assert manifest_file["review"]["q3"]["passed"] is True
     assert manifest_file["license"]["passed"] is True
     assert manifest_file["checksums"]["files"]["EP01.srt"] == _sha256(
@@ -394,6 +403,7 @@ def test_deliver_success_manifest_audit_checksums_event_replay(dclient):
     assert audit_file["dialogue_check"]["auto_reject"] is False
     assert audit_file["subtitles"]["available"] is True
     assert audit_file["license"]["passed"] is True
+    assert audit_file["delivery"]["request_params"] == body["request_params"]
     assert audit_file["checksums"]["files"]["EP01.srt"] == _sha256(
         deliverables["srt"]["path"]
     )
@@ -433,12 +443,36 @@ def test_deliver_success_manifest_audit_checksums_event_replay(dclient):
     assert replay_key.json()["delivery_id"] == body["delivery_id"]
     assert replay_key.json()["idempotent_replay"] is False
     replay_receipt = dclient.post(
-        f"{BASE}/episodes/{EP}/deliver", json={"cut_id": cut["id"]}
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": cut["id"], "note": "ship it"},
     )
     assert replay_receipt.status_code == 200
     assert replay_receipt.json()["idempotent_replay"] is True
     assert replay_receipt.json()["delivery_id"] == body["delivery_id"]
     assert replay_receipt.json()["version"] == 1
+    # A replay with different request options must not silently return the old
+    # receipt (including option mismatches like include_stems or note).
+    mismatched = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": cut["id"], "note": "ship it", "include_stems": False},
+    )
+    assert mismatched.status_code == 409, mismatched.text
+    mismatch_body = mismatched.json()
+    assert mismatch_body["code"] == "delivery_params_mismatch"
+    assert mismatch_body["details"]["mismatches"]["include_stems"] == {
+        "receipt": True,
+        "requested": False,
+    }
+    assert (
+        mismatch_body["details"]["receipt_delivery_id"]
+        == body["delivery_id"]
+    )
+    note_mismatch = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver", json={"cut_id": cut["id"]}
+    )
+    assert note_mismatch.status_code == 409
+    assert note_mismatch.json()["code"] == "delivery_params_mismatch"
+    assert "note" in note_mismatch.json()["details"]["mismatches"]
     with dclient.app.state.db.connect() as db:
         assert db.execute(
             "SELECT COUNT(*) FROM event WHERE type='episode.delivered'"
@@ -464,6 +498,41 @@ def test_deliver_success_manifest_audit_checksums_event_replay(dclient):
     assert second.status_code == 200, second.text
     assert second.json()["version"] == 2
     assert Path(second.json()["deliverables"]["manifest"]["path"]).parent.name == "v2"
+
+
+def test_verify_delivered_checksums_legacy_entries_without_sha_are_unverifiable(
+    dclient,
+):
+    manifest = Path(dclient.tmp_path) / "EP01_delivery_manifest.json"
+    manifest.write_text("{}", encoding="utf8")
+    checksums = Path(dclient.tmp_path) / "EP01_checksums.json"
+    checksums.write_text("{}", encoding="utf8")
+    full_subs = Path(dclient.tmp_path) / "EP01_full_subs.mp4"
+    full_subs.write_bytes(b"video")
+    legacy = {
+        "full_subs": {"path": str(full_subs), "sha256": _sha256(full_subs)},
+        "manifest": {"path": str(manifest)},
+        "checksums": {"path": str(checksums)},
+    }
+    result = verify_delivered_checksums(legacy)
+    assert result["ok"] is True
+    assert result["drifted"] == 0
+    assert result["checked"] == 3
+    assert result["unverifiable_count"] == 2
+    assert {row["key"] for row in result["unverifiable"]} == {
+        "manifest",
+        "checksums",
+    }
+    unverifiable_rows = [row for row in result["files"] if not row["verifiable"]]
+    assert all(row["matches"] is None for row in unverifiable_rows)
+
+    # Verifiable entries with a recorded sha still report drift as before.
+    legacy["full_subs"]["sha256"] = "0" * 64
+    drifted = verify_delivered_checksums(legacy)
+    assert drifted["ok"] is False
+    assert drifted["drifted"] == 1
+    assert drifted["drift"][0]["key"] == "full_subs"
+    assert drifted["unverifiable_count"] == 2
 
 
 def test_deliver_injected_review_querier_and_audit_report(dclient):
