@@ -84,6 +84,7 @@ function extractVlm(record: ReviewRecordOut): VlmReviewResultOut | null {
     summary: typeof evidence.summary === 'string' ? evidence.summary : null,
     suggested_verdict: suggested,
     shadow: evidence.shadow !== false,
+    authoritative: false,
     review_id: typeof evidence.review_id === 'string' ? evidence.review_id : null,
   };
 }

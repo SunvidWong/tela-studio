@@ -146,6 +146,7 @@ def invoke_shadow_runner(
             "suggested_verdict": suggested,
             "confidence": confidence,
             "shadow": True,
+            "authoritative": False,
             "review_id": repository.new_review_id(),
         }
     )

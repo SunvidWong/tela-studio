@@ -193,6 +193,7 @@ class VlmReviewResult(BaseModel):
     summary: str | None = None
     suggested_verdict: ReviewVerdict | None = None
     shadow: bool = True
+    authoritative: bool = False
     review_id: str | None = None
     usage: dict[str, Any] | None = None
     cost_microcredits: int | None = None

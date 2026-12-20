@@ -4260,6 +4260,7 @@ class MockTelaApi implements TelaApiClient {
       summary: '影子模式：僅記錄建議，不影響流程、不自動放行。',
       suggested_verdict: 'unsure',
       shadow: true,
+      authoritative: false,
       review_id: `rv_shadow_${Math.random().toString(16).slice(2, 8)}`,
     };
   }

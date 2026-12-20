@@ -680,6 +680,7 @@ def test_vlm_shadow_only_records_and_never_changes_review_state(api):
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["shadow"] is True
+    assert data["authoritative"] is False
     assert data["provider"] == "ollama"
     assert data["model"] == "llama3.2:11b"
     assert data["request_id"] == "vlm-req-1"

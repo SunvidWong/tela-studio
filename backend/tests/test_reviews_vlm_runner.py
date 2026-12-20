@@ -10,7 +10,7 @@ import pytest
 
 from app.core.auth import provision
 from app.core.errors import Error
-from app.providers.base import ProviderError
+from app.providers.base import ProviderError, ReconciliationRequired
 from app.providers.fake import FakeProvider
 from app.providers.ledger import Price
 from app.providers.routing import SeriesPolicy, Target, TaskRoute
@@ -246,6 +246,44 @@ def test_parse_vlm_output_failure_is_always_unsure_never_pass():
         assert result.suggested_verdict is None  # derived later, never pass here
 
 
+def test_parse_vlm_output_sanitizes_leaked_json_fragments():
+    # Real qwen3-vl runs leaked JSON fragments into timecode/summary strings.
+    text = json.dumps(
+        {
+            "checks": [
+                {
+                    "name": "character_count",
+                    "verdict": "pass",
+                    "reason": "one Ollie",
+                    "timecode": "}],",
+                    "confidence": 0.9,
+                },
+                {
+                    "name": "action_happened",
+                    "verdict": "unsure",
+                    "reason": ":[{",
+                    "timecode": "00:03-00:05",
+                    "confidence": 0.5,
+                },
+            ],
+            "summary": ":[{",
+        }
+    )
+    result = parse_vlm_output(
+        text,
+        provider="ollama",
+        model="qwen3-vl:8b",
+        request_id="req-leak",
+        checklist=["character_count", "action_happened"],
+    )
+    by_name = {check.name: check for check in result.checks}
+    assert by_name["character_count"].timecode is None
+    assert by_name["action_happened"].timecode == "00:03-00:05"
+    assert by_name["action_happened"].reason is None
+    assert result.summary == "VLM shadow suggestion recorded; human confirmation required"
+    assert result.authoritative is False
+
+
 # ---------------------------------------------------------------------------
 # ProviderVlmRunner (ProviderRouter / allowlist / ledger / snapshots)
 # ---------------------------------------------------------------------------
@@ -430,6 +468,34 @@ def test_provider_runner_provider_failure_and_secret_redaction(client, tmp_path)
     assert secret not in str(excinfo.value)
 
 
+def test_provider_runner_timeout_reports_provider_timeout_and_call_id(client, tmp_path):
+    _register_vision_provider(
+        client,
+        provider_id="slow-vl",
+        model="slow-model",
+        error=ReconciliationRequired("provider timeout"),
+    )
+    frame = _frame_file(tmp_path / "f0.jpg")
+    route = TaskRoute(
+        targets=(Target("slow-vl", "slow-model"),), local_only=True, timeout=1
+    )
+    runner = ProviderVlmRunner(
+        client.app.state.generation.providers, route=route
+    )
+    with pytest.raises(Error) as excinfo:
+        runner.review(
+            "r1",
+            vlm_runner.VlmReviewRequest(checklist=["character_count"], frames=[frame]),
+        )
+    assert excinfo.value.code == "provider_unavailable"
+    assert excinfo.value.status == 503
+    assert excinfo.value.details["reason"] == "provider_timeout"
+    assert excinfo.value.details["call_id"]
+    record = client.app.state.generation.providers.ledger.records()[-1]
+    assert record["status"] == "pending"
+    assert record["call_id"] == excinfo.value.details["call_id"]
+
+
 def test_provider_runner_snapshot_mismatch_is_reported(client, tmp_path):
     _register_vision_provider(client, snapshot="different-snapshot")
     frame = _frame_file(tmp_path / "f0.jpg")
@@ -543,6 +609,7 @@ def test_lazy_runner_env_config_via_api_records_shadow_and_usage(client, tmp_pat
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["shadow"] is True
+    assert data["authoritative"] is False
     assert data["provider"] == "fake" and data["model"] == "fake-vl"
     assert data["model_snapshot"] == "fake-vl"
     assert data["suggested_verdict"] == "unsure"  # default fake text "ok" is not JSON
@@ -602,6 +669,7 @@ def test_provider_runner_api_shadow_never_changes_pending_even_all_pass(client, 
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["suggested_verdict"] == "pass" and data["shadow"] is True
+    assert data["authoritative"] is False
     assert client.get(f"{BASE}/reviews/{pending.id}").json()["status"] == "pending"
     queue = client.get(f"{BASE}/reviews/queue?gate=Q2").json()
     assert [item["id"] for item in queue] == [pending.id]

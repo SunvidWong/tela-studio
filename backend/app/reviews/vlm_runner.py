@@ -328,9 +328,25 @@ def _clean_text(value: Any, limit: int = 500) -> str | None:
     if value is None:
         return None
     text = str(value).strip()
-    if not text:
+    if not text or not any(char.isalnum() for char in text):
         return None
     return text[:limit]
+
+
+_TIMECODE_JUNK = frozenset('{}[]<>\\"')
+
+
+def _clean_timecode(value: Any) -> str | None:
+    """Keep timestamp-like text; drop JSON structural fragments the model leaks."""
+
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or not any(char.isdigit() for char in text):
+        return None
+    if any(char in _TIMECODE_JUNK for char in text):
+        return None
+    return text[:64]
 
 
 def _clean_evidence(value: Any) -> dict[str, Any]:
@@ -361,7 +377,7 @@ def _normalize_check(raw: Any, fallback_name: str | None = None) -> VlmCheckResu
         verdict=_coerce_verdict(raw.get("verdict") or raw.get("status") or raw.get("result")),
         reason=_clean_text(raw.get("reason") or raw.get("message")),
         reason_code=_clean_text(raw.get("reason_code") or raw.get("code"), 120),
-        timecode=_clean_text(raw.get("timecode") or raw.get("timestamp"), 64),
+        timecode=_clean_timecode(raw.get("timecode") or raw.get("timestamp")),
         evidence=_clean_evidence(raw.get("evidence")),
         confidence=_coerce_bool_free_float(raw.get("confidence")),
     )
@@ -878,9 +894,19 @@ class ProviderVlmRunner:
                     "model_snapshot_mismatch", 502, reason="model_snapshot_mismatch"
                 ) from exc
             except ReconciliationRequired as exc:
-                raise Error(
-                    "provider_unavailable", 503, reason="reconciliation_required"
-                ) from exc
+                call_id = exc.args[0] if exc.args else None
+                cause = exc.__cause__
+                timeout_like = isinstance(cause, TimeoutError) or (
+                    "timeout" in str(cause).lower()
+                )
+                details: dict[str, Any] = {
+                    "reason": "provider_timeout"
+                    if timeout_like
+                    else "reconciliation_required"
+                }
+                if call_id:
+                    details["call_id"] = call_id
+                raise Error("provider_unavailable", 503, **details) from exc
             except (ProviderError, OSError, TimeoutError) as exc:
                 raise Error(
                     "provider_unavailable",

@@ -470,6 +470,7 @@ export interface VlmReviewResultOut {
   summary: string | null;
   suggested_verdict: ReviewVerdict | null;
   shadow: boolean;
+  authoritative: boolean;
   review_id: string | null;
 }
 
