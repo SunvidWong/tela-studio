@@ -2,7 +2,7 @@
 
 本文件以**實際程式碼**為準（`backend/app/main.py` 實際掛載的 routers 與各 `router.py`／`routes_*.py` 的路由定義），整理 REST `/api/v1` 端點、認證與 scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（`tela-studio`）與前端 live 模式。設計規格見 [`tela-h3-development-plan.md`](tela-h3-development-plan.md)；完成度與仍 mock 的範圍見 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md)。
 
-> 文件掃描基準：`main` @ `80f139e`（含 PR #35–#39 與 W4 一致性補強）。若之後新增路由，以 `backend/app/**` 與 `/openapi.json` 為準。
+> 文件掃描基準：`main` @ `e682e0e`（PR #45；含 PR #40–#45：M0 final、W4 consistency、W4 real smoke、deploy verify、W5 real adapters、M0 cleanup，以及 PR #32–#39）。實際路由統計：166 個 (method, path)、133 個 OpenAPI paths（含重複掛載／別名；`/openapi.json` 在 `main` @ `8244e66` Windows smoke 實測 133 paths）。若之後新增路由，以 `backend/app/**` 與 `/openapi.json` 為準。
 
 ## 1. 基本資訊
 
@@ -11,7 +11,7 @@
 | Base URL | `http://127.0.0.1:8000/api/v1`（`backend/app/core/config.py` 的 `Settings.port` 預設 **8000**，`TELA_PORT` 可覆寫；MCP client 預設 base URL 已對齊 **8000**，見 §6；計劃書舊值 7860 未採用） |
 | 服務進入點 | `backend/app/main.py` `create_app()`；`uvicorn app.main:app`（需在 `backend/` 或設 `PYTHONPATH`） |
 | 資料根目錄 | `Settings.data_root`：Windows 預設 `<tela-root>`，其他 OS 預設 `~/.tela`；`TELA_DATA_ROOT` 覆寫；`C:` 會被 validator 拒絕；DB 為 `<data_root>/studio.db` |
-| OpenAPI | FastAPI 預設 `/docs`、`/openapi.json`（Windows smoke 實測 OpenAPI 3.1.0，title `Tela Studio`，version `0.1.0`） |
+| OpenAPI | FastAPI 預設 `/docs`、`/openapi.json`（Windows smoke 實測 OpenAPI 3.1.0，title `Tela Studio`，version `0.1.0`，**133 paths**） |
 | 免認證端點 | 僅 `GET /api/v1/health` 回 `{"status":"ok"}`；其餘皆需 `Authorization: Bearer <token>` |
 | 綁定位址 | 設計上只綁 `127.0.0.1`；`admin` scope 強制 client host 為 `127.0.0.1`／`::1` |
 
@@ -82,7 +82,7 @@
 - Pydantic 驗證錯誤統一轉成 422 `invalid_input`，`details.fields` 為錯誤位置清單。
 - 每個回應都附 `X-Request-ID` header（`request_id` middleware），便於對 log 與審計。
 
-常見 code：`unauthorized`(401)、`forbidden`(403)、`rate_limited`(429)、`not_found`(404)、`invalid_input`(422)、`invalid_key`(422)、`idempotency_conflict`(409)、`stale_version`(409)、`already_claimed`(409)、`lease_expired`(409)、`invalid_provenance`(422)、`q0_blocked`(409)、`prompt_required`(422)、`stale_tracks`(409)、`cut_frozen`／`cut_not_frozen`(409)、`empty_cut`(422)、`delivery_gate_failed`(409，含 `gates`／`reasons`)、`delivery_blocked`(409)、`gpu_busy`(409)、`exclusive_required`(422)、`already_decided`／`superseded_review`／`shadow_not_verdictable`／`review_not_pending`／`review_target_mismatch`(409，review verdict)、`self_review_forbidden`／`human_review_required`(403，review verdict)、`voice_consent_revoked`／`voice_consent_expired`(409)、`voice_consent_missing`／`voice_consent_expiry_required`／`voice_consent_expiry_invalid`／`voice_consent_scope_denied`(422)、`dataset_not_frozen`／`dataset_empty`／`negative_in_train_split`(409)、`evaluation_required`／`evaluation_below_threshold`／`trigger_word_conflict`／`skill_not_promoted`(409)、`approval_pending`(409)、`approval_rejected`(403)、`invalid_path`／`name_conflict`／`model_conflict`(409／422)、`payload_too_large`(413)、`lipsync_planned`(501)、`vlm_not_configured`／`vlm_unavailable`／`provider_unavailable`(503)、`data_egress_blocked`(403)、`budget_exceeded`(402)、`disk_usage_unavailable`(503)。
+常見 code：`unauthorized`(401)、`forbidden`(403)、`rate_limited`(429)、`not_found`(404)、`invalid_input`(422)、`invalid_key`(422)、`idempotency_conflict`(409)、`stale_version`(409)、`already_claimed`(409)、`lease_expired`(409)、`invalid_provenance`(422)、`q0_blocked`(409)、`prompt_required`(422)、`engine_disabled`(409)、`job_not_cancellable`(409)、`stale_tracks`(409)、`stale_cuts`(409)、`cut_frozen`／`cut_not_frozen`(409)、`empty_cut`(422)、`invalid_track`(422)、`missing_track`(422)、`delivery_gate_failed`(409，含 `gates`／`reasons`)、`delivery_blocked`(409)、`gpu_busy`(409)、`exclusive_required`(422)、`already_decided`／`superseded_review`／`shadow_not_verdictable`／`review_not_pending`／`review_target_mismatch`(409，review verdict)、`self_review_forbidden`／`human_review_required`(403，review verdict)、`voice_consent_revoked`／`voice_consent_expired`(409)、`voice_consent_missing`／`voice_consent_expiry_required`／`voice_consent_expiry_invalid`／`voice_consent_scope_denied`(422)、`dataset_not_frozen`／`dataset_empty`／`negative_in_train_split`(409)、`evaluation_required`／`evaluation_below_threshold`／`trigger_word_conflict`／`skill_not_promoted`(409)、`approval_pending`(409)、`approval_rejected`(403)、`invalid_path`／`name_conflict`／`model_conflict`(409／422)、`payload_too_large`(413)、`lipsync_planned`(501)、`vlm_not_configured`／`vlm_unavailable`／`provider_unavailable`(503)、`data_egress_blocked`(403)、`budget_exceeded`(402)、`disk_usage_unavailable`(503)。W5 真實 adapter 新增：`adapter_not_configured`(503)、`adapter_egress_blocked`(403)、`provider_timeout`(504；音樂／配音 job 則為 201 failed)、`adapter_output_too_large`(413)、`adapter_invalid_output`／`provider_http_error`(502)、`adapter_cancelled`(409)；training command 失敗在 training job 為 `failed`＋`error_code`（如 `trainer_not_configured`、`trainer_timeout`、`artifact_missing`、`cancelled`），evaluator／baker 端點則為 structured `Error`（`*_not_configured`／`*_unavailable` 503、`base_checkpoint_missing`／`bake_output_missing`／`bake_cancelled` 409、其他 502）。
 
 ### 3.5 分頁
 
@@ -167,6 +167,8 @@
 | GET | `/usage` | read | 用量彙總（query `provider`／`task`／`episode`／`status`） |
 
 > generation 相關 env：`TELA_GENERATION_WORKER`（預設 off）、`TELA_GENERATION_WORKER_INTERVAL`（0.1s）、`TELA_ENGINE_URL`（預設 `http://127.0.0.1:8765`，tela 0.5.20 serve 預設 port）、`TELA_TELA_ENABLED`（預設 off）、`TELA_API_KEY`、`TELA_API_KEY_HEADER`、`TELA_DOCTOR_EXECUTABLE`／`TELA_ENGINE_DOCTOR`（預設 `<tela-root>\tools\tela\bin\tela.exe`）、`TELA_ALLOW_LEGACY_RENDER`（預設關；`/render` 已 deprecated）。詳見 `backend/app/generation/README.md`。
+>
+> 真機補充（W4 real smoke，`main` @ `136fe55`）：`tela` 0.5.20 的 `/v1/videos`、`/v1/images/generations`、SSE、`DELETE /v1/videos/{id}`（queued／in_progress／completed 都成功）、`/free`（約 16.1s，無 `freed_mb`）與 `TelaAdapter.render` 端到端皆已實測；`POST /jobs/{id}/cancel` 的 cancel race 已修正（等待 bounded `cancel_grace` 並回最終狀態）。長片 12.25s／整集與預設 preset v1.3 仍未跑（改用 P: presets）。
 
 ### 4.4 一鍵製作（`backend/app/production/router.py`）
 
@@ -192,6 +194,7 @@
 - Gate 語意：`Q0` 擋渲染（來源憑證、`h3-prompt-writing`、12.25s 時間軸結構）；`Q3` 擋交付（`GATE_BLOCKS`／`GATE_BLOCKS_DELIVERY`）。`Q1` 影片技術檢查（ffprobe）、`Q1a` 音訊技術檢查（`app.audio.qa.check_audio_q1a`，需 ffprobe／ffmpeg）。
 - 自動化：`reviews/automation.py` 在 render 成功後建立／重用 Q1、Q1a 與 pending Q2；`TELA_REVIEWS_AUTOMATION`（預設 on）控制自動建立，`TELA_REVIEWS_AUTO_VLM_SHADOW`（預設 off）控制是否自動附加影子 VLM。影子證據永不改 Q2 狀態。
 - VLM 設定：優先 persisted `review.vlm` route，其次 `TELA_VLM_PROVIDER`＋`TELA_VLM_MODEL`（可選 `TELA_VLM_MODEL_SNAPSHOT`、`TELA_OLLAMA_URL`）；外部供應商需 `TELA_VLM_ALLOW_ONLINE=1` 且列入 `TELA_VLM_ALLOWED_PROVIDERS`（預設拒絕）。其他：`TELA_VLM_MAX_FRAMES`（預設 6）、`TELA_VLM_TIMEOUT`（60s）、`TELA_VLM_KEEP_ALIVE`（`5m`）、`TELA_VLM_BASE_URL`、`TELA_VLM_API_KEY_ENV`（預設 `TELA_VLM_API_KEY`）。
+- 真機補充：real smoke 已用 `OllamaProvider.chat(messages, "qwen3-vl:8b", frames=[512x512 PNG])` 直連本地 Ollama 成功（166.99s、usage 1045/372、描述正確；chat 12.98s）；`/renders/{id}/vlm-review` 的完整影子流程與線上 VLM 真 key 尚未在主機演練。
 
 ### 4.6 剪輯／後期／交付（`backend/app/delivery/routes.py`）
 
@@ -251,11 +254,11 @@
 
 - `POST /approvals` 的 `Requester` = `produce|voice|train`；`GET /approvals` 為 `read`，但審批決策（approve/reject）需 `admin` 且僅本機（loopback）。
 - 同意 scope 允許值：`dubbing`、`clone`、`training`、`marketing`、`all`（`audio_api/consent.py`）。聲音卡在 dubbing／clone 時會檢查 `consent_valid`；撤銷或到期會阻擋並在 delivery gate 列出原因。
-- **真實 adapter（W5，預設仍 mock）**：`TELA_AUDIO_ADAPTER_MODE`（或每能力 `TELA_<CAP>_ADAPTER_MODE`）=`mock|http|command`；HTTP／command 細節、env、SecretRef、外送封鎖、ACE-Step/Qwen3-TTS/VoxCPM2 範例見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3.3。`POST /dubbing/jobs` 在真實 TTS 模式下以實際 duration 做 fit，回應 `results[].audio`（`path`／`sha256`／`size_bytes`／`adapter_mode`，mock 為 `null`）、`results[].tts.words|cues`，`stems[]` 真實行檔為 `status=ready`＋`sha256`，sidecar `placeholder=false`；`/voices:design` 真實 adapter 音檔存 `<data_root>/library/voices/<voice_id>_design.<ext>` 並回 `voice_design.audio_path`／`audio_sha256`；`voice_clone` 核准後音檔存 `..._clone.<ext>` 於 `metadata.clone.audio_path`／`audio_sha256`。錯誤 mapping：`adapter_not_configured` 503、`adapter_egress_blocked` 403、`provider_timeout` 504（音樂／配音 job 則為 201 failed 並在 `error` 明列 `provider_timeout`）、`adapter_invalid_output`／`provider_http_error` 502；音樂/配音的 runtime 失敗仍維持既有 201 failed job 行為。
+- **真實 adapter（W5，預設仍 mock；模型未安裝未真跑）**：`TELA_AUDIO_ADAPTER_MODE`（或每能力 `TELA_MUSIC_ADAPTER_MODE`／`TELA_SFX_ADAPTER_MODE`／`TELA_TTS_ADAPTER_MODE`／`TELA_VOICE_DESIGN_ADAPTER_MODE`／`TELA_VOICE_CLONE_ADAPTER_MODE`）=`mock|http|command`；HTTP／command 細節、env、SecretRef、外送封鎖、ACE-Step/Qwen3-TTS/VoxCPM2 範例見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3.3。`POST /dubbing/jobs` 在真實 TTS 模式下以實際 duration 做 fit，回應 `results[].audio`（`path`／`sha256`／`size_bytes`／`adapter_mode`，mock 為 `null`）、`results[].tts.words|cues`，`stems[]` 真實行檔為 `status=ready`＋`sha256`，sidecar `placeholder=false`；`/voices:design` 真實 adapter 音檔存 `<data_root>/library/voices/<voice_id>_design.<ext>` 並回 `voice_design.audio_path`／`audio_sha256`；`voice_clone` 核准後音檔存 `..._clone.<ext>` 於 `metadata.clone.audio_path`／`audio_sha256`。錯誤 mapping：`adapter_not_configured` 503、`adapter_egress_blocked` 403、`provider_timeout` 504（音樂／配音 job 則為 201 failed 並在 `error` 明列 `provider_timeout`）、`adapter_invalid_output`／`provider_http_error` 502、`adapter_output_too_large` 413、`adapter_cancelled` 409；音樂/配音的 runtime 失敗仍維持既有 201 failed job 行為。**ACE-Step 1.5／Qwen3-TTS／VoxCPM2／線上服務未安裝、未下載、未在 gpu-host 真跑；測試全部以 MockTransport／注入 runner／fake subprocess。**
 
 ### 4.8 訓練 Skill 工坊（`backend/app/training/router.py`）
 
-> 預設 `trainer`／`evaluator`／`baker`／`gpu_lease client` 仍為 deterministic fake adapters（`result.simulated=true`、placeholder checkpoint、`fake_tela_quantize`）；W5 加入可配置真實 command adapter 層（`TELA_TRAINING_ADAPTER=command` 或個別 `TELA_TRAINER_ADAPTER`／`TELA_EVALUATOR_ADAPTER`／`TELA_BAKER_ADAPTER`；env／契約見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3.3）。**實際外部 trainer／`tela quantize` 未安裝／未真跑**；command trainer job 成功時 `trainer_adapter` 記為 `command-trainer`、`metrics.simulated=false`、artifact/checkpoints `placeholder=false`；evaluator 回 `evaluator.command=true`（未設 `TELA_EVALUATOR_CMD` fallback fake）；`/training/skills/{id}/bake` 在 command 模式回 `planned`／`placeholder=false`（dry-run plan `kind=bake_plan`、`model_sha256=null`）或實際 baked checkpoint（輸出檔存在且 sha 相符），失敗為 409/503 structured code（`base_checkpoint_missing`、`baker_not_configured`、`bake_output_missing` 等）；approval gates（job／promote／export）不變。
+> 預設 `trainer`／`evaluator`／`baker`／`gpu_lease client` 仍為 deterministic fake adapters（`result.simulated=true`、placeholder checkpoint、`fake_tela_quantize`）；W5 加入可配置真實 command adapter 層（`TELA_TRAINING_ADAPTER=command` 或個別 `TELA_TRAINER_ADAPTER`／`TELA_EVALUATOR_ADAPTER`／`TELA_BAKER_ADAPTER`；env／契約見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3.3）。**實際外部 trainer（miles-diffusion／ai-toolkit／musubi／Unsloth）與 `tela quantize --lora` 未安裝／未真跑**；command trainer job 成功時 `trainer_adapter` 記為 `command-trainer`、`metrics.simulated=false`、artifact/checkpoints `placeholder=false`；evaluator 回 `evaluator.command=true`（未設 `TELA_EVALUATOR_CMD` fallback fake）；`/training/skills/{id}/bake` 在 command 模式回 `planned`／`placeholder=false`（dry-run plan `kind=bake_plan`、`model_sha256=null`）或實際 baked checkpoint（輸出檔存在且 sha 相符），失敗為 structured code（`trainer_not_configured`／`evaluator_not_configured`／`baker_not_configured`、`artifact_missing`、`base_checkpoint_missing`、`bake_output_missing` 等）；approval gates（job／promote／export）不變。
 
 | Method | Path | Scope | 說明 |
 | --- | --- | --- | --- |
@@ -278,7 +281,7 @@
 | GET | `/training/skills/{skill_id}` | read\|train\|admin | Skill 詳情 |
 | PATCH | `/training/skills/{skill_id}` | train\|admin | 編輯 metadata（trigger_word／strength／known_failures／notes／tags／license…；409 `trigger_word_conflict`／`stale_version`）(k) |
 | POST | `/training/skills/{skill_id}/promote` | train\|admin | 升為 promoted（409 `evaluation_required`／`evaluation_below_threshold`／`trigger_word_conflict`／`approval_pending`；403 `approval_rejected`）(k) |
-| POST | `/training/skills/{skill_id}/bake` | train\|admin | `tela quantize --lora` 烘焙（fake；409 `skill_not_promoted`）(k) |
+| POST | `/training/skills/{skill_id}/bake` | train\|admin | `tela quantize --lora` 烘焙（預設 fake baker；command 模式回 bake plan 或實際輸出，需 promoted；409 `skill_not_promoted`、structured `base_checkpoint_missing`／`baker_not_configured`／`bake_output_missing`）(k) |
 | POST | `/training/skills/{skill_id}/retire` | train\|admin | 退役 (k) |
 | GET | `/training/skills/{skill_id}/export` | train\|admin | 匯出（需通過 approval） |
 
@@ -322,6 +325,8 @@
 | GET | `/gpu/leases` | read\|admin | GPU 租約列表（`state`／`job_type`／`active`／`limit`；`expired` 由時間推算；token 只回 `lease_token_present`） |
 
 > `GET /library/assets/{id}/thumb`／`content` 與 `GET /assets/...` 皆需 Bearer；檔名／路徑皆限制在 `data_root` 內並回 `X-Content-Type-Options: nosniff`。Library 上傳與模型註冊的 `path` 僅接受 `data_root` 內相對路徑（越界 422 `invalid_path`）。
+>
+> 作業系統層（M0 final／cleanup）已把 C: 掃描 baseline（`<tela-root>\config\zero-c-scan-baseline.json`，2026-12-20T09:14:53）、`config\c-write-allowlist.json`（28 entries）與 `logs\m0-final\`、`logs\m0-cleanup\` 產生在主機；API 仍只讀摘要、不執行掃描或備份（`GET /system/c-scan` 的 `scan_executed` 仍為 false）。
 
 ### 4.10 Admin：API keys／Agent 連線／Assets／Audit（`backend/app/admin_api/**`）
 
@@ -376,8 +381,10 @@
 | `TELA_EVENT_RETENTION_DAYS` | `30` | `event` 表保留天數（最小 1；lifespan 啟動與週期清理使用） |
 | `TELA_EVENT_CLEANUP_INTERVAL_SEC` | `3600` | 事件清理週期秒數（可為小數）；`0` 停用週期 task（啟動仍先清一次） |
 | `TELA_AUDIO_ADAPTER_MODE`／`TELA_<CAP>_ADAPTER_MODE` | `mock` | audio/TTS/music/voice adapter 模式 `mock|http|command`（`<CAP>`＝`MUSIC`／`SFX`／`TTS`／`VOICE_DESIGN`／`VOICE_CLONE`）；可混合；HTTP/command 設定見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3.3 |
+| `TELA_<CAP>_API_URL`／`TELA_<CAP>_API_STYLE`／`TELA_<CAP>_API_KEY_SECRET`／`TELA_<CAP>_CMD`／`TELA_<CAP>_CMD_STDIN`／`TELA_<CAP>_TIMEOUT` | 無／TTS `openai` 其餘 `json`／無／無／off／`120` | W5 音訊 HTTP／command adapter 詳細設定（`<CAP>` 同上）；secret 用 SecretRef，可讀 env 或 `<data_root>/secrets/<name>`；command 為 JSON argv、不經 shell；完整列表見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3.3.2–§3.3.3 |
 | `TELA_AUDIO_ALLOW_ONLINE` | off | 音訊 HTTP adapter 是否允許公開 URL 外送（預設只允許 localhost／私有網段；拒絕回 403 `adapter_egress_blocked`） |
 | `TELA_TRAINING_ADAPTER`／`TELA_TRAINER_ADAPTER`／`TELA_EVALUATOR_ADAPTER`／`TELA_BAKER_ADAPTER` | `mock` | training adapter 模式 `mock|command`；`TELA_TRAINER_CMD`／`TELA_EVALUATOR_CMD`／`TELA_TELA_BIN` 等設定見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3.3 |
+| `TELA_TRAINER_CMD`／`TELA_TRAINER_WORKDIR`／`TELA_TRAINER_TIMEOUT`／`TELA_TRAINER_ENV_LOCK`／`TELA_EVALUATOR_CMD`／`TELA_TELA_BIN` | 無／`training/runs`／`86400`／無／無／Windows `<tela-root>\tools\tela\bin\tela.exe` | W5 training command adapter 設定（trainer default 收 stdin JSON、evaluator 未設 cmd fallback fake、baker 用 `tela quantize --lora`，`TELA_BAKER_DRY_RUN=1` 只回 plan）；完整列表見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §3.3.4 |
 | `TELA_TRAINING_GPU_LEASE` | `fake` | `core` 使用共用 `generation.gpu_manager` 的 exclusive 訓練租約；`fake` 維持 in-memory fake |
 
 > Windows 腳本層的 P: 變數（`TMP`、`HF_HOME`、`OLLAMA_MODELS`、`TELA_MODELS`、`TELA_CACHE`、`TELA_SPILL_DIR`、`NODE_COMPILE_CACHE` 等）見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md)。
@@ -464,7 +471,7 @@ tela-studio-mcp --transport stdio        # pyproject console script（安裝後�
 - **Vite dev proxy**（`frontend/vite.config.ts`）：`/api` 轉到 `VITE_BACKEND_TARGET` → `TELA_BACKEND_URL` → `http://127.0.0.1:${TELA_PORT || 8000}`；dev 同源免 CORS。
 - **CORS**：後端 `CORSMiddleware` allowlist 由 `TELA_CORS_ORIGINS` 解析（預設只允許 `http://localhost:5173` 與 `http://127.0.0.1:5173`）；`allow_headers`：`Authorization`、`Content-Type`、`Idempotency-Key`；`expose_headers`：僅 `X-Request-ID`（跨來源讀不到分頁 header，見 §3.5）。`admin` 端點經本機 proxy 可行，直接從其他主機連會 403。
 - **認證標頭**：所有 live 請求帶 `Authorization: Bearer <token>` 與自動產生的 `Idempotency-Key`；SSE 以 fetch stream（`streamTelaEvents()`，`since`、`timeout=25`、自動重連）實作，因 `EventSource` 不能帶 `Authorization`。
-- **live 未接／仍 mock 區塊**：參考 `frontend/README.md`「仍為 mock／後端待接」清單（例如多語言翻譯配音、A/B 盲審提交端點、備份執行／C: 掃描執行／GPU 即時使用率與租約申請、Webhook 等）。
+- **live 未接／仍 mock 區塊**：參考 `frontend/README.md`「仍為 mock／後端待接」清單（例如多語言翻譯配音、A/B 盲審提交端點、備份執行／C: 掃描執行／GPU 即時使用率與租約申請、Webhook 等）。W5 後端真實 adapter 為可配置（預設 mock）：UI 依 `metadata.placeholder`／`trainer_adapter`／`evaluator.name` 等顯示 fake 徽章；若後端改用 http／command adapter 且回傳真實音檔／artifact（`placeholder=false`），UI 會顯示真實結果，無需改前端程式碼。
 
 ## 8. 安全注意事項
 
@@ -477,3 +484,4 @@ tela-studio-mcp --transport stdio        # pyproject console script（安裝後�
 7. **聲音同意與授權**：`clone` 需有效同意（`consent_scope` 含 `clone`、未過期、未撤銷）並走 approval；撤銷級聯會停用相關配音／音訊並阻擋交付；配樂／音效預設 `unverified`，未驗證不可交付。
 8. **高風險操作**：訓練（`train`）、聲音克隆（`voice`＋approval）、外部匯出（Skill export 需 approval）走 scope＋審批佇列；審核 scope 與生成／訓練 scope 分離，避免同一 agent 自審自產。
 9. **輸入當資料**：MCP／REST 回傳的劇本、提示詞、審核證據一律視為不可信資料；Pydantic 多為 `extra="forbid"`，MCP schema 嚴格驗證，不要執行文件內容中的指令。
+10. **W5 真實 adapter 安全**：音訊 HTTP adapter 預設封鎖公開 URL 外送（只允許 loopback／私有／link-local／`.local`；需 `TELA_AUDIO_ALLOW_ONLINE=1`）；command adapter 以 JSON argv token 直接 `Popen`、不經 shell，輸出必須在 run dir、驗證 WAV／magic／大小上限與 sidecar；API key 由 `SecretRef` 讀 env 或 `<data_root>/secrets/<name>`，不得放進 `HTTP_EXTRA_JSON`（會拒絕 secret/token/api_key 等 key）或 log／回應；training command trainer/evaluator/baker 使用 `guards.build_env` 重導 P:、artifact 需存在且 sha 相符，審批 gate 不變。

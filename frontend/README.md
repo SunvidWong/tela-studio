@@ -1,4 +1,4 @@
-# Tela Studio 前端工作台（W4：Library／Assets／Voices／Skills／Operations live wiring）
+# Tela Studio 前端工作台（W4：Library／Assets／Voices／Skills／Operations live wiring；W5 無前端程式變更，僅文件對齊）
 
 Tela Studio 本地影片生產工作台的 React + Vite + TypeScript 前端，對齊 `docs/tela-h3-development-plan.md` v4.7（第七、九、十一、二十二節）與 integration branch `SunvidWong/w2-integration` 實際 `/api/v1` 後端路由。
 
@@ -10,7 +10,7 @@ Tela Studio 本地影片生產工作台的 React + Vite + TypeScript 前端，�
 
 ## 環境需求與指令
 
-- Node.js ≥ 20.19（Vite 7 需求）；本次實測：**Node v24.10.0 / npm 11.6.0**。
+- Node.js ≥ 20.19（Vite 7 需求）；W4 UI worktree 本機實測 **Node v24.10.0 / npm 11.6.0**；Windows 主機（W4 deploy verify）為 **Node v24.19.0 / npm 11.17.0**，build 成功。
 - 不需要後端即可開發／展示（mock 模式）。
 
 ```bash
@@ -175,9 +175,9 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 | --- | --- |
 | 資產庫 `LiveAssetsPage`（W4 後仍待接） | 角色卡／場景卡 CRUD、模型註冊（checkpoint／LoRA）、Library 上傳／列表／詳情／blob 預覽／license 驗證／軟刪除與 purge 已 live；仍缺：參考圖內容端點（目前只顯示 metadata／路徑）、角色 embedding 相似度（P1）、tela `quantize --lora` 烘焙端點（僅 training fake baker）、模型「設為預設」欄位／端點、章節／分類等擴充欄位 |
 | 剪輯時間線部分區塊 | `license_status` 確認已可用 `POST /library/assets/{id}/license`（在資產庫操作；時間線頁尚未整合快捷動作）、artifact 刪除、cut 片段縮圖／影片播放器（cut 只帶 `render_id`，要播放請到集數詳情查 render）、Resolve Bridge 腳本（`resolve_bridge.status=planned`，只做 FCPXML／EDL 匯出與讀回驗證） |
-| 音樂與音效部分區塊 | 真實 ACE-Step 1.5／線上供應商 adapter（目前 fake-ace-step／fake-sfx-step＋placeholder JSON）、音檔上傳、音樂庫標籤編輯、`license_status` 確認、loop／fade 與多候選（一次生成 2–4 首）、音訊試聽串流 |
-| 配音與聲音部分區塊 | 真實 Qwen3-TTS／VoxCPM2／線上 TTS／Dubbing provider（目前 fake adapters）、聲音卡 PATCH／同意 metadata 更新已 live；仍缺：同意文件上傳與 hash 自動計算、撤回單一同意紀錄、多語言翻譯配音、單句重跑、回聽 QA、`POST /audio/lipsync`（P1，501 planned） |
-| 訓練 Skill 工坊部分區塊 | 真實 trainer（miles-diffusion／ai-toolkit／musubi／Unsloth）與 GPU 配置、caption 編輯／item 編輯刪除、A/B 盲審提交端點、tela 升版回歸標記；Skill metadata PATCH 已 live；目前 trainer／evaluator／baker 皆 fake adapters（`result.simulated=true`、placeholder checkpoint、`fake_tela_quantize`） |
+| 音樂與音效部分區塊 | 真實 ACE-Step 1.5／線上供應商 adapter（**預設** fake-ace-step／fake-sfx-step＋placeholder JSON；W5 後端可配置 `http`／`command` adapter，但實際模型／服務未安裝未真跑）、音檔上傳、音樂庫標籤編輯、`license_status` 確認、loop／fade 與多候選（一次生成 2–4 首）、音訊試聽串流 |
+| 配音與聲音部分區塊 | 真實 Qwen3-TTS／VoxCPM2／線上 TTS／Dubbing provider（**預設** fake adapters；W5 可配置 `http`／`command`，實際模型未安裝未真跑）、聲音卡 PATCH／同意 metadata 更新已 live；仍缺：同意文件上傳與 hash 自動計算、撤回單一同意紀錄、多語言翻譯配音、單句重跑、回聽 QA、`POST /audio/lipsync`（P1，501 planned） |
+| 訓練 Skill 工坊部分區塊 | 真實 trainer（miles-diffusion／ai-toolkit／musubi／Unsloth）與 GPU 配置、caption 編輯／item 編輯刪除、A/B 盲審提交端點、tela 升版回歸標記；Skill metadata PATCH 已 live；trainer／evaluator／baker **預設** fake adapters（`result.simulated=true`、placeholder checkpoint、`fake_tela_quantize`）；W5 可配置 `TELA_TRAINING_ADAPTER=command`，但未安裝模型／未真跑 |
 | 總覽／設定部分區塊 | 磁碟用量、C: 掃描 baseline 摘要（status=unknown 不偽造）、備份摘要（none）與 gpu_lease 列表已 live；仍缺：GPU 即時使用率／顯存、C: 掃描執行、備份執行／還原驗證、GPU 租約申請／釋放、路徑 ACL 探測、審核規則模板、C: 守衛開關寫入端點；`GET /approvals`、`GET /api-keys`、`GET /agents/connections`、`GET /audit/events`、`GET /assets` 已接 |
 | 系列部分區塊 | 集數 10 階段逐階段狀態（`EpisodeSummary` 只回 `status`／`current_script_version`）、磁碟用量、批次排產 |
 | 集數詳情部分區塊 | 首幀圖片上傳／換首幀、asset 縮圖、播放器串流；cut／tracks 操作已移到剪輯時間線頁 |
@@ -189,7 +189,7 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 
 ### W4 仍為 mock／缺後端清單（live 模式明確標示，不偽造）
 
-- **仍 mock／缺後端**：Webhook（`POST /webhooks` 簽章與重試，上線版）、MCP server 狀態查詢端點與 OpenAPI 摘要 API（MCP 為獨立程序，非 FastAPI 路由）、多語言翻譯配音與時間重排、A/B 盲審提交端點、Resolve Bridge 時間線腳本（`resolve_bridge.status=planned`）、真實 trainer／evaluator／baker 與真實 TTS／音樂 adapters（目前 fake）、線上音樂／TTS 供應商、同意文件上傳與內容端點（僅 metadata）、參考圖內容端點、角色 embedding 相似度（P1）、artifact／render 刪除、備份執行與還原驗證、C: 掃描執行與告警歷史、GPU 即時使用率／顯存、GPU 租約申請／釋放、`POST /providers`／金鑰管理／預算調整、多卡 GPU 等。
+- **仍 mock／缺後端**：Webhook（`POST /webhooks` 簽章與重試，上線版）、MCP server 狀態查詢端點與 OpenAPI 摘要 API（MCP 為獨立程序，非 FastAPI 路由）、多語言翻譯配音與時間重排、A/B 盲審提交端點、Resolve Bridge 時間線腳本（`resolve_bridge.status=planned`）、真實 trainer／evaluator／baker 與真實 TTS／音樂 adapters（**預設 fake；W5 可配置 http／command 但模型未安裝未真跑**）、線上音樂／TTS 供應商、同意文件上傳與內容端點（僅 metadata）、參考圖內容端點、角色 embedding 相似度（P1）、artifact／render 刪除、備份執行與還原驗證、C: 掃描執行與告警歷史、GPU 即時使用率／顯存、GPU 租約申請／釋放、`POST /providers`／金鑰管理／預算調整、多卡 GPU 等。
 - **已移除的 mock**：總覽與設定頁的假磁碟數字、假 C: 掃描結果、假 GPU 使用率／租約、假備份狀態；資產庫的 mock 角色卡／場景卡／檢查點展示（live 模式改由 `/library/*` 真實端點載入，無資料即空狀態）；`Still mock` 區塊只剩純規劃文字（路徑規劃表、C: 守衛開關、音訊政策、審核規則、授權資訊）。
 
 ## 後端 admin_api 對照與限制（原 W4 UI 記錄；一致性項目已於後端 W4 Consistency 修正）
@@ -236,7 +236,7 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 - artifact 內容下載需要 `Authorization`；`<a href>` 直連不會帶 token，剪輯 artifacts 只提供路徑提示與 fetch 文字預覽；`/assets` 與 W4 `/library/assets` 的縮圖／內容皆為 fetch + Authorization → blob URL 預覽（含影片／音檔／圖片／文字／二進位下載），blob URL 生命週期由 `BlobUrlRegistry` 管理；token 永不放 URL。
 - 角色卡／場景卡參考圖只有 metadata 路徑（無內容端點）；Library 上傳以 base64 JSON 送出（25 MiB 預設上限、無 multipart 串流與進度條）；`?purge=true` 只允許 admin token（本機 REST），非 admin 會 403；模型註冊只讀 data_root 檔案 metadata，不搬移權重。
 - W4 Operations 皆為唯讀：C: 掃描沒有執行端點（status=unknown 不代表掃描通過）、備份沒有執行／還原驗證端點、GPU 即時使用率無端點、gpu_lease 無申請／釋放端點；總覽與設定頁不再顯示 mock 假資料。
-- 音訊／訓練相關的 adapter 目前皆為 deterministic fakes；UI 依回傳 metadata 顯示 fake 徽章，實際生成／訓練品質未驗證。
+- 音訊／訓練相關的 adapter **預設**仍為 deterministic fakes；W5 後端提供可配置的 `http`／`command` adapter，若後端啟用且回傳 `metadata.placeholder=false`／`metrics.simulated=false`，UI 會依 metadata 顯示真實結果或 fake 徽章；實際模型／訓練品質未在主機驗證。
 - live 審核中心沒有 mock 頁的鍵盤快捷鍵與模擬播放器；contact sheet 只顯示 URL。
 - 深淺主題／responsive 沿用原 CSS（`color-mix()` 需較新瀏覽器）。
 - 本工作只修改 `frontend/**`；未改 `backend/**`、`docs/**`、`README.md`、`scripts/**`，未 merge 任何 branch。
