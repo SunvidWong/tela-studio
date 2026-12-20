@@ -354,6 +354,31 @@ def test_serve_path_alias_failure_is_structured_warning_not_silent(ascii_tmp):
     )
 
 
+def test_cli_alias_does_not_rewrite_prompt_looking_like_path_flag(ascii_tmp):
+    ws = _win_workspace(ascii_tmp)
+    tokenizer = ws["work"] / "assets" / "qwen2-tokenizer"
+    tokenizer.mkdir(parents=True)
+    (ws["work"] / "輸出").mkdir()
+    prompt = f"--tokenizer={tokenizer}"
+    cli = TelaCliAdapter(
+        executable=str(ws["work"] / "tela.exe"),
+        runner=lambda args, env, timeout: (0, "ok", ""),
+        path_ops=FakeWinOps(),
+        platform="win32",
+        alias_root=ascii_tmp / "aliases",
+    )
+    cmd = cli.build_command(
+        RenderSpec(
+            prompt=prompt,
+            frames=294,
+            audio=AudioMode.NONE,
+            output_dir=str(ws["work"] / "輸出"),
+            output_name="clip",
+        )
+    )
+    assert cmd[cmd.index("--prompt") + 1] == prompt
+
+
 class _FakeStream:
     def __init__(self, chunks: list[bytes]) -> None:
         self.chunks = list(chunks)

@@ -309,7 +309,12 @@ class PathOps:
         link_raw = self.link_target(link_path)
         if link_raw is None:
             return False
-        return self.normcase(self.abspath(link_raw).replace("\\", "/").rstrip("/")) == self.normcase(
+        if os.path.isabs(link_raw):
+            resolved_link = link_raw
+        else:
+            link_parent = os.path.dirname(self.abspath(os.fspath(link_path)))
+            resolved_link = os.path.join(link_parent, link_raw)
+        return self.normcase(self.abspath(resolved_link).replace("\\", "/").rstrip("/")) == self.normcase(
             self.abspath(target).replace("\\", "/").rstrip("/")
         )
 

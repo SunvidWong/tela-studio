@@ -3050,9 +3050,20 @@ class TelaCliAdapter:
             "--spill-dir": ("spill_dir", False, True),
             "-o": ("output", True, False),
         }
+        # Flags whose following token is a plain value, not another option.
+        # Skipping them prevents a prompt like "--tokenizer=<dir>" from being
+        # mistaken for the --tokenizer path flag and rewritten.
+        value_only_flags = (
+            set(_CLI_EXTRA_FLAGS.values())
+            | set(_CLI_SAMPLING_FLAGS.values())
+            | {"--prompt", "--frames", "--seed", "--quant"}
+        ) - set(path_flags)
         index = 1
         while index < len(args):
             token = args[index]
+            if token in value_only_flags:
+                index += 2
+                continue
             flag = token
             inline_value: str | None = None
             if token.startswith("--") and "=" in token:

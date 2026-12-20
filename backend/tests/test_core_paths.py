@@ -851,3 +851,48 @@ def test_anchor_cleanup_helper_only_removes_links_targeting_test_root(tmp_path):
     assert _snapshot_anchor_names(tmp_path / "missing") is None
     assert _cleanup_new_test_anchors(tmp_path / "missing", before, test_root) == 0
     assert _cleanup_new_test_anchors(anchor_parent, None, test_root) == 0
+
+
+def test_anchor_cleanup_relative_targets_resolve_against_link_directory(
+    tmp_path, monkeypatch
+):
+    from conftest import _cleanup_new_test_anchors, _snapshot_anchor_names
+
+    test_root = tmp_path / "test"
+    inside = test_root / "aliases"
+    inside.mkdir(parents=True)
+    shared = tmp_path / "shared"
+    (shared / "aliases").mkdir(parents=True)
+    before = _snapshot_anchor_names(shared)
+    # Relative target "aliases" really points to shared/aliases (outside the
+    # test tmp_path), even when CWD is test_root/aliases would match by name.
+    relative_anchor = shared / "root-relative"
+    relative_anchor.symlink_to("aliases", target_is_directory=True)
+    inside_anchor = shared / "root-inside"
+    inside_anchor.symlink_to(inside, target_is_directory=True)
+    monkeypatch.chdir(test_root)
+
+    removed = _cleanup_new_test_anchors(shared, before, test_root)
+    assert removed == 1
+    assert os.path.lexists(relative_anchor)
+    assert not os.path.lexists(inside_anchor)
+
+
+def test_cleanup_anchor_rejects_relative_link_with_different_target(
+    ascii_tmp, monkeypatch
+):
+    ops = FakeWinOps()
+    base = ascii_tmp / "base"
+    physical_root = base / "目录"
+    physical_root.mkdir(parents=True)
+    anchor_parent = ascii_tmp / "anchors"
+    anchor_parent.mkdir()
+    (anchor_parent / "目录").mkdir()
+    anchor = anchor_parent / f"root-{paths._path_digest(ops.abspath(str(physical_root)), ops)}"
+    # The relative target "目录" resolves to anchors/目录, not base/目录 (or CWD).
+    os.symlink("目录", anchor, target_is_directory=True)
+    monkeypatch.chdir(base)
+    assert not ops.same_target(anchor, physical_root)
+    report = cleanup_anchor(physical_root, anchor_root=anchor_parent, ops=ops)
+    assert report.removed is False and report.reason == "anchor_target_mismatch"
+    assert os.path.lexists(anchor)

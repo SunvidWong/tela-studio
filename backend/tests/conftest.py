@@ -50,6 +50,8 @@ def _link_target_abs(path: Path) -> str | None:
     if not target:
         return None
     try:
+        if not os.path.isabs(target):
+            target = os.path.join(os.path.dirname(os.path.abspath(str(path))), target)
         return os.path.abspath(target)
     except (OSError, ValueError):
         return None
