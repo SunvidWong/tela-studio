@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from ..core.models import AudioPolicy
 
@@ -400,6 +400,14 @@ class PromptTaskCreate(BaseModel):
     type: Literal["video", "first_frame"] = "video"
     shot_ids: list[str] | None = Field(default=None, min_length=1, max_length=256)
     expected_script_version: int | None = Field(default=None, ge=0)
+    # Opt-in long-video windowing (P1-2).  Defaults keep the single-prompt
+    # work order byte-for-byte unchanged; when enabled and the timeline
+    # exceeds the single-generation limit the work order carries a
+    # ``windowing`` block with per-window prompts and the contract report.
+    windowed: bool = False
+    window_frames: int | None = Field(default=None, ge=1, le=14404)
+    window_overlap_frames: int = Field(default=39, ge=1, le=14404)
+    vram_gb: float | None = Field(default=None, gt=0, le=1000)
 
     @field_validator("shot_ids")
     @classmethod
@@ -410,6 +418,30 @@ class PromptTaskCreate(BaseModel):
             return None
         cleaned = _clean_list(value, dedupe=False)
         return [validate_id(item, field="shot_id") for item in cleaned]
+
+
+class WindowPlanRequest(BaseModel):
+    """Body for ``POST /api/v1/pipeline/window-plan`` (P1-2 pre-check)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_frames: int = Field(ge=1, le=14404)
+    fps: float = Field(default=24.0, gt=0, le=240)
+    window_frames: int | None = Field(default=None, ge=1, le=14404)
+    overlap_frames: int = Field(default=39, ge=1, le=14404)
+    vram_gb: float | None = Field(default=None, gt=0, le=1000)
+    windowed: bool = True
+    prompt: str | None = Field(default=None, max_length=200000)
+    beats: list[Beat] | None = Field(default=None, max_length=256)
+    segments: list[str] | None = Field(default=None, max_length=256)
+    source_prompt: str | None = Field(default=None, max_length=200000)
+    prompt_schema: str | None = Field(
+        default=None,
+        max_length=64,
+        validation_alias=AliasChoices("prompt_schema", "schema"),
+    )
+    continuation_style: Literal["zh", "en"] = "zh"
+    include_template: bool = False
 
 
 class PromptTaskOut(BaseModel):

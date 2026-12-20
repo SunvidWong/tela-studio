@@ -774,6 +774,7 @@ def _auto_write_prompt_for_shot(
         }
     payload = _work_order(row_dict)
     requirements = _prompt_requirements(row_dict)
+    windowing_block = payload.get("windowing") if isinstance(payload, Mapping) else None
     audio_policy = requirements["audio_policy"]
     series = ctx["series"]
     writer = _prompt_writer_for(request)
@@ -807,6 +808,8 @@ def _auto_write_prompt_for_shot(
         "episode": {"id": ctx["episode"]["id"]},
         "production_id": production_id,
     }
+    if isinstance(windowing_block, Mapping):
+        base_request["windowing"] = dict(windowing_block)
     draft, attempts, feedback = _draft_prompt_attempts(writer, base_request, row_dict)
     writer_info = prompt_writer.writer_identity(writer)
     if draft is None:
@@ -860,6 +863,15 @@ def _auto_write_prompt_for_shot(
             "audio_policy": audio_policy,
         }
     )
+    if isinstance(windowing_block, Mapping):
+        result["windowing"] = {
+            "windowed": bool(windowing_block.get("windowed")),
+            "window_count": windowing_block.get("window_count"),
+            "window_frames": windowing_block.get("window_frames"),
+            "overlap_frames": windowing_block.get("overlap_frames"),
+            "segment_count": len(windowing_block.get("segments") or []),
+            "contract_ok": (windowing_block.get("contract") or {}).get("ok"),
+        }
     if result.get("status") == "submitted":
         with database.connect() as db:
             updated = _fetch_prompt_task_full(db, task_id)

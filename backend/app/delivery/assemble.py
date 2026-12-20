@@ -36,6 +36,7 @@ from .ffmpeg_runner import (
 )
 from .ffmpeg_runner import PathPolicyError as RunnerPathError
 from .media_ops import media_summary, verify_audio, verify_clip
+from .metadata_flow import embed_artifact_metadata, metadata_payload
 from .repo import (
     append_event,
     append_stage_event,
@@ -621,6 +622,30 @@ def create_assemble_plan(
                     execution["executed"] = True
                     job_status = "succeeded"
 
+    if executed and runner is not None:
+        embedding_payload = metadata_payload(
+            schema_version=1,
+            artifact_kind="assembled_video",
+            job_id=job_id,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            episode_id=episode_id,
+            series_id=series_id,
+            audio_policy=policy,
+            expected_frames=expected_frames,
+            expected_duration_sec=round(expected_duration, 3),
+            fps=float(timeline.fps or 24.0),
+            embedded_at=now_iso(),
+        )
+        embedding = embed_artifact_metadata(
+            final_output, embedding_payload, runner=runner
+        )
+        execution["embedded_metadata"] = embedding
+        if embedding.get("status") == "failed":
+            warnings.append(
+                "embedded_metadata_failed:" + str(embedding.get("reason") or "unknown")
+            )
+
     media = {}
     stems_media: list[dict[str, Any]] = []
     if executed and runner is not None:
@@ -687,6 +712,7 @@ def create_assemble_plan(
         "tracks": resolved_tracks,
         "warnings": warnings,
         "execution": execution,
+        "embedded_metadata": execution.get("embedded_metadata"),
         "media": media,
         "stems": stems_media,
         "expected_frames": expected_frames,
@@ -726,6 +752,7 @@ def create_assemble_plan(
             "commands": execution["commands"],
             "probes": execution["probes"],
             "verification": execution["verification"],
+            "embedded_metadata": execution.get("embedded_metadata"),
             "media": media,
             "stems": stems_media,
             "warnings": warnings,
@@ -934,6 +961,7 @@ def create_assemble_plan(
         ],
         "executed": executed,
         "execution": execution,
+        "embedded_metadata": execution.get("embedded_metadata"),
         "issues": execution.get("reasons") or [],
         "retry_count": retry_count,
         "warnings": warnings,

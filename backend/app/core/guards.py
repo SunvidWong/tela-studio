@@ -39,7 +39,44 @@ NON_PATH_ENV = {
 }
 
 
-def build_env(data_root, base=None):
+def apply_ascii_path_env(
+    env,
+    *,
+    data_root=None,
+    alias_root=None,
+    anchor_root=None,
+    paths=None,
+    force=False,
+    ops=None,
+):
+    """Route known env path variables through the Windows ASCII alias layer.
+
+    POSIX hosts are a no-op (unless ``force=True``) because tela/ffmpeg open
+    UTF-8 paths natively there; on Windows the conversion matches
+    :func:`app.core.paths.prepare_tela_paths` / :func:`build_ascii_env`.
+    The input mapping is never mutated and unrelated keys are preserved
+    byte-for-byte.  Any alias-layer failure falls back to the original env.
+    """
+
+    original = dict(env)
+    if os.name != "nt" and not force:
+        return original
+    try:
+        from .paths import build_ascii_env
+
+        return build_ascii_env(
+            original,
+            paths=paths,
+            data_root=data_root,
+            alias_root=alias_root,
+            anchor_root=anchor_root,
+            ops=ops,
+        )
+    except Exception:  # pragma: no cover - defensive fallback
+        return original
+
+
+def build_env(data_root, base=None, *, ascii_paths=False, alias_root=None):
     root = Settings(data_root=data_root).data_root
     env = dict(os.environ if base is None else base)
     for name, relative in PATHS.items():
@@ -49,6 +86,8 @@ def build_env(data_root, base=None):
         path.mkdir(parents=True, exist_ok=True)
         env[name] = str(path)
     env.update(NON_PATH_ENV)
+    if ascii_paths:
+        env = apply_ascii_path_env(env, data_root=root, alias_root=alias_root)
     return env
 
 

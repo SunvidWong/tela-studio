@@ -247,30 +247,11 @@ merge = merge_keeps_plan(
 
 ---
 
-## 4. 與現有流程接線狀態與待整合點
+## 4. 與現有流程接線狀態（第一階段已接線）
 
-**目前狀態：模組與測試已完成，delivery 既有流程未改。**
+**第一階段整合已完成**，詳見 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md)。摘要：
 
-原因：`delivery.assemble` 在 ffmpeg 執行後立刻以輸出檔計算 sha256 / size、寫入 artifact / manifest / checksum，之後 `deliver` 還會再複製檔案、燒字幕、算 checksum 與 audit；若在既有流程直接插寫入 metadata，會改變輸出檔位元組，需要同步調整雜湊時機與所有既有 delivery 測試（含使用 fake runner 與 placeholder 的測試）。本任務要求不破壞既有 delivery tests、且不改核心大檔，因此先提供 helper，不強行預設開啟。
-
-建議後續接線步驟：
-
-1. **pipeline / prompt**：在分鏡轉長片提示詞（`production/prompt_writer.py` 或 Prompt Workshop 匯出）之後呼叫 `plan_windows(total_frames, window_frames)`；若窗口數 > 1，呼叫 `split_prompt_windows`（本地三欄用 `schema="pipeline"`，H3 六段用預設）並用 `contract_checks(..., source_prompt=原提示詞)` 做提交前預檢；需要外部 LLM 改寫時呼叫 `build_window_rewrite_template`。若 worker A 的 `engine/tela_frames.py` 同批合併，可用其 `plan_windows` 產生的幀數規則對照，本模組的 `WindowPlan`/`is_valid_frame_count` 契約與之相同（皆為 `17n+5`、重疊 39、末窗貼尾、步長 17 倍數），不依賴該分支即可運作。
-2. **generation / merge**：送出每個窗口前用 `merge_keeps_plan` 計算每段要保留的 `keep_frames`、裁頭 `trim_head_frames`、裁尾 `trim_tail_frames` 與 `audio_present`；合併時依 `all_audio` 決定是否帶音軌（或 `pad_missing_audio=True` 對無聲段補靜音）。合併可沿用 `delivery/assemble.py` 的 concat 骨架。
-3. **delivery 寫入內嵌 metadata**：在 `assemble` 成功產出 `final_output` 後、計算 `sha256`/`media_summary` 之前，若環境變數/設定（例如 `TELA_EMBED_METADATA=1`）開啟，呼叫 `write_mp4_metadata(final_output, final_output, payload)`，payload 放 job_id、cut_id、cut_version、series/episode、prompt 摘要、audio_policy、expected_frames、expected_duration_sec、時間戳（避免任何密鑰類欄位）；再重算 sha256/size。`deliver` 產出的 `full_subs` / `full_nosubs` 若也要帶 metadata，應在燒字幕/複製後以暫存檔方式寫入再計算 checksum。PNG 輸出（若有封面/縮圖）可用 `write_png_itxt(path, path, DEFAULT_PNG_KEY, json.dumps(payload, ensure_ascii=False))`。
-4. **讀回**：QA / reviews / API 讀成片參數時先試 `read_mp4_metadata` / `read_png_itxt`，`recognized=False` 或錯誤時退回 `.sidecar.json`；永不因缺少 metadata 讓原流程失敗。
-5. **Windows 真機注意**：Windows 路徑可能是中文（`<tela-root>`），ffmpeg/ffprobe 以 list argv 傳 Unicode 路徑通常可用，但仍需在 Windows 真機用含中文/空白路徑實測；`ffmpeg_bin`/`ffprobe_bin` 可由 `TELA_FFMPEG` / `TELA_FFPROBE` 指定。檔案鎖定時 `os.replace` 可能失敗，需在上層轉成可讀錯誤。本次只在 macOS 驗證（ffmpeg 9.0.1 真跑），Windows 真機尚未驗證。
-
----
-
-## 5. 與 PR #61 / #62 的關係
-
-本工作只新增：
-
-- `backend/app/pipeline/windowing.py`
-- `backend/app/delivery/embedded_metadata.py`
-- `backend/tests/test_pipeline_windowing.py`
-- `backend/tests/test_delivery_embedded_metadata.py`
-- `docs/TELA_WINDOWING_AND_METADATA.md`
-
-未修改 `engine/**`、`generation/**`、`main.py`、`audio/**`、`mastering/**`、`jobs/**`、`scheduler/**`、`mcp_server/**`、`rest_specs`、`config`、`tela-presets`、`docs/API_AND_MCP.md`、`docs/IMPLEMENTATION_STATUS.md`、`docs/OPERATIONS-P-WORKBENCH.md`，也未改 `pipeline/__init__.py` / `delivery/__init__.py`。因此與 OPEN 的 PR #61 / #62 沒有檔案重疊；若之後需要把函式 re-export 到 `pipeline/__init__.py` 或 `delivery/__init__.py`，可在合併後再做最小修改。
+1. **delivery 內嵌 metadata（`app.delivery.metadata_flow`）**：`assemble` 在 ffmpeg 驗證通過後、計算 `media_summary`（sha256/size）**之前**寫入 MP4 `comment`（env `TELA_EMBED_METADATA` 預設開啟，`0/false/no/off` 停用）；`deliver` 在 `full_subs`/`full_nosubs` 產出後、checksum 前寫入 delivery payload。fake runner/placeholder/degraded 會跳過並記 `status`/`reason`，真失敗回 `status="failed"` 並加 `warnings`。新端點 `GET /api/v1/episodes/{ep}/artifacts/{artifact_id}/embedded-metadata` 可讀回（讀不到退回 sidecar）。PNG helper `embed_png_metadata` 已備妥但 delivery 目前無 PNG 成片輸出。
+2. **pipeline / prompt 分窗**：新增 `app.pipeline.window_service.plan_prompt_windows` 與 `POST /api/v1/pipeline/window-plan`（單窗時 prompt 原樣不變；多窗呼叫 `split_prompt_windows`/`split_storyboard_windows` + `contract_checks`，回傳每窗 prompt/窗口 metadata/contract；非法輸入 422 `invalid_window_plan`/`invalid_prompt`/`window_contract_failed`/`window_segment_count_mismatch`，`windowed=False` 但超過單次上限回 409 `windowed_required`）。`POST /api/v1/episodes/{ep}/prompt-tasks` 支援 opt-in `windowed`/`window_frames`/`window_overlap_frames`/`vram_gb`，只有多窗才在 `payload.windowing` 寫入分段；`production` stage 結果若 task 有 `windowing` 會帶摘要。
+3. **仍待第二階段**：`generation/**`/`jobs/scheduler.py` 的真實多段生成與 `merge_keeps_plan` 合併裁尾、`engine/tela.py`/`tela_serve.py` 的 spawn env alias、`tela_caps` 合併 probe、Windows 真機中文/空白路徑與檔鎖驗證；清單見 `TELA_LEARN_INTEGRATION.md` §6。
+4. **與 PR #61 / #62 的關係**：第一階段未修改 `engine/tela.py`、`engine/tela_serve.py`、`engine/tela_messages.py`、`engine/tela_preflight.py`、`generation/**`、`main.py`、`docs/API_AND_MCP.md`、`docs/IMPLEMENTATION_STATUS.md`、`docs/OPERATIONS-P-WORKBENCH.md`、`docs/TELA_SERVE_AND_ERRORS.md`、`config/tela-presets/**`、`mcp_server/rest_specs.py`、`audio/mastering.py`、`jobs/scheduler.py` 與其保留測試；只修改 `delivery/**`、`pipeline/**`、`production/service.py`、`core/guards.py`、`engine/base.py` 與新測試/文件。

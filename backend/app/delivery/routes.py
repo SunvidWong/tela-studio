@@ -24,7 +24,9 @@ from .cuts import (
 )
 from .deliver import deliver_episode
 from .dialogue import run_dialogue_check
+from .ffmpeg_runner import resolve_runner
 from .impact import compute_impact
+from .metadata_flow import read_embedded_metadata
 from .migrations import ensure_schema
 from .models import (
     AssembleRequest,
@@ -411,6 +413,48 @@ def artifact_metadata_route(request: Request, ep: str, artifact_id: str, user: R
         item["url"] = artifact_url(ep, item["id"])
         item["download_url"] = item["url"]
         return item
+
+
+@router.get("/episodes/{ep}/artifacts/{artifact_id}/embedded-metadata")
+def artifact_embedded_metadata_route(
+    request: Request, ep: str, artifact_id: str, user: Reader
+):
+    """Read the embedded MP4 ``comment`` / PNG ``iTXt`` copy of an artifact.
+
+    The sidecar artifact metadata stays primary: when the embedded copy is
+    absent, unreadable or not our schema, the response marks
+    ``source="sidecar"`` and still returns the structured sidecar metadata.
+    """
+
+    database = _db(request)
+    with database.connect() as db:
+        episode_row(db, ep, user)
+        row = get_artifact_row(db, ep, artifact_id)
+        item = artifact_row_to_dict(row)
+    item["url"] = artifact_url(ep, item["id"])
+    item["download_url"] = item["url"]
+    path_value = item.get("path")
+    if not path_value:
+        raise Error("artifact_has_no_file", 404, artifact_id=artifact_id)
+    settings = _settings(request)
+    root = Path(settings.data_root).resolve()
+    target = Path(path_value).resolve()
+    if not target.is_relative_to(root):
+        raise Error("invalid_path", 422, path=path_value)
+    if not target.is_file():
+        raise Error("not_found", 404, artifact_id=artifact_id, path=path_value)
+    embedded = read_embedded_metadata(target, runner=resolve_runner(settings, request))
+    return {
+        "artifact_id": artifact_id,
+        "episode_id": ep,
+        "kind": item.get("kind"),
+        "version": item.get("version"),
+        "path": str(target),
+        "sha256": item.get("sha256"),
+        "source": "embedded" if embedded.get("recognized") else "sidecar",
+        "embedded": embedded,
+        "sidecar": item.get("metadata") or {},
+    }
 
 
 _MEDIA_TYPES = {

@@ -302,6 +302,7 @@ def _run_tool(
     unavailable_code: str,
     failed_code: str,
     tool_name: str,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
@@ -312,6 +313,7 @@ def _run_tool(
             timeout=timeout,
             check=False,
             shell=False,
+            env=dict(env) if env is not None else None,
         )
     except FileNotFoundError as exc:
         raise MetadataError(
@@ -347,6 +349,7 @@ def write_mp4_metadata(
     timeout: float = 120.0,
     ffmpeg_bin: str | None = None,
     max_bytes: int = MAX_COMMENT_BYTES,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Write *metadata* into the MP4 ``comment`` tag with stream copy.
 
@@ -379,6 +382,7 @@ def write_mp4_metadata(
             unavailable_code="ffmpeg_unavailable",
             failed_code="ffmpeg_failed",
             tool_name="ffmpeg",
+            env=env,
         )
         if proc.returncode != 0:
             raise MetadataError(
@@ -413,6 +417,7 @@ def read_mp4_metadata(
     *,
     ffprobe_bin: str | None = None,
     timeout: float = 30.0,
+    env: Mapping[str, str] | None = None,
 ) -> Mp4MetadataResult:
     """Read and parse the MP4 ``comment`` tag via ffprobe ``format_tags=comment``."""
 
@@ -429,6 +434,7 @@ def read_mp4_metadata(
         unavailable_code="ffprobe_unavailable",
         failed_code="ffprobe_failed",
         tool_name="ffprobe",
+        env=env,
     )
     if proc.returncode != 0:
         raise MetadataError(
