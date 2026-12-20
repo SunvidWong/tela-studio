@@ -125,8 +125,21 @@ class Scheduler:
     # -- public single-step API -----------------------------------------
     def claim_next(self) -> tuple[Job, GpuLease | None] | None:
         """Claim the best runnable job whose GPU request is admitted."""
+        deferred: set[str] = set()
         while True:
-            job = self.queue.claim_next(self.worker_id, last_group=self._last_group, accept=self.gate)
+            gate = self.gate
+            if deferred:
+                base_gate = self.gate
+
+                def gate(
+                    candidate: Job,
+                    base_gate: Callable[[Job], bool] | None = base_gate,
+                ) -> bool:
+                    if candidate.id in deferred:
+                        return False
+                    return base_gate is None or base_gate(candidate)
+
+            job = self.queue.claim_next(self.worker_id, last_group=self._last_group, accept=gate)
             if job is None:
                 return None
             if self.gpu is None or (job.vram_mb == 0 and job.gpu_mode == "shared"):
@@ -138,6 +151,7 @@ class Scheduler:
             if lease is not None:
                 return job, lease
             self.queue.defer(job.id, job.lease_token, self.config.defer_delay)
+            deferred.add(job.id)
 
     def heartbeat(self, job_id: str) -> Job:
         job = self.queue.store.get(job_id)

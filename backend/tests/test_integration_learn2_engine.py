@@ -789,6 +789,38 @@ def test_scheduler_retry_drops_first_frame_on_chain_failure(tmp_path):
     assert "first_frame" not in engine.specs[1].extra
 
 
+class _DenyGpu:
+    def acquire(self, request, ttl=None):
+        return None
+
+    def release(self, lease_id):  # pragma: no cover - not called
+        return None
+
+    def heartbeat(self, lease_id, ttl=None):  # pragma: no cover - not called
+        return True
+
+
+def test_scheduler_claim_next_does_not_reclaim_deferred_job(tmp_path):
+    from app.engine.mock import MockEngine
+
+    queue = JobQueue(InMemoryJobStore(), QueuePolicy(aging_interval=0, backoff_base=1))
+    sched = Scheduler(
+        queue,
+        {"mock": MockEngine()},
+        output_dir=tmp_path / "out",
+        gpu=_DenyGpu(),
+        config=SchedulerConfig(poll_interval=0.01, heartbeat_interval=0.02, defer_delay=0.0),
+        default_engine="mock",
+    )
+    job, _ = queue.submit(
+        {"spec": RenderSpec(prompt="x", frames=24).to_dict()}, vram_mb=14336
+    )
+    assert sched.claim_next() is None
+    current = queue.store.get(job.id)
+    assert current.state.value == "queued"
+    assert current.attempts == 0
+
+
 # --------------------------------------------------------------------------- P1-4 capability probing
 
 
