@@ -1755,7 +1755,7 @@ def master_media_loudness(
                 next_mode = "dynamic"
                 force_dynamic = True
             next_settings = attempt_settings
-            if next_mode == "dynamic":
+            if next_mode == "dynamic" and last_normalization_type != "dynamic":
                 next_settings = replace(
                     next_settings, target_lufs=resolved_settings.target_lufs
                 )

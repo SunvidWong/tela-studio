@@ -59,7 +59,9 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
   values and never send an observed checkpoint back to the engine. Real tela
   0.5.20 `/v1/videos` jobs only report `model` (checkpoint filename) — preset
   and LoRA must be request-provided or come from `TELA_SERVE_PRESET`
-  (`TELA_PRESET`) pointing at the serve preset file; otherwise sidecar
+  (`TELA_PRESET`) pointing at the serve preset file (applied only to engine
+  type `tela`, and skipped with a warning when the engine-reported checkpoint
+  disagrees with the preset file); otherwise sidecar
   `preset: null` / `lora: null` mean **unknown** while an explicit `lora: []`
   or preset `lora=none` means **known none**. Sidecar also records
   `requested_*`, `observed_*` and `attribution_source`

@@ -927,6 +927,71 @@ def test_exhausted_linear_correction_falls_back_to_dynamic(tmp_path, monkeypatch
 
 
 @real_ffmpeg
+def test_ffmpeg_dynamic_fallback_still_corrects_target_on_next_pass(
+    tmp_path, monkeypatch
+):
+    """M2: once ffmpeg already runs dynamic, keep closed-loop target correction."""
+    clip = _make_clip(
+        tmp_path / "dynamic_ramp.mp4",
+        duration=2.0,
+        audio_filter="pan=stereo|c0=c0|c1=c0",
+    )
+    real_ebur = mastering._measure_ebur128
+    readings = iter([-18.0, -16.0, -16.0])
+
+    def fake_ebur(ffmpeg_bin, path, *, settings, env, timeout_sec=None):
+        if ".master-" in path.name:
+            lufs = next(readings, -16.0)
+            return (
+                LoudnessMetrics(
+                    integrated_lufs=lufs,
+                    true_peak_db=-1.6,
+                    loudness_range_lu=5.0,
+                    method="ebur128",
+                ),
+                None,
+                [ffmpeg_bin, "ebur128", str(path)],
+            )
+        return real_ebur(
+            ffmpeg_bin,
+            path,
+            settings=settings,
+            env=env,
+            timeout_sec=timeout_sec,
+        )
+
+    # Simulate the real host case: ffmpeg was asked for linear but chose dynamic.
+    monkeypatch.setattr(
+        mastering,
+        "parse_loudnorm_normalization_type",
+        lambda _output: "dynamic",
+    )
+    monkeypatch.setattr(mastering, "_measure_ebur128", fake_ebur)
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "normalized", result.to_dict()
+    assert result.attempts == 2
+    assert result.normalization_requested == "dynamic"
+    assert result.normalization_type == "dynamic"
+    assert result.final_lufs == pytest.approx(-16.0)
+    history = [dict(entry) for entry in result.attempt_history]
+    assert [entry["requested_normalization_type"] for entry in history] == [
+        "linear",
+        "dynamic",
+    ]
+    assert [entry["normalization_type"] for entry in history] == ["dynamic", "dynamic"]
+    assert history[0]["integrated_lufs"] == pytest.approx(-18.0)
+    assert history[0]["delta_lu"] == pytest.approx(2.0)
+    assert history[1]["target_lufs"] == pytest.approx(-14.0)
+    assert history[1]["integrated_lufs"] == pytest.approx(-16.0)
+    assert history[1]["accepted"] is True
+    assert not list(tmp_path.glob(".*master*"))
+
+
+@real_ffmpeg
 def test_candidate_first_compliant_pass_is_adopted_when_retries_fail(
     tmp_path, monkeypatch
 ):

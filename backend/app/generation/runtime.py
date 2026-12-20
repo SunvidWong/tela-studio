@@ -2,6 +2,7 @@
 scheduler and provider runtime together for the FastAPI app."""
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from pathlib import Path
@@ -18,6 +19,8 @@ from .provider_runtime import ProviderRuntime
 from .service import GenerationService
 from .store import CoreJobStore, init_schema
 from .worker import GenerationWorker
+
+logger = logging.getLogger(__name__)
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -147,6 +150,11 @@ class GenerationRuntime:
         self.tela_serve_preset = _resolve_serve_preset(
             serve_preset_value, settings.data_root
         )
+        if serve_preset_value and self.tela_serve_preset is None:
+            logger.warning(
+                "TELA_SERVE_PRESET/TELA_PRESET %r not found; serve preset attribution disabled",
+                serve_preset_value,
+            )
         self.engines = EngineManager(
             output_dir=str(self.output_dir),
             tela_url=tela_url,

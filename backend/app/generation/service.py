@@ -500,7 +500,12 @@ class GenerationService:
                         break
         return {"preset": preset, "checkpoint": checkpoint, "lora": lora}
 
-    def _serve_preset_attribution(self) -> dict[str, Any]:
+    def _serve_preset_attribution(
+        self,
+        *,
+        engine_id: str | None = None,
+        observed_checkpoint: str | None = None,
+    ) -> dict[str, Any]:
         """Optional deployment-configured ``tela serve`` preset attribution.
 
         A real tela 0.5.20 ``/v1/videos`` job only reports ``model``; it does
@@ -509,6 +514,10 @@ class GenerationService:
         the backend reads that preset text to attribute preset/checkpoint/LoRA
         without guessing.
         """
+        entry = self.rt.engines.entries.get(engine_id or "")
+        is_tela = engine_id == "tela" or (entry is not None and entry.type == "tela")
+        if not is_tela:
+            return {}
         configured = getattr(self.rt, "tela_serve_preset", None)
         if not configured:
             return {}
@@ -523,9 +532,23 @@ class GenerationService:
             logger.warning("tela serve preset attribution unavailable: %s", exc)
             return {}
         raw_lora = values.get("lora") if "lora" in values else None
+        preset_checkpoint = values.get("checkpoint") or None
+        if (
+            observed_checkpoint
+            and preset_checkpoint
+            and observed_checkpoint != preset_checkpoint
+        ):
+            logger.warning(
+                "tela serve preset %s checkpoint %s does not match engine-observed "
+                "checkpoint %s; preset/LoRA attribution skipped",
+                Path(str(configured)).name,
+                preset_checkpoint,
+                observed_checkpoint,
+            )
+            return {}
         return {
             "preset": Path(str(configured)).name,
-            "checkpoint": values.get("checkpoint") or None,
+            "checkpoint": preset_checkpoint,
             "lora": parse_lora_preset_entries(raw_lora),
         }
 
@@ -584,7 +607,10 @@ class GenerationService:
             if observed_lora_raw is not None
             else None
         )
-        deployment = self._serve_preset_attribution()
+        deployment = self._serve_preset_attribution(
+            engine_id=render.get("engine"),
+            observed_checkpoint=observed_checkpoint,
+        )
         if request_checkpoint:
             checkpoint, checkpoint_source = request_checkpoint, "request"
         elif observed_checkpoint:

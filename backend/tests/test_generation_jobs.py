@@ -1218,7 +1218,7 @@ def test_serve_preset_config_attributes_preset_and_lora(env, tmp_path):
         encoding="utf-8",
     )
     env.runtime.tela_serve_preset = str(preset)
-    env.runtime.register_engine("attrib_cfg", _AttributionEngine(name="attrib_cfg"), type="mock")
+    env.runtime.register_engine("attrib_cfg", _AttributionEngine(name="attrib_cfg"), type="tela")
     submitted = env.post(
         "writer",
         "/renders",
@@ -1248,3 +1248,101 @@ def test_serve_preset_config_attributes_preset_and_lora(env, tmp_path):
     assert render["preset"] is None and render["lora"] == []
     assert render["observed_preset"] == "m0-ref2va-pruned-int8.txt"
     assert render["observed_lora"] == sidecar["lora"]
+
+
+class _OtherCheckpointEngine(MockEngine):
+    def render(self, spec, *, cancel=None, on_progress=None):
+        result = super().render(spec, cancel=cancel, on_progress=on_progress)
+        meta = {
+            **dict(result.metadata or {}),
+            "video": {"model": "other_checkpoint.safetensors"},
+        }
+        return replace(result, metadata=meta)
+
+
+def test_serve_preset_attribution_is_ignored_for_non_tela_engine(env, tmp_path):
+    env.fast_scheduler()
+    preset = tmp_path / "m0-ref2va-pruned-int8.txt"
+    preset.write_text(
+        "checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors\n"
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1\n",
+        encoding="utf-8",
+    )
+    env.runtime.tela_serve_preset = str(preset)
+    submitted = env.post(
+        "writer",
+        "/renders",
+        key="serve-preset-mock-ignored",
+        json={
+            "prompt": "mock engine must not get tela preset attribution",
+            "frames": 24,
+            "fps": 24,
+            "audio": "none",
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    render_id = submitted.json()["render_id"]
+    assert env.run_job().state == "succeeded"
+    sidecar = env.render_sidecar(render_id)
+    assert sidecar["preset"] is None
+    assert sidecar["lora"] is None
+    assert sidecar["attribution_source"] == {
+        "preset": "unknown",
+        "checkpoint": "unknown",
+        "lora": "unknown",
+    }
+    render = env.get("models", f"/renders/{render_id}").json()
+    assert render["observed_preset"] is None
+    assert render["observed_lora"] is None
+
+
+def test_serve_preset_attribution_rejects_checkpoint_mismatch(
+    env, tmp_path, caplog
+):
+    env.fast_scheduler()
+    preset = tmp_path / "m0-ref2va-pruned-int8.txt"
+    preset.write_text(
+        "checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors\n"
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1\n",
+        encoding="utf-8",
+    )
+    env.runtime.tela_serve_preset = str(preset)
+    env.runtime.register_engine(
+        "tela_mismatch", _OtherCheckpointEngine(name="tela_mismatch"), type="tela"
+    )
+    submitted = env.post(
+        "writer",
+        "/renders",
+        key="serve-preset-mismatch",
+        json={
+            "engine": "tela_mismatch",
+            "prompt": "preset checkpoint mismatch",
+            "frames": 24,
+            "fps": 24,
+            "audio": "none",
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    render_id = submitted.json()["render_id"]
+    with caplog.at_level("WARNING"):
+        assert env.run_job().state == "succeeded"
+    assert any(
+        "does not match engine-observed checkpoint" in record.getMessage()
+        for record in caplog.records
+    )
+    sidecar = env.render_sidecar(render_id)
+    assert sidecar["checkpoint"] == "other_checkpoint.safetensors"
+    assert sidecar["preset"] is None
+    assert sidecar["lora"] is None
+    assert sidecar["observed_checkpoint"] == "other_checkpoint.safetensors"
+    assert sidecar["observed_preset"] is None
+    assert sidecar["observed_lora"] is None
+    assert sidecar["attribution_source"] == {
+        "preset": "unknown",
+        "checkpoint": "engine",
+        "lora": "unknown",
+    }
+    render = env.get("models", f"/renders/{render_id}").json()
+    assert render["observed_checkpoint"] == "other_checkpoint.safetensors"
+    assert render["observed_preset"] is None
+    assert render["observed_lora"] is None

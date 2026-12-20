@@ -118,8 +118,10 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
     不直接接受，而是把 `target_lufs` 依實測 delta 修正（`target + (target - after)`）再做
     一次修正 pass；一般第二次就落在 -16.0 附近。預設 `max_attempts=3`：前兩次用 linear
     （第二次帶修正目標），最後一次在需要時回落 dynamic（`linear=false`、不帶 `measured_*`；
-    dynamic 的目標從專案目標重新起算，不沿用 linear 累積的修正量，避免 dynamic 偏高）。
-    若 ffmpeg 在 requested linear 時自行判成 dynamic，後續 pass 直接維持 dynamic。若最後一次
+    **從 linear 切到 dynamic 時**目標從專案目標重新起算，不沿用 linear 累積的修正量，避免
+    dynamic 偏高；但若上一次**實際已經是 dynamic**（含 ffmpeg 自行把 linear 判成 dynamic），
+    後續 dynamic pass 仍按實測 delta 修正目標，保持閉環收斂）。若 ffmpeg 在 requested linear
+    時自行判成 dynamic，後續 pass 直接維持 dynamic。若最後一次
     已達 ±tolerance（即使未落在 ±0.5 內）仍接受，維持原本 ±1 LU 驗收契約。
     每次**已合格**（±tolerance 且 true peak 合格、時長／幀數驗證通過）的暫存輸出都會保留為
     候選，取代較遠的舊候選；若後續修正 pass 未鎖定、超時、ffmpeg 失敗或量測失敗，採用
