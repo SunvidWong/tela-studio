@@ -198,9 +198,11 @@ VLM rubric（`config.VLM_RUBRIC`，1–5 分，每個項目）：
 - **匯出端處理**：`POST /api/v1/renders`／`/shots/{id}/render` 的影片在 job 轉 succeeded
   前，於 `GenerationService.prepare_sidecar()` 完成屏障中由
   `backend/app/audio/mastering.py` 做兩遍 EBU R128 `loudnorm`（影片流 copy、保留時長與幀數、
-  同步保留原 sample rate/channels，true peak 留 0.5 dB encoder headroom），並把
-  `status/reason/before/after/attempts` 寫入 render sidecar 的 `audio_mastering`。
-  `audio=none`、近靜音（≤ -60 LUFS）、極短（<0.5 s）與無音軌素材不處理，避免硬拉噪底。
+  同步保留原 sample rate/channels 與自訂 metadata，true peak 留 0.5 dB encoder headroom），
+  「已達標／近靜音」判斷使用與 QA L1 相同的 `ebur128=peak=true`，並把
+  `status/reason/before/after/loudnorm_input/normalization_type/required_gain_db/attempts`
+  寫入 render sidecar 的 `audio_mastering`。`audio=none`、近靜音（≤ -60 LUFS）、所需增益超過
+  `max_gain_db`（預設 30 dB）、極短（<0.5 s）與無音軌素材不處理，避免硬拉噪底。
   細節與環境變數（`TELA_AUDIO_TARGET_LUFS` 等）見 [`AUDIO_LOUDNESS_MASTERING.md`](AUDIO_LOUDNESS_MASTERING.md)。
 - **驗收方式**：QA L1 `loudness_lufs` 與 `true_peak` 兩項均須 PASS；若失敗先看
   sidecar 的 `audio_mastering` 判斷是「未套用（`disabled`/`skipped`）」或「母帶後仍未達標

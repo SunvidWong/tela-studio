@@ -11,6 +11,7 @@ import pytest
 from test_generation_support import env as generation_env  # noqa: F401
 from test_qa_support import FFMPEG_BIN, FFPROBE_BIN, real_ffmpeg, run_ffmpeg
 
+import app.audio.mastering as mastering
 from app.audio.mastering import (
     AudioMasteringResult,
     AudioMasteringSettings,
@@ -22,6 +23,7 @@ from app.audio.mastering import (
     master_media_loudness,
     parse_ebur128_summary,
     parse_loudnorm_json,
+    parse_loudnorm_normalization_type,
     probe_media,
 )
 from app.engine.base import CapabilityReport, FreeResult, HealthReport, RenderResult, Tri
@@ -34,7 +36,7 @@ def _make_clip(
     path: Path,
     *,
     duration: float = 3.0,
-    audio_filter: str | None = "volume=-20dB,pan=stereo|c0=c0|c1=c0",
+    audio_filter: str | None = "volume=-13dB,pan=stereo|c0=c0|c1=c0",
     audio_source: str | None = None,
     sample_rate: int = 32000,
     channels: int = 2,
@@ -109,6 +111,8 @@ def test_default_settings_match_project_target():
     assert settings.tolerance_lu == 1.0
     assert settings.effective_true_peak_db == -1.5
     assert settings.near_silence_lufs == -60.0
+    assert settings.max_gain_db == 30.0
+    assert settings.total_timeout_sec == 300.0
 
 
 def test_settings_from_env_and_validation(monkeypatch):
@@ -117,12 +121,15 @@ def test_settings_from_env_and_validation(monkeypatch):
     monkeypatch.setenv("TELA_AUDIO_TRUE_PEAK_DB", "-2")
     monkeypatch.setenv("TELA_AUDIO_TRUE_PEAK_MARGIN_DB", "0.25")
     monkeypatch.setenv("TELA_AUDIO_SILENCE_SKIP_LUFS", "-65")
+    monkeypatch.setenv("TELA_AUDIO_MAX_GAIN_DB", "20")
     monkeypatch.setenv("TELA_AUDIO_MIN_DURATION_SEC", "0.75")
+    monkeypatch.setenv("TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC", "45")
     custom = AudioMasteringSettings.from_env(data_root="/tmp/data")
     assert custom.enabled is False
     assert custom.target_lufs == -20.0 and custom.true_peak_db == -2.0
     assert custom.effective_true_peak_db == -2.25
     assert custom.near_silence_lufs == -65.0 and custom.min_duration_sec == 0.75
+    assert custom.max_gain_db == 20.0 and custom.total_timeout_sec == 45.0
     assert custom.data_root == "/tmp/data"
 
     # Invalid env values fall back to the project defaults.
@@ -137,6 +144,10 @@ def test_settings_from_env_and_validation(monkeypatch):
         AudioMasteringSettings(near_silence_lufs=-10.0)
     with pytest.raises(MasteringError):
         AudioMasteringSettings(tolerance_lu=-1.0)
+    with pytest.raises(MasteringError):
+        AudioMasteringSettings(max_gain_db=-1.0)
+    with pytest.raises(MasteringError):
+        AudioMasteringSettings(total_timeout_sec=0.0)
 
 
 def test_parse_loudnorm_json_and_ebur128_summary():
@@ -187,6 +198,9 @@ def test_parse_loudnorm_json_and_ebur128_summary():
     assert ebu.loudness_range_lu == pytest.approx(6.0)
     assert ebu.true_peak_db == pytest.approx(-1.5)
     assert parse_ebur128_summary("nothing") is None
+    assert parse_loudnorm_normalization_type("Normalization Type:   Dynamic\n") == "dynamic"
+    assert parse_loudnorm_normalization_type("Normalization Type: Linear\n") == "linear"
+    assert parse_loudnorm_normalization_type("no type") is None
 
 
 def test_build_commands_are_two_pass_stream_copy(tmp_path):
@@ -228,7 +242,8 @@ def test_build_commands_are_two_pass_stream_copy(tmp_path):
     assert "linear=true" in applied
     assert "-ar 32000" in applied
     assert "-t 10.125000" in applied
-    assert "-f mp4" in applied and "-movflags +faststart" in applied
+    assert "-f mp4" in applied and "-movflags +faststart+use_metadata_tags" in applied
+    assert "-metadata major_brand=" in applied
     assert apply_argv[-1] == str(dst)
 
     verify = " ".join(build_ebur128_measure_command(dst, ffmpeg="ffmpeg"))
@@ -254,8 +269,11 @@ def test_master_quiet_clip_hits_target_and_preserves_timeline(tmp_path):
     assert result.status == "normalized", result.to_dict()
     assert result.attempts == 1
     assert result.before is not None and result.before.integrated_lufs is not None
+    assert result.before.method == "ebur128"
     assert result.before.integrated_lufs < -30.0
     assert result.after is not None and result.after.integrated_lufs is not None
+    assert result.normalization_type in ("linear", "dynamic")
+    assert result.after.normalization_type == result.normalization_type
 
     measured = _assert_meets_target(clip)
     assert result.after.integrated_lufs == pytest.approx(measured["integrated_lufs"], abs=0.1)
@@ -448,6 +466,523 @@ def test_already_compliant_clip_is_left_untouched(tmp_path):
     assert clip.read_bytes() == normalized_bytes
 
 
+@real_ffmpeg
+def test_p1_loudnorm_in_range_but_ebur128_out_is_not_skipped(tmp_path, monkeypatch):
+    """Regression P1-1: skip decision must use ebur128 (same as QA)."""
+    clip = _make_clip(tmp_path / "quiet32k.mp4", duration=2.0, sample_rate=32000)
+    before_bytes = clip.read_bytes()
+
+    # Simulate the measured discrepancy: pass-1 loudnorm says -15.2 (inside
+    # -16 ±1), but ebur128 (QA+L1 dialect) says -14.7 (outside).  The old code
+    # skipped this as already_compliant.
+    monkeypatch.setattr(
+        mastering,
+        "parse_loudnorm_json",
+        lambda _output: LoudnessMetrics(
+            integrated_lufs=-15.2,
+            true_peak_db=-1.5,
+            loudness_range_lu=5.0,
+            threshold_lufs=-25.2,
+            target_offset_lu=0.4,
+            normalization_type="dynamic",
+            method="loudnorm",
+        ),
+    )
+
+    def fake_ebur(ffmpeg_bin, path, *, settings, env, timeout_sec=None):
+        if ".master-" in path.name:
+            metrics = LoudnessMetrics(
+                integrated_lufs=-16.0,
+                true_peak_db=-1.5,
+                loudness_range_lu=6.0,
+                method="ebur128",
+            )
+        else:
+            metrics = LoudnessMetrics(
+                integrated_lufs=-14.7,
+                true_peak_db=-1.5,
+                loudness_range_lu=6.0,
+                method="ebur128",
+            )
+        return metrics, None, [ffmpeg_bin, "-af", "ebur128=peak=true", "-f", "null", "-"]
+
+    monkeypatch.setattr(mastering, "_measure_ebur128", fake_ebur)
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "normalized", result.to_dict()
+    assert result.reason is None
+    assert result.before is not None and result.before.method == "ebur128"
+    assert result.before.integrated_lufs == pytest.approx(-14.7)
+    assert result.loudnorm_input is not None
+    assert result.loudnorm_input.integrated_lufs == pytest.approx(-15.2)
+    assert result.after is not None and result.after.integrated_lufs == pytest.approx(-16.0)
+    assert result.attempts == 1
+    assert clip.read_bytes() != before_bytes
+    assert not list(tmp_path.glob(".*master*"))
+
+
+@real_ffmpeg
+def test_p1_gain_limit_skips_quiet_noise_but_processes_normal_clip(tmp_path):
+    """Regression P1-2: ~-55 LUFS noise must not be amplified by ~39 dB."""
+    noise = tmp_path / "quiet_noise.mp4"
+    run_ffmpeg(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=24:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=color=pink:sample_rate=32000:duration=3:amplitude=0.0075",
+            "-af",
+            "pan=stereo|c0=c0|c1=c0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "32000",
+            "-ac",
+            "2",
+            "-t",
+            "3",
+            str(noise),
+        ]
+    )
+    before = noise.read_bytes()
+    result = master_media_loudness(
+        noise,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "skipped", result.to_dict()
+    assert result.reason == "gain_limit_exceeded"
+    assert result.before is not None
+    assert -60.0 < result.before.integrated_lufs < -50.0
+    assert result.required_gain_db is not None and result.required_gain_db > 30.0
+    assert "max_gain_db" in (result.error or "")
+    assert noise.read_bytes() == before
+    assert not list(tmp_path.glob(".*master*"))
+
+    # A ~-32 LUFS clip still needs ~16 dB and stays well under the limit.
+    normal = _make_clip(tmp_path / "normal.mp4", duration=2.0, sample_rate=32000)
+    normal_result = master_media_loudness(
+        normal,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert normal_result.status == "normalized", normal_result.to_dict()
+    assert normal_result.required_gain_db is not None
+    assert normal_result.required_gain_db < 30.0
+
+    # Configurable ceiling: a tighter limit makes the normal clip skip.
+    limited = _make_clip(tmp_path / "limited.mp4", duration=2.0, sample_rate=32000)
+    limited_before = limited.read_bytes()
+    limited_result = master_media_loudness(
+        limited,
+        settings=AudioMasteringSettings(max_gain_db=5.0, data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert limited_result.status == "skipped"
+    assert limited_result.reason == "gain_limit_exceeded"
+    assert limited.read_bytes() == limited_before
+
+
+@real_ffmpeg
+def test_missing_ffmpeg_and_measure_failure_are_errors_and_keep_original(tmp_path, monkeypatch):
+    clip = _make_clip(tmp_path / "quiet.mp4", duration=2.0)
+    before = clip.read_bytes()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mastering, "resolve_binary", lambda *args, **kwargs: None)
+        missing = master_media_loudness(
+            clip,
+            settings=AudioMasteringSettings(data_root=str(tmp_path)),
+            allowed_roots=[tmp_path],
+        )
+    assert missing.status == "error"
+    assert missing.reason == "ffmpeg_unavailable"
+    assert clip.read_bytes() == before
+
+    real_run = mastering._run
+
+    def fake_run(argv, *, timeout, env, cwd=None):
+        if any("ebur128=peak=true" in str(part) for part in argv):
+            return mastering._ProcResult(
+                False, None, "", "", f"timed out after {timeout}s"
+            )
+        return real_run(argv, timeout=timeout, env=env, cwd=cwd)
+
+    monkeypatch.setattr(mastering, "_run", fake_run)
+    timed_out = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert timed_out.status == "error"
+    assert timed_out.reason == "measure_failed"
+    assert "timed out" in (timed_out.error or "")
+    assert clip.read_bytes() == before
+    assert not list(tmp_path.glob(".*master*"))
+
+
+@real_ffmpeg
+def test_total_timeout_returns_error_and_keeps_original(tmp_path, monkeypatch):
+    clip = _make_clip(tmp_path / "quiet.mp4", duration=2.0)
+    before = clip.read_bytes()
+    ticks = iter([0.0, 1000.0, 1000.0, 1000.0])
+    monkeypatch.setattr(mastering.time, "monotonic", lambda: next(ticks, 1000.0))
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(
+            total_timeout_sec=10.0,
+            data_root=str(tmp_path),
+        ),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "error"
+    assert result.reason == "mastering_timeout"
+    assert clip.read_bytes() == before
+    assert not list(tmp_path.glob(".*master*"))
+
+
+@real_ffmpeg
+def test_apply_failure_preserves_original_and_cleans_temp(tmp_path, monkeypatch):
+    clip = _make_clip(tmp_path / "quiet.mp4", duration=2.0)
+    before = clip.read_bytes()
+    real_run = mastering._run
+
+    def failing_apply(argv, *, timeout, env, cwd=None):
+        if "-y" in argv and "-af" in argv and any(
+            str(part).startswith("loudnorm=I=") for part in argv
+        ):
+            return mastering._ProcResult(
+                False, 1, "", "simulated ffmpeg apply failure", "exited 1"
+            )
+        return real_run(argv, timeout=timeout, env=env, cwd=cwd)
+
+    monkeypatch.setattr(mastering, "_run", failing_apply)
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "error"
+    assert result.reason == "ffmpeg_failed"
+    assert clip.read_bytes() == before
+    assert not list(tmp_path.glob(".*master*"))
+
+
+@real_ffmpeg
+def test_verification_failure_preserves_original_and_cleans_temp(tmp_path, monkeypatch):
+    clip = _make_clip(tmp_path / "quiet.mp4", duration=2.0)
+    before = clip.read_bytes()
+    monkeypatch.setattr(
+        mastering,
+        "_verify_output",
+        lambda before, after, settings: "simulated duration change",
+    )
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "error"
+    assert result.reason == "verification_failed"
+    assert "simulated duration change" in (result.error or "")
+    assert clip.read_bytes() == before
+    assert not list(tmp_path.glob(".*master*"))
+
+
+@real_ffmpeg
+def test_retry_branch_adjusts_target_and_succeeds(tmp_path, monkeypatch):
+    clip = _make_clip(tmp_path / "quiet.mp4", duration=2.0)
+    real_ebur = mastering._measure_ebur128
+    temp_calls = {"count": 0}
+
+    def fake_ebur(ffmpeg_bin, path, *, settings, env, timeout_sec=None):
+        if ".master-" in path.name:
+            temp_calls["count"] += 1
+            if temp_calls["count"] == 1:
+                metrics = LoudnessMetrics(
+                    integrated_lufs=-18.0,
+                    true_peak_db=-1.5,
+                    loudness_range_lu=5.0,
+                    method="ebur128",
+                )
+            else:
+                metrics = LoudnessMetrics(
+                    integrated_lufs=-16.0,
+                    true_peak_db=-1.5,
+                    loudness_range_lu=5.0,
+                    method="ebur128",
+                )
+            return metrics, None, [ffmpeg_bin, "ebur128", str(path)]
+        return real_ebur(
+            ffmpeg_bin,
+            path,
+            settings=settings,
+            env=env,
+            timeout_sec=timeout_sec,
+        )
+
+    monkeypatch.setattr(mastering, "_measure_ebur128", fake_ebur)
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "normalized", result.to_dict()
+    assert result.attempts == 2
+    assert temp_calls["count"] == 2
+    assert result.after is not None and result.after.integrated_lufs == pytest.approx(-16.0)
+    assert not list(tmp_path.glob(".*master*"))
+
+
+@real_ffmpeg
+def test_target_not_met_after_retries_preserves_original_and_cleans_temp(tmp_path, monkeypatch):
+    clip = _make_clip(tmp_path / "quiet.mp4", duration=2.0)
+    before = clip.read_bytes()
+    real_ebur = mastering._measure_ebur128
+
+    def fake_ebur(ffmpeg_bin, path, *, settings, env, timeout_sec=None):
+        if ".master-" in path.name:
+            return (
+                LoudnessMetrics(
+                    integrated_lufs=-18.0,
+                    true_peak_db=-1.5,
+                    loudness_range_lu=5.0,
+                    method="ebur128",
+                ),
+                None,
+                [ffmpeg_bin, "ebur128", str(path)],
+            )
+        return real_ebur(
+            ffmpeg_bin,
+            path,
+            settings=settings,
+            env=env,
+            timeout_sec=timeout_sec,
+        )
+
+    monkeypatch.setattr(mastering, "_measure_ebur128", fake_ebur)
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path), max_attempts=2),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "error"
+    assert result.reason == "loudness_target_not_met"
+    assert result.attempts == 2
+    assert result.after is not None
+    assert clip.read_bytes() == before
+    assert not list(tmp_path.glob(".*master*"))
+
+
+@real_ffmpeg
+def test_preserves_custom_metadata_without_duplicated_brand(tmp_path):
+    clip = tmp_path / "metadata.mp4"
+    run_ffmpeg(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=24:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=32000:duration=2",
+            "-af",
+            "volume=-12dB,pan=stereo|c0=c0|c1=c0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "32000",
+            "-t",
+            "2",
+            "-metadata",
+            "prompt=keepme",
+            "-metadata",
+            "comment=hello",
+            "-movflags",
+            "+faststart+use_metadata_tags",
+            str(clip),
+        ]
+    )
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "normalized", result.to_dict()
+    proc = subprocess.run(
+        [
+            FFPROBE_BIN,
+            "-v",
+            "error",
+            "-show_entries",
+            "format_tags",
+            "-of",
+            "json",
+            str(clip),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    tags = json.loads(proc.stdout)["format"]["tags"]
+    assert tags.get("prompt") == "keepme"
+    assert tags.get("comment") == "hello"
+    assert tags.get("major_brand") == "isom"
+    assert ";" not in tags.get("major_brand", "")
+    _assert_meets_target(clip)
+
+
+@real_ffmpeg
+def test_master_preserves_5_1_channels_and_sample_rate(tmp_path):
+    clip = tmp_path / "surround.mp4"
+    run_ffmpeg(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=24:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=3",
+            "-af",
+            "volume=-15dB",
+            "-ac",
+            "6",
+            "-channel_layout",
+            "5.1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-t",
+            "3",
+            str(clip),
+        ]
+    )
+    before = probe_media(clip)
+    assert before.channels == 6 and before.sample_rate == 48000
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "normalized", result.to_dict()
+    after = probe_media(clip)
+    assert after.channels == 6 and after.sample_rate == 48000
+    assert after.duration_sec == pytest.approx(before.duration_sec, abs=0.05)
+    assert after.frame_count == before.frame_count
+    _assert_meets_target(clip)
+
+
+@real_ffmpeg
+@pytest.mark.parametrize(
+    ("video_duration", "audio_duration", "expected_frames"),
+    [(3.0, 2.0, 72), (2.0, 3.0, 48)],
+)
+def test_master_preserves_unequal_audio_video_durations(
+    tmp_path, video_duration, audio_duration, expected_frames
+):
+    clip = tmp_path / f"unequal_{video_duration}_{audio_duration}.mp4"
+    run_ffmpeg(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size=160x90:rate=24:duration={video_duration}",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:sample_rate=32000:duration={audio_duration}",
+            "-af",
+            "volume=-15dB,pan=stereo|c0=c0|c1=c0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "32000",
+            "-ac",
+            "2",
+            str(clip),
+        ]
+    )
+    before = probe_media(clip)
+    assert before.frame_count == expected_frames
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "normalized", result.to_dict()
+    after = probe_media(clip)
+    assert after.frame_count == expected_frames
+    assert after.duration_sec == pytest.approx(before.duration_sec, abs=0.05)
+    _assert_meets_target(clip)
+
+
+@real_ffmpeg
+def test_cancel_requested_skips_without_touching_file(tmp_path):
+    clip = _make_clip(tmp_path / "quiet.mp4", duration=2.0)
+    before = clip.read_bytes()
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+        cancel_requested=lambda: True,
+    )
+    assert result.status == "skipped"
+    assert result.reason == "cancelled"
+    assert clip.read_bytes() == before
+    assert not list(tmp_path.glob(".*master*"))
+
+
 # ---------------------------------------------------------------------------
 # Generation API integration: completion barrier masters before sidecar/success
 # ---------------------------------------------------------------------------
@@ -501,8 +1036,10 @@ def test_generation_render_masters_audio_before_success_and_sidecar(generation_e
         "TELA_AUDIO_TOLERANCE_LU",
         "TELA_AUDIO_TRUE_PEAK_MARGIN_DB",
         "TELA_AUDIO_SILENCE_SKIP_LUFS",
+        "TELA_AUDIO_MAX_GAIN_DB",
         "TELA_AUDIO_MIN_DURATION_SEC",
         "TELA_AUDIO_MASTER_TIMEOUT_SEC",
+        "TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC",
     ):
         monkeypatch.delenv(name, raising=False)
     fixture = _make_clip(tmp_path / "engine_quiet.mp4", duration=2.0)
@@ -557,7 +1094,9 @@ def test_generation_render_audio_none_skips_mastering(generation_env, monkeypatc
         "TELA_AUDIO_MASTERING",
         "TELA_AUDIO_TARGET_LUFS",
         "TELA_AUDIO_TRUE_PEAK_DB",
+        "TELA_AUDIO_MAX_GAIN_DB",
         "TELA_AUDIO_MIN_DURATION_SEC",
+        "TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC",
     ):
         monkeypatch.delenv(name, raising=False)
     fixture = _make_clip(tmp_path / "engine_quiet.mp4", duration=2.0)
@@ -585,3 +1124,83 @@ def test_generation_render_audio_none_skips_mastering(generation_env, monkeypatc
     assert sidecar["audio_mastering"] == {"status": "skipped", "reason": "audio_disabled"}
     output = Path(sidecar["output"])
     assert _qa_loudness(output)["integrated_lufs"] < -30.0
+
+
+@real_ffmpeg
+def test_generation_render_gain_limit_logs_warning_and_keeps_audio(
+    generation_env, monkeypatch, tmp_path, caplog
+):
+    env = generation_env
+    for name in (
+        "TELA_AUDIO_MASTERING",
+        "TELA_AUDIO_TARGET_LUFS",
+        "TELA_AUDIO_TRUE_PEAK_DB",
+        "TELA_AUDIO_MAX_GAIN_DB",
+        "TELA_AUDIO_MIN_DURATION_SEC",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    fixture = tmp_path / "engine_noise.mp4"
+    run_ffmpeg(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=24:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=color=pink:sample_rate=32000:duration=2:amplitude=0.0075",
+            "-af",
+            "pan=stereo|c0=c0|c1=c0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "32000",
+            "-ac",
+            "2",
+            "-t",
+            "2",
+            str(fixture),
+        ]
+    )
+    engine = QuietVideoEngine(fixture)
+    env.runtime.register_engine("noise", engine, type="custom")
+    env.fast_scheduler()
+    submitted = env.post(
+        "writer",
+        "/renders",
+        key="quiet-noise-limit",
+        json={
+            "type": "video",
+            "engine": "noise",
+            "prompt": "noise floor test",
+            "frames": 48,
+            "fps": 24,
+            "audio": "generate",
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    render_id = submitted.json()["render_id"]
+    with caplog.at_level("WARNING"):
+        outcome = env.run_job()
+    assert outcome is not None and outcome.state == "succeeded"
+    sidecar = env.render_sidecar(render_id)
+    mastering = sidecar["audio_mastering"]
+    assert mastering["status"] == "skipped"
+    assert mastering["reason"] == "gain_limit_exceeded"
+    assert any(
+        "audio loudness mastering skipped" in record.getMessage()
+        for record in caplog.records
+    )
+    output = Path(sidecar["output"])
+    assert _qa_loudness(output)["integrated_lufs"] < -50.0

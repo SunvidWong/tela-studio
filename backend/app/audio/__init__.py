@@ -37,6 +37,7 @@ from .mastering import (
     master_media_loudness,
     parse_ebur128_summary,
     parse_loudnorm_json,
+    parse_loudnorm_normalization_type,
     probe_media,
     resolve_binary,
 )
@@ -140,6 +141,7 @@ __all__ = [
     "master_media_loudness",
     "parse_ebur128_summary",
     "parse_loudnorm_json",
+    "parse_loudnorm_normalization_type",
     "probe_media",
     "resolve_binary",
     "retime_subtitles",

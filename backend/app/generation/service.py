@@ -353,15 +353,32 @@ class GenerationService:
             from app.audio.mastering import AudioMasteringSettings, master_media_loudness
 
             settings = AudioMasteringSettings.from_env(data_root=self.rt.settings.data_root)
+            scheduler = getattr(self.rt, "scheduler", None)
+            cancel_check = None
+            if scheduler is not None and hasattr(scheduler, "cancel_requested"):
+                def cancel_check() -> bool:
+                    return bool(scheduler.cancel_requested(str(job.id)))
             outcome = master_media_loudness(
                 target,
                 settings=settings,
                 allowed_roots=[str(self.rt.settings.data_root)],
+                cancel_requested=cancel_check,
             )
             payload = outcome.to_dict()
-            if outcome.status == "error":
+            warning_reasons = {
+                "ffmpeg_unavailable",
+                "measure_failed",
+                "unmeasurable",
+                "verification_failed",
+                "verification_measure_failed",
+                "mastering_timeout",
+                "loudness_target_not_met",
+                "gain_limit_exceeded",
+            }
+            if outcome.status == "error" or outcome.reason in warning_reasons:
                 logger.warning(
-                    "audio loudness mastering failed for render %s (%s): %s",
+                    "audio loudness mastering %s for render %s (%s): %s",
+                    outcome.status,
                     render.get("id"),
                     outcome.reason,
                     outcome.error,

@@ -92,11 +92,19 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
 新增 `backend/app/audio/mastering.py`（並由 `app/audio/__init__.py` 匯出）：
 
 - **兩遍 EBU R128 `loudnorm`**：
-  1. Pass 1：`loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json` 分析輸入，取
-     `input_i / input_tp / input_lra / input_thresh / target_offset`。
+  0. **先用 `ebur128=peak=true` 量測原檔**：`already_compliant`、`near_silence`、
+     `gain_limit_exceeded` 與 sidecar 的 `before` 全部採用與 QA L1 相同的 ebur128 口徑
+     （loudnorm 與 ebur128 在 32 kHz 動態素材上可能相差 0.5–0.9 LU；避免 QA 判 FAIL 的檔案
+     被誤判已達標而跳過）。
+  1. Pass 1：只有需要處理時才跑 `loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json` 分析輸入，取
+    `input_i / input_tp / input_lra / input_thresh / target_offset`（只供 pass 2 的
+    `measured_*` 使用；記錄在 sidecar 的 `loudnorm_input` 供診斷）。
   2. Pass 2：帶 `measured_I/measured_TP/measured_LRA/measured_thresh/offset`、`linear=true`
-     與 `print_format=summary` 套用，影片流 `-c:v copy`，音訊重編碼為 AAC（預設 192k），
-     保留原取樣率／聲道數，`-movflags +faststart`，僅寫入同目錄暫存檔。
+    與 `print_format=summary` 套用，影片流 `-c:v copy`，音訊重編碼為 AAC（預設 192k），
+    保留原取樣率／聲道數，`-movflags +faststart+use_metadata_tags`（並清除重複的
+    `major_brand`/`minor_version`/`compatible_brands` freeform tag）以保留自訂 container
+    metadata，僅寫入同目錄暫存檔；`normalization_type` 記 pass 2 實際輸出的
+    `Normalization Type`（Dynamic/Linear，而非 pass 1 預測值）。
   3. 驗證暫存輸出：`ffprobe` 比對時長（預設容差 0.1 s）、視訊幀數、視訊編碼不變；
      `ebur128=peak=true` 量測輸出 integrated LUFS 與 true peak。
   4. 只有當輸出同時滿足目標與 true peak、且時長／幀數不變，才 `os.replace` 原子替換；
@@ -115,18 +123,27 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
   | `TELA_AUDIO_TOLERANCE_LU` | `1` | 響度容差（LU） |
   | `TELA_AUDIO_TRUE_PEAK_MARGIN_DB` | `0.5` | AAC encoder headroom 邊際（dB） |
   | `TELA_AUDIO_SILENCE_SKIP_LUFS` | `-60` | 低於此電平視為近靜音，不拉噪底 |
+  | `TELA_AUDIO_MAX_GAIN_DB` | `30` | 允許的最大增益（`target - input LUFS`）；超過即跳過並記 `gain_limit_exceeded` |
   | `TELA_AUDIO_MIN_DURATION_SEC` | `0.5` | 短於此長度不做 EBU R128 正規化 |
   | `TELA_AUDIO_MASTER_TIMEOUT_SEC` | `120` | 每個 ffmpeg/ffprobe 子程序逾時（秒） |
+  | `TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC` | `300` | 整次母帶（含重試）總時限（秒） |
 
 - **邊界處理**：
   - `audio=none`（或 first_frame）：生成完成屏障直接跳過，sidecar 記
     `audio_mastering={"status":"skipped","reason":"audio_disabled"}`。
-  - 近靜音（loudnorm `input_i=-inf` 或 ≤ -60 LUFS）：跳過，原檔不動，不硬拉噪底。
+  - 近靜音（ebur128 ≤ -60 LUFS 或低於 R128 absolute gate）：跳過，原檔不動，不硬拉噪底。
+  - 增益上限：所需增益 `target_lufs - input_lufs` > `max_gain_db`（預設 30 dB，例如
+    -55 LUFS 純底噪需要 +39 dB）時跳過，記 `gain_limit_exceeded` 並輸出 warning；
+    -31.8 LUFS 事故樣本僅需約 +16 dB，不受影響。
   - 極短片段（< 0.5 s，EBU R128 無法可靠積分）／無音軌／invalid media／already compliant：
     跳過，原檔不動。
   - 非 media bytes（測試 mock 引擎輸出）快速跳過，不呼叫 ffmpeg。
-  - ffmpeg 分析／套用／驗證失敗，或一次 attempt 後未命中目標（重試一次仍失敗）：
-    保留原檔，記錄 `status=error` 與原因，不把已成功的渲染 job 改成失敗。
+  - 找不到 ffmpeg/ffprobe、分析失敗、無法量測、逾時、套用/驗證失敗，或重試後未命中目標：
+    保留原檔，記錄 `status=error` 與原因（service 會記 warning log），不把已成功的渲染 job
+    改成失敗。
+  - 母帶期間 scheduler 的 completion barrier 會續心跳（job 與 GPU lease），支援取消
+    （mastering 在步驟間檢查 `cancel_requested`、不替換原檔）與 `total_timeout_sec` 總時限；
+    若 barrier 期間收到取消，sidecar rollback 並把 job 標 cancelled。
   - `allowed_roots` 限制只處理 data_root 內檔案；子程序用 argv list、逾時、以及
     `core.guards.build_env` 的 C: 零寫入環境。
   - `-c:v copy` 保留原視訊位元流；輸出音訊保留原 sample rate / channels；驗證時長與幀數。
@@ -139,7 +156,9 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
   succeeded 與 `job.done` 事件之前）呼叫 `_master_render_audio()`。
 - 僅處理 video render、`audio_mode != none`、輸出為 `.mp4`/`.mov` 且檔案存在。
 - sidecar JSON 與 job result 新增 `audio_mastering`（status、reason、before/after LUFS/TP、
-  duration/frames、attempts、commands 等），可從 job API / sidecar 追溯。
+  `loudnorm_input`、`normalization_type`、`required_gain_db`、duration/frames、attempts、
+  commands 等），可從 job API / sidecar 追溯；`before`/`after` 皆為 ebur128 口徑，
+  `after.normalization_type` 為 pass 2 實際類型。
 - 原始引擎輸出檔路径不變，僅原子替換內容；sidecar 仍在替換後才寫入並計算 sha256。
 - 這代表任何引擎（tela HTTP / tela CLI / 其他未來引擎）經 `/api/v1/renders` 或
   `/shots/{id}/render` 匯出成片都會套用同一套響度口徑。
@@ -160,15 +179,22 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
 - 設定預設／環境變數覆蓋／非法值 fallback／建構子驗證。
 - `loudnorm` JSON 與 `ebur128` summary 解析（含 `-inf` 不洩漏到 `measured_*`）。
 - 指令 builder 檢查：兩遍分析＋套用、`-c:v copy`、measured 參數、`linear=true`、
-  保留 sample rate、`-t` 時長、faststart。
+  保留 sample rate、`-t` 時長、faststart、`use_metadata_tags`。
 - 真實 ffmpeg 測試（3 s 低電平立體聲、48 kHz 高峰值素材、mono 32 kHz、自訂目標 -20 LUFS）：
   響度命中目標 ±1 LU、true peak ≤ -1 dBTP、視訊串流 MD5 不變、時長與幀數不變、
   無暫存殘留。
 - 邊界：近靜音（anullsrc）不拉噪底、0.3 s 短片跳過、無音軌跳過、invalid bytes 跳過、
-  disabled／path outside root／already compliant 不改檔。
+  disabled／path outside root／already compliant 不改檔；約 -55 LUFS 粉紅噪音因
+  `gain_limit_exceeded` 不改檔（並驗證 service warning），-32 LUFS 正常素材仍處理。
+- P1-1 回歸：32 kHz 素材上 loudnorm 判 -15.2（範圍內）但 ebur128 判 -14.7（超出）時不得
+  跳過 already_compliant，必須用 ebur128 決策並處理。
+- 失敗路徑：ffmpeg 找不到、分析逾時、總逾時、套用失敗、驗證失敗、重試後仍未達標都保留
+  原檔並清理暫存；重試分支、`cancel_requested` 跳過也有測試。
+- 容器/聲道：自訂 metadata（`prompt`/`comment`）保留且 `major_brand` 不重複；5.1 聲道、
+  音訊/影片不等長（2 s vs 3 s 兩種）在母帶後維持原聲道/取樣率/各自時長。
 - 生成 API 整合：注入會產生低電平 mp4 的測試引擎，經 `/api/v1/renders` 跑到 succeeded，
   驗證 sidecar `audio_mastering.status=normalized`、job result 記錄、輸出檔經 QA 量測達標、
-  原引擎素材未被改動；`audio=none` 驗證跳過。
+  原引擎素材未被改動；`audio=none` 驗證跳過；底噪素材驗證 warning log 與 sidecar reason。
 
 指令：
 
@@ -195,9 +221,10 @@ python -m pytest -q
 4. 檢查 sidecar：
    - `audio_mastering.status` 應為 `normalized`；
    - `audio_mastering.before.integrated_lufs` 約 ~-31.8（或模型類似低電平）；
-   - `audio_mastering.after.integrated_lufs` 應在 -16 ±1 LUFS；
-   - `audio_mastering.after.true_peak_db` 應 ≤ -1.0 dBTP；
-   - `duration_before_sec == duration_after_sec`（約 10.125）、`frames_before == frames_after`（243）。
+  - `audio_mastering.after.integrated_lufs` 應在 -16 ±1 LUFS；
+  - `audio_mastering.after.true_peak_db` 應 ≤ -1.0 dBTP；
+  - `audio_mastering.normalization_type` 記 pass 2 實際類型（此樣本預期 dynamic）；
+  - `duration_before_sec == duration_after_sec`（約 10.125）、`frames_before == frames_after`（243）。
 5. 用 ffmpeg 獨立量測（與 QA 同一方法）：
 
    ```powershell
@@ -221,7 +248,7 @@ python -m pytest -q
 7. 邊界回歸（可選但建議）：
    - `audio=none` 生成：sidecar `audio_mastering={"status":"skipped","reason":"audio_disabled"}`，
      不應多出音軌或改檔。
-   - 若模型輸出近靜音（`silencedetect` 或 loudnorm `input_i=-inf`）：sidecar 應記
+   - 若模型輸出近靜音（`silencedetect` 或 ebur128 ≤ -60 LUFS）：sidecar 應記
      `status=skipped, reason=near_silence`，成片不得被硬拉噪底。
    - 若要暫時停用母帶：`TELA_AUDIO_MASTERING=off` 重啟後 sidecar 記 `reason=disabled`。
 
@@ -231,6 +258,15 @@ python -m pytest -q
   成片整合響度與 true peak 口徑。
 - 輸出音訊重編碼為 AAC 192k（保留原取樣率/聲道），影片流 copy；若來源是 mp4 以外的容器，
   目前生成匯出只對 `.mp4`/`.mov` 套用。
-- 極低電平但高於 -60 LUFS 的素材會被正常拉高；若該素材實際是「應該保持安靜」的藝術選擇，
-  可用 `TELA_AUDIO_MASTERING=off` 或調整 `TELA_AUDIO_SILENCE_SKIP_LUFS`。
+- 極低電平素材若所需增益超過 `max_gain_db`（預設 30 dB，即低於約 -46 LUFS）會被跳過
+  （`gain_limit_exceeded`）；若該素材實際是「應該保持安靜」的藝術選擇，可用
+  `TELA_AUDIO_MASTERING=off` 或調整 `TELA_AUDIO_SILENCE_SKIP_LUFS`。
+- 目前只 map 首條影片與首條音訊（Tela 渲染輸出為單視訊＋單 AAC 音軌）；來源若有多條音軌、
+  字幕或附件軌，母帶後不會保留。保留任意額外軌需要 per-stream filter/codec 對應，列後續需求。
+- 尖峰型素材兩次嘗試仍無法同時滿足響度與 true peak 時保留原檔，sidecar/job result 記
+  `audio_mastering.status=error, reason=loudness_target_not_met` 並輸出 warning；job 本身仍
+  為 succeeded，呼叫端／審片流程必須檢視 `audio_mastering.status`（QA L1 也會擋）。
+- 若 render 母帶後再進入 delivery `assemble`，其原生音軌會再經一次 lane loudnorm 與總混
+  loudnorm（目標同為 -16 LUFS/-1 dBTP，不會增益疊加超標），但動態處理與 AAC 重編碼會多做
+  一次；屬可接受的重複處理，未來可在 assemble 偵測已母帶素材時跳過。
 - 127.0.0.1 真機複測仍需在部署後執行（本次未直接修改主機）。

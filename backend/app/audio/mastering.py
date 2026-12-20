@@ -33,8 +33,9 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,7 @@ __all__ = [
     "master_media_loudness",
     "parse_ebur128_summary",
     "parse_loudnorm_json",
+    "parse_loudnorm_normalization_type",
     "probe_media",
     "resolve_binary",
 ]
@@ -62,14 +64,17 @@ ENV_LRA = "TELA_AUDIO_LRA"
 ENV_TOLERANCE_LU = "TELA_AUDIO_TOLERANCE_LU"
 ENV_TRUE_PEAK_MARGIN_DB = "TELA_AUDIO_TRUE_PEAK_MARGIN_DB"
 ENV_NEAR_SILENCE_LUFS = "TELA_AUDIO_SILENCE_SKIP_LUFS"
+ENV_MAX_GAIN_DB = "TELA_AUDIO_MAX_GAIN_DB"
 ENV_MIN_DURATION_SEC = "TELA_AUDIO_MIN_DURATION_SEC"
 ENV_TIMEOUT_SEC = "TELA_AUDIO_MASTER_TIMEOUT_SEC"
+ENV_TOTAL_TIMEOUT_SEC = "TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC"
 
 _NUM = r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|-?(?:inf|infinity)"
 _LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
 _EBU_I_RE = re.compile(rf"Integrated loudness:\s*\n\s*I:\s*({_NUM})\s+LUFS")
 _EBU_LRA_RE = re.compile(rf"Loudness range:\s*\n\s*LRA:\s*({_NUM})\s+LU")
 _EBU_TP_RE = re.compile(rf"True peak:\s*\n\s*Peak:\s*({_NUM})\s+dBFS")
+_LOUDNORM_TYPE_RE = re.compile(r"Normalization Type:\s*([A-Za-z]+)")
 
 
 class MasteringError(ValueError):
@@ -181,9 +186,11 @@ class AudioMasteringSettings:
     tolerance_lu: float = 1.0
     true_peak_margin_db: float = 0.5
     near_silence_lufs: float = -60.0
+    max_gain_db: float = 30.0
     min_duration_sec: float = 0.5
     duration_tolerance_sec: float = 0.1
     timeout_sec: float = 120.0
+    total_timeout_sec: float = 300.0
     max_attempts: int = 2
     audio_codec: str = "aac"
     audio_bitrate: str = "192k"
@@ -214,6 +221,9 @@ class AudioMasteringSettings:
             raise MasteringError("near_silence_lufs must be between -120 and -20 LUFS")
         if silence >= target:
             raise MasteringError("near_silence_lufs must be below target_lufs")
+        max_gain = _finite_float(self.max_gain_db)
+        if max_gain is None or not (0.0 <= max_gain <= 120.0):
+            raise MasteringError("max_gain_db must be between 0 and 120 dB")
         minimum = _finite_float(self.min_duration_sec)
         if minimum is None or minimum < 0:
             raise MasteringError("min_duration_sec must be >= 0")
@@ -223,6 +233,9 @@ class AudioMasteringSettings:
         timeout = _finite_float(self.timeout_sec)
         if timeout is None or timeout <= 0:
             raise MasteringError("timeout_sec must be > 0")
+        total_timeout = _finite_float(self.total_timeout_sec)
+        if total_timeout is None or total_timeout <= 0:
+            raise MasteringError("total_timeout_sec must be > 0")
         if isinstance(self.max_attempts, bool) or not isinstance(self.max_attempts, int):
             raise MasteringError("max_attempts must be an integer")
         if not (1 <= self.max_attempts <= 5):
@@ -284,10 +297,14 @@ class AudioMasteringSettings:
                 near_silence_lufs=_env_float(
                     env, ENV_NEAR_SILENCE_LUFS, -60.0, minimum=-120.0, maximum=-20.0
                 ),
+                max_gain_db=_env_float(env, ENV_MAX_GAIN_DB, 30.0, minimum=0.0, maximum=120.0),
                 min_duration_sec=_env_float(
                     env, ENV_MIN_DURATION_SEC, 0.5, minimum=0.0, maximum=3600.0
                 ),
                 timeout_sec=_env_float(env, ENV_TIMEOUT_SEC, 120.0, minimum=0.1, maximum=3600.0),
+                total_timeout_sec=_env_float(
+                    env, ENV_TOTAL_TIMEOUT_SEC, 300.0, minimum=0.1, maximum=7200.0
+                ),
                 data_root=resolved_root,
             )
         except MasteringError:
@@ -397,6 +414,9 @@ class AudioMasteringResult:
     tolerance_lu: float = 1.0
     before: LoudnessMetrics | None = None
     after: LoudnessMetrics | None = None
+    loudnorm_input: LoudnessMetrics | None = None
+    normalization_type: str | None = None
+    required_gain_db: float | None = None
     attempts: int = 0
     method: str = "ebur128+loudnorm"
     duration_before_sec: float | None = None
@@ -436,6 +456,12 @@ class AudioMasteringResult:
             doc["before"] = self.before.to_dict()
         if self.after is not None:
             doc["after"] = self.after.to_dict()
+        if self.loudnorm_input is not None:
+            doc["loudnorm_input"] = self.loudnorm_input.to_dict()
+        if self.normalization_type is not None:
+            doc["normalization_type"] = self.normalization_type
+        if self.required_gain_db is not None:
+            doc["required_gain_db"] = self.required_gain_db
         if self.commands:
             doc["commands"] = [list(command) for command in self.commands]
         return doc
@@ -474,6 +500,14 @@ def parse_loudnorm_json(output: str) -> LoudnessMetrics | None:
         ),
         method="loudnorm",
     )
+
+
+def parse_loudnorm_normalization_type(output: str) -> str | None:
+    """Parse the actual pass-2 ``Normalization Type`` from loudnorm summary output."""
+    match = _LOUDNORM_TYPE_RE.search(output or "")
+    if not match:
+        return None
+    return match.group(1).strip().lower() or None
 
 
 def parse_ebur128_summary(output: str) -> LoudnessMetrics | None:
@@ -582,12 +616,25 @@ def build_loudnorm_apply_command(
     if sample_rate is not None and int(sample_rate) > 0:
         argv.extend(["-ar", str(int(sample_rate))])
     argv.extend(["-map_metadata", "0"])
+    # With ``use_metadata_tags`` ffmpeg otherwise writes copied brand tags as
+    # duplicated freeform tags (``isom;isom``); clear them so the muxer emits
+    # the canonical single values while custom tags survive.
+    argv.extend(
+        [
+            "-metadata",
+            "major_brand=",
+            "-metadata",
+            "minor_version=",
+            "-metadata",
+            "compatible_brands=",
+        ]
+    )
     if duration_sec is not None and math.isfinite(float(duration_sec)) and float(duration_sec) > 0:
         argv.extend(["-t", f"{float(duration_sec):.6f}"])
     if output_format:
         argv.extend(["-f", str(output_format)])
     if output_format in ("mp4", "mov"):
-        argv.extend(["-movflags", "+faststart"])
+        argv.extend(["-movflags", "+faststart+use_metadata_tags"])
     argv.append(str(output_path))
     return argv
 
@@ -836,9 +883,11 @@ def _measure_ebur128(
     *,
     settings: AudioMasteringSettings,
     env: Mapping[str, str],
+    timeout_sec: float | None = None,
 ) -> tuple[LoudnessMetrics | None, str | None, list[str]]:
     command = build_ebur128_measure_command(path, ffmpeg=ffmpeg)
-    result = _run(command, timeout=settings.timeout_sec, env=env, cwd=str(path.parent))
+    timeout = settings.timeout_sec if timeout_sec is None else max(0.001, float(timeout_sec))
+    result = _run(command, timeout=timeout, env=env, cwd=str(path.parent))
     if not result.ok:
         return None, result.error or "ebur128 measurement failed", command
     metrics = parse_ebur128_summary(result.stderr)
@@ -891,6 +940,7 @@ def master_media_loudness(
     *,
     settings: AudioMasteringSettings | None = None,
     allowed_roots: Sequence[str | os.PathLike[str]] | None = None,
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> AudioMasteringResult:
     """Master the audio track of an exported MP4 to the project loudness target.
 
@@ -899,6 +949,14 @@ def master_media_loudness(
     targets.  Otherwise the original file is left byte-for-byte untouched and a
     structured result explains why.
     """
+    def is_cancelled() -> bool:
+        if cancel_requested is None:
+            return False
+        try:
+            return bool(cancel_requested())
+        except Exception:
+            return False
+
     resolved_settings = settings or AudioMasteringSettings.from_env()
     if not isinstance(resolved_settings, AudioMasteringSettings):
         raise MasteringError("settings must be AudioMasteringSettings")
@@ -906,6 +964,8 @@ def master_media_loudness(
     base = _base_result(resolved_settings, raw_path)
     if not resolved_settings.enabled:
         return replace(base, reason="disabled")
+    if is_cancelled():
+        return replace(base, reason="cancelled", error="cancelled before mastering started")
     target = Path(raw_path)
     if not target.is_file():
         return replace(base, reason="file_not_found", error="file not found")
@@ -918,14 +978,39 @@ def master_media_loudness(
     ffmpeg_bin = resolve_binary("ffmpeg", explicit=resolved_settings.ffmpeg, data_root=data_root)
     ffprobe_bin = resolve_binary("ffprobe", explicit=resolved_settings.ffprobe, data_root=data_root)
     if ffmpeg_bin is None or ffprobe_bin is None:
-        return replace(base, reason="ffmpeg_unavailable", error="ffmpeg/ffprobe not found")
+        return replace(
+            base,
+            status="error",
+            reason="ffmpeg_unavailable",
+            error="ffmpeg/ffprobe not found",
+        )
     env = _child_env(data_root)
+    deadline = time.monotonic() + float(resolved_settings.total_timeout_sec)
+
+    def bounded_timeout() -> float | None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        return min(float(resolved_settings.timeout_sec), remaining)
+
+    total_timeout_error = (
+        f"mastering exceeded total_timeout_sec {resolved_settings.total_timeout_sec:.1f}s"
+    )
+    timeout = bounded_timeout()
+    if timeout is None:
+        return replace(
+            base,
+            status="error",
+            reason="mastering_timeout",
+            error=total_timeout_error,
+        )
     before_probe = _probe_media(
-        ffprobe_bin, target, timeout=resolved_settings.timeout_sec, env=env
+        ffprobe_bin, target, timeout=timeout, env=env
     )
     if not before_probe.ok:
         return replace(
             base,
+            status="error",
             reason="invalid_media",
             error=before_probe.error or "probe failed",
             duration_before_sec=before_probe.duration_sec,
@@ -953,100 +1038,193 @@ def master_media_loudness(
             ),
         )
 
-    # Pass 1: measure input loudness with the same loudnorm filter settings.
-    measure_command = build_loudnorm_measure_command(target, resolved_settings, ffmpeg=ffmpeg_bin)
-    measure_run = _run(
-        measure_command,
-        timeout=resolved_settings.timeout_sec,
-        env=env,
-        cwd=str(target.parent),
-    )
-    commands: list[tuple[str, ...]] = [tuple(measure_command)]
-    if not measure_run.ok:
+    # Measure the original with ebur128 first: this is the exact measurement
+    # method used by QA L1 and by our own post-master verification, so the
+    # "already compliant" and "near silence" decisions use the same dialect.
+    commands: list[tuple[str, ...]] = []
+    if is_cancelled():
+        return replace(base, reason="cancelled", error="cancelled before analysis")
+    timeout = bounded_timeout()
+    if timeout is None:
         return replace(
             base,
-            reason="measure_failed",
-            error=measure_run.error or "loudnorm analysis failed",
-            commands=tuple(commands),
+            status="error",
+            reason="mastering_timeout",
+            error=total_timeout_error,
         )
-    before_metrics = parse_loudnorm_json(measure_run.stderr)
+    before_metrics, ebur_error, ebur_command = _measure_ebur128(
+        ffmpeg_bin,
+        target,
+        settings=resolved_settings,
+        env=env,
+        timeout_sec=timeout,
+    )
+    commands.append(tuple(ebur_command))
     if before_metrics is None:
         return replace(
             base,
-            reason="unmeasurable",
-            error="loudnorm analysis produced no integrated loudness",
+            status="error",
+            reason="measure_failed",
+            error=ebur_error or "ebur128 analysis failed",
             commands=tuple(commands),
         )
-    near_silent = (
-        before_metrics.integrated_lufs is None
-        and (
+    before_lufs = _finite_float(before_metrics.integrated_lufs)
+    required_gain = (
+        resolved_settings.target_lufs - before_lufs if before_lufs is not None else None
+    )
+    base = replace(
+        base,
+        before=before_metrics,
+        required_gain_db=required_gain,
+    )
+    if before_lufs is None:
+        if (
             before_metrics.true_peak_db is None
             or before_metrics.true_peak_db <= resolved_settings.near_silence_lufs
+        ):
+            return replace(
+                base,
+                reason="near_silence",
+                after=before_metrics,
+                commands=tuple(commands),
+                error=(
+                    "input loudness is below the R128 absolute gate / at or below "
+                    f"near-silence threshold {resolved_settings.near_silence_lufs:.1f} LUFS"
+                ),
+            )
+        return replace(
+            base,
+            status="error",
+            reason="unmeasurable",
+            error="ebur128 analysis produced no integrated loudness",
+            after=before_metrics,
+            commands=tuple(commands),
         )
-    ) or (
-        before_metrics.integrated_lufs is not None
-        and before_metrics.integrated_lufs <= resolved_settings.near_silence_lufs
-    )
-    if near_silent:
-        measured_desc = (
-            f"{before_metrics.integrated_lufs:.1f} LUFS"
-            if before_metrics.integrated_lufs is not None
-            else "below the R128 absolute gate"
-        )
+    if before_lufs <= resolved_settings.near_silence_lufs:
         return replace(
             base,
             reason="near_silence",
-            before=before_metrics,
             after=before_metrics,
             commands=tuple(commands),
             error=(
-                f"input loudness {measured_desc} is at/below "
+                f"input loudness {before_lufs:.1f} LUFS is at/below "
                 f"near-silence threshold {resolved_settings.near_silence_lufs:.1f} LUFS"
             ),
-        )
-    if before_metrics.integrated_lufs is None:
-        return replace(
-            base,
-            reason="unmeasurable",
-            error="loudnorm analysis produced no integrated loudness",
-            before=before_metrics,
-            commands=tuple(commands),
-        )
-    if before_metrics.true_peak_db is None or before_metrics.loudness_range_lu is None:
-        return replace(
-            base,
-            reason="unmeasurable",
-            error="loudnorm analysis missing true peak or LRA",
-            before=before_metrics,
-            commands=tuple(commands),
-        )
-    try:
-        _loudnorm_measured_values(before_metrics)
-    except MasteringError as exc:
-        return replace(
-            base,
-            reason="unmeasurable",
-            error=str(exc),
-            before=before_metrics,
-            commands=tuple(commands),
         )
     if _compliant(before_metrics, resolved_settings):
         return replace(
             base,
             reason="already_compliant",
-            before=before_metrics,
             after=before_metrics,
+            commands=tuple(commands),
+        )
+    if required_gain is not None and required_gain > resolved_settings.max_gain_db + 1e-6:
+        return replace(
+            base,
+            reason="gain_limit_exceeded",
+            after=before_metrics,
+            commands=tuple(commands),
+            error=(
+                f"required gain {required_gain:.1f} dB exceeds max_gain_db "
+                f"{resolved_settings.max_gain_db:.1f} dB (input {before_lufs:.1f} LUFS)"
+            ),
+        )
+
+    # Pass 1: loudnorm analysis supplies the measured_* values for pass 2 only.
+    if is_cancelled():
+        return replace(base, reason="cancelled", error="cancelled before loudnorm analysis")
+    timeout = bounded_timeout()
+    if timeout is None:
+        return replace(
+            base,
+            status="error",
+            reason="mastering_timeout",
+            error=total_timeout_error,
+            commands=tuple(commands),
+        )
+    measure_command = build_loudnorm_measure_command(target, resolved_settings, ffmpeg=ffmpeg_bin)
+    measure_run = _run(
+        measure_command,
+        timeout=timeout,
+        env=env,
+        cwd=str(target.parent),
+    )
+    commands.append(tuple(measure_command))
+    if not measure_run.ok:
+        return replace(
+            base,
+            status="error",
+            reason="measure_failed",
+            error=measure_run.error or "loudnorm analysis failed",
+            commands=tuple(commands),
+        )
+    loudnorm_metrics = parse_loudnorm_json(measure_run.stderr)
+    if loudnorm_metrics is None:
+        return replace(
+            base,
+            status="error",
+            reason="unmeasurable",
+            error="loudnorm analysis produced no integrated loudness",
+            commands=tuple(commands),
+        )
+    loudnorm_input = replace(loudnorm_metrics, normalization_type=None)
+    base = replace(base, loudnorm_input=loudnorm_input)
+    if loudnorm_metrics.integrated_lufs is None:
+        return replace(
+            base,
+            status="error",
+            reason="unmeasurable",
+            error="loudnorm analysis produced no integrated loudness",
+            commands=tuple(commands),
+        )
+    if loudnorm_metrics.true_peak_db is None or loudnorm_metrics.loudness_range_lu is None:
+        return replace(
+            base,
+            status="error",
+            reason="unmeasurable",
+            error="loudnorm analysis missing true peak or LRA",
+            commands=tuple(commands),
+        )
+    try:
+        _loudnorm_measured_values(loudnorm_metrics)
+    except MasteringError as exc:
+        return replace(
+            base,
+            status="error",
+            reason="unmeasurable",
+            error=str(exc),
             commands=tuple(commands),
         )
 
     attempt_settings = resolved_settings
     last_after: LoudnessMetrics | None = None
     last_after_probe: MediaProbe | None = None
+    last_normalization_type: str | None = None
     attempts = 0
     temp_path: Path | None = None
     try:
         for attempt in range(1, resolved_settings.max_attempts + 1):
             attempts = attempt
+            if is_cancelled():
+                return replace(
+                    base,
+                    reason="cancelled",
+                    after=last_after or before_metrics,
+                    attempts=attempts - 1,
+                    commands=tuple(commands),
+                    error="cancelled during mastering",
+                )
+            timeout = bounded_timeout()
+            if timeout is None:
+                return replace(
+                    base,
+                    status="error",
+                    reason="mastering_timeout",
+                    error=total_timeout_error,
+                    after=last_after,
+                    attempts=attempts - 1,
+                    commands=tuple(commands),
+                )
             suffix = target.suffix or ".mp4"
             temp_path = target.with_name(
                 f".{target.stem}.master-{uuid.uuid4().hex[:10]}{suffix}"
@@ -1057,7 +1235,7 @@ def master_media_loudness(
                 target,
                 temp_path,
                 attempt_settings,
-                before_metrics,
+                loudnorm_metrics,
                 sample_rate=before_probe.sample_rate or 48000,
                 duration_sec=duration,
                 has_video=before_probe.has_video,
@@ -1067,7 +1245,7 @@ def master_media_loudness(
             commands.append(tuple(apply_command))
             apply_run = _run(
                 apply_command,
-                timeout=attempt_settings.timeout_sec,
+                timeout=timeout,
                 env=env,
                 cwd=str(target.parent),
             )
@@ -1077,12 +1255,32 @@ def master_media_loudness(
                     status="error",
                     reason="ffmpeg_failed",
                     error=apply_run.error or "loudnorm apply failed",
-                    before=before_metrics,
+                    attempts=attempts,
+                    commands=tuple(commands),
+                )
+            last_normalization_type = parse_loudnorm_normalization_type(apply_run.stderr)
+            if is_cancelled():
+                return replace(
+                    base,
+                    reason="cancelled",
+                    after=last_after or before_metrics,
+                    attempts=attempts,
+                    commands=tuple(commands),
+                    error="cancelled during mastering",
+                )
+            timeout = bounded_timeout()
+            if timeout is None:
+                return replace(
+                    base,
+                    status="error",
+                    reason="mastering_timeout",
+                    error=total_timeout_error,
+                    after=last_after,
                     attempts=attempts,
                     commands=tuple(commands),
                 )
             after_probe = _probe_media(
-                ffprobe_bin, temp_path, timeout=attempt_settings.timeout_sec, env=env
+                ffprobe_bin, temp_path, timeout=timeout, env=env
             )
             verify_error = _verify_output(before_probe, after_probe, resolved_settings)
             if verify_error is not None:
@@ -1091,14 +1289,28 @@ def master_media_loudness(
                     status="error",
                     reason="verification_failed",
                     error=verify_error,
-                    before=before_metrics,
                     attempts=attempts,
                     commands=tuple(commands),
                     duration_after_sec=after_probe.duration_sec,
                     frames_after=after_probe.frame_count,
                 )
+            timeout = bounded_timeout()
+            if timeout is None:
+                return replace(
+                    base,
+                    status="error",
+                    reason="mastering_timeout",
+                    error=total_timeout_error,
+                    after=last_after,
+                    attempts=attempts,
+                    commands=tuple(commands),
+                )
             after_metrics, measure_error, verify_command = _measure_ebur128(
-                ffmpeg_bin, temp_path, settings=resolved_settings, env=env
+                ffmpeg_bin,
+                temp_path,
+                settings=resolved_settings,
+                env=env,
+                timeout_sec=timeout,
             )
             commands.append(tuple(verify_command))
             if after_metrics is None:
@@ -1107,24 +1319,37 @@ def master_media_loudness(
                     status="error",
                     reason="verification_measure_failed",
                     error=measure_error or "output loudness measurement failed",
-                    before=before_metrics,
                     attempts=attempts,
                     commands=tuple(commands),
                 )
-            last_after = after_metrics
+            after_typed = (
+                replace(after_metrics, normalization_type=last_normalization_type)
+                if last_normalization_type
+                else after_metrics
+            )
+            last_after = after_typed
             last_after_probe = after_probe
             if (
                 _compliant(after_metrics, resolved_settings)
                 and after_probe.duration_sec is not None
                 and abs(after_probe.duration_sec - duration) <= resolved_settings.duration_tolerance_sec + 1e-6
             ):
+                if is_cancelled():
+                    return replace(
+                        base,
+                        reason="cancelled",
+                        after=last_after,
+                        attempts=attempts,
+                        commands=tuple(commands),
+                        error="cancelled before replacing output",
+                    )
                 os.replace(temp_path, target)
                 temp_path = None
                 return replace(
                     base,
                     status="normalized",
-                    before=before_metrics,
-                    after=after_metrics,
+                    after=after_typed,
+                    normalization_type=last_normalization_type,
                     attempts=attempts,
                     duration_after_sec=after_probe.duration_sec,
                     frames_after=after_probe.frame_count,
@@ -1171,8 +1396,8 @@ def master_media_loudness(
             f"{resolved_settings.target_lufs:.1f}±{resolved_settings.tolerance_lu:.1f} LUFS / "
             f"≤ {resolved_settings.true_peak_db:.1f} dBTP after {attempts} attempt(s)"
         ),
-        before=before_metrics,
         after=last_after,
+        normalization_type=last_normalization_type,
         attempts=attempts,
         duration_after_sec=last_after_probe.duration_sec if last_after_probe else None,
         frames_after=last_after_probe.frame_count if last_after_probe else None,
