@@ -142,12 +142,22 @@ class JobQueue:
         return job
 
     def heartbeat(self, job_id: str, lease_token: str, *, expected_version: int | None = None) -> Job:
-        job = self._running(job_id, lease_token, expected_version)
-        now = self.clock()
-        if job.lease_expires_at is not None and job.lease_expires_at < now:
-            raise LeaseError(f"{job_id}: lease expired")
-        beat = job.evolve(heartbeat_at=now, lease_expires_at=now + self.policy.lease_ttl)
-        return self.store.compare_and_set(beat, job.version)
+        # A concurrent flag update (e.g. cancel_requested / priority patch)
+        # bumps the document version without invalidating the lease; retry the
+        # compare-and-set on the fresh document when no explicit
+        # expected_version pins the caller's snapshot.
+        for attempt in range(3):
+            job = self._running(job_id, lease_token, expected_version)
+            now = self.clock()
+            if job.lease_expires_at is not None and job.lease_expires_at < now:
+                raise LeaseError(f"{job_id}: lease expired")
+            beat = job.evolve(heartbeat_at=now, lease_expires_at=now + self.policy.lease_ttl)
+            try:
+                return self.store.compare_and_set(beat, job.version)
+            except VersionConflict:
+                if expected_version is not None or attempt >= 2:
+                    raise
+        raise VersionConflict(f"{job_id}: heartbeat conflict")
 
     # -- completion ------------------------------------------------------
     def complete(
@@ -211,14 +221,20 @@ class JobQueue:
 
     def cancel(self, job_id: str, *, expected_version: int | None = None) -> Job:
         """Queued/parked -> cancelled now; running -> flag set (scheduler stops the engine)."""
-        job = self.store.get(job_id)
-        if expected_version is not None and job.version != expected_version:
-            raise VersionConflict(f"{job_id}: expected v{expected_version}, stored v{job.version}")
-        if job.state is JobState.RUNNING:
-            nxt = job.evolve(cancel_requested=True)
-        else:
-            nxt = job.evolve(state=JobState.CANCELLED, finished_at=self.clock())
-        return self.store.compare_and_set(nxt, job.version)
+        for attempt in range(3):
+            job = self.store.get(job_id)
+            if expected_version is not None and job.version != expected_version:
+                raise VersionConflict(f"{job_id}: expected v{expected_version}, stored v{job.version}")
+            if job.state is JobState.RUNNING:
+                nxt = job.evolve(cancel_requested=True)
+            else:
+                nxt = job.evolve(state=JobState.CANCELLED, finished_at=self.clock())
+            try:
+                return self.store.compare_and_set(nxt, job.version)
+            except VersionConflict:
+                if expected_version is not None or attempt >= 2:
+                    raise
+        raise VersionConflict(f"{job_id}: cancel conflict")
 
     def unpark(self, job_id: str) -> Job:
         job = self.store.get(job_id)

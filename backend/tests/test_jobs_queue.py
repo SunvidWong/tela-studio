@@ -191,6 +191,53 @@ def test_cancel_queued_and_running_and_defer(store):
     assert deferred.state is JobState.QUEUED and deferred.attempts == 0 and deferred.available_at == clock() + 5
 
 
+def test_cancel_retries_after_concurrent_heartbeat(store):
+    q, clock = make(store)
+    _j, _ = q.submit({})
+    c = q.claim_next("w")
+    orig = store.compare_and_set
+    state = {"injected": 0}
+
+    def racy(job, expected_version):
+        if job.cancel_requested and state["injected"] == 0:
+            state["injected"] += 1
+            current = store.get(job.id)
+            orig(current.evolve(heartbeat_at=clock()), current.version)
+        return orig(job, expected_version)
+
+    store.compare_and_set = racy
+    cancelled = q.cancel(c.id)
+    assert cancelled.cancel_requested is True
+    assert state["injected"] == 1
+    stored = store.get(c.id)
+    assert stored.state is JobState.RUNNING and stored.cancel_requested is True
+
+
+def test_heartbeat_retries_after_concurrent_cancel_flag(store):
+    q, clock = make(store)
+    _j, _ = q.submit({})
+    c = q.claim_next("w")
+    orig = store.compare_and_set
+    state = {"injected": 0}
+
+    def racy(job, expected_version):
+        if (
+            state["injected"] == 0
+            and job.heartbeat_at == clock()
+            and job.cancel_requested is False
+        ):
+            state["injected"] += 1
+            current = store.get(job.id)
+            orig(current.evolve(cancel_requested=True), current.version)
+        return orig(job, expected_version)
+
+    store.compare_and_set = racy
+    beaten = q.heartbeat(c.id, c.lease_token)
+    assert state["injected"] == 1
+    assert beaten.cancel_requested is True
+    assert beaten.heartbeat_at == clock()
+
+
 def test_invalid_transition():
     j = Job(id="x", state=JobState.SUCCEEDED)
     with pytest.raises(InvalidTransition):

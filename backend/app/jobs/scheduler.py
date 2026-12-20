@@ -139,6 +139,37 @@ class Scheduler:
             token.cancel("user")
         return job
 
+    def cancel_requested(self, job_id: str) -> bool:
+        """True when this worker's token or the stored job has cancel pending."""
+        with self._lock:
+            token = self._tokens.get(job_id)
+        if token is not None and token.cancelled:
+            return True
+        try:
+            return bool(self.queue.store.get(job_id).cancel_requested)
+        except NotFound:
+            return False
+
+    def _heartbeat_job(self, job: Job, token: str, lease: GpuLease | None) -> str | None:
+        """Extend the job + GPU leases; return a loss reason or None.
+
+        A ``VersionConflict`` here is usually a transient concurrent metadata
+        update (for example the cancel_requested flag written by the HTTP
+        cancel endpoint), not a lost lease. Treat it as retryable so a cancel
+        racing with a heartbeat does not strand the job in RUNNING.
+        """
+        try:
+            self.queue.heartbeat(job.id, token)
+        except VersionConflict:
+            pass
+        except (LeaseError, NotFound):
+            return "lease lost"
+        if lease is not None and self.gpu is not None and not self.gpu.heartbeat(
+            lease.lease_id, ttl=self.config.gpu_lease_ttl
+        ):
+            return "gpu lease lost"
+        return None
+
     def run_once(self) -> RunOutcome | None:
         claimed = self.claim_next()
         if claimed is None:
@@ -210,15 +241,10 @@ class Scheduler:
                 break
             if now >= next_beat:
                 next_beat = now + cfg.heartbeat_interval
-                try:
-                    self.queue.heartbeat(job.id, token)
-                except (LeaseError, VersionConflict, NotFound):
+                heartbeat_error = self._heartbeat_job(job, token, lease)
+                if heartbeat_error is not None:
                     lost = True
-                    cancel.cancel("lease lost")
-                    break
-                if lease is not None and self.gpu is not None and not self.gpu.heartbeat(lease.lease_id, ttl=cfg.gpu_lease_ttl):
-                    lost = True
-                    cancel.cancel("gpu lease lost")
+                    cancel.cancel(heartbeat_error)
                     break
             try:
                 if self.queue.store.get(job.id).cancel_requested:
@@ -247,18 +273,87 @@ class Scheduler:
             return self._finish_failure(job, token, result.error or "render failed", result.retryable, result)
         prepared: Any = None
         if self.before_complete is not None:
-            try:
-                prepared = self.before_complete(job, result)
-            except Exception as exc:
+            box2: dict[str, object] = {}
+            barrier_done = threading.Event()
+
+            def barrier_target() -> None:
+                try:
+                    box2["prepared"] = self.before_complete(job, result)
+                except Exception as exc:
+                    box2["error"] = exc
+                finally:
+                    barrier_done.set()
+
+            threading.Thread(
+                target=barrier_target,
+                name=f"complete-{job.id}",
+                daemon=True,
+            ).start()
+            barrier_lost = False
+            barrier_timed_out = False
+            while not barrier_done.wait(cfg.poll_interval):
+                now = time.monotonic()
+                if now - started > cfg.job_timeout:
+                    barrier_timed_out = True
+                    cancel.cancel("timeout")
+                    barrier_done.wait(cfg.cancel_grace)
+                    break
+                if now >= next_beat:
+                    next_beat = now + cfg.heartbeat_interval
+                    heartbeat_error = self._heartbeat_job(job, token, lease)
+                    if heartbeat_error is not None:
+                        barrier_lost = True
+                        cancel.cancel(heartbeat_error)
+                        break
+                try:
+                    if self.queue.store.get(job.id).cancel_requested:
+                        cancel.cancel("user")
+                except NotFound:
+                    pass
+            if barrier_lost:
+                self._free(engine)
+                return RunOutcome(
+                    self.queue.store.get(job.id),
+                    "lease_lost",
+                    detail=cancel.reason or "",
+                )
+            if barrier_timed_out:
+                if not barrier_done.is_set():
+                    barrier_done.wait(cfg.cancel_grace)
+                self._free(engine)
+                barrier_still_running = not barrier_done.is_set()
+                failed = self.queue.fail(
+                    job.id,
+                    token,
+                    f"timeout after {cfg.job_timeout}s during completion barrier",
+                    retryable=not barrier_still_running,
+                )
+                return RunOutcome(failed, "timeout", detail=f"-> {failed.state.value}")
+            error = box2.get("error")
+            if error is not None:
                 # The sidecar/artifact was not durably produced: never mark
                 # succeeded and never emit a success event.
                 return self._finish_failure(
                     job,
                     token,
-                    f"completion failed: {type(exc).__name__}: {exc}",
+                    f"completion failed: {type(error).__name__}: {error}",
                     False,
                     result,
                 )
+            prepared = box2.get("prepared")
+            try:
+                cancelled_now = bool(self.queue.store.get(job.id).cancel_requested)
+            except NotFound:
+                cancelled_now = True
+            if cancel.cancelled or cancelled_now:
+                rollback = getattr(prepared, "rollback", None) if prepared is not None else None
+                if callable(rollback):
+                    try:
+                        rollback()
+                    except Exception:
+                        pass
+                self._free(engine)
+                return RunOutcome(self.queue.mark_cancelled(job.id, token), "cancelled", result)
         rollback = getattr(prepared, "rollback", None) if prepared is not None else None
         result_payload = result.to_dict()
         updates = getattr(prepared, "result_updates", None) if prepared is not None else None

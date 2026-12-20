@@ -7,7 +7,7 @@ from app.engine.base import RenderSpec
 from app.engine.mock import MockEngine
 from app.jobs.gpu import FakeGpuLeaseClient
 from app.jobs.memory_store import InMemoryJobStore
-from app.jobs.models import JobState
+from app.jobs.models import JobState, VersionConflict
 from app.jobs.queue import JobQueue, QueuePolicy
 from app.jobs.scheduler import (
     OUTPUT_SUFFIXES,
@@ -140,6 +140,97 @@ def test_heartbeat_extends_lease_during_render(tmp_path):
     q.heartbeat = lambda *a, **k: (versions.append(1), orig(*a, **k))[1]
     assert sched.run_once().state == "succeeded"
     assert len(versions) >= 2
+
+
+def test_heartbeat_version_conflict_is_transient_not_lease_lost(tmp_path):
+    """Regression: a concurrent cancel/priority update must not strand a job."""
+    cfg = SchedulerConfig(poll_interval=0.005, heartbeat_interval=0.01)
+    q, sched, *_ = build(tmp_path, MockEngine(render_seconds=0.2), cfg=cfg)
+    job, _ = q.submit(payload())
+    orig = q.heartbeat
+    calls = {"n": 0}
+
+    def flaky_heartbeat(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise VersionConflict("simulated concurrent cancel flag update")
+        return orig(*args, **kwargs)
+
+    q.heartbeat = flaky_heartbeat
+    out = sched.run_once()
+    assert out.state == "succeeded"
+    assert calls["n"] >= 2
+    assert q.store.get(job.id).state is JobState.SUCCEEDED
+
+
+def test_completion_barrier_keeps_heartbeat_alive(tmp_path):
+    cfg = SchedulerConfig(poll_interval=0.005, heartbeat_interval=0.01)
+    q, sched, *_ = build(tmp_path, MockEngine(render_seconds=0.0), cfg=cfg)
+    started = threading.Event()
+    release = threading.Event()
+
+    class Prepared:
+        pass
+
+    def slow_barrier(job, result):
+        started.set()
+        release.wait(2)
+        return Prepared()
+
+    sched.before_complete = slow_barrier
+    _job, _ = q.submit(payload())
+    orig = q.heartbeat
+    beats = []
+
+    def counting_heartbeat(*args, **kwargs):
+        beats.append(1)
+        return orig(*args, **kwargs)
+
+    q.heartbeat = counting_heartbeat
+    box = {}
+    thread = threading.Thread(target=lambda: box.update(out=sched.run_once()))
+    thread.start()
+    assert started.wait(2)
+    deadline = time.time() + 2
+    while len(beats) < 2 and time.time() < deadline:
+        time.sleep(0.01)
+    assert len(beats) >= 2
+    release.set()
+    thread.join(3)
+    assert not thread.is_alive()
+    assert box["out"].state == "succeeded"
+
+
+def test_completion_barrier_cancel_rolls_back_and_marks_cancelled(tmp_path):
+    cfg = SchedulerConfig(poll_interval=0.005, heartbeat_interval=0.01)
+    q, sched, *_ = build(tmp_path, MockEngine(render_seconds=0.0), cfg=cfg)
+    started = threading.Event()
+    release = threading.Event()
+    rolled_back = {"n": 0}
+
+    class Prepared:
+        def rollback(self):
+            rolled_back["n"] += 1
+
+    def slow_barrier(job, result):
+        started.set()
+        release.wait(2)
+        return Prepared()
+
+    sched.before_complete = slow_barrier
+    job, _ = q.submit(payload())
+    box = {}
+    thread = threading.Thread(target=lambda: box.update(out=sched.run_once()))
+    thread.start()
+    assert started.wait(2)
+    requested = sched.request_cancel(job.id)
+    assert requested.cancel_requested is True
+    release.set()
+    thread.join(3)
+    assert not thread.is_alive()
+    assert box["out"].state == "cancelled"
+    assert rolled_back["n"] == 1
+    assert q.store.get(job.id).state is JobState.CANCELLED
 
 
 def test_gpu_gate_defers_and_releases(tmp_path):

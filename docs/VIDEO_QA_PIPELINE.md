@@ -108,7 +108,7 @@ tela-video-qa ../path/to/EP01_full_subs.mp4 --expected expected.yaml --json --ou
   ],
   "allowed_black_ranges": [{"start_sec": 0.0, "end_sec": 0.2}],
   "allowed_silence_ranges": [{"start_sec": 0.0, "end_sec": 0.2}],
-  "thresholds": {"loudness_target_lufs": -14.0, "loudness_tolerance_lu": 1.0}
+  "thresholds": {"loudness_target_lufs": -16.0, "loudness_tolerance_lu": 1.0}
 }
 ```
 
@@ -160,7 +160,7 @@ tela-video-qa ../path/to/EP01_full_subs.mp4 --expected expected.yaml --json --ou
 | `scdet_threshold` | `10.0` | ffmpeg `scdet` 門檻 |
 | `scenedetect_threshold` | `27.0` | PySceneDetect `ContentDetector` 門檻 |
 | `frame_diff_threshold` | `0.2` | 自算幀差（fallback）切點門檻（0–1） |
-| `loudness_target_lufs` | `-14.0` | 整合響度目標（LUFS） |
+| `loudness_target_lufs` | `-14.0` | 整合響度目標（LUFS；Tela 專案驗收 expected spec 使用 `-16.0` ±1 LU） |
 | `loudness_tolerance_lu` | `1.0` | 響度容差（LU） |
 | `true_peak_max_db` | `-1.0` | 最大 true peak（dBTP） |
 | `black_min_duration_sec` / `black_pixel_threshold` | `0.5` / `0.1` | `blackdetect` 門檻 |
@@ -188,6 +188,25 @@ VLM rubric（`config.VLM_RUBRIC`，1–5 分，每個項目）：
 3. `continuity`：與相鄰段落視覺連貫，無突兀跳接／風格斷裂。
 4. `subtitle_legibility`：可見字幕／文字清晰且位於安全區（無字幕時標 N/A 給 4 分）。
 5. `unwanted_text_or_artifacts`：無雜散浮水印、重複 UI、拼接縫或不必要疊字。
+
+### 4.1 Tela 專案響度口徑與匯出端正規化
+
+- **專案驗收目標**（`docs/tela-h3-development-plan.md`）：成片整合響度 **-16 LUFS ±1 LU**、
+  true peak **≤ -1 dBTP**。Tela 專案的 expected spec 固定寫
+  `thresholds.loudness_target_lufs=-16.0`（例如 127.0.0.1 測試用的 `gen10s_expected.json`），
+  或用 CLI `--loudness-target -16`；QA 通用預設 `-14.0` 為向後兼容保留，不影響專案口徑。
+- **匯出端處理**：`POST /api/v1/renders`／`/shots/{id}/render` 的影片在 job 轉 succeeded
+  前，於 `GenerationService.prepare_sidecar()` 完成屏障中由
+  `backend/app/audio/mastering.py` 做兩遍 EBU R128 `loudnorm`（影片流 copy、保留時長與幀數、
+  同步保留原 sample rate/channels 與自訂 metadata，true peak 留 0.5 dB encoder headroom），
+  「已達標／近靜音」判斷使用與 QA L1 相同的 `ebur128=peak=true`，並把
+  `status/reason/before/after/loudnorm_input/normalization_type/required_gain_db/attempts`
+  寫入 render sidecar 的 `audio_mastering`。`audio=none`、近靜音（≤ -60 LUFS）、所需增益超過
+  `max_gain_db`（預設 30 dB）、極短（<0.5 s）與無音軌素材不處理，避免硬拉噪底。
+  細節與環境變數（`TELA_AUDIO_TARGET_LUFS` 等）見 [`AUDIO_LOUDNESS_MASTERING.md`](AUDIO_LOUDNESS_MASTERING.md)。
+- **驗收方式**：QA L1 `loudness_lufs` 與 `true_peak` 兩項均須 PASS；若失敗先看
+  sidecar 的 `audio_mastering` 判斷是「未套用（`disabled`/`skipped`）」或「母帶後仍未達標
+  （`error`）」。
 
 ## 5. 各層檢查與事件表說明
 
