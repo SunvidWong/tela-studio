@@ -66,6 +66,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--duration-tolerance", type=float, help="override duration tolerance in seconds")
     parser.add_argument("--cut-tolerance-frames", type=float, help="override cut tolerance in frames")
     parser.add_argument("--cut-tolerance-sec", type=float, help="override cut tolerance in seconds")
+    parser.add_argument(
+        "--scdet-threshold",
+        type=float,
+        help="primary ffmpeg scdet scene-change score threshold (default 10.0)",
+    )
+    parser.add_argument(
+        "--scdet-low-threshold",
+        type=float,
+        help="lower scdet threshold used to collect near-threshold cut candidates for confirmation (default 5.0)",
+    )
+    parser.add_argument(
+        "--cut-confirm-ssim-drop",
+        type=float,
+        help="minimum frame-to-frame SSIM drop that confirms a near-threshold cut candidate (default 0.03)",
+    )
+    parser.add_argument(
+        "--frame-diff-threshold",
+        type=float,
+        help="primary framediff detector threshold (0-1, default 0.2)",
+    )
+    parser.add_argument(
+        "--frame-diff-low-threshold",
+        type=float,
+        help="lower framediff threshold for SSIM-confirmed candidates (0-1, default 0.02)",
+    )
     parser.add_argument("--loudness-target", type=float, help="override target integrated loudness (LUFS)")
     parser.add_argument("--loudness-tolerance", type=float, help="override loudness tolerance (LU)")
     parser.add_argument("--true-peak-max", type=float, help="override max true peak (dBTP)")
@@ -87,6 +112,11 @@ def _apply_threshold_overrides(spec: ExpectedSpec, args: argparse.Namespace) -> 
         ("duration_tolerance", "duration_tolerance_sec"),
         ("cut_tolerance_frames", "cut_tolerance_frames"),
         ("cut_tolerance_sec", "cut_tolerance_sec"),
+        ("scdet_threshold", "scdet_threshold"),
+        ("scdet_low_threshold", "scdet_low_threshold"),
+        ("cut_confirm_ssim_drop", "cut_confirm_ssim_drop"),
+        ("frame_diff_threshold", "frame_diff_threshold"),
+        ("frame_diff_low_threshold", "frame_diff_low_threshold"),
         ("loudness_target", "loudness_target_lufs"),
         ("loudness_tolerance", "loudness_tolerance_lu"),
         ("true_peak_max", "true_peak_max_db"),

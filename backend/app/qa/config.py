@@ -56,8 +56,15 @@ DEFAULT_THRESHOLDS: Final[dict[str, object]] = {
     "cut_tolerance_frames": 1.0,
     "cut_tolerance_sec": None,
     "scdet_threshold": 10.0,
+    # Secondary confirmation for soft cuts: scdet is re-run at the lower
+    # threshold so borderline candidates can be confirmed by an actual
+    # frame-to-frame visual change (SSIM drop) instead of being reported as
+    # missing cuts (issue #59).
+    "scdet_low_threshold": 5.0,
+    "cut_confirm_ssim_drop": 0.03,
     "scenedetect_threshold": 27.0,
     "frame_diff_threshold": 0.2,
+    "frame_diff_low_threshold": 0.02,
     # Generic default kept at -14 LUFS for backwards compatibility.  The Tela
     # project acceptance target (docs/tela-h3-development-plan.md) is
     # -16 LUFS ±1 LU / true peak <= -1 dBTP: set it in the expected spec

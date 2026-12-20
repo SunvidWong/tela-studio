@@ -13,6 +13,11 @@ from .models import Thresholds
 @dataclass
 class CutDetectionResult:
     cuts: list[dict[str, Any]] = field(default_factory=list)
+    # Near-threshold candidates that were *not* confirmed by the frame-change
+    # check.  They are never reported as detected cuts, but the structure
+    # reconciliation uses them to downgrade a would-be "missing cut" FAIL to a
+    # manual-review WARN (issue #59).
+    near_threshold: list[dict[str, Any]] = field(default_factory=list)
     detector: str = "none"
     error: str | None = None
     error_kind: str | None = None
@@ -25,7 +30,78 @@ class CutDetectionResult:
             "error_kind": self.error_kind,
             "attempts": list(self.attempts),
             "cuts": list(self.cuts),
+            "near_threshold": list(self.near_threshold),
         }
+
+
+def _ssim_gray(left: bytes, right: bytes, width: int, height: int) -> float:
+    """Block-wise grayscale SSIM between two equally sized raw frames.
+
+    Pure standard library implementation (8x8 windows, stride 4) on the tiny
+    64x36 thumbnails produced by :func:`ffmpeg.extract_gray_frames`; this is a
+    confirmation signal, not a full-resolution quality metric.
+    """
+
+    size = width * height
+    if size <= 0 or len(left) < size or len(right) < size:
+        return 0.0
+    c1 = (0.01 * 255.0) ** 2
+    c2 = (0.03 * 255.0) ** 2
+    window = min(8, width, height)
+    stride = 4 if window >= 8 else 1
+    total = 0.0
+    count = 0
+    for top in range(0, height - window + 1, stride):
+        for left_x in range(0, width - window + 1, stride):
+            sum_a = sum_b = sum_aa = sum_bb = sum_ab = 0.0
+            samples = 0
+            for row in range(top, top + window):
+                offset = row * width + left_x
+                for col in range(window):
+                    a = left[offset + col]
+                    b = right[offset + col]
+                    sum_a += a
+                    sum_b += b
+                    sum_aa += a * a
+                    sum_bb += b * b
+                    sum_ab += a * b
+                    samples += 1
+            mean_a = sum_a / samples
+            mean_b = sum_b / samples
+            var_a = sum_aa / samples - mean_a * mean_a
+            var_b = sum_bb / samples - mean_b * mean_b
+            cov = sum_ab / samples - mean_a * mean_b
+            numerator = (2.0 * mean_a * mean_b + c1) * (2.0 * cov + c2)
+            denominator = (mean_a * mean_a + mean_b * mean_b + c1) * (var_a + var_b + c2)
+            total += numerator / denominator if denominator else 1.0
+            count += 1
+    return total / count if count else 1.0
+
+
+def _frame_diff_score(left: bytes, right: bytes) -> float:
+    if not left or not right or len(left) != len(right):
+        return 0.0
+    total = sum(abs(a - b) for a, b in zip(left, right, strict=True))
+    return total / (len(left) * 255.0)
+
+
+def _transition_metrics(
+    previous: bytes, current: bytes, width: int, height: int
+) -> dict[str, float]:
+    return {
+        "ssim_drop": round(max(0.0, 1.0 - _ssim_gray(previous, current, width, height)), 6),
+        "frame_diff": round(_frame_diff_score(previous, current), 4),
+    }
+
+
+def _confirmed_by_metrics(metrics: dict[str, Any] | None, thresholds: Thresholds) -> bool:
+    if not metrics:
+        return False
+    ssim_drop = float(metrics.get("ssim_drop") or 0.0)
+    frame_diff = float(metrics.get("frame_diff") or 0.0)
+    return ssim_drop >= float(thresholds.cut_confirm_ssim_drop) or frame_diff >= float(
+        thresholds.frame_diff_threshold
+    )
 
 
 @runtime_checkable
@@ -103,6 +179,8 @@ class PySceneDetectDetector:
 
 class FfmpegScdetDetector:
     name = "scdet"
+    width = 64
+    height = 36
 
     def available(self, tooling: ffmpeg.Tooling) -> tuple[bool, str | None]:
         if not tooling.ffmpeg_available:
@@ -120,14 +198,63 @@ class FfmpegScdetDetector:
         *,
         video_stream_index: int | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
-        cuts, error = ffmpeg.detect_cuts_scdet(
+        primary = float(thresholds.scdet_threshold)
+        low = min(primary, float(thresholds.scdet_low_threshold))
+        raw_cuts, error = ffmpeg.detect_cuts_scdet(
             tooling,
             path,
-            threshold=thresholds.scdet_threshold,
+            threshold=low,
             video_stream_index=video_stream_index,
         )
-        for cut in cuts:
+        cuts: list[dict[str, Any]] = []
+        for cut in raw_cuts:
             cut["frame"] = round(cut["time_sec"] * fps) if fps > 0 else None
+            score = cut.get("score")
+            if score is None or float(score) >= primary:
+                cuts.append(cut)
+                continue
+            if float(score) < low:
+                continue
+            frame = cut.get("frame")
+            if frame is not None and frame <= 0:
+                metrics, confirm_error = None, "candidate frame has no preceding frame"
+            else:
+                frames, confirm_error = ffmpeg.extract_gray_frames(
+                    tooling,
+                    path,
+                    start_frame=max(0, int(frame) - 2) if frame is not None else 0,
+                    end_frame=(int(frame) + 2) if frame is not None else 2,
+                    width=self.width,
+                    height=self.height,
+                    video_stream_index=video_stream_index,
+                )
+                if confirm_error:
+                    metrics = None
+                elif len(frames) < 2:
+                    metrics, confirm_error = None, "no frame pair decoded around candidate"
+                else:
+                    best_metrics: dict[str, float] | None = None
+                    for index in range(1, len(frames)):
+                        candidate_metrics = _transition_metrics(
+                            frames[index - 1], frames[index], self.width, self.height
+                        )
+                        if best_metrics is None or candidate_metrics["ssim_drop"] > best_metrics["ssim_drop"]:
+                            best_metrics = candidate_metrics
+                    metrics = best_metrics
+            if metrics is not None and _confirmed_by_metrics(metrics, thresholds):
+                cut["confidence"] = "confirmed"
+                cut["near_threshold"] = True
+                cut["confirmation"] = metrics
+                cuts.append(cut)
+                continue
+            near = dict(cut)
+            near["confidence"] = "unconfirmed"
+            near["near_threshold"] = True
+            near["near_threshold_unconfirmed"] = True
+            near["confirmation"] = metrics
+            if confirm_error:
+                near["confirmation_error"] = confirm_error
+            cuts.append(near)
         return cuts, error
 
 
@@ -179,6 +306,7 @@ class FrameDiffDetector:
             return [], None
         rate = fps if fps > 0 else 24.0
         threshold = float(thresholds.frame_diff_threshold)
+        low_threshold = min(threshold, float(thresholds.frame_diff_low_threshold))
         cuts: list[dict[str, Any]] = []
         previous = raw[0:frame_size]
         for index in range(1, frame_count):
@@ -197,6 +325,34 @@ class FrameDiffDetector:
                         "source": "framediff",
                     }
                 )
+            elif score >= low_threshold:
+                seconds = index / rate
+                metrics = _transition_metrics(previous, current, self.width, self.height)
+                if _confirmed_by_metrics(metrics, thresholds):
+                    cuts.append(
+                        {
+                            "time_sec": seconds,
+                            "score": round(score, 4),
+                            "frame": index,
+                            "source": "framediff",
+                            "confidence": "confirmed",
+                            "near_threshold": True,
+                            "confirmation": metrics,
+                        }
+                    )
+                else:
+                    cuts.append(
+                        {
+                            "time_sec": seconds,
+                            "score": round(score, 4),
+                            "frame": index,
+                            "source": "framediff",
+                            "confidence": "unconfirmed",
+                            "near_threshold": True,
+                            "near_threshold_unconfirmed": True,
+                            "confirmation": metrics,
+                        }
+                    )
             previous = current
         return cuts, None
 
@@ -238,7 +394,7 @@ def detect_cuts(
         attempts.append(f"{name}: {'available' if available else f'unavailable ({reason})'}")
         if not available:
             continue
-        cuts, error = detector.detect(
+        raw_cuts, error = detector.detect(
             tooling,
             path,
             fps,
@@ -258,7 +414,19 @@ def detect_cuts(
                 error_kind=kind,
                 attempts=attempts,
             )
-        return CutDetectionResult(cuts=cuts, detector=name, attempts=attempts)
+        cuts: list[dict[str, Any]] = []
+        near_threshold: list[dict[str, Any]] = []
+        for cut in raw_cuts:
+            if cut.get("near_threshold_unconfirmed"):
+                near_threshold.append(cut)
+            else:
+                cuts.append(cut)
+        return CutDetectionResult(
+            cuts=cuts,
+            near_threshold=near_threshold,
+            detector=name,
+            attempts=attempts,
+        )
     reason = "; ".join(attempts) or "no cut detector available"
     if attempted_failure:
         return CutDetectionResult(

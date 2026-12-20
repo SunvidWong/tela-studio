@@ -53,6 +53,7 @@ tela-video-qa ../path/to/EP01_full_subs.mp4 --expected expected.yaml --json --ou
 | `--skip-asr` | 停用可選 ASR 台詞對齊 |
 | `--fail-on-warn` | CI 嚴格模式：任何 WARN（含 VLM 影子複核低分或錯誤的 WARN）也回傳非 0；預設模式 VLM WARN 不影響退出碼 |
 | `--duration-tolerance`／`--cut-tolerance-frames`／`--cut-tolerance-sec`／`--loudness-target`／`--loudness-tolerance`／`--true-peak-max` | 覆蓋 spec 內的對應閾值 |
+| `--scdet-threshold`／`--scdet-low-threshold`／`--cut-confirm-ssim-drop`／`--frame-diff-threshold`／`--frame-diff-low-threshold` | 覆蓋切點偵測主門檻、近門檻候選複檢門檻與 SSIM 降幅確認門檻（預設 10／5／0.03／0.2／0.02） |
 | `--ffmpeg PATH`／`--ffprobe PATH` | 指定執行檔（預設讀 `TELA_FFMPEG`／`TELA_FFPROBE`，否則找 `PATH`） |
 | `--timeout SEC` | 每個 ffmpeg／ffprobe 子程序的逾時秒數（預設 120，必須是有限正數且 ≤ 3600；長片請調高，逾時會依規則判硬失敗）。每段 VMAF／PSNR 比較保留原 180 秒下限，除非明確覆蓋 |
 
@@ -157,9 +158,12 @@ tela-video-qa ../path/to/EP01_full_subs.mp4 --expected expected.yaml --json --ou
 | `max_frame_timing_anomalies` | `0` | 允許的時序異常數（預設 0） |
 | `cut_tolerance_frames` | `1.0` | 切點預設容差（±1 幀） |
 | `cut_tolerance_sec` | `null` | 若設定則覆蓋幀數容差（秒） |
-| `scdet_threshold` | `10.0` | ffmpeg `scdet` 門檻 |
+| `scdet_threshold` | `10.0` | ffmpeg `scdet` 主門檻（高於此分數直接視為切點） |
+| `scdet_low_threshold` | `5.0` | `scdet` 低門檻：介於低門檻與主門檻之間的候選切點做二次確認（見 §5 L2） |
+| `cut_confirm_ssim_drop` | `0.03` | 二次確認所需的最小相鄰幀 SSIM 降幅（`1 - SSIM`；預設同時接受幀差 ≥ `frame_diff_threshold`） |
 | `scenedetect_threshold` | `27.0` | PySceneDetect `ContentDetector` 門檻 |
-| `frame_diff_threshold` | `0.2` | 自算幀差（fallback）切點門檻（0–1） |
+| `frame_diff_threshold` | `0.2` | 自算幀差主切點門檻（0–1）；低於它但 ≥ 低門檻且 SSIM 降幅足夠的候選亦確認為切點 |
+| `frame_diff_low_threshold` | `0.02` | 自算幀差近門檻候選（0–1），需通過 SSIM 降幅二次確認才算切點 |
 | `loudness_target_lufs` | `-14.0` | 整合響度目標（LUFS；Tela 專案驗收 expected spec 使用 `-16.0` ±1 LU） |
 | `loudness_tolerance_lu` | `1.0` | 響度容差（LU） |
 | `true_peak_max_db` | `-1.0` | 最大 true peak（dBTP） |
@@ -226,7 +230,7 @@ VLM rubric（`config.VLM_RUBRIC`，1–5 分，每個項目）：
 
 ### L2 結構對帳（events 表）
 
-- `events.cuts`：`detector`、`attempts`、`expected`、`detected`、逐條 `rows`（expected/detected 時間碼與幀、offset 秒與幀、tolerance_mode／frames／sec、transition、status、message）。幀容差模式（預設 ±1 幀）以 CFR 幀座標 `round(time×fps)` 比對，避免 `scdet` 六位小數輸出（如 `1.041667`）造成恰差一幀誤報；明確設定 `cut_tolerance_sec` 或 `cuts[].tolerance_sec` 時改按秒比對。缺切點或非期望切點為 `FAIL`；柔轉場列為 `WARN` 並加一個 `transitions` 檢查提醒人工複核。spec 未提供 `shots`／`cuts` 時只回報偵測結果（`scene_cuts` 為 `SKIP`）。有期望切點時偵測程序失敗（回退耗盡）為 `FAIL` 硬失敗；沒有可用的可選偵測器才是 `WARN`。偵測失敗時管線的 `cut_count` 指標記為 `null`（不是 0），基線比較該項為 `SKIP`、存基線不會寫入錯誤的 0。
+- `events.cuts`：`detector`、`attempts`、`expected`、`detected`、`near_threshold`、逐條 `rows`（expected/detected 時間碼與幀、offset 秒與幀、tolerance_mode／frames／sec、transition、status、message、detected_confidence／detected_confirmation）。**二次確認（issue #59）**：`scdet` 以較低門檻 `scdet_low_threshold` 收集候選，分數達 `scdet_threshold` 直接採用；介於兩者之間的「柔切點」候選抽取前後幀（64×36 灰階）計算相鄰幀 SSIM 降幅與幀差，達 `cut_confirm_ssim_drop`（或幀差 ≥ `frame_diff_threshold`）即確認為切點（`confidence=confirmed`、`near_threshold=true`），不再誤報 missing。`framediff` 偵測器同樣在 `frame_diff_low_threshold`～`frame_diff_threshold` 之間用 SSIM 降幅做二次確認。未通過確認的近門檻候選不會被當成切點，但若它落在期望切點容差內，該列與 `scene_cuts` 記為 `WARN`（訊息標明 near-threshold、待人工複核），**不計為 missing 硬失敗**；完全沒有候選（真正缺切點）仍為 `FAIL`。幀容差模式（預設 ±1 幀）以 CFR 幀座標 `round(time×fps)` 比對，避免 `scdet` 六位小數輸出（如 `1.041667`）造成恰差一幀誤報；明確設定 `cut_tolerance_sec` 或 `cuts[].tolerance_sec` 時改按秒比對。缺切點或非期望切點為 `FAIL`；柔轉場列為 `WARN` 並加一個 `transitions` 檢查提醒人工複核。spec 未提供 `shots`／`cuts` 時只回報偵測結果（`scene_cuts` 為 `SKIP`）。有期望切點時偵測程序失敗（回退耗盡）為 `FAIL` 硬失敗；沒有可用的可選偵測器才是 `WARN`。偵測失敗時管線的 `cut_count` 指標記為 `null`（不是 0），基線比較該項為 `SKIP`、存基線不會寫入錯誤的 0。
 - `events.subtitles`：`source`（實測來源 sidecar／embedded／none）、`expected_source`（inline／file／none）、`observed_file`、`comparison_performed`、`presence_only`、`rows`（期望／實際時間碼、文字、起訖偏移、文字相似度、status）。`sidecar`／`embedded` 為強制來源，缺失、解析失敗或空檔（0 cues）是硬 `FAIL`（不會被另一種來源替換）；`burned_in` 是 `WARN` 待人工；`none` 是 `SKIP`；`auto` 找不到來源時 `WARN` 待人工（燒錄字幕無法在無 OCR 下自動讀取）。期望 cues 可來自內聯 `subtitles` 或獨立的 `subtitles_file`（manifest 的 SRT 走 `file` 來源）；期望檔為空（0 cues）是硬 `FAIL`，不再被當成沒有期望；若期望與實測指向同一檔案（含 manifest SRT 同時傳給 `--subtitles`）則不做自比，改為 `WARN` 並只報告存在性。
 - `events.audio_events`：每條期望音效／配樂／配音事件的實際音訊活動重疊、可量測的起訖邊界與偏移、`start_boundary_verified`／`end_boundary_verified`。若事件區間完全靜音 → `FAIL`（可用 `hard_fail_audio_events=false` 降 WARN）；若為連續混音導致邊界無法隔離，只備註「boundary not isolatable」不判失敗。
 - `events.audio_sync`：對每條配音／旁白事件，在期望起始 ±`audio_sync_window_sec` 內用局部 `silencedetect` 找音訊活動起始（onset），輸出 `onset_sec`、`offset_sec`、是否在 ±`audio_sync_tolerance_sec` 內；無活動 → `FAIL`，連續音訊無法隔離 onset → `WARN`。
@@ -300,7 +304,7 @@ python -m pytest -q tests/test_qa_*.py
 python -m pytest -q
 ```
 
-- 測試檔案：`test_qa_support.py`（lavfi 合成影片輔助）、`test_qa_technical.py`、`test_qa_structure.py`、`test_qa_spec.py`、`test_qa_report_baseline.py`、`test_qa_cli.py`、`test_qa_robustness.py`（PR #51 複核 P1 迴歸：切點幀容差、強制字幕來源、基線參考摘要、部分輸出失敗）、`test_qa_round2.py`（第二輪 N1 無音軌基線／空基線、N2 顯式參考自比拒絕、N3 逐幀查詢失敗硬 FAIL）、`test_qa_p2.py`（N4 逾時可配置、N5 manifest SRT 缺失／損壞、N6 空字幕、N7 cut_count None、N8 重複台詞、N9 非 UTF-8 spec、多音軌固定 stream、0 時長／單幀／非零 PTS、交付包相對路徑、MOV/MP4 與 WebM/MKV 細分、VLM WARN 與 `--fail-on-warn`）、`test_qa_round3.py`（第三輪 R1 manifest SRT 同源、R2 宣告 SRT 無可用路徑、R3 近似重複台詞、R4 雙視頻軌＋雙音軌全項流映射、R5 timeout 非法值與 VMAF/PSNR 180 秒下限、R6 無時間戳裸流、R7 manifest 非有限數值）、`test_qa_round4.py`（第四輪 S1 整段提前且相鄰句相似的單調對齊、S2 manifest 報告 `expected.subtitles` 計數、S3 manifest 超大 `expected_frames` 上界與 CLI 退出碼 2，以及 PR #56 複核 P2-1 多一段＋漏一句、P2-2 重疊對白反序、P2-5 export timeline 超大整數與 YAML 超大整數、P2-6 正規化次數／預篩）。
+- 測試檔案：`test_qa_support.py`（lavfi 合成影片輔助）、`test_qa_technical.py`、`test_qa_structure.py`、`test_qa_spec.py`、`test_qa_report_baseline.py`、`test_qa_cli.py`、`test_qa_robustness.py`（PR #51 複核 P1 迴歸：切點幀容差、強制字幕來源、基線參考摘要、部分輸出失敗）、`test_qa_round2.py`（第二輪 N1 無音軌基線／空基線、N2 顯式參考自比拒絕、N3 逐幀查詢失敗硬 FAIL）、`test_qa_p2.py`（N4 逾時可配置、N5 manifest SRT 缺失／損壞、N6 空字幕、N7 cut_count None、N8 重複台詞、N9 非 UTF-8 spec、多音軌固定 stream、0 時長／單幀／非零 PTS、交付包相對路徑、MOV/MP4 與 WebM/MKV 細分、VLM WARN 與 `--fail-on-warn`）、`test_qa_round3.py`（第三輪 R1 manifest SRT 同源、R2 宣告 SRT 無可用路徑、R3 近似重複台詞、R4 雙視頻軌＋雙音軌全項流映射、R5 timeout 非法值與 VMAF/PSNR 180 秒下限、R6 無時間戳裸流、R7 manifest 非有限數值）、`test_qa_round4.py`（第四輪 S1 整段提前且相鄰句相似的單調對齊、S2 manifest 報告 `expected.subtitles` 計數、S3 manifest 超大 `expected_frames` 上界與 CLI 退出碼 2，以及 PR #56 複核 P2-1 多一段＋漏一句、P2-2 重疊對白反序、P2-5 export timeline 超大整數與 YAML 超大整數、P2-6 正規化次數／預篩）、`test_qa_issue59.py`（issue #59：柔切點近門檻 SSIM 二次確認不再誤報 missing、真缺切點仍 FAIL、近門檻未確認降 WARN、偵測門檻 CLI 可配置、expected spec／baseline UTF-8 BOM 可讀且壞 JSON 仍退 2）。
 - 全部媒體素材由 `ffmpeg -f lavfi`（`testsrc2`／`testsrc`／`mandelbrot`／`sine`／`anullsrc` 等）現場合成，**不依賴外部素材**；每段 2–6 秒、`ultrafast` 編碼，整套約 15–20 秒。
 - 沒有 ffmpeg／ffprobe 的環境，所有需要真實媒體的測試以 `@real_ffmpeg`（`pytest.mark.skipif`）跳過；純邏輯測試（schema 驗證、文字相似度／WER、SRT／ASS 解析、spec adapter、CLI 錯誤路徑）仍會執行。
 - 測試不需要 `scenedetect`、`faster-whisper`、VLM API key 或網路；VLM 以注入 fake reviewer 測試，ASR 以注入 fake transcriber 測試。
@@ -317,7 +321,7 @@ python -m pytest -q
 - **程序失敗與部分輸出**：ffmpeg 濾鏡或 ffprobe 逐幀查詢程序一旦啟動但逾時／非零退出，即使已印出部分切點、黑場、靜音、分數或時間戳，也會丟棄部分結果並回報錯誤；可選濾鏡本身不存在才算 `unavailable`（可降級 WARN），已啟動的必檢任務（含逐幀查詢的 `frame_count`／`frame_timing`）在回退耗盡後為硬失敗（非 0 退出碼）。
 - **逾時與長片**：所有子程序逾時預設 120 秒，可用 CLI `--timeout SEC` 調高（需為有限正數且 ≤ 3600，逾時屬硬失敗）；VMAF／PSNR 比較預設不少於 180 秒；4K 長片的 `freezedetect`／逐幀查詢可能較慢，正式長片驗收請提高逾時或分段驗收。
 - **串流選擇例外**：PySceneDetect 與 faster-whisper 沒有 stream index 參數，會用其自身解碼的預設軌；其餘 ffmpeg／ffprobe 路徑（黑場、凍結、scdet、幀差、縮圖、逐幀查詢、靜音、響度、音訊事件、A/V sync、字幕抽軌）都固定用探針首軌。
-- **輸入編碼**：expected spec 必須是 UTF-8；非 UTF-8 檔案、空基線或錯誤型別基線都會以輸入錯誤（退出碼 2）結束，不會 traceback 或靜默通過。
+- **輸入編碼**：expected spec／baseline 必須是 UTF-8（**接受 UTF-8 BOM**，以 `utf-8-sig` 讀取，兼容 PowerShell 5.1 預設寫出的 BOM）；非 UTF-8 檔案、帶 BOM 的非法 JSON、空基線或錯誤型別基線都會以輸入錯誤（退出碼 2）結束，不會 traceback 或靜默通過。
 - **時間碼**：報告統一使用 `HH:MM:SS.mmm`；切點幀數僅由偵測 fps 換算，不處理 drop-frame timecode 或 VFR 變動幀率剪輯（VFR 會被 `frame_timing` 判異常，需在 spec 調整或視為已知限制）。
 - **Windows 路徑**：與 repo 其他工具一致，Windows 執行時暫存與輸出請放 `<tela-root>`（例如 `--out-dir <tela-root>\qa\EP01`），不要輸出到 `C:`。
 - 本工具是**成片驗收**，不取代 Q0–Q3 人工審核關卡，也不改動 delivery gates / reviews 流程；報告與基線可作為交付前／CI 的自動化品質閘門與回歸證據。
