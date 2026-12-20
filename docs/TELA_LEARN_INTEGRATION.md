@@ -332,7 +332,7 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 - tela video 送件（HTTP adapter、CLI `render`、generation tela 路徑）都先跑 `validate_option_conflicts`；corrections 寫入 job result metadata／sidecar／`engine.option_correction` 事件（僅有 corrections 時追加，正常 job 事件序列維持 `job.queued→job.started→job.done`）。
 - `jobs/scheduler.py`：`_run_with_engine` 抽出單次嘗試 `_attempt_render`（保留 heartbeat／timeout／cancel／completion barrier 原有行為）；首次失敗（`RenderResult.error` 或 `EngineError`，非同一次內取消）以 `suggest_retry_without(error_text, spec.option_payload(), context=RuleContext(chain=...))` 取得降級建議，最多**重試一次**：
   - 移除 payload 中實際存在的 `spectral`／`step_cache`（含 `liteca` alias）／`video_codec`＋`video_preset`／`first_frame`；重試 spec 寫回原 job 流程剩餘部分；成功時 `result.metadata.retry_downgrade`（含 `drop_options`/`rule`/`reason`/`matched_rules`/`first_error`/`retried`/`retry_succeeded`）並在 generation 記 `engine.option_retry_downgrade` 事件；失敗則以第二次結果走正常 retry/park 流程（不無限重試、其他錯誤文字不觸發）。
-  - chain／首幀錯誤（錯誤文字或 `context.chain`）移除 `first_frame` 重試一次；未命中規則或無可移除選項時行為與原本完全相同（既有 retry/park/state machine/barrier/race 測試全綠）。
+  - chain／首幀錯誤（錯誤文字或 `context.chain`）建議移除 `first_frame` 重試一次，但**丟掉 `first_frame` 屬語意變更（I2VA/FL2VA → T2VA）**：即使第二次渲染成功，scheduler 也不會把 job 標成 `succeeded`，而是以 `failed` 結束（見 §8.11）；spectral／liteca／nvenc 等不改變語意的降級成功仍照常 `succeeded`。未命中規則或無可移除選項時行為與原本完全相同（既有 retry/park/state machine/barrier/race 測試全綠）。
 - `plan_chained_extras`：主趟保留 latent 二採、像素超分放 `follow_up` descriptor（job result／sidecar）；**scheduler 自動 enqueue follow_up 尚未實作**（列入 §8.8 待辦）。
 
 ### 8.6 P1-4 能力探測接線
@@ -391,3 +391,72 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 - `doctor --json` 與 `tela render` 在 ACP=936 下接受原始中文／emoji 路徑；`doctor` 以 alias exe 也能過，但 serve／render 不行（#1）。
 
 **本 PR 驗證紀錄（macOS 本機 backend `.venv`）**：`python -m ruff check .` → All checks passed；`python -m compileall -q app tests` → OK；`python -m pytest -q` 全量 → **1478 passed, 3 skipped**（166 s；含本次新增回歸測試）；相關專項 `tests/test_core_paths.py tests/test_engine_tela.py tests/test_integration_learn2_engine.py tests/test_engine_tela_rules.py` → **229 passed, 2 skipped**；另以 `--basetemp=/tmp/.../中文TEMP` 重跑 `test_core_paths.py`（27 passed, 2 skipped）與 `test_integration_learn2_engine.py`（22 passed）確認不依賴 ASCII 的 pytest 暫存路徑。
+
+### 8.11 回歸修復 #9：data-URI `sampling.first_frame` 在 `spec_from_video_payload` 遺失
+
+真機報告 `evals/tela-deploy-b2b4a73.md` §3 #9（b2b4a73）：runner 以 data URI 提交
+`sampling.first_frame` → 服務把 data URI 物化成 `refstore://<sha>?ct=image%2Fpng`
+存進 `spec.sampling` → `spec_from_video_payload` 只把 `sampler/steps/cfg/shift/knots/denoise`
+放回 `sampling`，其餘（含 `first_frame` token）塞進 `extra` → worker `_spec_for` 只解析
+`spec.sampling`，`build_video_payload` 把 `extra.first_frame` 的 token 原樣送 HTTP →
+tela 400 `local file paths are not allowed over HTTP for 'first_frame'` →
+`chain_first_frame` 重試丟掉首帧 → 以 T2VA/FL2VA 重新渲染成功、job `succeeded`、
+QA 100，但成片不是 I2VA 結果（首帧 SSIM 0.314 vs 應 ~0.83）。
+
+本次修法（同一 PR）：
+
+1. **根因**：`spec_from_video_payload` 保留採樣／參考類鍵在 `RenderSpec.sampling`：
+   固定集合 `_SAMPLING_PAYLOAD_KEYS`（`sampler/steps/cfg/shift/knots/denoise/size/width/height/first_frame/last_frame/mask/image/input/input_reference/refs/ref/controlnet/upscaler/text_encoder/image_vae`）
+   與原 `spec.sampling` 已存在的鍵都留在 `sampling`；只有 `extra` 來源的一般選項
+   （如 `spectral`）留在 `extra`。CLI `build_command` 同步支援從 `sampling` 取
+   `--first-frame` 等媒體旗標。
+2. **提交階段驗證用 data URI**：`generation/service._prepare_tela_video_spec` 在呼叫
+   `prepare_video_submission` 前先用 `resolve_sampling`/`resolve_refs` 還原
+   data URI（`tela_rules` 路徑檢查也跳過 `data:` 與 `refstore://`，不再產生
+   `first_frame path 'refstore' is relative` 假警告），`spec_from_video_payload`
+   之後再把 `sampling`/`refs` 用 `materialize_sampling`/`materialize_refs` 物化回短
+   token 存進 job payload；worker `_spec_for` 也對 `extra` 做 `resolve_sampling`，
+   **舊的既有 job payload（`extra.first_frame` 為 token）排隊後仍可正確還原**。
+3. **防禦**：`build_video_payload` 遞迴掃描 payload，若仍有 `refstore://` token
+   （`first_frame`/`last_frame`/`refs` 等）直接丟結構化 `TelaError`
+   `code="unresolved_ref_token"`（`retryable=False`、`param` 指向欄位），
+   `prepare_video_submission` 轉成 `option_validation.errors`，HTTP adapter
+   不送 HTTP、回 `error_code="unresolved_ref_token"`，工作室提交回 422。
+4. **`chain_first_frame` 降級不再靜默成功**：scheduler 仍允許該降級重試一次
+   （保留證據），但若 `suggestion.drop_options` 含 `first_frame`（規則
+   `chain_first_frame`，語意已從 I2VA/FL2VA 變成 T2VA），即使第二次引擎渲染成功，
+   job 也以 `failed` 結束（`retryable=False`，`last_error` 以 `first_frame_dropped:`
+   開頭）；`retry_downgrade` 額外標 `semantics_changing=true`、`accepted=false`、
+   `retry_succeeded=true`（僅代表引擎產出）、`downgrade_rejected=true`、
+   `rejected_reason="first_frame_dropped"`，並照常記 `engine.option_retry_downgrade`
+   事件；不寫 succeeded sidecar、不觸發 review automation、`gen_render`/`render`
+   狀態為 `failed`。spectral／liteca／nvenc 等非語意變更降級成功仍 `succeeded`
+   （`retry_downgrade.accepted=true`）。此方案取代報告建議 ③ 的「parked/failed 或
+   明確標非成功」選項，採 **failed + structured retry_downgrade**（不讓 I2VA 請求以
+   T2VA 結果被當成成功交付；不自動 requeue 避免無限重試）。
+5. **回歸測試**：
+   - `tests/test_integration_learn2_flow.py::test_generation_tela_data_uri_first_frame_reaches_http_as_data_uri`
+     （data URI → `/shots/s/render` 202 → job payload `spec.sampling.first_frame`
+     為 `refstore://` 且不在 `extra` → worker `_spec_for` 還原原 data URI →
+     `POST /v1/videos` 的 `first_frame` 逐位元等於原 data URI、無 `refstore://`、
+     無 `retry_downgrade`）
+   - `tests/test_integration_learn2_flow.py::test_generation_tela_chain_first_frame_downgrade_is_not_succeeded`
+     （首次 first-frame 失敗 → 重試無 first_frame → job/render `failed`、無 sidecar、
+     無 `job.done`、event 標 `accepted=false`/`downgrade_rejected=true`）
+   - `tests/test_integration_learn2_engine.py::test_spec_from_video_payload_keeps_sampling_and_reference_keys`
+     、`test_build_video_payload_rejects_unresolved_refstore_token`、
+     `test_cli_command_emits_first_frame_preserved_in_sampling`、
+     `test_scheduler_retry_drops_first_frame_on_chain_failure`（改為預期 `failed`）。
+6. **驗證紀錄（macOS，backend 相關 + 全量）**：`python -m ruff check .` → All checks
+   passed；相關專項 `tests/test_engine_tela.py tests/test_engine_tela_rules.py
+   tests/test_integration_learn2_engine.py tests/test_integration_learn2_flow.py
+   tests/test_generation_jobs.py` → **241 passed**；全量 `python -m pytest -q` →
+   **1551 passed, 3 skipped**（160 s；3 skip 為環境條件 skip）。
+7. **遺留**：
+   - 需重新部署到 gpu-host 後重跑 Ollie I2VA seed 42 端到端，確認 sidecar 無
+     `retry_downgrade`、首帧對 `ref_ollie.png` SSIM ≈0.83、mp4 與 9d9220b 的可重現性
+     恢復（本次 worker 不改部署環境）。
+   - #10（runner wrapper 首次啟動 2.2s 退出、無 exit code 留證、日誌被覆蓋）屬
+     runner 側，另案修復，本 PR 未動。
+   - #11（sidecar 的 LoRA/preset 歸因 unknown：runner 起後端未設 `TELA_SERVE_PRESET`／
+     引擎未回報 preset）**屬後續歸因項**，本 PR 僅記錄，未改動歸因邏輯。

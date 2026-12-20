@@ -85,7 +85,7 @@
 | `video_codec=nvenc` | 非裁剪任務自動改成 `video_codec=auto`、`video_preset=p4`（或等效安全 fallback）；引擎自己不可用時退 libx264（只記選項與規則，不執行 GPU／編碼） |
 | 分窗口 | CFG 強制 1、移除 `prompt_neg` |
 | CFG ≤ 1 | 移除 `guidance`、`slg` |
-| 失敗後降級重試 | 錯誤文字匹配 `spectral`／`step.cache`／`liteca`／`nvenc`／`video_codec`／`video_preset` → 移除相關 option 重試**一次**；`chain`／首幀失敗 → 移除 `first_frame` 重試一次 |
+| 失敗後降級重試 | 錯誤文字匹配 `spectral`／`step.cache`／`liteca`／`nvenc`／`video_codec`／`video_preset` → 移除相關 option 重試**一次**（成功則 `succeeded`）；`chain`／首幀失敗 → 建議移除 `first_frame` 重試一次，但因語意變成 T2VA/FL2VA，即使重試成功 job 仍以 `failed` 結束（`retry_downgrade.accepted=false`、`downgrade_rejected=true`，見 #9 修復） |
 | latent 二採 vs 像素超分 | 不可同一趟：本次只保留 latent 二採，像素超分排成後續任務（`follow_up`） |
 | ControlNet | 與局部重繪／facefix／分窗互斥 → 提交前 structured error |
 | LoRA／ref 路徑 | 一律絕對路徑；相對路徑回 warning（或嚴格模式 error） |
@@ -149,7 +149,7 @@
 #### `suggest_retry_without(error_text, payload, *, context=None, already_retried=False) -> RetrySuggestion | None`
 
 - 依 `error_text_rules` 找匹配規則，只回傳**payload 實際存在**的鍵（`step_cache` 會展開 alias `liteca`）。
-- 錯誤文字匹配 `first[\s_-]?frame|chain`，或 `context.chain=True`（chain job）且 payload 有 `first_frame` → 建議移除 `first_frame`（規則 `chain_first_frame`）。
+- 錯誤文字匹配 `first[\s_-]?frame|chain`，或 `context.chain=True`（chain job）且 payload 有 `first_frame` → 建議移除 `first_frame`（規則 `chain_first_frame`）。scheduler 收到含 `first_frame` 的 `drop_options` 時會標 `semantics_changing=true`；重試成功也只記 `retry_succeeded=true, accepted=false, downgrade_rejected=true` 並讓 job `failed`，不寫 succeeded sidecar。
 - 多條規則同時命中時合併 `drop_options`、`matched_rules`，`rule` 以 `+` 連接。
 - 沒有任何可移除選項、無匹配、`already_retried=True`、或 `context.params["retry_downgrade_used"]` 為真 → 回 `None`。
 - **不執行重試**；scheduler 需要自行用回傳的 `drop_options` 建立重試 payload（並標記已用過降級）。
@@ -173,7 +173,7 @@
 - `is_absolute_path(value)`：辨識 POSIX `/…`、Windows 磁碟機 `D:\…`/`D:/…`、UNC `\\server\share\…`（跨平台，不依賴當前 OS）。
 - `normalize_absolute_path(value)`：純詞法正規化（`ntpath.normpath`／`posixpath.normpath`），不碰檔案系統。
 - `normalize_option_paths(payload) -> (payload, corrections, findings)`、`find_relative_paths(payload) -> tuple[RelativePathFinding, ...]`。
-- 會檢查的路徑選項：`lora`（字串 `path[:strength[:mode]]`、dict `path/file/name`、`[path, weight]`）、`refs`/`ref`、`first_frame`、`last_frame`、`controlnet`、`mask`、`dub`、`audio`（排除 `forced`/`generate`/`none`/`off`）、`refmod`（含副檔名或分隔符才視為路徑，避免把 preset 名誤判）、`upscaler`（同上）。
+- 會檢查的路徑選項：`lora`（字串 `path[:strength[:mode]]`、dict `path/file/name`、`[path, weight]`）、`refs`/`ref`、`first_frame`、`last_frame`、`controlnet`、`mask`、`dub`、`audio`（排除 `forced`/`generate`/`none`/`off`）、`refmod`（含副檔名或分隔符才視為路徑，避免把 preset 名誤判）、`upscaler`（同上）。值以 `data:` 或 `refstore://` 開頭時視為 inline 媒體引用，不當路徑檢查／不正規化（#9）。
 
 ### 2.3 修正 log 接 job events／失敗建議的接線方式（後續整合 worker）
 
@@ -387,7 +387,7 @@
 ### 6.2 第二階段接線狀態（本 PR）
 
 - **P1-3 選項規則**：`engine/tela.py` 的 `prepare_video_submission()`（HTTP/CLI tela video 送件前）與 `generation/service.py` 的 `_prepare_tela_video_spec()` 都會呼叫 `validate_option_conflicts`（分窗 cfg=1 去 `prompt_neg`／cfg≤1 去 `guidance`/`slg`／Spectral/LiteCa／nvenc fallback／ControlNet 衝突）與 `plan_chained_extras`；corrections 寫入 job result metadata、sidecar `option_validation`＋`option_corrections` 與 `engine.option_correction` 事件；衝突 errors 回結構化 422／engine error（不靜默丟失）。
-- **P1-3 失敗降級重試**：`jobs/scheduler.py` 以 `suggest_retry_without` 對首次失敗最多降級重試一次（`spectral`／`step_cache|liteca`／`video_codec`＋`video_preset`／`first_frame`），`retry_downgrade` 記於 `RunOutcome`／result metadata／sidecar 與 `engine.option_retry_downgrade` 事件；未命中規則或無可移除選項時行為不變（既有 retry/park/race/barrier 測試全綠）。`plan_chained_extras.follow_up` 目前只落 job result/sidecar descriptor，scheduler 自動 enqueue 仍列待辦。
+- **P1-3 失敗降級重試**：`jobs/scheduler.py` 以 `suggest_retry_without` 對首次失敗最多降級重試一次（`spectral`／`step_cache|liteca`／`video_codec`＋`video_preset`／`first_frame`），`retry_downgrade` 記於 `RunOutcome`／result metadata／sidecar 與 `engine.option_retry_downgrade` 事件；未命中規則或無可移除選項時行為不變（既有 retry/park/race/barrier 測試全綠）。**`first_frame`（`chain_first_frame`）降級不再靜默成功**：重試成功仍以 `failed` 結束並記 `semantics_changing=true`／`accepted=false`／`downgrade_rejected=true`（#9 修復）。`plan_chained_extras.follow_up` 目前只落 job result/sidecar descriptor，scheduler 自動 enqueue 仍列待辦。
 - **P1-4 能力探測**：`TelaAdapter.probe()`／`TelaCliAdapter.probe()` 以 `probe_binary_capability_hints`（`doctor_executable` 或 CLI executable，可注入 reader／cache）呼叫 `tela_caps.probe_tela_capabilities`，再 `merge_capability_hints` 合併（doctor 權威優先、`unknown` 可升級），`doctor.binary_probe` 新增 `evidence` 摘要；`tela_preflight.probe_binary_capabilities` 與 `PreflightResult.capabilities` 同理。`POST /engines/tela/probe` 回傳 `capability.features`＋`capability.doctor.binary_probe.evidence`（API key 不外洩）。環境變數：`TELA_CAPS_PROBE`（預設 on）、`TELA_CAPS_CACHE`（或 `<TELA_DATA_ROOT>/cache/tela_caps_cache.json`）。
 - **仍待 Windows 真機**：真實 0.5.20 binary 特徵表校正、真 `tela.exe` 選項語義（Spectral/LiteCa/nvenc/ControlNet/分窗）、實際 stderr 錯誤文字對 `ERROR_TEXT_RULES` 的命中校準。清單見 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md) §8.8。
 

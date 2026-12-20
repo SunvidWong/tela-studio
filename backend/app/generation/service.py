@@ -22,7 +22,13 @@ from app.core import events
 from app.core.auth import Principal
 from app.core.errors import Error
 from app.engine.base import AudioMode, CancelToken, RenderResult, RenderSpec
-from app.engine.refs import RefError, materialize_refs, materialize_sampling
+from app.engine.refs import (
+    RefError,
+    materialize_refs,
+    materialize_sampling,
+    resolve_refs,
+    resolve_sampling,
+)
 from app.engine.tela_messages import error_detail
 from app.engine.tela_serve import TelaServeProfile
 from app.jobs.gpu import RENDER_TAG, LeaseRequest
@@ -1122,8 +1128,25 @@ class GenerationService:
             extra["window_frames"] = int(resolved)
             extra["window_overlap"] = int(window_overlap_frames)
         provisional = replace(spec, extra=extra)
+        ref_root = Path(self.rt.output_dir) / "refs"
+        try:
+            # Validate with rehydrated data URIs: persisted tokens are not
+            # paths and must never reach the engine or trip path validation
+            # (issue #9).
+            resolved_sampling = resolve_sampling(provisional.sampling, root=ref_root)
+            resolved_refs = resolve_refs(provisional.refs, root=ref_root)
+        except RefError as exc:
+            raise Error(
+                "invalid_input",
+                422,
+                fields=["sampling"],
+                reason=str(exc),
+            ) from None
+        validation_spec = replace(
+            provisional, sampling=resolved_sampling, refs=resolved_refs
+        )
         prepared = prepare_video_submission(
-            provisional,
+            validation_spec,
             env=os.environ,
             data_root=self.rt.settings.data_root,
         )
@@ -1136,7 +1159,26 @@ class GenerationService:
                 errors=list(prepared.errors),
                 warnings=list(prepared.warnings),
             )
-        final_spec = spec_from_video_payload(provisional, prepared.payload)
+        final_spec = spec_from_video_payload(validation_spec, prepared.payload)
+        try:
+            # Persist short refstore:// tokens again for the job payload; the
+            # scheduler/worker rehydrate them right before the engine call.
+            token_sampling, _stored_sampling = materialize_sampling(
+                final_spec.sampling, root=ref_root
+            )
+            token_refs, _stored_refs = materialize_refs(
+                list(final_spec.refs), root=ref_root
+            )
+        except RefError as exc:
+            raise Error(
+                "invalid_input",
+                422,
+                fields=["sampling"],
+                reason=str(exc),
+            ) from None
+        final_spec = replace(
+            final_spec, sampling=token_sampling, refs=token_refs
+        )
         diagnostics: dict[str, Any] = {}
         if prepared.frame_plan is not None:
             diagnostics["frame_plan"] = prepared.frame_plan

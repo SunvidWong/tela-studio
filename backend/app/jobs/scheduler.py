@@ -80,10 +80,15 @@ def _spec_for(job: Job, default_output_dir: Path) -> RenderSpec:
     ref_store = default_output_dir / "refs"
     refs = resolve_refs(spec.refs, root=ref_store)
     sampling = resolve_sampling(spec.sampling, root=ref_store)
+    # Legacy job payloads written before the #9 fix stored the first_frame
+    # token in ``extra`` instead of ``sampling``; resolve tokens there too so
+    # queued jobs never send a raw refstore:// token to the engine.
+    extra = resolve_sampling(spec.extra, root=ref_store)
     return replace(
         spec,
         refs=refs,
         sampling=sampling,
+        extra=extra,
         output_dir=spec.output_dir or str(default_output_dir),
         output_name=spec.output_name or job.id,
     )
@@ -406,6 +411,8 @@ class Scheduler:
                     "first_error": failure_text[:500],
                     "retried": True,
                     "retry_succeeded": False,
+                    "semantics_changing": "first_frame" in suggestion.drop_options,
+                    "accepted": False,
                 }
                 logger.info(
                     "job %s failed (%s); retrying once without %s (rule=%s)",
@@ -449,15 +456,40 @@ class Scheduler:
                     )
                 retry_error = retry_attempt["error"]
                 retry_result = retry_attempt["result"]
+                drops_first_frame = "first_frame" in suggestion.drop_options
                 if retry_error is None and isinstance(retry_result, RenderResult) and retry_result.success:
                     retry_info["retry_succeeded"] = True
-                    result = replace(
+                    retry_info["accepted"] = not drops_first_frame
+                    degraded = replace(
                         retry_result,
                         metadata={
                             **dict(retry_result.metadata or {}),
                             "retry_downgrade": retry_info,
                         },
                     )
+                    if drops_first_frame:
+                        # Dropping first_frame turns an I2VA/FL2VA request into
+                        # plain T2VA; never mark that degraded fallback as
+                        # succeeded (issue #9).
+                        retry_info["downgrade_rejected"] = True
+                        retry_info["rejected_reason"] = "first_frame_dropped"
+                        message = (
+                            "first_frame_dropped: retry downgrade "
+                            f"({suggestion.rule}) dropped first_frame; the fallback "
+                            "render is not an acceptable I2VA/FL2VA result and the "
+                            "job is not marked succeeded "
+                            f"(first error: {failure_text[:200]})"
+                        )
+                        logger.warning("job %s: %s", job.id, message)
+                        return self._finish_failure(
+                            job,
+                            token,
+                            message,
+                            False,
+                            degraded,
+                            retry_info=retry_info,
+                        )
+                    result = degraded
                     error = None
                 else:
                     error = retry_error

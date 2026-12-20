@@ -23,7 +23,9 @@ from app.engine.tela import (
     TelaCliAdapter,
     TelaError,
     build_video_frame_plan,
+    build_video_payload,
     prepare_video_submission,
+    spec_from_video_payload,
 )
 from app.engine.tela_preflight import probe_binary_capabilities
 from app.engine.tela_serve import (
@@ -765,6 +767,98 @@ def test_http_lora_is_rejected_structurally_and_never_sent():
     assert cmd[cmd.index("--lora") + 1] == "3dsrx:0.8"
 
 
+def test_spec_from_video_payload_keeps_sampling_and_reference_keys():
+    token = "refstore://" + "a" * 64 + "?ct=image%2Fpng"
+    spec = RenderSpec(prompt="x", frames=294, audio=AudioMode.NONE)
+    payload = {
+        "prompt": "x",
+        "model": "tela",
+        "frames": 294,
+        "audio": "none",
+        "first_frame": token,
+        "last_frame": "/abs/last.png",
+        "mask": "/abs/mask.png",
+        "steps": 8,
+        "cfg": 1.0,
+        "sampler": "euler",
+        "spectral": "on",
+    }
+    rebuilt = spec_from_video_payload(spec, payload)
+    assert rebuilt.sampling["first_frame"] == token
+    assert rebuilt.sampling["last_frame"] == "/abs/last.png"
+    assert rebuilt.sampling["mask"] == "/abs/mask.png"
+    assert rebuilt.sampling["steps"] == 8
+    assert rebuilt.sampling["sampler"] == "euler"
+    assert "first_frame" not in rebuilt.extra
+    assert "last_frame" not in rebuilt.extra
+    assert rebuilt.extra["spectral"] == "on"
+
+    # Keys the submitted spec itself kept in sampling stay there too.
+    original = RenderSpec(
+        prompt="x",
+        frames=294,
+        sampling={"first_frame": token, "spark": True},
+    )
+    kept = spec_from_video_payload(
+        original,
+        {"prompt": "x", "frames": 294, "first_frame": token, "spark": True},
+    )
+    assert kept.sampling == {"first_frame": token, "spark": True}
+    assert "first_frame" not in kept.extra and "spark" not in kept.extra
+
+
+def test_build_video_payload_rejects_unresolved_refstore_token():
+    token = "refstore://" + "b" * 64 + "?ct=image%2Fpng"
+    spec = RenderSpec(
+        prompt="x",
+        frames=294,
+        audio=AudioMode.NONE,
+        sampling={"first_frame": token},
+    )
+    with pytest.raises(TelaError) as excinfo:
+        build_video_payload(spec)
+    assert excinfo.value.code == "unresolved_ref_token"
+    assert excinfo.value.retryable is False
+    assert excinfo.value.param == "first_frame"
+    assert "first_frame" in str(excinfo.value)
+
+    prepared = prepare_video_submission(spec)
+    assert prepared.ok is False
+    assert any(
+        item["code"] == "unresolved_ref_token" and item["option"] == "first_frame"
+        for item in prepared.errors
+    )
+    adapter, seen = _tela_adapter_with_video_capture()
+    result = adapter.render(spec)
+    assert result.success is False
+    assert result.error_code == "unresolved_ref_token"
+    assert seen == []
+
+
+def test_cli_command_emits_first_frame_preserved_in_sampling(tmp_path):
+    cli = TelaCliAdapter()
+    rebuilt = spec_from_video_payload(
+        RenderSpec(
+            prompt="x",
+            frames=294,
+            audio=AudioMode.NONE,
+            sampling={"first_frame": "/abs/first.png"},
+            output_dir=str(tmp_path),
+            output_name="clip",
+        ),
+        {
+            "prompt": "x",
+            "model": "tela",
+            "frames": 294,
+            "audio": "none",
+            "first_frame": "/abs/first.png",
+        },
+    )
+    assert rebuilt.sampling["first_frame"] == "/abs/first.png"
+    cmd = cli.build_command(rebuilt)
+    assert cmd[cmd.index("--first-frame") + 1] == "/abs/first.png"
+
+
 def test_windows_doctor_keeps_original_executable_path(ascii_tmp):
     exe_path = ascii_tmp / "工作台" / "tools" / "tela" / "bin" / "tela.exe"
     exe_path.parent.mkdir(parents=True)
@@ -1071,10 +1165,23 @@ def test_scheduler_retry_drops_first_frame_on_chain_failure(tmp_path):
         }
     )
     outcome = sched.run_once()
-    assert outcome.state == "succeeded"
+    # Dropping first_frame changes the task semantics (I2VA -> T2VA): the
+    # downgraded retry must not be marked succeeded silently (issue #9).
+    assert outcome.state == "failed"
     assert engine.calls == 2
     assert engine.specs[0].extra.get("first_frame") == "/abs/frame.png"
     assert "first_frame" not in engine.specs[1].extra
+    assert "first_frame_dropped" in (outcome.job.last_error or "")
+    retry = outcome.retry_downgrade
+    assert retry is not None
+    assert retry["rule"] == "chain_first_frame"
+    assert retry["retry_succeeded"] is True
+    assert retry["accepted"] is False
+    assert retry["semantics_changing"] is True
+    assert retry["downgrade_rejected"] is True
+    assert outcome.result is not None
+    metadata_retry = outcome.result.metadata["retry_downgrade"]
+    assert metadata_retry["accepted"] is False
 
 
 class _DenyGpu:

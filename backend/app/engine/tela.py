@@ -62,6 +62,7 @@ from .base import (
     RenderSpec,
     Tri,
 )
+from .refs import REF_STORE_PREFIX
 from .tela_messages import TelaExplanation, error_detail, explain
 from .tela_rules import (
     RuleContext,
@@ -92,6 +93,52 @@ DoctorRunner = Callable[[float], Any]
 CliRunner = Callable[[Sequence[str], Mapping[str, str], float], "tuple[int, str, str]"]
 
 _INTERNAL_EXTRA_KEYS = frozenset({"render_id", "render_type", "download", "download_content"})
+_LORA_SAMPLING_KEYS = frozenset({"lora", "lora_modes", "lora_mode"})
+# Payload keys that belong to RenderSpec.sampling (sampler scalars plus the
+# reference/media options tela flattens to top-level HTTP fields).  They must
+# stay in ``sampling`` across prepare -> spec round-trips so the scheduler can
+# rehydrate persisted ``refstore://`` tokens (issue #9: first_frame was moved
+# to ``extra`` and leaked a raw token to the engine).
+_SAMPLING_PAYLOAD_KEYS = frozenset(
+    {
+        "sampler",
+        "steps",
+        "cfg",
+        "shift",
+        "knots",
+        "denoise",
+        "size",
+        "width",
+        "height",
+        "first_frame",
+        "last_frame",
+        "mask",
+        "image",
+        "input",
+        "input_reference",
+        "refs",
+        "ref",
+        "controlnet",
+        "upscaler",
+        "text_encoder",
+        "image_vae",
+    }
+)
+
+
+def _iter_unresolved_ref_tokens(value: Any, path: str = "") -> list[str]:
+    """Return dotted paths of any ``refstore://`` token left in a payload."""
+    found: list[str] = []
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            child = f"{path}.{key}" if path else str(key)
+            found.extend(_iter_unresolved_ref_tokens(item, child))
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            found.extend(_iter_unresolved_ref_tokens(item, f"{path}[{index}]"))
+    elif isinstance(value, str) and value.startswith(REF_STORE_PREFIX):
+        found.append(path or "payload")
+    return found
 
 
 class TelaError(EngineError):
@@ -630,6 +677,17 @@ def build_video_payload(spec: RenderSpec) -> dict[str, Any]:
             continue
         if value is not None:
             payload[key] = value
+    unresolved = _iter_unresolved_ref_tokens(payload)
+    if unresolved:
+        first = unresolved[0]
+        raise TelaError(
+            "unresolved refstore:// token in tela video payload "
+            f"({', '.join(unresolved)}); resolve refs/sampling to data URIs "
+            "before building the engine payload",
+            code="unresolved_ref_token",
+            retryable=False,
+            param=first.split("[", 1)[0].split(".", 1)[0],
+        )
     return payload
 
 
@@ -1197,7 +1255,19 @@ def prepare_video_submission(
     effective_spec = (
         spec if effective_frames == spec.frames else replace(spec, frames=effective_frames)
     )
-    payload = build_video_payload(effective_spec)
+    try:
+        payload = build_video_payload(effective_spec)
+    except TelaError as exc:
+        errs.append(
+            {
+                "code": exc.code,
+                "message": str(exc),
+                "option": exc.param,
+                "severity": "error",
+                "rule": "refs.unresolved_token",
+            }
+        )
+        payload = {}
     errs.extend(frame_plan["errors"])
     warns.extend(frame_plan["warnings"])
     dimension_plan, dim_warnings = _dimension_plan(payload)
@@ -1427,26 +1497,41 @@ def prepare_video_submission(
 
 
 def spec_from_video_payload(spec: RenderSpec, payload: Mapping[str, Any]) -> RenderSpec:
-    """Rebuild a RenderSpec from a corrected tela video payload (CLI/generation)."""
+    """Rebuild a RenderSpec from a corrected tela video payload (CLI/generation).
+
+    Sampling/reference keys (``first_frame``/``last_frame``/``mask``/``refs``
+    and the sampler scalars) stay in ``RenderSpec.sampling`` so the scheduler
+    can rehydrate persisted ``refstore://`` tokens before the engine call.
+    Previously only six sampler keys were restored and everything else
+    (including a ``first_frame`` token) fell into ``extra``, which the worker
+    never resolved and sent raw to tela (issue #9).
+    """
     frames = payload.get("frames")
     try:
         new_frames = int(frames) if frames is not None else spec.frames
     except (TypeError, ValueError):
         new_frames = spec.frames
+    original_sampling = dict(spec.sampling or {})
+    sampling_keys = set(_SAMPLING_PAYLOAD_KEYS)
+    for key in original_sampling:
+        if key not in _LORA_SAMPLING_KEYS:
+            sampling_keys.add(key)
     sampling: dict[str, Any] = {}
-    for key in (
-        "sampler",
-        "steps",
-        "cfg",
-        "shift",
-        "knots",
-        "denoise",
-    ):
-        if key in payload:
-            sampling[key] = payload[key]
+    for key, value in payload.items():
+        if key in _INTERNAL_EXTRA_KEYS or key in _LORA_SAMPLING_KEYS:
+            continue
+        if key not in sampling_keys:
+            continue
+        if key in _STRUCTURAL_PAYLOAD_KEYS and key not in original_sampling:
+            # Do not duplicate structural fields (e.g. refs) into sampling
+            # unless the submitted spec actually kept them there.
+            continue
+        sampling[key] = value
     extra: dict[str, Any] = {}
     for key, value in payload.items():
         if key in _STRUCTURAL_PAYLOAD_KEYS or key in _INTERNAL_EXTRA_KEYS:
+            continue
+        if key in sampling or key in sampling_keys:
             continue
         if key in ("lora_modes", "lora_mode", "audio_window", "audio_range", "preset"):
             continue
@@ -3207,8 +3292,13 @@ class TelaCliAdapter:
         for key, flag in _CLI_EXTRA_FLAGS.items():
             if flag in emitted_flags:
                 continue
-            if key in extra and extra[key] is not None:
-                cmd += [flag, _format_number(extra[key])]
+            value = extra.get(key)
+            if value is None:
+                # Reference/media keys preserved in ``sampling`` by
+                # spec_from_video_payload still map to CLI flags.
+                value = sampling.get(key)
+            if value is not None:
+                cmd += [flag, _format_number(value)]
                 emitted_flags.add(flag)
         cli_notes: list[str] = []
         unknown_keys = {
