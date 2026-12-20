@@ -164,6 +164,7 @@ class GenerationRuntime:
             tela_doctor_executable=tela_doctor_executable,
             tela_allow_legacy_render=tela_allow_legacy_render,
             config=tela_config,
+            data_root=settings.data_root,
         )
         self.gpu_manager = GpuLeaseManager()
         self.gpu = CoreGpuLeaseClient(self.gpu_manager, database)
@@ -173,6 +174,7 @@ class GenerationRuntime:
         self.tela_serve = TelaServeManager(
             executable=serve_executable or self.engines.tela_executable or None,
             on_base_url_change=self.engines.set_tela_base_url,
+            data_root=settings.data_root,
         )
         self.scheduler = Scheduler(
             self.queue,

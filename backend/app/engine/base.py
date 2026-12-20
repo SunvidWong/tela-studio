@@ -361,6 +361,18 @@ class CapabilityReport:
             )
             if key in hints
         }
+        raw_evidence = hints.get("evidence")
+        if isinstance(raw_evidence, Mapping):
+            evidence_summary: dict[str, list[str]] = {}
+            for name, hits in raw_evidence.items():
+                if isinstance(hits, (list, tuple)):
+                    cleaned = [str(hit)[:200] for hit in hits[:8]]
+                elif hits in (None, ""):
+                    cleaned = []
+                else:
+                    cleaned = [str(hits)[:200]]
+                evidence_summary[str(name)] = cleaned
+            doctor["binary_probe"]["evidence"] = evidence_summary
         return replace(
             self,
             features=merged,

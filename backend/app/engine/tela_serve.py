@@ -49,6 +49,15 @@ from typing import Any
 
 from app.core import jobobject
 from app.core.jobobject import CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED
+from app.core.paths import (
+    TELA_PATH_ENV_DIRS,
+    TELA_PATH_ENV_KEYS,
+    AliasResult,
+    PathOps,
+    codepage_diagnostics,
+    is_codepage_error,
+    to_ascii_path_info,
+)
 
 from .tela_messages import TelaExplanation, error_detail, explain_tail
 
@@ -60,6 +69,7 @@ __all__ = [
     "MAX_READY_TIMEOUT",
     "HealthProbe",
     "LogRing",
+    "ServePathPlan",
     "ServeState",
     "TelaServeError",
     "TelaServeManager",
@@ -74,6 +84,7 @@ __all__ = [
     "parse_windows_excluded_port_ranges",
     "pick_serve_port",
     "port_in_ranges",
+    "prepare_serve_paths",
     "profile_secrets",
     "redact_command",
     "redact_lines",
@@ -412,12 +423,326 @@ def format_serve_lora(name: str, weight: float, mode: str | None = None) -> str:
     return f"{base}:{mode}" if mode else base
 
 
-def build_serve_command(profile: TelaServeProfile, executable: str, *, port: int | None = None) -> list[str]:
-    """Build the ``tela serve`` argv list (no shell, paths stay single args)."""
+@dataclass(frozen=True)
+class ServePathPlan:
+    """Structured outcome of ASCII path aliasing for one serve launch."""
+
+    profile: TelaServeProfile
+    executable: str
+    env: dict[str, str]
+    aliased: bool = False
+    entries: tuple[tuple[str, AliasResult], ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "aliased": self.aliased,
+            "warnings": list(self.warnings),
+            "results": [
+                {"field": field_name, **result.to_dict()}
+                for field_name, result in self.entries
+            ],
+        }
+
+
+_SERVE_PATH_FLAGS: Mapping[str, bool] = {
+    "--models": True,
+    "--preset": False,
+    "--checkpoint": False,
+    "--text-encoder": False,
+    "--lora": False,
+    "--api-key-file": False,
+    "--output-dir": True,
+    "--converted-dir": True,
+    "--cache": True,
+}
+
+def _platform_path_ops(platform: str | None, path_ops: PathOps | None = None) -> PathOps:
+    if path_ops is not None:
+        return path_ops
+    active = platform or sys.platform
+    if active == sys.platform:
+        return PathOps()
+    return PathOps(platform=active, os_name="nt" if active.startswith("win") else "posix")
+
+
+def _looks_like_path(value: str) -> bool:
+    text = value.strip()
+    if not text:
+        return False
+    return "/" in text or "\\" in text or "." in text or (len(text) > 1 and text[1] == ":")
+
+
+def _split_lora_value(value: str) -> tuple[str, str]:
+    """Split ``path[:strength[:mode]]`` without breaking a Windows drive colon."""
+    colon_start = 2 if len(value) > 1 and value[1] == ":" else 0
+    marker = value.find(":", colon_start)
+    if marker == -1:
+        return value, ""
+    path, rest = value[:marker], value[marker + 1 :]
+    if not path or not rest:
+        return value, ""
+    parts = rest.split(":")
+    if len(parts) > 2:
+        return value, ""
+    if parts[0] and not re.fullmatch(r"-?\d+(?:\.\d+)?", parts[0]):
+        return value, ""
+    if len(parts) == 2 and parts[1] not in ("fold", "branch", "ref"):
+        return value, ""
+    return path, value[marker:]
+
+
+def _alias_one(
+    value: str,
+    *,
+    is_dir: bool,
+    create_missing: bool,
+    ops: PathOps,
+    alias_root: str | os.PathLike[str] | None,
+    data_root: str | os.PathLike[str] | None,
+    anchor_root: str | os.PathLike[str] | None,
+) -> AliasResult:
+    return to_ascii_path_info(
+        value,
+        is_dir=is_dir,
+        alias_root=alias_root,
+        data_root=data_root,
+        anchor_root=anchor_root,
+        create_missing=create_missing,
+        ops=ops,
+    )
+
+
+def _record_alias(
+    field_name: str,
+    value: str,
+    result: AliasResult,
+    entries: list[tuple[str, AliasResult]],
+    warnings: list[str],
+) -> str:
+    entries.append((field_name, result))
+    if result.kind == "fallback":
+        warnings.append(f"path_alias_fallback:{field_name}:{result.reason}")
+    elif result.aliased and not result.path.isascii():
+        warnings.append(f"path_alias_not_ascii:{field_name}")
+    return result.path
+
+
+def _alias_profile_paths(
+    profile: TelaServeProfile,
+    executable: str,
+    *,
+    ops: PathOps,
+    alias_root: str | os.PathLike[str] | None,
+    data_root: str | os.PathLike[str] | None,
+    anchor_root: str | os.PathLike[str] | None = None,
+) -> tuple[TelaServeProfile, str, tuple[tuple[str, AliasResult], ...], tuple[str, ...]]:
+    """Alias every disk path in a serve profile/argv on Windows (POSIX no-op)."""
+    if not ops.is_windows():
+        return profile, executable, (), ()
+    entries: list[tuple[str, AliasResult]] = []
+    warnings: list[str] = []
+
+    def convert(
+        field_name: str,
+        value: str | None,
+        *,
+        is_dir: bool,
+        create_missing: bool = False,
+    ) -> str | None:
+        if value is None or not value.strip() or value.isascii():
+            return value
+        result = _alias_one(
+            value,
+            is_dir=is_dir,
+            create_missing=create_missing,
+            ops=ops,
+            alias_root=alias_root,
+            data_root=data_root,
+            anchor_root=anchor_root,
+        )
+        return _record_alias(field_name, value, result, entries, warnings)
+
+    new_executable = convert("executable", executable, is_dir=False) or executable
+    models_dir = convert("models_dir", profile.models_dir, is_dir=True)
+    preset = convert("preset", profile.preset, is_dir=False)
+    checkpoint = convert("checkpoint", profile.checkpoint, is_dir=False)
+    text_encoder = convert("text_encoder", profile.text_encoder, is_dir=False)
+    cache_dir = convert("cache_dir", profile.cache_dir, is_dir=True, create_missing=True)
+
+    new_loras: list[tuple[str, float, str | None]] = []
+    for index, (name, weight, mode) in enumerate(profile.loras):
+        if _looks_like_path(name) and not name.isascii():
+            converted = convert(f"loras[{index}]", name, is_dir=False)
+            name = converted or name
+        new_loras.append((name, weight, mode))
+
+    new_args: list[str] = []
+    args = list(profile.extra_args)
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        flag = arg
+        inline_value: str | None = None
+        if arg.startswith("--") and "=" in arg:
+            flag, inline_value = arg.split("=", 1)
+        is_dir = _SERVE_PATH_FLAGS.get(flag)
+        if is_dir is None:
+            new_args.append(arg)
+            idx += 1
+            continue
+        if inline_value is not None:
+            value = inline_value
+            target_kind = f"extra_args.{flag.lstrip('-')}"
+        elif idx + 1 < len(args):
+            value = args[idx + 1]
+            target_kind = f"extra_args.{flag.lstrip('-')}"
+        else:
+            new_args.append(arg)
+            idx += 1
+            continue
+        new_value = value
+        if not value.isascii():
+            path_part, suffix = (
+                _split_lora_value(value) if flag == "--lora" else (value, "")
+            )
+            if flag != "--lora" or _looks_like_path(path_part):
+                result = _alias_one(
+                    path_part,
+                    is_dir=is_dir,
+                    create_missing=False,
+                    ops=ops,
+                    alias_root=alias_root,
+                    data_root=data_root,
+                    anchor_root=anchor_root,
+                )
+                new_value = (
+                    _record_alias(target_kind, value, result, entries, warnings) + suffix
+                )
+        if inline_value is not None:
+            new_args.append(f"{flag}={new_value}")
+            idx += 1
+        else:
+            new_args.extend([flag, new_value])
+            idx += 2
+
+    new_profile = replace(
+        profile,
+        models_dir=models_dir,
+        preset=preset,
+        checkpoint=checkpoint,
+        text_encoder=text_encoder,
+        cache_dir=cache_dir,
+        loras=tuple(new_loras),
+        extra_args=tuple(new_args),
+    )
+    return new_profile, new_executable, tuple(entries), tuple(warnings)
+
+
+def _alias_env_paths(
+    env: Mapping[str, str],
+    *,
+    ops: PathOps,
+    alias_root: str | os.PathLike[str] | None,
+    data_root: str | os.PathLike[str] | None,
+    anchor_root: str | os.PathLike[str] | None = None,
+) -> tuple[dict[str, str], tuple[tuple[str, AliasResult], ...], tuple[str, ...]]:
+    """Alias known tela/TEMP path env vars; unrelated keys stay byte-for-byte."""
+    out = {str(k): str(v) for k, v in env.items()}
+    if not ops.is_windows():
+        return out, (), ()
+    entries: list[tuple[str, AliasResult]] = []
+    warnings: list[str] = []
+    for key in list(out):
+        canonical = key.upper()
+        if canonical not in TELA_PATH_ENV_KEYS:
+            continue
+        value = out[key]
+        if not value.strip() or value.isascii():
+            continue
+        is_dir = canonical in TELA_PATH_ENV_DIRS
+        result = _alias_one(
+            value,
+            is_dir=is_dir,
+            create_missing=is_dir,
+            ops=ops,
+            alias_root=alias_root,
+            data_root=data_root,
+            anchor_root=anchor_root,
+        )
+        out[key] = _record_alias(f"env.{canonical}", value, result, entries, warnings)
+    return out, tuple(entries), tuple(warnings)
+
+
+def prepare_serve_paths(
+    profile: TelaServeProfile,
+    executable: str,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    path_ops: PathOps | None = None,
+    alias_root: str | os.PathLike[str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
+    anchor_root: str | os.PathLike[str] | None = None,
+) -> ServePathPlan:
+    """Build the aliased serve argv/profile/env plan for one launch.
+
+    POSIX is a pure no-op. On Windows every disk path in the launch profile,
+    argv and env goes through :mod:`app.core.paths` (junction / hardlink /
+    copy fallback). Alias failures fall back to the original path but are
+    returned as structured warnings so the manager can log and expose them.
+    """
+    ops = _platform_path_ops(platform, path_ops)
+    raw_env = build_serve_env(
+        profile,
+        base_env=base_env,
+        platform=platform,
+        path_ops=ops,
+        alias_root=alias_root,
+        data_root=data_root,
+        anchor_root=anchor_root,
+        _raw=True,
+    )
+    if not ops.is_windows():
+        return ServePathPlan(profile=profile, executable=executable, env=raw_env)
+    new_profile, new_executable, profile_entries, profile_warnings = _alias_profile_paths(
+        profile,
+        executable,
+        ops=ops,
+        alias_root=alias_root,
+        data_root=data_root,
+        anchor_root=anchor_root,
+    )
+    new_env, env_entries, env_warnings = _alias_env_paths(
+        raw_env,
+        ops=ops,
+        alias_root=alias_root,
+        data_root=data_root,
+        anchor_root=anchor_root,
+    )
+    # Keep TELA_CACHE consistent with the aliased profile.cache_dir.
+    if new_profile.cache_dir and new_profile.cache_dir != profile.cache_dir:
+        for key in list(new_env):
+            if key.upper() == "TELA_CACHE":
+                new_env[key] = new_profile.cache_dir
+    entries = profile_entries + env_entries
+    warnings = profile_warnings + env_warnings
+    return ServePathPlan(
+        profile=new_profile,
+        executable=new_executable,
+        env=new_env,
+        aliased=any(result.aliased for _, result in entries),
+        entries=entries,
+        warnings=warnings,
+    )
+
+
+def _build_serve_argv(
+    profile: TelaServeProfile, executable: str, listen_port: int
+) -> list[str]:
     exe = str(executable or "").strip()
     if not exe:
         raise ValueError("executable is required")
-    listen_port = profile.port if port is None else int(port)
     argv: list[str] = [exe, "serve"]
     if profile.models_dir:
         argv += ["--models", profile.models_dir]
@@ -450,6 +775,37 @@ def build_serve_command(profile: TelaServeProfile, executable: str, *, port: int
         argv += ["--pix-fmt", profile.pix_fmt]
     argv += list(profile.extra_args)
     return argv
+
+
+def build_serve_command(
+    profile: TelaServeProfile,
+    executable: str,
+    *,
+    port: int | None = None,
+    platform: str | None = None,
+    path_ops: PathOps | None = None,
+    alias_root: str | os.PathLike[str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
+    anchor_root: str | os.PathLike[str] | None = None,
+) -> list[str]:
+    """Build the ``tela serve`` argv list (no shell, paths stay single args).
+
+    On Windows, non-ASCII disk paths are passed through the ASCII alias layer;
+    POSIX returns the original paths unchanged.
+    """
+    if not str(executable or "").strip():
+        raise ValueError("executable is required")
+    listen_port = profile.port if port is None else int(port)
+    ops = _platform_path_ops(platform, path_ops)
+    aliased_profile, aliased_exe, _entries, _warnings = _alias_profile_paths(
+        profile,
+        str(executable),
+        ops=ops,
+        alias_root=alias_root,
+        data_root=data_root,
+        anchor_root=anchor_root,
+    )
+    return _build_serve_argv(aliased_profile, aliased_exe, listen_port)
 
 
 def _is_secret_flag(name: str) -> bool:
@@ -540,8 +896,17 @@ def build_serve_env(
     *,
     base_env: Mapping[str, str] | None = None,
     platform: str | None = None,
+    path_ops: PathOps | None = None,
+    alias_root: str | os.PathLike[str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
+    anchor_root: str | os.PathLike[str] | None = None,
+    _raw: bool = False,
 ) -> dict[str, str]:
-    """Build the child env: NO_COLOR, selected GPU, cache dir, profile overrides."""
+    """Build the child env: NO_COLOR, selected GPU, cache dir, profile overrides.
+
+    On Windows the known tela/TEMP path variables are routed through the ASCII
+    alias layer (``app.core.paths``); POSIX keeps every value unchanged.
+    """
     active_platform = platform or sys.platform
     env = dict(os.environ if base_env is None else base_env)
     overrides: dict[str, str] = {"NO_COLOR": "1"}
@@ -552,7 +917,20 @@ def build_serve_env(
         overrides["CUDA_VISIBLE_DEVICES"] = str(profile.gpu_index)
     for key, value in profile.env:
         overrides[key] = value
-    return merge_env(env, overrides, case_insensitive=active_platform == "win32")
+    merged = merge_env(env, overrides, case_insensitive=active_platform == "win32")
+    if _raw:
+        return merged
+    ops = _platform_path_ops(active_platform, path_ops)
+    if not ops.is_windows():
+        return merged
+    aliased, _entries, _warnings = _alias_env_paths(
+        merged,
+        ops=ops,
+        alias_root=alias_root,
+        data_root=data_root,
+        anchor_root=anchor_root,
+    )
+    return aliased
 
 
 # ---------------------------------------------------------------------------
@@ -1071,6 +1449,10 @@ class TelaServeManager:
         poll_cap: float = READY_POLL_MAX,
         terminate_grace: float = TERMINATE_GRACE,
         on_base_url_change: Callable[[str | None], None] | None = None,
+        path_ops: PathOps | None = None,
+        alias_root: str | os.PathLike[str] | None = None,
+        data_root: str | os.PathLike[str] | None = None,
+        anchor_root: str | os.PathLike[str] | None = None,
     ) -> None:
         self.executable = str(executable).strip() if executable else default_serve_executable()
         if default_profile is None:
@@ -1100,6 +1482,12 @@ class TelaServeManager:
         self._poll_cap = float(poll_cap)
         self._terminate_grace = max(0.0, float(terminate_grace))
         self._on_base_url_change = on_base_url_change
+        self._path_ops = path_ops
+        self._alias_root = alias_root
+        self._data_root = data_root
+        self._anchor_root = anchor_root
+        self._last_path_aliasing: dict[str, Any] | None = None
+        self._last_launch_argv: list[str] = []
         self._notified_base_url: str | None = None
         self._logs = LogRing(log_capacity)
         self._state = ServeState.STOPPED
@@ -1128,6 +1516,33 @@ class TelaServeManager:
         self._restarts = 0
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _diagnostics_ops(self) -> PathOps:
+        if self._path_ops is not None:
+            return self._path_ops
+        return _platform_path_ops(self._platform)
+
+    def _codepage_diagnostics_for(
+        self, *texts: str | None
+    ) -> dict[str, Any] | None:
+        joined = "\n".join(str(text) for text in texts if text)
+        if not is_codepage_error(joined):
+            return None
+        try:
+            diag = codepage_diagnostics(
+                joined,
+                args=self._last_launch_argv or None,
+                ops=self._diagnostics_ops(),
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            return {
+                "platform": self._platform,
+                "error_1113_detected": True,
+                "messages": [],
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        diag["launch_args"] = list(self._last_launch_argv)
+        return diag
 
     # -- helpers ---------------------------------------------------------
     def _get_lock(self) -> asyncio.Lock:
@@ -1234,6 +1649,7 @@ class TelaServeManager:
             "log_capacity": self._logs.capacity,
             "pending_starts": self._pending_start_requests,
             "last_action": self._last_start_action,
+            "path_aliasing": self._last_path_aliasing,
         }
         if action:
             payload["action"] = action
@@ -1461,6 +1877,14 @@ class TelaServeManager:
             detail["hints"] = list(fallback_hints)
         else:
             detail["hints"] = list(explanation.hints)
+        codepage = self._codepage_diagnostics_for(message, *tail)
+        if codepage is not None:
+            detail["codepage_diagnostics"] = codepage
+            hints = list(detail.get("hints") or [])
+            for advice in codepage.get("messages") or ():
+                if advice not in hints:
+                    hints.append(advice)
+            detail["hints"] = hints
         error = TelaServeError(
             code,
             redact_text(message, self._secrets),
@@ -1552,6 +1976,8 @@ class TelaServeManager:
             self._active_profile = None
             self._port = None
             self._secrets = ()
+            self._last_path_aliasing = None
+            self._last_launch_argv = []
             self._logs.clear()
             try:
                 port = self._pick_port(profile)
@@ -1565,8 +1991,18 @@ class TelaServeManager:
             self._active_profile = active
             self._port = port
             try:
-                argv = build_serve_command(active, self.executable)
-                env = build_serve_env(active, base_env=self._base_env, platform=self._platform)
+                plan = prepare_serve_paths(
+                    active,
+                    self.executable,
+                    base_env=self._base_env,
+                    platform=self._platform,
+                    path_ops=self._path_ops,
+                    alias_root=self._alias_root,
+                    data_root=self._data_root,
+                    anchor_root=self._anchor_root,
+                )
+                argv = _build_serve_argv(plan.profile, plan.executable, port)
+                env = plan.env
             except ValueError as exc:
                 self._state = ServeState.FAILED
                 error = TelaServeError(
@@ -1577,11 +2013,31 @@ class TelaServeManager:
                 self._notify_base_url(None)
                 raise error from exc
             self._secrets = profile_secrets(active)
+            self._last_launch_argv = redact_command(argv)
+            self._last_path_aliasing = plan.to_dict()
+            self._active_profile = plan.profile
             self._logs.append_line(
                 redact_text(
                     "[serve] launch: " + " ".join(redact_command(argv)), self._secrets
                 )
             )
+            if plan.aliased or plan.warnings:
+                self._logs.append_line(
+                    redact_text(
+                        f"[serve] path aliasing: aliased={plan.aliased} "
+                        f"warnings={len(plan.warnings)}",
+                        self._secrets,
+                    )
+                )
+                for warning in plan.warnings:
+                    self._logs.append_line(
+                        redact_text(f"[serve] path warning: {warning}", self._secrets)
+                    )
+                if plan.warnings:
+                    logger.warning(
+                        "tela serve path aliasing warnings: %s",
+                        ", ".join(plan.warnings),
+                    )
             check_stale("before_spawn")
             try:
                 proc, job = await self._spawn(argv, env, self._cwd)
@@ -1770,6 +2226,14 @@ class TelaServeManager:
                     "error": redact_text(f"{type(exc).__name__}: {exc}", self._secrets),
                 },
             )
+            codepage = self._codepage_diagnostics_for(str(exc), *tail)
+            if codepage is not None:
+                error.detail["codepage_diagnostics"] = codepage
+                hints = list(error.detail.get("hints") or [])
+                for advice in codepage.get("messages") or ():
+                    if advice not in hints:
+                        hints.append(advice)
+                error.detail["hints"] = hints
             self._state = ServeState.FAILED
             self._last_error = error.to_dict()
             self._clear_active_profile()

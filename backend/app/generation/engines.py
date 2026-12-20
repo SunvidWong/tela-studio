@@ -153,9 +153,11 @@ class EngineManager:
         tela_adapter_factory: Callable[[], EngineAdapter] | None = None,
         clock: Callable[[], float] = time.time,
         register_defaults: bool = True,
+        data_root: str | os.PathLike[str] | None = None,
     ) -> None:
         self.output_dir = output_dir
         self.clock = clock
+        self._data_root = data_root
         resolved_url = (
             tela_url
             or _env_text("TELA_ENGINE_URL")
@@ -284,6 +286,7 @@ class EngineManager:
             api_key_header=self._tela_api_key_header,
             doctor_executable=self._tela_doctor_executable,
             allow_legacy_render=self._tela_allow_legacy_render,
+            data_root=self._data_root,
         )
 
     def set_tela_base_url(self, url: str | None) -> None:
