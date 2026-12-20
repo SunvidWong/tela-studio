@@ -308,14 +308,14 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 
 - `engine/tela_serve.py`
   - `prepare_serve_paths(profile, executable, *, base_env, platform, path_ops, alias_root, data_root, anchor_root) -> ServePathPlan`：
-    將 `executable`、`models_dir`（dir）、`preset`/`checkpoint`/`text_encoder`（file）、`cache_dir`（dir, `create_missing=True`）、path-like `loras`、`extra_args` 已知路徑旗標（`--models/--preset/--checkpoint/--text-encoder/--lora/--api-key-file/--output-dir/--converted-dir/--cache`，支援 `--flag=value`、`--lora path:weight:mode` 後綴）與 env path 變數（`TEMP/TMP/TMPDIR/TELA_CACHE/TELA_MODELS/...`）全部走 `core.paths`；POSIX 為純 no-op。
+    將 `models_dir`（dir）、`preset`/`checkpoint`/`text_encoder`（file）、`cache_dir`（dir, `create_missing=True`）、path-like `loras`、`extra_args` 已知路徑旗標（`--models/--preset/--checkpoint/--text-encoder/--lora/--api-key-file/--output-dir/--converted-dir/--cache/--spill-dir/--tokenizer`，支援 `--flag=value`、`--lora path:weight:mode` 後綴；`--spill-dir`/`--tokenizer` 是目錄）與 env path 變數（`TEMP/TMP/TMPDIR/TELA_CACHE/TELA_MODELS/...`）全部走 `core.paths`；POSIX 為純 no-op。**`executable` 在 Windows 明確不 alias、保留原 Unicode 路徑**：tela 0.5.20 以真實 exe 位置尋找隨安裝目錄的 `assets\qwen2-tokenizer` 與內建 presets，孤立硬連結 alias 會導致 `tela: tokenizer not found`（serve 與 CLI render 都失敗）；原路徑 exe 已真機實測可正常 serve/render。
   - 別名失敗（`source_missing`、`junction_failed:*`、`alias_root_forbidden` 等）**不丟例外也不靜默**：保留原路徑，記 `plan.warnings`（`path_alias_fallback:<field>:<reason>`／`path_alias_not_ascii:<field>`），manager 啟動時寫入日誌 `[serve] path warning:`／`logger.warning`，`GET /engines/tela/serve` 的 `path_aliasing` 欄位含 `aliased`／`warnings`／`results[]`（不含 secrets；env 值不外洩）。
   - `build_serve_command`／`build_serve_env` 新增可選 `platform`/`path_ops`/`alias_root`/`data_root`/`anchor_root`；macOS/Linux 預設 no-op，既有 Windows 路徑保留測試不變。`TelaServeManager` 新增 `path_ops`/`alias_root`/`data_root`/`anchor_root` 注入參數（預設用 `self._platform`）。
   - 啟動命令日誌沿用 `redact_command`（`--api-key` 等值遮罩）；`plan.to_dict()` 不包含 env 值與 secrets。
   - serve 啟動失敗（`_fail_start`、`start_failed`）文字或 logs_tail 命中 `1113`／`No mapping for the Unicode` 時，error `detail.codepage_diagnostics` 附 `core.paths.codepage_diagnostics(..., args=已脫敏的啟動 argv)`，中文訊息加入 `hints`（Windows 真機才會回 ACP/OEMCP/build；POSIX 回 noop 但 `error_1113_detected=true`）。
 - `engine/tela.py`
-  - HTTP adapter：doctor 執行檔與 runner env 在 Windows 走 alias（可注入 `path_ops/alias_root/data_root`）；video payload 的絕對非 ASCII `refs`/`lora`/`first_frame`/`last_frame`/`controlnet`/`mask`/`audio` 等走 `to_ascii_path_info`（保留 `:weight:mode` 後綴與絕對路徑規則；POSIX no-op），結果記 `path_aliasing` metadata。
-  - CLI adapter：新增 `platform/path_ops/alias_root/data_root`；`build_command` 在 Windows alias 執行檔與 `--ref/--lora/--preset/--first-frame/--last-frame/--mask/--controlnet/--upscaler/--text-encoder/--image-vae/--audio/-o`；`render` 使用 alias 後 env（`prepare_tela_paths`）並在 `-o` 目錄為非 ASCII 時建立 alias 目錄（回傳仍指向同一實體檔）；`default_cli_runner` 在 Windows 對合併後 env 套 alias。
+  - HTTP adapter：doctor 執行檔保留原路徑（與 serve/CLI 同理，避免 exe alias 找不到 bundled assets），runner env 在 Windows 走 alias（可注入 `path_ops/alias_root/data_root`）；video payload 的絕對非 ASCII `refs`/`first_frame`/`last_frame`/`controlnet`/`mask`/`audio` 等走 `to_ascii_path_info`（保留 `:weight:mode` 後綴與絕對路徑規則；POSIX no-op），結果記 `path_aliasing` metadata。**HTTP `/v1/videos` payload 永不包含 `lora`**：真 0.5.20 哪怕加了 `--allow-local-paths` 也會回 `400 invalid_value: option 'lora' is not allowed over HTTP`，LoRA 只能由 serve 啟動參數／預設載入；`prepare_video_submission(..., transport="http")`（預設）遇到 `spec.lora`／payload `lora` 直接記結構化錯誤 `lora_not_allowed_over_http`（422 於 `/shots/{id}/render`、`/renders`、`/shots/{id}/retake`；adapter error_code 同）並提示改用 serve profile `loras`／預設，且不送 HTTP。CLI adapter 走 `transport="cli"`，`--lora` 照常可用。
+  - CLI adapter：新增 `platform/path_ops/alias_root/data_root`；`build_command` 在 Windows **不 alias 執行檔**，alias `--ref/--lora/--preset/--first-frame/--last-frame/--mask/--controlnet/--upscaler/--text-encoder/--image-vae/--audio/--tokenizer/--spill-dir/-o`（`--tokenizer`/`--spill-dir` 以目錄處理）；`_CLI_SAMPLING_FLAGS` 現含 `size/width/height`（`--size/--width/--height`），`sampling={"size":"512x512"}` 會出現在 `tela render` argv，重複的 extra/sampling 旗標只發一次；無對應旗標的 sampling/extra 鍵會記 `cli_option_ignored:<key>` note 到 `cli_option_notes`／`option_validation.notes`（不再靜默丟棄）。`render` 使用 alias 後 env（`prepare_tela_paths`）並在 `-o` 目錄為非 ASCII 時建立 alias 目錄（回傳仍指向同一實體檔）；`default_cli_runner` 在 Windows 對合併後 env 套 alias。
   - 1113 診斷：HTTP `_render_video`／`_render_image` 與 CLI `render` 失敗文字（含 job error／engine metadata）命中時附 `codepage_diagnostics` 並把第一條中文處置append到 error（不會假裝成功）。`--allow-local-paths` 與 refs/LoRA 絕對路徑規則未放寬；相對路徑只記 warning（`tela_rules`），嚴格模式仍 error。
   - **驗證邊界**：Windows 模擬以注入 `PathOps(platform="win32")`（symlink 代替 junction）完成；真正 Win32 junction／硬連結／ACP 行為見 §8.8 真機待辦。
 
@@ -349,12 +349,14 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 
 ### 8.8 尚未接線／待辦與 Windows 真機驗證清單
 
-1. **Windows 真機（macOS 無法覆蓋）**：
-   - `prepare_serve_paths` 在 `<tela-root>` 中文／空白路徑下建立真正 `_winapi.CreateJunction`／`mklink /J` 錨點、NTFS 硬連結與複製 fallback；`D:\.tela-path-aliases` 權限；`cleanup_aliases` 對 junction 的移除。
-   - 真 `tela.exe` 0.5.20 在 `<tela-root>\temp` 隔離工作目錄以 alias env 啟動 `tela serve`、`doctor --json`、`--controlnet`/`--window-frames`/Spectral/LiteCa 等選項真引擎行為、ACP=936 下 1113 診斷輸出格式。
-   - 真實 0.5.20 binary 的 `probe_tela_capabilities` 特徵表校正（與 `TELA-0.5.20-PROBE.md` 對照）與快取寫入 `<tela-root>\cache\tela_caps_cache.json`。
-   - CLI `-o` 輸出目錄 alias、payload 非 ASCII ref/LoRA 路徑在真 tela serve 的實際讀取。
-   - 部署驗證（不在此 worker 動 `<tela-root>\app`／模型／ACL）：交由 coordinator 排 Windows deploy（`until=prompt_tasks` windowed 可選測；不啟長期服務）。
+1. **Windows 真機（2026-12-21 已完成，結果與本 PR 修復見 §8.10；macOS 無法覆蓋）**：
+   - [x] `prepare_serve_paths` 在 `<tela-root>` 中文／空白路徑下建立真正 `_winapi.CreateJunction`／`mklink /J` 錨點、NTFS 硬連結與複製 fallback；`D:\.tela-path-aliases` 權限；`cleanup_aliases` 對 junction 的移除；`cleanup_anchor` 移除 alias root 錨點（本 PR 補）。
+   - [x] 真 `tela.exe` 0.5.20 在 `<tela-root>\temp` 隔離工作目錄以 alias env 啟動 `tela serve`、`doctor --json`、`--controlnet`/`--window-frames`/Spectral/LiteCa 等選項真引擎行為、ACP=936 下 1113 診斷輸出格式。
+   - [x] 真實 0.5.20 binary 的 `probe_tela_capabilities` 特徵表校正（與 `TELA-0.5.20-PROBE.md` 對照）與快取寫入 `<tela-root>\cache\tela_caps_cache.json`。
+   - [x] CLI `-o` 輸出目錄 alias、payload 非 ASCII ref/LoRA 路徑在真 tela serve 的實際讀取。
+   - [x] **executable 不可 alias（本 PR 修 #1）**：Windows 真機證實 alias `tela.exe` 後找不到 bundled `assets\qwen2-tokenizer`（serve/CLI 皆 `tokenizer not found`）；serve／CLI／doctor 一律保留原 exe 路徑，其餘路徑（models/preset/LoRA/ref/TEMP/cache/spill/tokenizer）維持 alias；真機回歸已納入 §8.10（重新部署後再跑一次 Windows 真機 serve/CLI 冒煙）。
+   - [x] **HTTP `lora` 真引擎語義（本 PR 修 #2）**：`/v1/videos` body 帶 `lora` 在真 0.5.20 永遠 400（即使 `--allow-local-paths`）；改為 HTTP 提交前結構化拒絕 `lora_not_allowed_over_http` 並提示用 serve profile／預設，payload 不再含 `lora`；CLI `--lora` 不變。
+   - [ ] 部署驗證（本 PR 不在此 worker 動 `<tela-root>\app`／模型／ACL）：交由 coordinator 重新 deploy 後複測一次真機生成（建議直接跑 Tela 後端 `/api/v1/renders` 端到端，LoRA 走 serve profile／預設）。
 2. **follow_up 自動排程**：`plan_chained_extras.follow_up` 目前只寫入 job result/sidecar；scheduler 自動建立後續 pixel-upscale job（`depends_on="primary_output"`）未做（避免在無真引擎超分參數前自動送件）。
 3. **P1-7 PNG**：delivery 目前仍無 PNG 成片輸出點，故未新增呼叫點（`embed_png_metadata` 已備妥）；封面／縮圖流程出現時直接接 `embed_artifact_metadata`。
 4. **segments 多段影片合併**：windowed 生成目前把單一 tela job 的 `window_frames`/`window_overlap` 傳給引擎（tela 內部 MultiDiffusion 成片）；若未來改為多 job 分段提示詞，再以 `pipeline.windowing.merge_keeps_plan` 合併（第一階段外已備）。
@@ -365,3 +367,27 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 - `.venv/bin/python -m ruff check .` → All checks passed
 - `.venv/bin/python -m compileall -q app tests` → OK
 - `.venv/bin/python -m pytest -q` 完整 backend 連跑 2 次 → **1469 passed, 3 skipped**（兩次相同；merge `origin/main` @ `9a0b2a3` 後，含 #70/#71/#73 新測試；本階段新增 23 個整合測試；`mcp` SDK 已安裝，3 skip 為平台/環境條件 skip）。
+
+### 8.10 Windows 真機驗證（2026-12-21，a11509e）與本 PR 修復（#1–#8）
+
+真機報告：`evals/tela-learn-win-validate.md`（gpu-host 127.0.0.1，Windows build 26200，ACP/OEMCP=936，`<tela-root>`）。本 PR 對應修復：
+
+| 編號 | 真機現象 | 本 PR 處理 |
+| --- | --- | --- |
+| #1 P0 | alias `tela.exe` 成孤立硬連結後，0.5.20 找不到 `<安裝根>\tools\tela\assets\qwen2-tokenizer` → `tela: tokenizer not found`，serve 與 CLI render 必敗 | Windows 不再 alias executable（serve `_alias_profile_paths`、CLI `_alias_command`、HTTP/CLI `_run_doctor`）；models/preset/LoRA/ref/TEMP/cache 等仍 alias。真機另一路徑（alias exe + `--tokenizer <alias>`）也可用但屬治標，未採用 |
+| #2 P1 | `/v1/videos` body 帶 `lora` 被真 0.5.20 永遠 `400 invalid_value: option 'lora' is not allowed over HTTP`（即使 `--allow-local-paths`） | `build_video_payload` 不再輸出 `lora`（含 extra `lora`）；HTTP `prepare_video_submission` 對 `spec.lora`/payload `lora` 回結構化錯誤 `lora_not_allowed_over_http`（工作室提交 → 422，adapter → error_code）並提示用 serve profile `loras`／預設；CLI `transport="cli"` 保留 `--lora` |
+| #3 P2 | `_SERVE_PATH_FLAGS` 缺 `--spill-dir`（`extra_args` 未 alias，`argv_all_ascii=false`）；`--tokenizer` 兩邊都沒列 | serve path flags 補 `--spill-dir`（dir）、`--tokenizer`（dir）；CLI `path_flags` 同步補兩者並按 is_dir 處理 |
+| #4 P2 | CLI adapter 丟棄 `sampling={"size":"512x512"}`（輸出 1312×736 而非 512×512，無警告） | `_CLI_SAMPLING_FLAGS` 補 `size/width/height`（`--size/--width/--height`），sampling 與 extra 重複時只發一次；無對應旗標的 sampling/extra 鍵記 `cli_option_ignored:<key>` note（`cli_option_notes`／`option_validation.notes`） |
+| #5 P2 | Windows 真機 `test_serve_path_alias_failure_is_structured_warning_not_silent` 失敗（未傳 `base_env` 複製真實 `os.environ` → env alias 成功）；pytest 在 `D:\.tela-path-aliases` 留 6 個錨點 | 該測試與 broken-junction 測試顯式傳 `base_env={"PATH": ""}`；`tests/conftest.py` 新增 Windows autouse fixture，測試後只刪本測試新建的 `root-*` 錨點（非 reparse 不動） |
+| #6 P3 | `codepage_diagnostics.non_ascii_args[].flag` 對 `--flag value` 分離寫法為 `null` | `_collect_non_ascii_args` 記住前一個 `--*` 旗標填入 `flag`，敏感旗標值仍 `[redacted]` |
+| #7 規則校準 | 真引擎 `spectral/liteca/guidance/extend/dub` CLI 是 `unknown option` exit 1、HTTP `400 unknown_parameter`、serve 啟動未知 `--x y` 被吞；`controlnet` 還需 `--control <image\|video>`；HTTP 不驗 `window_frames=50`／`cfg>1+window_frames`／`frames=288`（都 202） | 規則不變但校准如下：工作台 snap／規則仍必要，不可假設 HTTP 會拒絕；`spectral/liteca=false` 時規則直接不下發，不依賴錯誤字串降級；`controlnet` 規則未來需帶 `--control`（見 §8.5／`TELA_RULES_CAPS_PARAMS.md`） |
+| #8 P3 | `cleanup_aliases` 不清 `D:\.tela-path-aliases` 錨點；alias_root 變動留下 dangling 錨點；anchor 目錄繼承 `Everyone/M` 等 ACL | 新增 `core.paths.cleanup_anchor(alias_root, *, anchor_root=None, ops=None)` 只刪對應 `root-<digest>` reparse point（不穿越、不刪真目錄）；文件記明 anchor 目錄 ACL 繼承現狀（必要時 `icacls` 收緊） |
+
+**真機選項行為參考（0.5.20，供規則校準）**：
+
+- CLI `tela render`：`--spectral`/`--liteca`/`--guidance`/`--extend`/`--dub`/`--make-it` → `tela: unknown option '<name>'` + usage，exit 1；`--step-cache on`、`--controlnet`、`--window-frames 51 --window-overlap 13`、`--upscaler 2x`、`--lora <name\|path>:1`、`-o <非 ASCII>` 皆可解析（`--allow-local-paths` 只接受於 serve，render 是 unknown option）。`--controlnet` 於真引擎需同時 `--control <image|video>`。
+- HTTP `POST /v1/videos`：`spectral`/`liteca`/`guidance` → `400 unknown_parameter`；`controlnet` 缺 `--control` → `400 invalid_value`；`lora` → `400 invalid_value`（不允許）；但 `window_frames=50`（非 17n+5）、`cfg=3.0 + window_frames=51`、`frames=288`（非 17k+5）都 **202 接受**（工作台 snap／規則仍是必要的）。
+- serve 啟動參數：未知 `--x y` 被 `[--key value …]` 吞掉不報錯；所以 serve profile 驗證與規則不能依賴引擎拒絕。
+- `doctor --json` 與 `tela render` 在 ACP=936 下接受原始中文／emoji 路徑；`doctor` 以 alias exe 也能過，但 serve／render 不行（#1）。
+
+**本 PR 驗證紀錄（macOS 本機 backend `.venv`）**：`python -m ruff check .` → All checks passed；`python -m compileall -q app tests` → OK；`python -m pytest -q` 全量 → **1473 passed, 3 skipped**（161 s；含本次新增回歸測試）；相關專項 `tests/test_core_paths.py tests/test_engine_tela.py tests/test_integration_learn2_engine.py` → **92 passed, 2 skipped**。

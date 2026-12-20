@@ -352,6 +352,16 @@
 7. **進度尺度**：確認 `/v1/videos` job 的 `progress` 實際是 0..1 還是 0..100，再決定如何映射 5–15／18–85／86–95 階段。
 8. **與 PR #61／#62 合併後的整合測試**：`probe()` 合併 hints、`build_video_payload` 前呼叫 `validate_option_conflicts`／`apply_option_rules`、job events 落 `corrections`、retry 建議接 scheduler、follow_up 接佇列；跑一次真機（或 dry-run）確認事件與 UI 提示。
 
+### 5.1 2026-12-21 Windows 真機校準結果（gpu-host，tela 0.5.20）
+
+完整證據見 `evals/tela-learn-win-validate.md` 與 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md) §8.10。對規則設計最相關的事實：
+
+- `spectral`／`liteca`／`guidance`／`extend`／`dub`：CLI `tela render` 立即 `tela: unknown option '<name>'`（exit 1）；HTTP `POST /v1/videos` 回 `400 unknown_parameter`；**serve 啟動參數**的未知 `--x y` 會被 `[--key value …]` 吞掉（不報錯）。`tela_caps` 的 `spectral=false`／`guidance=false`／`extend=false`／`dub=false`／`step_cache=true`（`liteca` 品牌名不存在，真旗標 `--step-cache`）與此吻合；規則在 `spectral=false` 時直接不下發，不要依賴錯誤文字降級。
+- `controlnet`：CLI/HTTP 解析接受 `--controlnet`，但真引擎要求同時有 `--control <image|video>`（HTTP 缺它回 `400 invalid_value: controlnet: --controlnet needs --control <image|video>`）；目前 adapter/規則尚未生成 `--control`，`controlnet_windowed_conflict` 的預期首錯也與真引擎不同（真引擎先抱怨缺 `--control`）。
+- HTTP `/v1/videos` **不校驗** `window_frames=50`（非 17n+5）、`cfg=3.0 + window_frames=51`、`frames=288`（非 17k+5）：全部 **202 接受**（工作台 snap／規則仍是必要的保護，但不可假設壞值會被 HTTP 拒絕）。
+- HTTP `/v1/videos` **不接受 `lora`**：即使 serve 加 `--allow-local-paths` 也回 `400 invalid_value: option 'lora' is not allowed over HTTP`；LoRA 只能由 serve 啟動參數／preset 載入。本 PR 在 HTTP 提交前直接回結構化 `lora_not_allowed_over_http`（見 `tela.py`／`API_AND_MCP.md`）。
+- `windowed` 相關選項（`--window-frames 51 --window-overlap 13`）與 `--upscaler 2x`、`--lora <name>:1`、`--step-cache on` 可被 CLI 解析；`--allow-local-paths` 只在 serve 接受，CLI `render` 是 unknown option。
+
 ---
 
 ## 6. 本分支驗證紀錄

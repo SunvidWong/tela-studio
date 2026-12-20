@@ -586,6 +586,12 @@ def build_video_payload(spec: RenderSpec) -> dict[str, Any]:
     The 0.5.20 success schema for ``/v1/videos`` is unverified until models are
     present (only 503/404 were observable); fields mirror RenderSpec and
     ``spec.extra`` overrides them. Callers should treat this as provisional.
+
+    ``lora`` is never included: real tela 0.5.20 rejects it in the HTTP body
+    with ``400 invalid_value: option 'lora' is not allowed over HTTP``.  LoRA
+    can only be loaded from the serve startup profile/preset, so HTTP
+    submissions with ``spec.lora`` are rejected by
+    :func:`prepare_video_submission` with ``lora_not_allowed_over_http``.
     """
     payload: dict[str, Any] = {
         "prompt": spec.prompt,
@@ -600,19 +606,6 @@ def build_video_payload(spec: RenderSpec) -> dict[str, Any]:
     audio = spec.audio_path if spec.audio is AudioMode.PATH else spec.audio.value
     if audio is not None:
         payload["audio"] = audio
-    if spec.lora:
-        modes = (spec.extra or {}).get("lora_modes")
-        global_mode = (spec.extra or {}).get("lora_mode")
-        loras: list[str] = []
-        for name, weight in spec.lora:
-            mode = None
-            if isinstance(modes, Mapping):
-                mode = modes.get(name)
-            mode = mode or global_mode
-            loras.append(format_lora_arg(str(name), weight, str(mode) if mode else None))
-        # tela 0.5.20 /v1/videos: ``lora`` is a string or an array of strings
-        # (objects are rejected with "'lora' entries must be strings").
-        payload["lora"] = loras
     if spec.sampling:
         # tela 0.5.20 has no nested ``sampling`` field ("'sampling' must be a
         # scalar value"); sampling keys are top-level CLI-style options.
@@ -625,6 +618,7 @@ def build_video_payload(spec: RenderSpec) -> dict[str, Any]:
         if key in _INTERNAL_EXTRA_KEYS or key in (
             "lora_modes",
             "lora_mode",
+            "lora",
             "audio_window",
             "audio_range",
             "preset",
@@ -1161,6 +1155,7 @@ def prepare_video_submission(
     env: Mapping[str, str] | None = None,
     snap_frames: bool | None = None,
     capabilities: Mapping[str, Any] | None = None,
+    transport: str = "http",
     ops: PathOps | None = None,
     alias_root: str | os.PathLike[str] | None = None,
     data_root: str | os.PathLike[str] | None = None,
@@ -1175,10 +1170,16 @@ def prepare_video_submission(
       blocking conflicts stay structured errors (never silently dropped);
     * windowed plans are computed and over-limit runs warn or auto-window
       (``TELA_AUTO_WINDOW=1``);
+    * on the HTTP transport (``transport="http"``, the default) ``spec.lora``
+      is excluded from the payload and blocks submission with a structured
+      ``lora_not_allowed_over_http`` error: tela 0.5.20 rejects ``lora`` in
+      ``POST /v1/videos`` and only loads LoRA from the serve startup profile
+      or preset;
     * on Windows absolute non-ASCII payload paths go through the ASCII alias
       layer (POSIX no-op).
     """
     ops = ops or PathOps()
+    transport_name = str(transport or "http").strip().lower()
     errs: list[dict[str, Any]] = []
     warns: list[dict[str, Any]] = []
     frame_plan = build_video_frame_plan(
@@ -1274,6 +1275,32 @@ def prepare_video_submission(
     warns.extend(issue.to_dict() for issue in validation.warnings)
     corrections = [entry.to_dict() for entry in validation.corrections]
     notes = list(validation.notes)
+    if transport_name != "cli" and (
+        spec.lora or "lora" in (spec.extra or {}) or "lora" in corrected
+    ):
+        # Never send lora over HTTP: real 0.5.20 returns 400 invalid_value
+        # ("option 'lora' is not allowed over HTTP") even with
+        # --allow-local-paths.  Fail fast with a structured pre-submit error
+        # that points at the serve profile/preset instead.
+        corrected.pop("lora", None)
+        errs.append(
+            {
+                "code": "lora_not_allowed_over_http",
+                "message": (
+                    "tela 0.5.20 rejects 'lora' in POST /v1/videos "
+                    "(400 invalid_value: option 'lora' is not allowed over HTTP); "
+                    "load LoRA via the tela serve startup profile (loras) or serve preset"
+                ),
+                "option": "lora",
+                "severity": "error",
+                "rule": "lora.http_not_allowed",
+                "hint": (
+                    "start tela serve with the LoRA in its profile/preset and omit "
+                    "request-level lora, or use the CLI adapter which accepts --lora"
+                ),
+            }
+        )
+        notes.append("lora excluded from HTTP payload; use the serve profile/preset")
     chain_plan = plan_chained_extras(corrected)
     follow_up = (
         chain_plan.follow_up.to_dict() if chain_plan.follow_up is not None else None
@@ -1864,19 +1891,10 @@ class TelaAdapter:
 
     def _prepared_doctor_executable(self) -> str | None:
         executable = self._doctor_executable
-        if not executable or not self._path_ops.is_windows():
-            return executable
-        try:
-            info = to_ascii_path_info(
-                executable,
-                is_dir=False,
-                alias_root=self._alias_root,
-                data_root=self._data_root,
-                ops=self._path_ops,
-            )
-        except Exception:  # pragma: no cover - defensive
-            return executable
-        return info.path
+        # Keep the original executable path on Windows: tela 0.5.20 resolves
+        # its bundled assets/tokenizer relative to the executable, and an
+        # isolated hardlink alias has no assets/ sibling.
+        return executable
 
     def _runner_env(self) -> dict[str, str]:
         if not self._path_ops.is_windows():
@@ -2865,6 +2883,9 @@ _CLI_SAMPLING_FLAGS: Mapping[str, str] = {
     "shift": "--shift",
     "knots": "--knots",
     "denoise": "--denoise",
+    "size": "--size",
+    "width": "--width",
+    "height": "--height",
 }
 
 _CLI_BOOL_FLAGS: Mapping[str, str] = {
@@ -2872,6 +2893,30 @@ _CLI_BOOL_FLAGS: Mapping[str, str] = {
     "capture_hessians": "--capture-hessians",
     "spark_reblock_reuse": "--spark-reblock-reuse",
 }
+
+_CLI_HANDLED_EXTRA_KEYS: frozenset[str] = frozenset(
+    {
+        *_CLI_EXTRA_FLAGS,
+        *_CLI_SAMPLING_FLAGS,
+        *_CLI_BOOL_FLAGS,
+        "quant",
+        "cli_args",
+        "lora_modes",
+        "lora_mode",
+        "audio_window",
+        "audio_range",
+        "audio_start",
+        "audio_end",
+        "render_id",
+        "render_type",
+        "download",
+        "download_content",
+        "windowed",
+        "vram_gb",
+        "chain",
+        "task_kind",
+    }
+)
 
 
 class TelaCliAdapter:
@@ -2913,6 +2958,7 @@ class TelaCliAdapter:
             else bool(capability_probe)
         )
         self._last_path_aliasing: dict[str, Any] | None = None
+        self._last_cli_option_notes: list[str] = []
 
     def _prepared_env(self) -> dict[str, str]:
         if not self._path_ops.is_windows():
@@ -2980,14 +3026,9 @@ class TelaCliAdapter:
             return args, None
         results: list[dict[str, Any]] = []
         warnings: list[dict[str, Any]] = []
-        args[0] = self._alias_path_value(
-            "executable",
-            args[0],
-            is_dir=False,
-            create_missing=False,
-            results=results,
-            warnings=warnings,
-        )
+        # Never alias the executable: tela 0.5.20 locates its bundled
+        # assets/qwen2-tokenizer and built-in presets relative to the real exe
+        # path, and the original Unicode exe path works on Windows.
         path_flags = {
             "--ref": ("ref", False, False),
             "--lora": ("lora", False, False),
@@ -3000,6 +3041,8 @@ class TelaCliAdapter:
             "--text-encoder": ("text_encoder", False, False),
             "--image-vae": ("image_vae", False, False),
             "--audio": ("audio", False, False),
+            "--tokenizer": ("tokenizer", False, True),
+            "--spill-dir": ("spill_dir", False, True),
             "-o": ("output", True, False),
         }
         index = 1
@@ -3009,7 +3052,7 @@ class TelaCliAdapter:
             if spec is None or index + 1 >= len(args):
                 index += 1
                 continue
-            field_name, output_flag, _unused = spec
+            field_name, output_flag, is_dir = spec
             value = args[index + 1]
             if flag == "--audio" and value.strip().lower() in (
                 "none",
@@ -3062,7 +3105,7 @@ class TelaCliAdapter:
                     self._alias_path_value(
                         field_name,
                         path,
-                        is_dir=False,
+                        is_dir=is_dir,
                         create_missing=False,
                         results=results,
                         warnings=warnings,
@@ -3116,9 +3159,11 @@ class TelaCliAdapter:
         for key, _flag in _CLI_SAMPLING_FLAGS.items():
             if key in extra and key not in sampling:
                 sampling[key] = extra[key]
+        emitted_flags: set[str] = set()
         for key, flag in _CLI_SAMPLING_FLAGS.items():
             if key in sampling and sampling[key] is not None:
                 cmd += [flag, _format_number(sampling[key])]
+                emitted_flags.add(flag)
         # Quant is repeatable: --quant part=type
         quant = extra.get("quant")
         if isinstance(quant, Mapping):
@@ -3130,8 +3175,27 @@ class TelaCliAdapter:
         elif isinstance(quant, str) and quant:
             cmd += ["--quant", quant]
         for key, flag in _CLI_EXTRA_FLAGS.items():
+            if flag in emitted_flags:
+                continue
             if key in extra and extra[key] is not None:
                 cmd += [flag, _format_number(extra[key])]
+                emitted_flags.add(flag)
+        cli_notes: list[str] = []
+        unknown_keys = {
+            key
+            for key in (spec.sampling or {})
+            if key not in _CLI_SAMPLING_FLAGS
+            and key not in _CLI_EXTRA_FLAGS
+            and key not in _CLI_BOOL_FLAGS
+        }
+        unknown_keys.update(
+            key for key in extra if key not in _CLI_HANDLED_EXTRA_KEYS
+        )
+        for key in sorted(unknown_keys):
+            cli_notes.append(
+                f"cli_option_ignored:{key}: no tela render flag mapping; value was not sent"
+            )
+        self._last_cli_option_notes = cli_notes
         for key, flag in _CLI_BOOL_FLAGS.items():
             if extra.get(key) is True:
                 cmd += [flag]
@@ -3145,18 +3209,9 @@ class TelaCliAdapter:
         return aliased_cmd
 
     def _run_doctor(self) -> tuple[int, dict[str, Any] | None, str, str, str | None]:
+        # Keep the original executable path: tela resolves bundled assets
+        # (tokenizer/presets) relative to the real executable on Windows.
         executable = self._exe
-        if self._path_ops.is_windows():
-            results: list[dict[str, Any]] = []
-            warnings: list[dict[str, Any]] = []
-            executable = self._alias_path_value(
-                "executable",
-                self._exe,
-                is_dir=False,
-                create_missing=False,
-                results=results,
-                warnings=warnings,
-            )
         code, out, err = self._runner(
             [executable, "doctor", "--json"], self._prepared_env(), 30.0
         )
@@ -3281,6 +3336,7 @@ class TelaCliAdapter:
             prepared = prepare_video_submission(
                 spec,
                 env={**self._env},
+                transport="cli",
                 ops=self._path_ops,
                 alias_root=self._alias_root,
                 data_root=self._data_root,
@@ -3318,6 +3374,18 @@ class TelaCliAdapter:
                 retryable=exc.retryable,
                 metadata=prepared_meta,
             )
+        if self._last_cli_option_notes:
+            cli_notes = list(self._last_cli_option_notes)
+            option_validation = dict(prepared_meta.get("option_validation") or {})
+            option_validation["notes"] = [
+                *(option_validation.get("notes") or []),
+                *cli_notes,
+            ]
+            prepared_meta = {
+                **prepared_meta,
+                "option_validation": option_validation,
+                "cli_option_notes": cli_notes,
+            }
         if self._last_path_aliasing is not None:
             prepared_meta = {
                 **prepared_meta,

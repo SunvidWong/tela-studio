@@ -542,10 +542,11 @@ def test_video_payload_and_submit_503_loading():
     assert payload["prompt"] == "clip" and payload["model"] == "tela"
     assert payload["refs"] == ["a.png"] and payload["seed"] == 7 and payload["frames"] == 294
     assert payload["audio"] == "D:/a.wav"
-    # Real 0.5.20 /v1/videos: lora entries are strings ("'lora' entries must be
-    # strings") and there is no nested ``sampling`` field ("'sampling' must be a
-    # scalar value"); sampling keys are top-level scalars.
-    assert payload["lora"] == ["3dsrx:0.8:fold"]
+    # Real 0.5.20 /v1/videos rejects ``lora`` over HTTP (400 invalid_value:
+    # option 'lora' is not allowed over HTTP); LoRA is serve-profile only.
+    assert "lora" not in payload
+    # There is no nested ``sampling`` field ("'sampling' must be a scalar
+    # value"); sampling keys are top-level scalars.
     assert payload["steps"] == 8 and "sampling" not in payload
     assert payload["window_frames"] == 60
     assert "render_id" not in payload
@@ -965,7 +966,7 @@ def test_probe_and_health_scrub_keys_in_doctor_and_http_errors():
     assert secret not in blob
 
 
-def test_video_payload_real_schema_lora_strings_and_sampling_scalars():
+def test_video_payload_excludes_lora_and_keeps_sampling_scalars():
     spec = RenderSpec(
         prompt="clip",
         frames=25,
@@ -975,10 +976,9 @@ def test_video_payload_real_schema_lora_strings_and_sampling_scalars():
         extra={"lora_modes": {"3dsrx": "fold"}, "size": "512x512"},
     )
     payload = build_video_payload(spec)
-    assert payload["lora"] == ["3dsrx:0.8:fold", "pika:0.5"]
+    assert "lora" not in payload and "lora_modes" not in payload
     assert payload["steps"] == 6 and payload["cfg"] == 1.0 and payload["sampler"] == "er_sde"
     assert "sampling" not in payload and payload["size"] == "512x512"
-    assert "lora_modes" not in payload
 
 
 def test_probe_model_caps_falls_back_to_models_list_when_alias_404():

@@ -57,6 +57,7 @@ REPORT §5 明確：上游倉庫**沒有 LICENSE**，預設全部權利保留，
 from app.core.paths import (
     AliasResult, PathOps, to_ascii_path, to_ascii_path_info,
     ascii_lora_arg, build_ascii_env, prepare_tela_paths, cleanup_aliases,
+    cleanup_anchor,
     codepage_diagnostics, default_alias_root,
 )
 ```
@@ -66,19 +67,17 @@ from app.core.paths import (
 - `build_ascii_env(env=None, paths=None, *, data_root=None, alias_root=None, ...) -> dict[str, str]`：複製 `env`（`None` 時用 `os.environ` 複本），只轉換已知路徑變數（`TELA_CACHE`、`TEMP`、`TMP`、`TMPDIR`、`TELA_MODELS`、`TELA_OUTPUT_DIR`、`TELA_SPILL_DIR`、`H3_MODELS`、`TELA_PRESET`、`TELA_CONVERTED_DIR` 等）與 `paths` 額外項目；**無關 env 原樣保留**，不覆寫、不印出、不記錄 secrets。
 - `prepare_tela_paths(*, data_root=None, models_dir=None, cache_dir=None, output_dir=None, temp_dir=None, preset=None, converted_dir=None, env=None, ...) -> PreparedTelaPaths`：把語意路徑（`models_dir`、`cache_dir`、`preset`、`converted_dir` 等）先過別名，回傳 `.env`／`.paths`／`.results`（`.to_dict()` 可序列化），並映射到 `TELA_MODELS`、`TELA_CACHE`、`TELA_OUTPUT_DIR`、`TEMP`/`TMP`/`TMPDIR`、`TELA_PRESET`、`TELA_CONVERTED_DIR`。
 - `cleanup_aliases(alias_root, *, include_copies=False) -> CleanupReport`：只刪 symlink／junction／reparse point（不跟隨、不進入）與 `st_nlink > 1` 的硬連結；`st_nlink == 1` 的一般檔案（包含複製型 alias）預設**一律保留**，確保絕不誤刪真實檔案；`include_copies=True` 才額外刪除 `<alias_root>/files/` 下的單連結複製檔。alias root 本身是 symlink 時拒絕（`refused="unsafe_alias_root_symlink"`）。
-- `codepage_diagnostics(text=None, args=None, *, ops=None) -> dict`：非 Windows 回 `platform="posix"`、`noop=True`；Windows 回報 `windows_build`、`acp`、`oemcp`、`utf8_codepage_active`，並在文字含 `1113` 或 `No mapping for the Unicode` 時產生繁中建議（Windows build < 18362 提示過舊、ACP ≠ 65001 建議開 UTF-8 Beta 或改用 ASCII alias、列出含非 ASCII 的啟動參數索引）；敏感旗標（`--api-key`／`--token`／`--password` 等）的值會遮蔽為 `[redacted]`；不呼叫網路。
+- `cleanup_anchor(alias_root, *, anchor_root=None, ops=None) -> AnchorCleanupReport`：移除 `_prepare_alias_root` 為非 ASCII `alias_root` 在 ASCII anchor 目錄（預設 `<drive>:\.tela-path-aliases`）建立的 `root-<digest>` junction 錨點；只刪那個 reparse point（不穿越、不刪實體 alias root、不刪真目錄；同名真目錄回 `reason="anchor_not_reparse"`）；POSIX 回 `reason="posix_noop"`，ASCII alias_root 回 `reason="alias_root_ascii"`。
+- `codepage_diagnostics(text=None, args=None, *, ops=None) -> dict`：非 Windows 回 `platform="posix"`、`noop=True`；Windows 回報 `windows_build`、`acp`、`oemcp`、`utf8_codepage_active`，並在文字含 `1113` 或 `No mapping for the Unicode` 時產生繁中建議（Windows build < 18362 提示過舊、ACP ≠ 65001 建議開 UTF-8 Beta 或改用 ASCII alias、列出含非 ASCII 的啟動參數索引）；`non_ascii_args[]` 同時給 `index`、`flag`（`--flag value` 分離寫法會代入前一個 `--*` 旗標名）與 `value`；敏感旗標（`--api-key`／`--token`／`--password` 等）的值會遮蔽為 `[redacted]`；不呼叫網路。
 
 ### 2.3 Windows 實作細節與限制
 
 - 目錄連結優先呼叫 `_winapi.CreateJunction(source, dest)`，失敗才退回 `cmd /c mklink /J dest source`；junction 不需管理員權限、不佔額外空間、不改原目錄。**不使用 POSIX symlink 冒充 Windows junction**；`PathOps` 將所有 OS 呼叫抽象成可注入方法，測試在非 Windows 以 `PathOps(platform="win32")` 加 symlink 只驗證決策流程並明確標註，Windows 真 junction／硬連結由 `skipif sys.platform != "win32"` 的測試覆蓋。
 - 硬連結需同磁碟且檔案系統支援（NTFS 可以；exFAT／FAT 不行），失敗時才複製；複製上限預設 4 GiB（`MAX_COPY_BYTES`），可用 `max_copy_bytes` 覆寫。
-- **尚未在 Windows 真機驗證的項目**（Mac 開發環境無法執行 Win32 API）：
-  1. `_winapi.CreateJunction` 與 `cmd /c mklink /J` 在中文 `<tela-root>`、含空白路徑下的實際行為與權限；
-  2. `D:\` 磁碟根 `D:\.tela-path-aliases` 錨點 junction 的建立權限（若資料根目錄含非 ASCII）；
-  3. `os.path.isjunction`／`os.readlink`／`os.rmdir` 對 Windows junction 的判定與移除（cleanup）；
-  4. NTFS 硬連結在非系統磁碟、防毒軟體鎖檔時的失敗回退與複製 cache 更新；
-  5. Windows `GetACP`／`GetOEMCP`／`sys.getwindowsversion().build` 在真實主機的回傳值與 1113 日誌格式。
-  以上對應的 `skipif` 測試需在 Windows 主機跑 `pytest tests/test_core_paths.py` 驗證。
+- **Windows 真機驗證狀態（2026-12-21，<tela-root>）**：原列 1–5 項（junction／錨點權限、isjunction／rmdir cleanup、NTFS 硬連結與複製回退、ACP/OEMCP/build）已實測通過（真 `_winapi.CreateJunction` junction、硬連結、複製 fallback、`cleanup_aliases` 不穿越 junction、ACP=936；見 `TELA_LEARN_INTEGRATION.md` §8.10）。實測注意事項：
+  - `D:\.tela-path-aliases` 錨點目錄繼承 `D:\` 根的 ACL（例如 `Everyone:(I)(OI)(CI)(M)`、`Authenticated Users:(I)(M)`、`Users:(I)(RX)`），實體 alias root（`<tela-root>\cache\path-aliases`）為 `Administrators/SYSTEM/user` 全控；功能正常。若需更嚴格，可用 `icacls D:\.tela-path-aliases /inheritance:r ...` 顯式收緊（本專案未自動修改 ACL）。
+  - `cleanup_aliases` 只清 alias root 內的 links／hardlinks，不會清共享 anchor 目錄；alias root 變動或 pytest tmp 造成的 dangling `root-*` 錨點請用 `cleanup_anchor(alias_root)` 移除（支援重複呼叫；不可穿越）。Windows 測試另在 `tests/conftest.py` 以 autouse fixture 清理測試新建的錨點。
+  - `prepare_serve_paths` 實測 `extra_args` 的 `--spill-dir` 與 `--tokenizer` 需列入 path flags 才會 alias（現已補，兩者為目錄）。
 
 ### 2.4 `error 1113` 診斷示例
 
@@ -146,8 +145,8 @@ diag = codepage_diagnostics(
 詳細資料流、新 env 與 sidecar/job 欄位見 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md) §8。摘要：
 
 - **P0-3 路徑 alias**：
-  - `engine/tela_serve.py` 新增 `prepare_serve_paths`（`ServePathPlan`）與 `build_serve_command`/`build_serve_env` 可注入參數；Windows 啟動 tela 前把 executable、`models_dir`、`preset`/`checkpoint`/`text_encoder`、`cache_dir`、path-like `loras`、`extra_args` 已知路徑旗標與 `TEMP/TMP/TELA_CACHE/...` env 轉 ASCII alias（POSIX no-op）；別名失敗保留原路徑但回 structured `warnings`、記 launch log 與 status `path_aliasing`（不靜默）。`TelaServeManager` 啟動失敗若日誌含 `1113`/`No mapping for the Unicode` 會附 `codepage_diagnostics` 中文處置。
-  - `engine/tela.py` HTTP/CLI adapter 接路徑 alias（doctor executable／runner env／CLI 命令與輸出目錄／payload 絕對非 ASCII 路徑）；1113 失敗文字附 `codepage_diagnostics` 於 job error／engine metadata。
+  - `engine/tela_serve.py` 新增 `prepare_serve_paths`（`ServePathPlan`）與 `build_serve_command`/`build_serve_env` 可注入參數；Windows 啟動 tela 前把 `models_dir`、`preset`/`checkpoint`/`text_encoder`、`cache_dir`、path-like `loras`、`extra_args` 已知路徑旗標（含 `--spill-dir`/`--tokenizer`）與 `TEMP/TMP/TELA_CACHE/...` env 轉 ASCII alias（POSIX no-op）；**executable 不 alias**（tela 0.5.20 由真實 exe 位置找 bundled `assets/qwen2-tokenizer` 與 presets）。別名失敗保留原路徑但回 structured `warnings`、記 launch log 與 status `path_aliasing`（不靜默）。`TelaServeManager` 啟動失敗若日誌含 `1113`/`No mapping for the Unicode` 會附 `codepage_diagnostics` 中文處置。
+  - `engine/tela.py` HTTP/CLI adapter 接路徑 alias（runner env／CLI 命令與輸出目錄／payload 絕對非 ASCII 路徑；**doctor/CLI 執行檔保留原路徑**）；HTTP `/v1/videos` 不送 `lora`（真 0.5.20 400 `lora` not allowed over HTTP），遇 `spec.lora` 回結構化 `lora_not_allowed_over_http`（提示用 serve profile／預設），CLI `--lora` 不變；CLI `--size/--width/--height` 由 sampling 發出並記未知選項 note。1113 失敗文字附 `codepage_diagnostics` 於 job error／engine metadata。
   - `core/paths.py` 新增公開 `is_codepage_error(text)`。
 - **P1-1 幀數／尺寸／分窗**：
   - `engine/tela.py` 新增 `build_video_frame_plan()` 與 `prepare_video_submission()`：tela 影片（非靜態 `frames=1`）預設 snap 到 `17k+5`（`TELA_FRAME_SNAP` 可關；>14404 結構化錯誤）、記錄 requested→effective＋`trim_extra_frames`、尺寸/`size` snap 到 32 倍數、超過 `single_max_frames(vram_gb)` 記 `needs_windowed` 建議（`TELA_AUTO_WINDOW=1` 才自動加 `window_frames`）。

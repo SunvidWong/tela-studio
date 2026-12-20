@@ -23,6 +23,7 @@ from app.core.paths import (
     ascii_lora_arg,
     build_ascii_env,
     cleanup_aliases,
+    cleanup_anchor,
     codepage_diagnostics,
     default_alias_root,
     prepare_tela_paths,
@@ -317,6 +318,29 @@ def test_windows_unicode_alias_root_uses_ascii_anchor(tmp_path):
     )
     assert again.reused is True and again.path == info.path
 
+    anchor = os.path.join(
+        str(anchor_parent), f"root-{paths._path_digest(ops.abspath(str(physical_root)), ops)}"
+    )
+    assert os.path.lexists(anchor)
+    cleaned = cleanup_anchor(physical_root, anchor_root=anchor_parent, ops=ops)
+    assert cleaned.removed is True and cleaned.anchor == anchor
+    assert not os.path.lexists(anchor)
+    assert physical_root.is_dir() and (physical_root / "files").is_dir()
+    # Repeated cleanup and non-anchor paths are no-ops.
+    repeated = cleanup_anchor(physical_root, anchor_root=anchor_parent, ops=ops)
+    assert repeated.removed is False and repeated.reason == "anchor_missing"
+    ascii_root = cleanup_anchor(tmp_path / "ascii-aliases", ops=ops)
+    assert ascii_root.removed is False and ascii_root.reason == "alias_root_ascii"
+    posix = cleanup_anchor(physical_root, anchor_root=anchor_parent, ops=posix_ops())
+    assert posix.removed is False and posix.reason == "posix_noop"
+
+    # A real directory at the anchor path is never deleted.
+    os.makedirs(anchor)
+    (Path(anchor) / "keep.txt").write_text("keep", encoding="utf-8")
+    refused = cleanup_anchor(physical_root, anchor_root=anchor_parent, ops=ops)
+    assert refused.removed is False and refused.reason == "anchor_not_reparse"
+    assert (Path(anchor) / "keep.txt").read_text(encoding="utf-8") == "keep"
+
     # Without an ASCII anchor the non-ASCII root falls back with a clear reason.
     source2 = tmp_path / "資料" / "模型_v4.safetensors"
     source2.write_bytes(b"def")
@@ -609,6 +633,13 @@ def test_codepage_diagnostics_windows_1113_build_acp_and_redaction():
     assert len(found) == 4
     indices = [item["index"] for item in found]
     assert indices == [3, 5, 6, 8]
+    flags = {item["index"]: item["flag"] for item in found}
+    assert flags == {
+        3: "--models",
+        5: "--api-key",
+        6: "--token",
+        8: "--output",
+    }
     rendered = str(result)
     assert "密碼金鑰" not in rendered and "秘密" not in rendered
     assert any("[redacted]" in item["value"] for item in found)
