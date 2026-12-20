@@ -152,6 +152,7 @@ docs/                  # 開發計劃書 v4.7、拓撲圖、運維／API／狀�
 | [`docs/OPERATIONS-P-WORKBENCH.md`](docs/OPERATIONS-P-WORKBENCH.md) | **Windows 11／RTX 6000D `<tela-root>` 運維手冊**：目錄、env 變數、M0 decisions/final/cleanup、TelaOllama、tela 0.5.20、真實 adapter 設定、ACL、allowlist、備份、回滾、故障排查 |
 | [`docs/API_AND_MCP.md`](docs/API_AND_MCP.md) | REST `/api/v1` 端點總表（166 method/path）、scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（90 工具）、UI live 模式、安全注意事項 |
 | [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) | 本地開發、測試、CI、分支／PR、worktree／worker 協作、Windows 部署、模組邊界、安全規則 |
+| [`docs/VIDEO_QA_PIPELINE.md`](docs/VIDEO_QA_PIPELINE.md) | **成片影片驗收流水線**：`python -m app.qa` / `tela-video-qa`（L1 技術、L2 剪輯結構對帳、L3 自包含 HTML 審片報告＋可選 VLM 影子複核、L4 回歸基線）、expected spec schema／Tela manifest adapter、閾值與 rubric、CI 接入、已知限制 |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 貢獻規則摘要與 PR 檢查清單（完整流程連到 `docs/DEVELOPER_GUIDE.md`） |
 | [`docs/tela-h3-development-plan.md`](docs/tela-h3-development-plan.md) | Tela H3 本地影片生產工作台 開發計劃書 **v4.7**（權威設計規格；規劃內容不等於已完成） |
 | [`docs/tela-studio-topology-v47-18c5298a.html`](docs/tela-studio-topology-v47-18c5298a.html) | Tela Studio 系統拓撲圖 v47（以瀏覽器開啟） |

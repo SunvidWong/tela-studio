@@ -1,0 +1,839 @@
+"""Layer 1: deterministic technical acceptance checks."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import config, ffmpeg
+from .models import (
+    CheckResult,
+    ExpectedSpec,
+    QAStatus,
+    Thresholds,
+    make_check,
+)
+
+_CODEC_ALIASES: dict[str, frozenset[str]] = {
+    "h264": frozenset({"h264", "avc", "avc1", "x264"}),
+    "avc": frozenset({"h264", "avc", "avc1"}),
+    "h265": frozenset({"hevc", "h265", "hvc1", "hev1"}),
+    "hevc": frozenset({"hevc", "h265", "hvc1", "hev1"}),
+    "av1": frozenset({"av1", "libaom-av1", "svtav1"}),
+    "aac": frozenset({"aac", "mp4a"}),
+    "mp3": frozenset({"mp3"}),
+    "opus": frozenset({"opus"}),
+}
+_CONTAINER_ALIASES: dict[str, frozenset[str]] = {
+    "mp4": frozenset({"mp4", "mov", "m4a", "3gp", "3g2", "mj2"}),
+    "mov": frozenset({"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}),
+    "m4v": frozenset({"mp4", "mov", "m4a", "3gp", "3g2", "mj2"}),
+    "mkv": frozenset({"matroska"}),
+    "webm": frozenset({"webm", "matroska"}),
+    "matroska": frozenset({"matroska"}),
+    "ts": frozenset({"mpegts"}),
+    "avi": frozenset({"avi"}),
+}
+
+
+@dataclass
+class TechnicalMeasurements:
+    media: ffmpeg.MediaInfo
+    frame_times: list[float] = field(default_factory=list)
+    frame_count: int | None = None
+    timing_anomalies: list[dict[str, Any]] = field(default_factory=list)
+    black_segments: list[dict[str, Any]] = field(default_factory=list)
+    freeze_segments: list[dict[str, Any]] = field(default_factory=list)
+    silence_segments: list[dict[str, Any]] = field(default_factory=list)
+    loudness: dict[str, Any] | None = None
+    errors: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def duration_sec(self) -> float | None:
+        if self.media.duration_sec is not None:
+            return self.media.duration_sec
+        if self.frame_times:
+            return max(self.frame_times)
+        if self.media.video and self.media.video.duration_sec is not None:
+            return self.media.video.duration_sec
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "duration_sec": self.duration_sec,
+            "frame_count": self.frame_count,
+            "timing_anomaly_count": len(self.timing_anomalies),
+            "black_segments": list(self.black_segments),
+            "freeze_segments": list(self.freeze_segments),
+            "silence_segments": list(self.silence_segments),
+            "loudness": self.loudness,
+            "errors": dict(self.errors),
+        }
+
+
+def _codec_matches(expected: str, actual: str | None) -> bool:
+    if actual is None:
+        return False
+    left = expected.strip().lower()
+    right = actual.strip().lower()
+    if left == right:
+        return True
+    aliases = _CODEC_ALIASES.get(left)
+    if aliases and right in aliases:
+        return True
+    if left.startswith("pcm") and right.startswith("pcm"):
+        return True
+    return False
+
+
+def _container_matches(expected: str, media: ffmpeg.MediaInfo) -> bool:
+    key = expected.strip().lower().lstrip(".")
+    names = {name.lower() for name in media.container_names}
+    if key in names:
+        return True
+    aliases = _CONTAINER_ALIASES.get(key)
+    return bool(aliases and names & aliases)
+
+
+def _apply_allowed_ranges(
+    segments: list[dict[str, Any]], allowed: list[Any]
+) -> tuple[list[dict[str, Any]], int]:
+    if not allowed:
+        return list(segments), 0
+    remaining: list[dict[str, Any]] = []
+    skipped = 0
+    for segment in segments:
+        if any(
+            segment["start_sec"] >= float(r.start_sec) - 1e-6 and segment["end_sec"] <= float(r.end_sec) + 1e-6
+            for r in allowed
+        ):
+            skipped += 1
+            continue
+        remaining.append(segment)
+    return remaining, skipped
+
+
+def _analyze_frame_timing(
+    times: list[float], fps: float, thresholds: Thresholds
+) -> list[dict[str, Any]]:
+    if len(times) < 2 or fps <= 0:
+        return []
+    period = 1.0 / fps
+    anomalies: list[dict[str, Any]] = []
+    ordered = sorted(times)
+    for index in range(1, len(ordered)):
+        delta = ordered[index] - ordered[index - 1]
+        gap_ratio = delta / period if period > 0 else 0.0
+        kind: str | None = None
+        if delta <= 1e-6:
+            kind = "duplicate_or_non_increasing"
+        elif delta > period * thresholds.frame_timing_gap_ratio:
+            kind = "gap"
+        elif delta < period * 0.5:
+            kind = "short_interval"
+        if kind:
+            anomalies.append(
+                {
+                    "frame_index": index,
+                    "time_sec": round(ordered[index], 6),
+                    "delta_sec": round(delta, 6),
+                    "gap_frames": round(gap_ratio, 3),
+                    "type": kind,
+                }
+            )
+    return anomalies
+
+
+def run_technical(
+    spec: ExpectedSpec,
+    thresholds: Thresholds,
+    tooling: ffmpeg.Tooling,
+    media: ffmpeg.MediaInfo,
+    *,
+    video_path: str,
+) -> tuple[list[CheckResult], TechnicalMeasurements]:
+    checks: list[CheckResult] = []
+    measurements = TechnicalMeasurements(media=media)
+    video = media.video
+    audio = media.audio
+    layer = config.LAYER_TECHNICAL
+
+    # 1. container -----------------------------------------------------------
+    expected_container = spec.video.container
+    if expected_container:
+        passed = _container_matches(expected_container, media)
+        checks.append(
+            make_check(
+                "container",
+                layer,
+                "Container format",
+                QAStatus.PASS if passed else QAStatus.FAIL,
+                expected={"container": expected_container},
+                actual={"format_name": media.format_name, "containers": list(media.container_names)},
+                message=(
+                    f"container matches {expected_container}"
+                    if passed
+                    else f"expected container {expected_container}, got {media.format_name}"
+                ),
+                hard_fail=not passed,
+            )
+        )
+    else:
+        checks.append(
+            make_check(
+                "container",
+                layer,
+                "Container format",
+                QAStatus.PASS,
+                expected={"container": None},
+                actual={"format_name": media.format_name, "containers": list(media.container_names)},
+                message=f"no expected container; actual {media.format_name}",
+            )
+        )
+
+    # 2. video stream / codec -------------------------------------------------
+    if video is None:
+        checks.append(
+            make_check(
+                "video_stream",
+                layer,
+                "Video stream & codec",
+                QAStatus.FAIL,
+                expected={"present": True, "codec": spec.video.codec},
+                actual={"present": False},
+                message="no video stream detected",
+                hard_fail=True,
+            )
+        )
+        for check_id, title in (
+            ("resolution", "Resolution"),
+            ("fps", "Frame rate"),
+            ("frame_count", "Frame count"),
+            ("frame_timing", "Frame timing"),
+            ("black_frames", "Black frames"),
+            ("freeze_frames", "Frozen frames"),
+        ):
+            checks.append(
+                make_check(
+                    check_id,
+                    layer,
+                    title,
+                    QAStatus.SKIP,
+                    message="no video stream",
+                )
+            )
+    else:
+        codec_ok = True
+        if spec.video.codec:
+            codec_ok = _codec_matches(spec.video.codec, video.codec_name)
+        checks.append(
+            make_check(
+                "video_stream",
+                layer,
+                "Video stream & codec",
+                QAStatus.PASS if codec_ok else QAStatus.FAIL,
+                expected={"present": True, "codec": spec.video.codec},
+                actual={
+                    "present": True,
+                    "codec": video.codec_name,
+                    "pix_fmt": video.pix_fmt,
+                    "bit_rate": video.bit_rate,
+                },
+                message=(
+                    "video stream present"
+                    if not spec.video.codec
+                    else (
+                        f"codec matches {spec.video.codec}"
+                        if codec_ok
+                        else f"expected video codec {spec.video.codec}, got {video.codec_name}"
+                    )
+                ),
+                hard_fail=not codec_ok,
+            )
+        )
+
+        # 3. resolution ------------------------------------------------------
+        resolution_ok = True
+        if spec.video.width is not None and video.width != spec.video.width:
+            resolution_ok = False
+        if spec.video.height is not None and video.height != spec.video.height:
+            resolution_ok = False
+        checks.append(
+            make_check(
+                "resolution",
+                layer,
+                "Resolution",
+                QAStatus.PASS if resolution_ok else QAStatus.FAIL,
+                expected={"width": spec.video.width, "height": spec.video.height},
+                actual={"width": video.width, "height": video.height},
+                tolerance="exact",
+                message=(
+                    f"resolution {video.width}x{video.height}"
+                    if resolution_ok
+                    else f"expected {spec.video.width}x{spec.video.height}, got {video.width}x{video.height}"
+                ),
+                hard_fail=not resolution_ok,
+            )
+        )
+
+        # 4. fps -------------------------------------------------------------
+        actual_fps = video.fps
+        if actual_fps is None:
+            checks.append(
+                make_check(
+                    "fps",
+                    layer,
+                    "Frame rate",
+                    QAStatus.FAIL,
+                    expected={"fps": spec.video.fps},
+                    actual={"fps": None},
+                    message="could not determine video frame rate",
+                    hard_fail=True,
+                )
+            )
+        elif spec.video.fps is None:
+            checks.append(
+                make_check(
+                    "fps",
+                    layer,
+                    "Frame rate",
+                    QAStatus.PASS,
+                    expected={"fps": None},
+                    actual={"fps": round(actual_fps, 4)},
+                    message=f"no expected fps; actual {actual_fps:.3f}",
+                )
+            )
+        else:
+            fps_ok = abs(actual_fps - spec.video.fps) <= thresholds.fps_tolerance
+            checks.append(
+                make_check(
+                    "fps",
+                    layer,
+                    "Frame rate",
+                    QAStatus.PASS if fps_ok else QAStatus.FAIL,
+                    expected={"fps": spec.video.fps},
+                    actual={"fps": round(actual_fps, 4)},
+                    tolerance=thresholds.fps_tolerance,
+                    message=(
+                        f"fps matches {spec.video.fps}"
+                        if fps_ok
+                        else f"expected {spec.video.fps} fps, got {actual_fps:.3f}"
+                    ),
+                    hard_fail=not fps_ok,
+                )
+            )
+        effective_fps = actual_fps or spec.video.fps or 0.0
+
+        # Frame timestamps (used by frame count + timing checks)
+        times, timing_error = ffmpeg.frame_times(tooling, video_path)
+        if timing_error:
+            measurements.errors["frame_times"] = timing_error
+        measurements.frame_times = times
+        measured_frames = len(times) if times else video.nb_frames
+        measurements.frame_count = measured_frames
+        if times and effective_fps > 0:
+            measurements.timing_anomalies = _analyze_frame_timing(times, effective_fps, thresholds)
+
+        # 5. frame count -----------------------------------------------------
+        expected_frames = spec.video.frame_count
+        expected_duration = spec.resolved_duration_sec()
+        if expected_frames is None and expected_duration is not None and effective_fps > 0:
+            expected_frames = round(expected_duration * effective_fps)
+        if measured_frames is None:
+            checks.append(
+                make_check(
+                    "frame_count",
+                    layer,
+                    "Frame count",
+                    QAStatus.SKIP,
+                    expected={"frame_count": expected_frames},
+                    actual={"frame_count": None},
+                    message="frame count unavailable from ffprobe",
+                )
+            )
+        elif expected_frames is None:
+            checks.append(
+                make_check(
+                    "frame_count",
+                    layer,
+                    "Frame count",
+                    QAStatus.PASS,
+                    expected={"frame_count": None},
+                    actual={
+                        "frame_count": measured_frames,
+                        "declared_nb_frames": video.nb_frames,
+                    },
+                    message=f"no expected frame count; actual {measured_frames}",
+                    details={"declared_nb_frames": video.nb_frames},
+                )
+            )
+        else:
+            delta = measured_frames - expected_frames
+            count_ok = abs(delta) <= thresholds.frame_count_tolerance
+            checks.append(
+                make_check(
+                    "frame_count",
+                    layer,
+                    "Frame count",
+                    QAStatus.PASS if count_ok else QAStatus.FAIL,
+                    expected={"frame_count": expected_frames},
+                    actual={
+                        "frame_count": measured_frames,
+                        "declared_nb_frames": video.nb_frames,
+                        "delta": delta,
+                    },
+                    tolerance=thresholds.frame_count_tolerance,
+                    message=(
+                        f"frame count matches {expected_frames}"
+                        if count_ok
+                        else f"expected {expected_frames} frames, got {measured_frames} (delta {delta:+d})"
+                    ),
+                    hard_fail=not count_ok,
+                    details={"declared_nb_frames": video.nb_frames},
+                )
+            )
+
+        # 6. frame timing ----------------------------------------------------
+        if timing_error:
+            checks.append(
+                make_check(
+                    "frame_timing",
+                    layer,
+                    "Frame timing",
+                    QAStatus.WARN,
+                    expected={"max_anomalies": thresholds.max_frame_timing_anomalies},
+                    actual={"error": timing_error},
+                    message=f"frame timestamps unavailable: {timing_error}",
+                    details={"optional": True},
+                )
+            )
+        elif len(times) < 2:
+            checks.append(
+                make_check(
+                    "frame_timing",
+                    layer,
+                    "Frame timing",
+                    QAStatus.SKIP,
+                    expected={"max_anomalies": thresholds.max_frame_timing_anomalies},
+                    actual={"frames": len(times)},
+                    message="not enough frames to analyse timing",
+                )
+            )
+        else:
+            anomalies = measurements.timing_anomalies
+            timing_ok = len(anomalies) <= thresholds.max_frame_timing_anomalies
+            first = anomalies[0] if anomalies else None
+            checks.append(
+                make_check(
+                    "frame_timing",
+                    layer,
+                    "Frame timing",
+                    QAStatus.PASS if timing_ok else QAStatus.FAIL,
+                    expected={
+                        "max_anomalies": thresholds.max_frame_timing_anomalies,
+                        "frame_period_sec": round(1.0 / effective_fps, 6) if effective_fps else None,
+                        "gap_ratio": thresholds.frame_timing_gap_ratio,
+                    },
+                    actual={
+                        "frame_count": len(times),
+                        "anomalies": len(anomalies),
+                        "first_anomaly": first,
+                    },
+                    message=(
+                        f"frame timing regular ({len(times)} frames)"
+                        if timing_ok
+                        else f"{len(anomalies)} frame timing anomaly/anomalies detected"
+                    ),
+                    start_sec=first["time_sec"] if first else None,
+                    hard_fail=not timing_ok,
+                    details={"anomalies": anomalies[:50]},
+                )
+            )
+
+        # 7. black frames ----------------------------------------------------
+        black_segments, black_error = ([], None)
+        if video is not None:
+            black_segments, black_error = ffmpeg.detect_black(
+                tooling,
+                video_path,
+                min_duration_sec=thresholds.black_min_duration_sec,
+                pixel_threshold=thresholds.black_pixel_threshold,
+                duration_sec=measurements.duration_sec,
+            )
+        if black_error:
+            measurements.errors["blackdetect"] = black_error
+            checks.append(
+                make_check(
+                    "black_frames",
+                    layer,
+                    "Black frames",
+                    QAStatus.WARN,
+                    expected={"max_segments": 0},
+                    actual={"error": black_error},
+                    message=f"blackdetect unavailable: {black_error}",
+                    details={"optional": True},
+                )
+            )
+        else:
+            kept, allowed_count = _apply_allowed_ranges(black_segments, spec.allowed_black_ranges)
+            if allowed_count:
+                black_segments = kept
+            measurements.black_segments = black_segments
+            if not black_segments:
+                checks.append(
+                    make_check(
+                        "black_frames",
+                        layer,
+                        "Black frames",
+                        QAStatus.PASS,
+                        expected={"max_segments": 0, "min_duration_sec": thresholds.black_min_duration_sec},
+                        actual={"segments": [], "allowed_skipped": allowed_count},
+                        tolerance={"min_duration_sec": thresholds.black_min_duration_sec},
+                        message="no black segments detected"
+                        + (f" ({allowed_count} allowed skipped)" if allowed_count else ""),
+                    )
+                )
+            else:
+                first = black_segments[0]
+                status = QAStatus.FAIL if thresholds.hard_fail_black else QAStatus.WARN
+                checks.append(
+                    make_check(
+                        "black_frames",
+                        layer,
+                        "Black frames",
+                        status,
+                        expected={"max_segments": 0, "min_duration_sec": thresholds.black_min_duration_sec},
+                        actual={
+                            "segments": black_segments,
+                            "total_duration_sec": round(sum(seg["duration_sec"] for seg in black_segments), 3),
+                        },
+                        tolerance={"min_duration_sec": thresholds.black_min_duration_sec},
+                        message=f"{len(black_segments)} black segment(s) detected (total "
+                        f"{sum(seg['duration_sec'] for seg in black_segments):.2f}s)",
+                        start_sec=first["start_sec"],
+                        end_sec=first["end_sec"],
+                        hard_fail=status is QAStatus.FAIL,
+                    )
+                )
+
+        # 8. frozen frames ---------------------------------------------------
+        freeze_segments, freeze_error = ffmpeg.detect_freeze(
+            tooling,
+            video_path,
+            min_duration_sec=thresholds.freeze_min_duration_sec,
+            noise=thresholds.freeze_noise,
+            duration_sec=measurements.duration_sec,
+        )
+        if freeze_error:
+            measurements.errors["freezedetect"] = freeze_error
+            checks.append(
+                make_check(
+                    "freeze_frames",
+                    layer,
+                    "Frozen frames",
+                    QAStatus.WARN,
+                    expected={"max_segments": 0},
+                    actual={"error": freeze_error},
+                    message=f"freezedetect unavailable: {freeze_error}",
+                    details={"optional": True},
+                )
+            )
+        else:
+            measurements.freeze_segments = freeze_segments
+            if not freeze_segments:
+                checks.append(
+                    make_check(
+                        "freeze_frames",
+                        layer,
+                        "Frozen frames",
+                        QAStatus.PASS,
+                        expected={"max_segments": 0, "min_duration_sec": thresholds.freeze_min_duration_sec},
+                        actual={"segments": []},
+                        tolerance={"min_duration_sec": thresholds.freeze_min_duration_sec},
+                        message="no frozen segments detected",
+                    )
+                )
+            else:
+                first = freeze_segments[0]
+                status = QAStatus.FAIL if thresholds.hard_fail_freeze else QAStatus.WARN
+                checks.append(
+                    make_check(
+                        "freeze_frames",
+                        layer,
+                        "Frozen frames",
+                        status,
+                        expected={"max_segments": 0, "min_duration_sec": thresholds.freeze_min_duration_sec},
+                        actual={
+                            "segments": freeze_segments,
+                            "total_duration_sec": round(sum(seg["duration_sec"] for seg in freeze_segments), 3),
+                        },
+                        tolerance={"min_duration_sec": thresholds.freeze_min_duration_sec},
+                        message=f"{len(freeze_segments)} frozen segment(s) detected",
+                        start_sec=first["start_sec"],
+                        end_sec=first["end_sec"],
+                        hard_fail=status is QAStatus.FAIL,
+                    )
+                )
+
+    # Duration (container / frame based) --------------------------------------
+    expected_duration = spec.resolved_duration_sec()
+    actual_duration = measurements.duration_sec
+    if expected_duration is None:
+        checks.append(
+            make_check(
+                "duration",
+                layer,
+                "Duration",
+                QAStatus.SKIP,
+                expected={"duration_sec": None},
+                actual={"duration_sec": actual_duration},
+                message="no expected duration in spec",
+            )
+        )
+    elif actual_duration is None:
+        checks.append(
+            make_check(
+                "duration",
+                layer,
+                "Duration",
+                QAStatus.FAIL,
+                expected={"duration_sec": expected_duration},
+                actual={"duration_sec": None},
+                tolerance={"tolerance_sec": thresholds.duration_tolerance_sec},
+                message="video duration unavailable",
+                hard_fail=True,
+            )
+        )
+    else:
+        delta = actual_duration - expected_duration
+        duration_ok = abs(delta) <= thresholds.duration_tolerance_sec
+        checks.append(
+            make_check(
+                "duration",
+                layer,
+                "Duration",
+                QAStatus.PASS if duration_ok else QAStatus.FAIL,
+                expected={"duration_sec": expected_duration},
+                actual={"duration_sec": round(actual_duration, 6), "delta_sec": round(delta, 6)},
+                tolerance={"tolerance_sec": thresholds.duration_tolerance_sec},
+                message=(
+                    f"duration {actual_duration:.3f}s within ±{thresholds.duration_tolerance_sec:.3f}s "
+                    f"of {expected_duration:.3f}s"
+                    if duration_ok
+                    else f"duration {actual_duration:.3f}s differs from {expected_duration:.3f}s "
+                    f"by {delta:+.3f}s (tolerance ±{thresholds.duration_tolerance_sec:.3f}s)"
+                ),
+                start_sec=0.0,
+                end_sec=actual_duration,
+                hard_fail=not duration_ok,
+            )
+        )
+
+    # Audio checks -----------------------------------------------------------
+    expected_audio = spec.video.has_audio
+    audio_ok = True
+    audio_message = ""
+    if expected_audio and audio is None:
+        audio_ok = False
+        audio_message = "expected an audio stream, but none was found"
+    elif not expected_audio and audio is not None:
+        audio_ok = False
+        audio_message = "expected no audio stream, but an audio stream is present"
+    checks.append(
+        make_check(
+            "audio_stream",
+            layer,
+            "Audio stream",
+            QAStatus.PASS if audio_ok else QAStatus.FAIL,
+            expected={
+                "has_audio": expected_audio,
+                "audio_codec": spec.video.audio_codec,
+                "sample_rate": spec.video.audio_sample_rate,
+                "channels": spec.video.audio_channels,
+            },
+            actual={
+                "has_audio": audio is not None,
+                "audio_codec": audio.codec_name if audio else None,
+                "sample_rate": audio.sample_rate if audio else None,
+                "channels": audio.channels if audio else None,
+                "channel_layout": audio.channel_layout if audio else None,
+            },
+            message=audio_message if not audio_ok else f"audio stream present ({audio.codec_name if audio else 'none'})",
+            hard_fail=not audio_ok,
+        )
+    )
+
+    if audio is not None and expected_audio:
+        subproblems: list[str] = []
+        if spec.video.audio_codec and not _codec_matches(spec.video.audio_codec, audio.codec_name):
+            subproblems.append(f"expected audio codec {spec.video.audio_codec}, got {audio.codec_name}")
+        if spec.video.audio_sample_rate is not None and audio.sample_rate != spec.video.audio_sample_rate:
+            subproblems.append(f"expected sample rate {spec.video.audio_sample_rate}, got {audio.sample_rate}")
+        if spec.video.audio_channels is not None and audio.channels != spec.video.audio_channels:
+            subproblems.append(f"expected {spec.video.audio_channels} channel(s), got {audio.channels}")
+        if subproblems:
+            # Amend the audio stream check to FAIL with the sub-problem details.
+            checks[-1] = checks[-1].model_copy(
+                update={
+                    "status": QAStatus.FAIL,
+                    "hard_fail": True,
+                    "message": "; ".join(subproblems),
+                }
+            )
+
+    # 9. silence -------------------------------------------------------------
+    if audio is None:
+        checks.append(
+            make_check(
+                "silence",
+                layer,
+                "Silent segments",
+                QAStatus.SKIP,
+                message="no audio stream",
+            )
+        )
+    else:
+        silence_segments, silence_error = ffmpeg.detect_silence(
+            tooling,
+            video_path,
+            noise_db=thresholds.silence_noise_db,
+            min_duration_sec=thresholds.silence_min_duration_sec,
+            duration_sec=measurements.duration_sec,
+        )
+        if silence_error:
+            measurements.errors["silencedetect"] = silence_error
+            checks.append(
+                make_check(
+                    "silence",
+                    layer,
+                    "Silent segments",
+                    QAStatus.WARN,
+                    expected={"max_segments": 0},
+                    actual={"error": silence_error},
+                    message=f"silencedetect unavailable: {silence_error}",
+                    details={"optional": True},
+                )
+            )
+        else:
+            kept, allowed_count = _apply_allowed_ranges(silence_segments, spec.allowed_silence_ranges)
+            measurements.silence_segments = kept
+            if not kept:
+                checks.append(
+                    make_check(
+                        "silence",
+                        layer,
+                        "Silent segments",
+                        QAStatus.PASS,
+                        expected={"max_segments": 0, "min_duration_sec": thresholds.silence_min_duration_sec},
+                        actual={"segments": [], "allowed_skipped": allowed_count},
+                        tolerance={"noise_db": thresholds.silence_noise_db},
+                        message="no silent segments detected"
+                        + (f" ({allowed_count} allowed skipped)" if allowed_count else ""),
+                    )
+                )
+            else:
+                first = kept[0]
+                status = QAStatus.FAIL if thresholds.hard_fail_silence else QAStatus.WARN
+                checks.append(
+                    make_check(
+                        "silence",
+                        layer,
+                        "Silent segments",
+                        status,
+                        expected={"max_segments": 0, "min_duration_sec": thresholds.silence_min_duration_sec},
+                        actual={
+                            "segments": kept,
+                            "total_duration_sec": round(sum(seg["duration_sec"] for seg in kept), 3),
+                        },
+                        tolerance={"noise_db": thresholds.silence_noise_db},
+                        message=f"{len(kept)} silent segment(s) detected",
+                        start_sec=first["start_sec"],
+                        end_sec=first["end_sec"],
+                        hard_fail=status is QAStatus.FAIL,
+                    )
+                )
+
+    # 10. loudness / true peak ----------------------------------------------
+    if audio is None:
+        for check_id, title in (("loudness_lufs", "Integrated loudness (LUFS)"), ("true_peak", "True peak (dBTP)")):
+            checks.append(
+                make_check(check_id, layer, title, QAStatus.SKIP, message="no audio stream")
+            )
+    else:
+        loudness, loudness_error = ffmpeg.measure_loudness(tooling, video_path)
+        measurements.loudness = loudness
+        if loudness_error:
+            measurements.errors["loudness"] = loudness_error
+        if loudness is None or loudness.get("integrated_lufs") is None:
+            checks.append(
+                make_check(
+                    "loudness_lufs",
+                    layer,
+                    "Integrated loudness (LUFS)",
+                    QAStatus.WARN,
+                    expected={"target_lufs": thresholds.loudness_target_lufs},
+                    actual={"integrated_lufs": None, "error": loudness_error},
+                    message=f"loudness unavailable: {loudness_error or 'no measurement'}",
+                    details={"optional": True},
+                )
+            )
+        else:
+            actual_lufs = float(loudness["integrated_lufs"])
+            delta = actual_lufs - thresholds.loudness_target_lufs
+            lufs_ok = abs(delta) <= thresholds.loudness_tolerance_lu
+            checks.append(
+                make_check(
+                    "loudness_lufs",
+                    layer,
+                    "Integrated loudness (LUFS)",
+                    QAStatus.PASS if lufs_ok else QAStatus.FAIL,
+                    expected={"target_lufs": thresholds.loudness_target_lufs},
+                    actual={"integrated_lufs": actual_lufs, "loudness_range_lu": loudness.get("loudness_range_lu")},
+                    tolerance={"tolerance_lu": thresholds.loudness_tolerance_lu},
+                    message=(
+                        f"integrated loudness {actual_lufs:.1f} LUFS within ±{thresholds.loudness_tolerance_lu:.1f} "
+                        f"of {thresholds.loudness_target_lufs:.1f} LUFS"
+                        if lufs_ok
+                        else f"integrated loudness {actual_lufs:.1f} LUFS outside "
+                        f"{thresholds.loudness_target_lufs:.1f}±{thresholds.loudness_tolerance_lu:.1f} LUFS "
+                        f"(delta {delta:+.1f})"
+                    ),
+                    hard_fail=not lufs_ok,
+                    details={"method": loudness.get("method")},
+                )
+            )
+        if loudness is None or loudness.get("true_peak_db") is None:
+            checks.append(
+                make_check(
+                    "true_peak",
+                    layer,
+                    "True peak (dBTP)",
+                    QAStatus.WARN,
+                    expected={"max_true_peak_db": thresholds.true_peak_max_db},
+                    actual={"true_peak_db": None, "error": loudness_error},
+                    message=f"true peak unavailable: {loudness_error or 'no measurement'}",
+                    details={"optional": True},
+                )
+            )
+        else:
+            actual_peak = float(loudness["true_peak_db"])
+            peak_ok = actual_peak <= thresholds.true_peak_max_db
+            checks.append(
+                make_check(
+                    "true_peak",
+                    layer,
+                    "True peak (dBTP)",
+                    QAStatus.PASS if peak_ok else QAStatus.FAIL,
+                    expected={"max_true_peak_db": thresholds.true_peak_max_db},
+                    actual={"true_peak_db": actual_peak},
+                    tolerance={"max_db": thresholds.true_peak_max_db},
+                    message=(
+                        f"true peak {actual_peak:.1f} dBTP <= {thresholds.true_peak_max_db:.1f} dBTP"
+                        if peak_ok
+                        else f"true peak {actual_peak:.1f} dBTP exceeds {thresholds.true_peak_max_db:.1f} dBTP"
+                    ),
+                    hard_fail=not peak_ok,
+                )
+            )
+
+    return checks, measurements

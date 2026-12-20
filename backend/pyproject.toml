@@ -12,9 +12,12 @@ dependencies = ["fastapi>=0.115", "uvicorn", "pydantic>=2", "httpx", "pyyaml"]
 test = ["pytest", "pytest-asyncio", "pytest-cov", "ruff==0.17.8"]
 mcp = ["mcp>=2,<3"]
 mcp-v1 = ["mcp>=1,<2"]
+# Optional video QA extras; the QA pipeline degrades gracefully when missing.
+qa = ["scenedetect>=0.6", "faster-whisper>=1.0"]
 
 [project.scripts]
 tela-studio-mcp = "app.mcp_server.server:main"
+tela-video-qa = "app.qa.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
