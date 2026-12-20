@@ -1,0 +1,871 @@
+"""Tests for the async tela serve process manager (``app.engine.tela_serve``).
+
+Everything is exercised with injected fakes (spawn, health probe, clock,
+sleep, port check) or a harmless local Python child process; no GPU, tela
+binary or real network listener is required.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+
+import httpx
+import pytest
+
+from app.engine.tela_serve import (
+    MAX_READY_TIMEOUT,
+    HealthProbe,
+    LogRing,
+    TelaServeError,
+    TelaServeManager,
+    TelaServeProfile,
+    bind_windows_job,
+    build_serve_command,
+    build_serve_env,
+    check_health_http,
+    default_kill_tree,
+    merge_env,
+    parse_windows_excluded_port_ranges,
+    pick_serve_port,
+    redact_command,
+    serve_profile_from_env,
+    strip_ansi,
+    wait_for_ready,
+    windows_process_handle,
+    windows_taskkill_argv,
+)
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def now(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += max(0.0, seconds)
+
+
+class FakeStream:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = list(chunks)
+
+    async def read(self, n: int = 4096) -> bytes:
+        await asyncio.sleep(0)
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+class FakeProc:
+    def __init__(self, pid: int = 1234, chunks: list[bytes] | None = None, exit_code: int | None = None) -> None:
+        self.pid = pid
+        self.returncode = exit_code
+        self.stdout = FakeStream(chunks or [])
+        self.terminated = False
+        self.killed = False
+        self._done = asyncio.Event()
+        if exit_code is not None:
+            self._done.set()
+
+    async def wait(self) -> int | None:
+        await self._done.wait()
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self.returncode is None:
+            self.returncode = -15
+        self._done.set()
+
+    def kill(self) -> None:
+        self.killed = True
+        if self.returncode is None:
+            self.returncode = -9
+        self._done.set()
+
+
+def make_spawner(factory):
+    calls: list[tuple[list[str], dict[str, str], object]] = []
+
+    async def spawn(argv, env, cwd):
+        calls.append((list(argv), dict(env), cwd))
+        return factory(len(calls)), None
+
+    return spawn, calls
+
+
+def ready_after(polls_needed: int, status: str = "loading"):
+    state = {"polls": 0}
+
+    async def probe(base_url: str) -> HealthProbe:
+        state["polls"] += 1
+        if state["polls"] > polls_needed:
+            return HealthProbe(True, "ready")
+        return HealthProbe(False, status, "not ready yet")
+
+    return probe
+
+
+# ---------------------------------------------------------------------------
+# profile / argv / env
+# ---------------------------------------------------------------------------
+def test_profile_validation_and_key():
+    with pytest.raises(ValueError):
+        TelaServeProfile(preset="a.txt", checkpoint="b.safetensors")
+    with pytest.raises(ValueError):
+        TelaServeProfile(port=0)
+    with pytest.raises(ValueError):
+        TelaServeProfile(port=70000)
+    with pytest.raises(ValueError):
+        TelaServeProfile(vram_budget="lots")
+    with pytest.raises(ValueError):
+        TelaServeProfile(gpu_limit=0)
+    with pytest.raises(ValueError):
+        TelaServeProfile(crf=52)
+    with pytest.raises(ValueError):
+        TelaServeProfile(pix_fmt="nv12")
+    with pytest.raises(ValueError):
+        TelaServeProfile(ready_timeout=MAX_READY_TIMEOUT + 1)
+    with pytest.raises(ValueError):
+        TelaServeProfile(ready_timeout=0)
+
+    base = TelaServeProfile(preset="p.txt", models_dir="M")
+    same = TelaServeProfile(preset="p.txt", models_dir="M", port=9999, ready_timeout=5)
+    assert base.key() == same.key()
+    for changed in (
+        TelaServeProfile(preset="other.txt", models_dir="M"),
+        TelaServeProfile(preset="p.txt", models_dir="M2"),
+        TelaServeProfile(preset="p.txt", models_dir="M", spark=True),
+        TelaServeProfile(preset="p.txt", models_dir="M", vram_budget="auto"),
+        TelaServeProfile(preset="p.txt", models_dir="M", allow_local_paths=True),
+        TelaServeProfile(preset="p.txt", models_dir="M", quant=(("text", "int8"),)),
+        TelaServeProfile(preset="p.txt", models_dir="M", loras=(("l.safetensors", 0.8, "fold"),)),
+        TelaServeProfile(preset="p.txt", models_dir="M", env=(("FOO", "1"),)),
+        TelaServeProfile(preset="p.txt", models_dir="M", gpu_index=1),
+        TelaServeProfile(preset="p.txt", models_dir="M", cache_dir="C:/cache"),
+    ):
+        assert changed.key() != base.key()
+
+    summary = TelaServeProfile(
+        preset="p.txt", env=(("FOO", "1"), ("TELA_API_KEY", "secret-value"))
+    ).summary()
+    assert summary["env"] == {"FOO": "1", "TELA_API_KEY": "***"}
+
+
+def test_profile_from_mapping_normalises_quant_loras_env():
+    profile = TelaServeProfile.from_mapping(
+        {
+            "preset": "D:/presets/demo.txt",
+            "host": "127.0.0.1",
+            "port": 9000,
+            "quant": {"text": "int8", "vae-video-enc": "w4a8"},
+            "loras": [{"name": "3dsrx", "weight": 0.8, "mode": "fold"}],
+            "env": {"Z": "1", "A": "2"},
+            "extra_args": ["--allow-legacy-render"],
+            "ready_timeout": 120,
+            "unknown_field": "ignored",
+        }
+    )
+    assert profile.preset == "D:/presets/demo.txt"
+    assert profile.port == 9000
+    assert profile.quant == (("text", "int8"), ("vae-video-enc", "w4a8"))
+    assert profile.loras == (("3dsrx", 0.8, "fold"),)
+    assert profile.env == (("A", "2"), ("Z", "1"))
+    assert profile.extra_args == ("--allow-legacy-render",)
+    assert profile.ready_timeout == 120
+
+
+def test_build_serve_command_preserves_windows_paths_and_flags():
+    profile = TelaServeProfile(
+        preset=r"<tela-root>\config\tela-presets\m0-fl2va-pruned-int8.txt",
+        models_dir=r"<tela-root>\models\h3",
+        host="127.0.0.1",
+        port=18767,
+        vram_budget="auto",
+        spark=True,
+        spark_reblock_reuse=True,
+        preload_codecs=True,
+        allow_local_paths=True,
+        gpu_limit=90,
+        text_encoder=r"<tela-root>\models\h3\text_encoders\te.safetensors",
+        quant=(("text", "int8"), ("vae-video-enc", "w4a8")),
+        loras=((r"<tela-root>\models\lora\pika.safetensors", 0.8, "fold"), ("3dsrx", 1.0, None)),
+        crf=18,
+        pix_fmt="yuv420p",
+        extra_args=("--preload",),
+    )
+    argv = build_serve_command(profile, r"<tela-root>\tools\tela\bin\tela.exe")
+    assert argv[:3] == [r"<tela-root>\tools\tela\bin\tela.exe", "serve", "--models"]
+    assert r"<tela-root>\models\h3" in argv
+    assert argv[argv.index("--preset") + 1] == profile.preset
+    assert argv[argv.index("--listen") + 1] == "127.0.0.1:18767"
+    assert argv[argv.index("--vram-budget") + 1] == "auto"
+    assert argv[argv.index("--spark") + 1] == "on"
+    pairs = [(argv[i], argv[i + 1]) for i in range(len(argv) - 1)]
+    assert ("--spark-reblock-reuse", "--preload-codecs") in pairs
+    assert argv.count("--allow-local-paths") == 1
+    assert argv[argv.index("--gpu-limit") + 1] == "90"
+    assert argv[argv.index("--text-encoder") + 1] == profile.text_encoder
+    assert [argv[i + 1] for i, v in enumerate(argv) if v == "--quant"] == ["text=int8", "vae-video-enc=w4a8"]
+    assert [argv[i + 1] for i, v in enumerate(argv) if v == "--lora"] == [
+        r"<tela-root>\models\lora\pika.safetensors:0.8:fold",
+        "3dsrx:1",
+    ]
+    assert argv[argv.index("--crf") + 1] == "18"
+    assert argv[argv.index("--pix-fmt") + 1] == "yuv420p"
+    assert argv[-1] == "--preload"
+
+    checkpoint = build_serve_command(TelaServeProfile(checkpoint="C:/w/ckpt.safetensors", spark=False), "tela")
+    assert checkpoint[:2] == ["tela", "serve"]
+    assert checkpoint[checkpoint.index("--checkpoint") + 1] == "C:/w/ckpt.safetensors"
+    assert checkpoint[checkpoint.index("--spark") + 1] == "off"
+    assert "--preset" not in checkpoint
+    default = build_serve_command(TelaServeProfile(), "tela")
+    assert "--preset" not in default and "--checkpoint" not in default
+
+    with pytest.raises(ValueError):
+        build_serve_command(TelaServeProfile(), "   ")
+    assert redact_command(["tela", "serve", "--api-key", "sk-secret", "--api-key=t2", "x"]) == [
+        "tela",
+        "serve",
+        "--api-key",
+        "***",
+        "--api-key=***",
+        "x",
+    ]
+
+
+def test_build_serve_env_and_merge_env():
+    profile = TelaServeProfile(
+        gpu_index=1,
+        cache_dir=r"D:\cache\tela",
+        env=(("FOO", "1"), ("NO_COLOR", "0")),
+    )
+    env = build_serve_env(profile, base_env={"PATH": "/bin", "TELA_CACHE": "old"}, platform="linux")
+    assert env["PATH"] == "/bin"
+    assert env["TELA_CACHE"] == r"D:\cache\tela"
+    assert env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    assert env["CUDA_VISIBLE_DEVICES"] == "1"
+    assert env["FOO"] == "1"
+    assert env["NO_COLOR"] == "0"  # explicit profile env wins over default
+
+    merged = merge_env({"no_color": "old", "Keep": "x"}, {"NO_COLOR": "1"}, case_insensitive=True)
+    assert "no_color" not in merged and merged["NO_COLOR"] == "1" and merged["Keep"] == "x"
+    posix = merge_env({"no_color": "old"}, {"NO_COLOR": "1"}, case_insensitive=False)
+    assert posix["no_color"] == "old" and posix["NO_COLOR"] == "1"
+
+
+def test_serve_profile_from_env_and_default_executable(monkeypatch):
+    for name in list(os.environ):
+        if name.startswith("TELA_SERVE_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TELA_SERVE_PRESET", "D:/p.txt")
+    monkeypatch.setenv("TELA_SERVE_CHECKPOINT", "ignored.safetensors")
+    monkeypatch.setenv("TELA_SERVE_PORT", "18767")
+    monkeypatch.setenv("TELA_SERVE_HOST", "127.0.0.1")
+    monkeypatch.setenv("TELA_SERVE_SPARK", "on")
+    monkeypatch.setenv("TELA_SERVE_ALLOW_LOCAL_PATHS", "true")
+    monkeypatch.setenv("TELA_SERVE_READY_TIMEOUT", "120")
+    monkeypatch.setenv("TELA_SERVE_EXECUTABLE", "/opt/tela/bin/tela")
+    profile = serve_profile_from_env()
+    assert profile.preset == "D:/p.txt" and profile.checkpoint is None
+    assert profile.port == 18767
+    assert profile.spark is True
+    assert profile.allow_local_paths is True
+    assert profile.ready_timeout == 120
+    assert TelaServeManager(health_probe=ready_after(0)).executable == "/opt/tela/bin/tela"
+
+    monkeypatch.setenv("TELA_SERVE_PORT", "nope")
+    monkeypatch.setenv("TELA_SERVE_READY_TIMEOUT", "1000")
+    monkeypatch.setenv("TELA_SERVE_GPU_LIMIT", "150")
+    monkeypatch.delenv("TELA_SERVE_PRESET")
+    monkeypatch.delenv("TELA_SERVE_CHECKPOINT")
+    # Missing preset/checkpoint is allowed; out-of-range numbers fall back to defaults.
+    live = serve_profile_from_env()
+    assert live.port == 8765 and live.ready_timeout == 900
+    assert live.preset is None and live.checkpoint is None
+    assert live.gpu_limit is None
+
+
+# ---------------------------------------------------------------------------
+# port selection / netsh parsing
+# ---------------------------------------------------------------------------
+def test_parse_windows_excluded_port_ranges():
+    text = """
+Protocol tcp Port Exclusion Ranges
+
+Start Port    End Port
+----------    --------
+    50000       50059
+    5357        5357
+中文标题
+    abc         def
+"""
+    assert parse_windows_excluded_port_ranges(text) == ((5357, 5357), (50000, 50059))
+    assert parse_windows_excluded_port_ranges("") == ()
+
+
+def test_pick_serve_port_fallback_reserved_and_exhaustion():
+    free = {8765, 8767}
+    assert pick_serve_port(8765, is_free=lambda p: p in free) == 8765
+    assert pick_serve_port(8765, is_free=lambda p: p in {8767}) == 8767
+    assert pick_serve_port(
+        8765, is_free=lambda p: True, reserved={8765}, reserved_ranges=((8766, 8767),)
+    ) == 8768
+    with pytest.raises(TelaServeError) as excinfo:
+        pick_serve_port(8765, is_free=lambda p: False, attempts=3)
+    err = excinfo.value
+    assert err.code == "port_unavailable" and err.status == 503
+    assert err.detail["tried_ports"] == [8765, 8766, 8767]
+    assert err.detail["explanation"]["hints"]
+    with pytest.raises(TelaServeError) as invalid:
+        pick_serve_port(0, is_free=lambda p: True)
+    assert invalid.value.code == "invalid_profile" and invalid.value.status == 422
+
+
+# ---------------------------------------------------------------------------
+# log ring / health polling
+# ---------------------------------------------------------------------------
+def test_log_ring_splits_cr_ansi_and_bounds_size():
+    ring = LogRing(capacity=4, max_line_chars=30)
+    ring.feed("\x1b[32mline1\x1b[0m\r\nprogress 10\rprogress 20\n")
+    ring.feed("line4\nline5\nline6\npartial")
+    assert ring.flush() == ["partial"]
+    lines = ring.lines()
+    assert len(lines) == 4
+    assert ring.dropped == 3
+    assert lines == ["line4", "line5", "line6", "partial"]
+    roomy = LogRing(capacity=10)
+    roomy.feed("\x1b[32mline1\x1b[0m\r\nprogress 10\rprogress 20\n")
+    assert roomy.lines() == ["line1", "progress 10", "progress 20"]
+    assert strip_ansi("\x1b[1;31mred\x1b[0m") == "red"
+    assert "\x1b" not in ring.text()
+
+    long_ring = LogRing(capacity=2, max_line_chars=10)
+    long_ring.feed("abcdefghijklmnop\n")
+    assert long_ring.lines() == ["abcdefg..."]
+    long_ring.clear()
+    assert long_ring.lines() == [] and len(long_ring) == 0
+
+
+async def test_wait_for_ready_backoff_success_and_timeout():
+    clock = FakeClock()
+    delays: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        delays.append(seconds)
+        clock.advance(seconds)
+        await asyncio.sleep(0)
+
+    probe, polls = await wait_for_ready(
+        "http://tela.test",
+        timeout=10,
+        probe=ready_after(2),
+        clock=clock.now,
+        sleep=sleep,
+        initial=1.0,
+        factor=1.5,
+        cap=2.0,
+    )
+    assert probe.ok is True and polls == 3
+    assert delays == [1.0, 1.5]
+    assert clock.t == 2.5
+
+    clock2 = FakeClock()
+
+    async def sleep2(seconds: float) -> None:
+        clock2.advance(seconds)
+        await asyncio.sleep(0)
+
+    async def never_ready(base_url: str) -> HealthProbe:
+        return HealthProbe(False, "loading", "still loading")
+
+    with pytest.raises(TelaServeError) as excinfo:
+        await wait_for_ready(
+            "http://tela.test",
+            timeout=3,
+            probe=never_ready,
+            clock=clock2.now,
+            sleep=sleep2,
+            initial=1.0,
+            factor=1.5,
+            cap=5.0,
+        )
+    err = excinfo.value
+    assert err.code == "ready_timeout"
+    assert err.detail["polls"] == 4
+    assert err.detail["last_status"] == "loading"
+    assert clock2.t >= 3.0
+
+    clock3 = FakeClock()
+    with pytest.raises(TelaServeError):
+        await wait_for_ready(
+            "http://tela.test",
+            timeout=0,
+            probe=never_ready,
+            clock=clock3.now,
+            sleep=lambda s: asyncio.sleep(0),
+        )
+
+
+async def test_wait_for_ready_clamps_timeout_to_900():
+    clock = FakeClock()
+    calls = {"n": 0}
+
+    async def probe(base_url: str) -> HealthProbe:
+        calls["n"] += 1
+        return HealthProbe(False, "loading", "still loading")
+
+    async def sleep(seconds: float) -> None:
+        clock.advance(seconds)
+        await asyncio.sleep(0)
+
+    with pytest.raises(TelaServeError) as excinfo:
+        await wait_for_ready(
+            "http://tela.test",
+            timeout=100000,
+            probe=probe,
+            clock=clock.now,
+            sleep=sleep,
+            cap=60.0,
+        )
+    assert excinfo.value.detail["timeout"] == MAX_READY_TIMEOUT
+    assert clock.t <= MAX_READY_TIMEOUT + 60.0
+    assert calls["n"] >= 2
+
+
+async def test_check_health_http_ready_rule_and_errors():
+    responses = [
+        httpx.Response(200, json={"status": "ready", "ready": True, "ok": True}),
+        httpx.Response(200, json={"status": "loading", "ready": False}),
+        httpx.Response(200, json={"status": "ready", "ready": True, "ok": False}),
+        httpx.Response(503, json={"error": "loading"}),
+        httpx.Response(200, text="not json"),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return responses.pop(0)
+
+    transport = httpx.MockTransport(handler)
+    ok = await check_health_http("http://tela.test", transport=transport)
+    assert ok.ok is True and ok.status == "ready"
+    assert (await check_health_http("http://tela.test", transport=transport)).ok is False
+    assert (await check_health_http("http://tela.test", transport=transport)).ok is False
+    err = await check_health_http("http://tela.test", transport=transport)
+    assert err.ok is False and err.status == "503"
+    bad = await check_health_http("http://tela.test", transport=transport)
+    assert bad.ok is False and bad.status == "bad_response"
+
+
+# ---------------------------------------------------------------------------
+# manager lifecycle with fake process / probe
+# ---------------------------------------------------------------------------
+def make_manager(
+    proc_factory,
+    *,
+    probe=None,
+    clock=None,
+    port_free=None,
+    profile_default=None,
+    **kwargs,
+):
+    fake_clock = clock or FakeClock()
+
+    async def sleep(seconds: float) -> None:
+        fake_clock.advance(seconds)
+        await asyncio.sleep(0)
+
+    spawn, calls = make_spawner(proc_factory)
+    manager = TelaServeManager(
+        executable="tela",
+        default_profile=profile_default,
+        spawn=spawn,
+        health_probe=probe or ready_after(0),
+        clock=fake_clock.now,
+        wait_clock=fake_clock.now,
+        wait_sleep=sleep,
+        is_port_free=port_free or (lambda host, port: True),
+        base_env={"BASE": "1"},
+        **kwargs,
+    )
+    return manager, calls, fake_clock
+
+
+async def test_manager_start_reuses_same_profile_and_restarts_on_change():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=1000 + i, chunks=[b"loading weights\n"])
+        procs.append(proc)
+        return proc
+
+    manager, calls, fake_clock = make_manager(factory, probe=ready_after(1))
+    profile = TelaServeProfile(preset="p.txt", models_dir="M", port=8765)
+    status = await manager.start(profile)
+    assert status["state"] == "ready" and status["ready"] is True
+    assert status["pid"] == 1001 and status["port"] == 8765
+    assert status["base_url"] == "http://127.0.0.1:8765"
+    assert status["action"] == "started"
+    assert status["profile"]["preset"] == "p.txt"
+    assert calls[0][0][:2] == ["tela", "serve"]
+    assert calls[0][1]["BASE"] == "1" and calls[0][1]["NO_COLOR"] == "1"
+    kind_lines = await await_wait_logs(manager, "loading weights")
+    assert "[serve] launch: tela serve --models M --preset p.txt --listen 127.0.0.1:8765" in kind_lines
+
+    reused = await manager.ensure_running(profile)
+    assert reused["action"] == "reused" and reused["pid"] == 1001 and len(calls) == 1
+
+    # Changing only the preferred port is not a profile change (fallback-safe).
+    reused_port = await manager.ensure_running(profile.with_port(9000))
+    assert reused_port["action"] == "reused" and reused_port["port"] == 8765 and len(calls) == 1
+
+    changed = TelaServeProfile(preset="p.txt", models_dir="M", spark=True, port=8765)
+    restarted = await manager.ensure_running(changed)
+    assert restarted["action"] == "restarted"
+    assert restarted["pid"] == 1002 and len(calls) == 2
+    assert restarted["restarts"] == 1
+    assert procs[0].terminated is True
+    assert procs[1].terminated is False
+    assert fake_clock.t >= 0
+
+    stopped = await manager.stop("test")
+    assert stopped["state"] == "stopped" and stopped["ready"] is False
+    assert stopped["pid"] is None
+    assert manager.status()["last_stop"]["reason"] == "test"
+    assert procs[1].terminated is True
+    logs = manager.logs(10)
+    assert logs["count"] >= 2 and logs["state"] == "stopped"
+    noop = await manager.stop("again")
+    assert noop["action"] == "noop"
+
+
+def await_wait_logs(manager: TelaServeManager, needle: str) -> list[str]:
+    # The log reader runs as a task; the fake stream returns immediately, so
+    # one event-loop tick is usually enough, but yield a few times defensively.
+    async def _drain() -> list[str]:
+        for _ in range(20):
+            lines = manager.logs(50)["lines"]
+            if any(needle in line for line in lines):
+                return lines
+            await asyncio.sleep(0.01)
+        return manager.logs(50)["lines"]
+
+    return _drain()
+
+
+async def test_manager_start_timeout_attaches_log_explanation():
+    def factory(i: int) -> FakeProc:
+        return FakeProc(pid=2000 + i, chunks=[b"\x1b[31mCUDA out of memory. 1.00 / 24.00 GiB free\x1b[0m\n"])
+
+    async def never_ready(base_url: str) -> HealthProbe:
+        return HealthProbe(False, "loading", "still loading")
+
+    manager, calls, _clock = make_manager(factory, probe=never_ready)
+    profile = TelaServeProfile(preset="p.txt", ready_timeout=2)
+    with pytest.raises(TelaServeError) as excinfo:
+        await manager.start(profile)
+    err = excinfo.value
+    assert err.code == "ready_timeout" and err.status == 503
+    assert err.detail["polls"] >= 2
+    assert err.detail["logs_tail"]
+    assert err.detail["explanation"]["code"] == "vram_oom"
+    status = manager.status()
+    assert status["state"] == "failed" and status["ready"] is False
+    assert status["last_error"]["code"] == "ready_timeout"
+    assert status["pid"] is None
+    assert len(calls) == 1
+
+
+async def test_manager_process_exit_before_ready_reports_log_diagnosis():
+    def factory(i: int) -> FakeProc:
+        return FakeProc(
+            pid=3000 + i,
+            chunks=[b"RuntimeError: checkpoint minimax-h3.pt not found\n"],
+            exit_code=1,
+        )
+
+    async def never_ready(base_url: str) -> HealthProbe:
+        return HealthProbe(False, "starting", "never polled")
+
+    manager, _calls, _ = make_manager(factory, probe=never_ready)
+    with pytest.raises(TelaServeError) as excinfo:
+        await manager.start(TelaServeProfile(preset="p.txt"))
+    err = excinfo.value
+    assert err.code == "process_exited"
+    assert err.detail["returncode"] == 1
+    assert err.detail["explanation"]["code"] == "checkpoint_not_found"
+    status = manager.status()
+    assert status["state"] == "failed"
+    assert status["last_error"]["code"] == "process_exited"
+
+
+async def test_manager_spawn_errors_are_structured():
+    async def missing_spawn(argv, env, cwd):
+        raise FileNotFoundError("tela.exe")
+
+    manager = TelaServeManager(
+        executable=r"D:\missing\tela.exe",
+        default_profile=TelaServeProfile(preset="p.txt"),
+        spawn=missing_spawn,
+        health_probe=ready_after(0),
+        is_port_free=lambda host, port: True,
+    )
+    with pytest.raises(TelaServeError) as excinfo:
+        await manager.start()
+    err = excinfo.value
+    assert err.code == "executable_not_found" and err.status == 503
+    assert err.detail["executable"] == r"D:\missing\tela.exe"
+    assert err.detail["hints"]
+    assert manager.status()["state"] == "failed"
+
+    async def denied_spawn(argv, env, cwd):
+        raise PermissionError("denied")
+
+    manager2 = TelaServeManager(
+        executable="tela",
+        default_profile=TelaServeProfile(preset="p.txt"),
+        spawn=denied_spawn,
+        health_probe=ready_after(0),
+        is_port_free=lambda host, port: True,
+    )
+    with pytest.raises(TelaServeError) as denied:
+        await manager2.start()
+    assert denied.value.code == "spawn_failed"
+
+
+async def test_manager_port_fallback_and_profile_mismatch():
+    def factory(i: int) -> FakeProc:
+        return FakeProc(pid=4000 + i)
+
+    manager, calls, _ = make_manager(
+        factory, probe=ready_after(0), port_free=lambda host, port: port == 8766
+    )
+    status = await manager.start(TelaServeProfile(preset="p.txt", port=8765))
+    assert status["port"] == 8766
+    assert status["base_url"] == "http://127.0.0.1:8766"
+    assert calls[0][0][calls[0][0].index("--listen") + 1] == "127.0.0.1:8766"
+    assert status["profile"]["port"] == 8766
+    await manager.stop("test")
+
+
+async def test_manager_ensure_running_after_crash_restarts():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=5000 + i)
+        procs.append(proc)
+        return proc
+
+    manager, calls, _ = make_manager(factory, probe=ready_after(0))
+    profile = TelaServeProfile(preset="p.txt")
+    await manager.start(profile)
+    procs[0].returncode = 9  # simulate a crash
+    assert manager.ready is False
+    assert manager.status()["state"] == "failed"
+    restarted = await manager.ensure_running(profile)
+    assert restarted["action"] == "restarted"
+    assert restarted["restarts"] == 1
+    assert len(calls) == 2
+    await manager.stop("test")
+
+
+# ---------------------------------------------------------------------------
+# cancel via engine API + forced restart fallback
+# ---------------------------------------------------------------------------
+class FakeCancelAdapter:
+    def __init__(self, result):
+        self.result = result
+        self.calls: list[str] = []
+
+    def cancel_video(self, job_id: str):
+        self.calls.append(job_id)
+        return self.result
+
+
+class FakeCancelResult:
+    def __init__(self, *, ok: bool, deleted: bool = False, status: str | None = None, error: str | None = None):
+        self.ok = ok
+        self.deleted = deleted
+        self.status = status
+        self.error = error
+
+
+async def test_cancel_render_uses_delete_and_only_restarts_on_force():
+    def factory(i: int) -> FakeProc:
+        return FakeProc(pid=6000 + i)
+
+    manager, calls, _ = make_manager(factory, probe=ready_after(0))
+    profile = TelaServeProfile(preset="p.txt")
+    await manager.start(profile)
+
+    ok_adapter = FakeCancelAdapter(FakeCancelResult(ok=True, deleted=True, status="in_progress"))
+    result = await manager.cancel_render("v1", ok_adapter)
+    assert result["cancelled"] is True and result["method"] == "delete"
+    assert result["deleted"] is True and result["restarted"] is False
+    assert ok_adapter.calls == ["v1"]
+    assert len(calls) == 1  # no restart / no kill
+
+    conflict = FakeCancelAdapter(
+        FakeCancelResult(
+            ok=False,
+            status="in_progress",
+            error="tela error (409): cannot delete a video job while in_progress",
+        )
+    )
+    soft = await manager.cancel_render("v2", conflict)
+    assert soft["cancelled"] is False and soft["method"] == "none"
+    assert soft["explanation"]["code"] == "cancel_conflict_409"
+    assert conflict.calls == ["v2"] and len(calls) == 1
+    assert manager.status()["pid"] == 6001
+
+    hard = await manager.cancel_render("v2", conflict, force_restart=True)
+    assert hard["cancelled"] is True and hard["method"] == "process_restart"
+    assert hard["restarted"] is True and hard["restart_error"] is None
+    assert len(calls) == 2
+    assert manager.status()["pid"] == 6002
+    assert manager.status()["restarts"] == 1
+
+    gone = FakeCancelAdapter(FakeCancelResult(ok=False, status="not_found", error="404"))
+    result_gone = await manager.cancel_render("v3", gone)
+    assert result_gone["cancelled"] is True and result_gone["method"] == "not_found"
+
+    with pytest.raises(TelaServeError) as blank:
+        await manager.cancel_render("   ", ok_adapter)
+    assert blank.value.code == "invalid_request"
+    with pytest.raises(TelaServeError) as no_fn:
+        await manager.cancel_render("v4", object())
+    assert no_fn.value.code == "invalid_request"
+
+    await manager.stop("test")
+    offline = await manager.cancel_render("v5", conflict, force_restart=True)
+    assert offline["cancelled"] is False and offline["restarted"] is False
+    assert offline["note"]
+
+
+async def test_cancel_render_force_restart_handles_restart_failure():
+    def factory(i: int) -> FakeProc:
+        return FakeProc(pid=7000 + i)
+
+    manager, calls, _ = make_manager(factory, probe=ready_after(0))
+    await manager.start(TelaServeProfile(preset="p.txt"))
+    # Make the health probe fail for the restart while it succeeded the first time.
+    async def never_ready(base_url: str) -> HealthProbe:
+        return HealthProbe(False, "loading", "not ready")
+
+    manager._health_probe = never_ready
+    conflict = FakeCancelAdapter(FakeCancelResult(ok=False, status="in_progress", error="409 conflict"))
+    result = await manager.cancel_render("v1", conflict, force_restart=True)
+    assert result["cancelled"] is True and result["restarted"] is False
+    assert result["restart_error"]["code"] == "ready_timeout"
+    assert len(calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# Windows helpers / real subprocess smoke
+# ---------------------------------------------------------------------------
+def test_windows_helpers_and_taskkill_argv():
+    class FakeInner:
+        _handle = 4242
+
+    class FakeTransport:
+        _proc = FakeInner()
+
+    class FakeProc:
+        _transport = FakeTransport()
+
+    class FakeJob:
+        def __init__(self, fail: bool = False) -> None:
+            self.fail = fail
+            self.assigned: list[int] = []
+            self.resumed: list[int] = []
+            self.closed = False
+
+        def assign(self, handle: int) -> None:
+            if self.fail:
+                raise OSError("assign failed")
+            self.assigned.append(handle)
+
+        def resume(self, handle: int) -> None:
+            self.resumed.append(handle)
+
+        def close(self) -> None:
+            self.closed = True
+
+    proc = FakeProc()
+    assert windows_process_handle(proc) == 4242
+    assert windows_process_handle(object()) is None
+    job = FakeJob()
+    assert bind_windows_job(proc, job) is True
+    assert job.assigned == [4242] and job.resumed == [4242]
+    assert bind_windows_job(proc, FakeJob(fail=True)) is False
+    assert bind_windows_job(object(), FakeJob()) is False
+    assert windows_taskkill_argv(123) == ["taskkill", "/F", "/T", "/PID", "123"]
+
+
+async def test_default_kill_tree_windows_invokes_taskkill(monkeypatch):
+    recorded: list[tuple] = []
+
+    class DoneProc:
+        async def wait(self):
+            return 0
+
+    async def fake_create(*args, **kwargs):
+        recorded.append((args, kwargs))
+        return DoneProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create)
+    await default_kill_tree(77, platform="win32")
+    assert recorded[0][0] == ("taskkill", "/F", "/T", "/PID", "77")
+
+
+async def test_manager_real_subprocess_log_capture_and_stop():
+    script = (
+        "import os, sys, time\n"
+        "print('first line', flush=True)\n"
+        "print('\\x1b[31mCUDA out of memory\\x1b[0m', flush=True)\n"
+        "print('env:' + os.environ.get('NO_COLOR', ''), flush=True)\n"
+        "print('progress 50\\rprogress 100', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+
+    async def real_spawn(argv, env, cwd):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+            env=dict(env),
+        )
+        return proc, None
+
+    async def probe(base_url: str) -> HealthProbe:
+        return HealthProbe(True, "ready")
+
+    manager = TelaServeManager(
+        executable="tela",
+        default_profile=TelaServeProfile(preset="p.txt"),
+        spawn=real_spawn,
+        health_probe=probe,
+        is_port_free=lambda host, port: True,
+        wait_clock=lambda: 0.0,
+        wait_sleep=lambda seconds: asyncio.sleep(0),
+    )
+    status = await manager.start()
+    assert status["ready"] is True and status["pid"]
+    lines: list[str] = []
+    for _ in range(100):
+        lines = manager.logs(50)["lines"]
+        if any("progress 100" in line for line in lines):
+            break
+        await asyncio.sleep(0.02)
+    assert "first line" in lines
+    assert "CUDA out of memory" in lines
+    assert "env:1" in lines
+    assert "progress 50" in lines and "progress 100" in lines
+    assert all("\x1b" not in line for line in lines)
+    stopped = await manager.stop("test")
+    assert stopped["state"] == "stopped" and stopped["pid"] is None
+    assert manager.status()["last_stop"]["reason"] == "test"

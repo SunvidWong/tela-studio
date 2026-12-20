@@ -9,9 +9,12 @@ from fastapi.security import HTTPBearer
 
 from app.core.auth import Principal, require
 from app.core.errors import Error
+from app.engine.tela_messages import CATEGORIES, catalog, error_detail
+from app.engine.tela_serve import TelaServeError, TelaServeProfile
 
 from .prompt_gate import enforce_render_prompt_gate
 from .schemas import (
+    ErrorExplainRequest,
     FreeRenderRequest,
     JobCancelRequest,
     JobPatchRequest,
@@ -19,6 +22,9 @@ from .schemas import (
     ModelRoutePatch,
     RetakeRequest,
     RouteBody,
+    ServeCancelRequest,
+    ServeStartRequest,
+    ServeStopRequest,
     ShotRenderRequest,
 )
 
@@ -59,6 +65,10 @@ def _rt(request: Request):
     return request.app.state.generation
 
 
+def _serve_error(exc: TelaServeError) -> Error:
+    return Error(exc.code, exc.status, **exc.to_error_detail())
+
+
 # -- engines -------------------------------------------------------------
 @router.get("/engines")
 def list_engines(request: Request, user: Reader):
@@ -73,6 +83,72 @@ def probe_engine(engine_id: str, request: Request, user: ProduceOrAdmin):
 @router.post("/engines/{engine_id}/free")
 def free_engine(engine_id: str, request: Request, user: ProduceOrAdmin):
     return _rt(request).service.free_engine(engine_id)
+
+
+# -- tela serve process lifecycle ---------------------------------------
+@router.get("/engines/tela/serve")
+def tela_serve_status(request: Request, user: Reader):
+    return _rt(request).service.tela_serve_status()
+
+
+@router.get("/engines/tela/serve/logs")
+def tela_serve_logs(request: Request, user: Reader, tail: int = Query(default=100, ge=0, le=600)):
+    return _rt(request).service.tela_serve_logs(tail)
+
+
+@router.post("/engines/tela/serve/start")
+async def tela_serve_start(
+    request: Request,
+    user: AdminOnly,
+    body: ServeStartRequest | None = None,
+):
+    service = _rt(request).service
+    try:
+        profile = None if body is None else TelaServeProfile.from_mapping(body.model_dump())
+        return await service.tela_serve_start(profile)
+    except TelaServeError as exc:
+        raise _serve_error(exc) from exc
+    except ValueError as exc:
+        raise Error("invalid_profile", 422, message=str(exc)) from exc
+
+
+@router.post("/engines/tela/serve/stop")
+async def tela_serve_stop(
+    request: Request,
+    user: AdminOnly,
+    body: ServeStopRequest | None = None,
+):
+    reason = body.reason if body is not None else "api"
+    try:
+        return await _rt(request).service.tela_serve_stop(reason)
+    except TelaServeError as exc:
+        raise _serve_error(exc) from exc
+
+
+@router.post("/engines/tela/serve/cancel")
+async def tela_serve_cancel(
+    request: Request,
+    body: ServeCancelRequest,
+    user: Producer,
+):
+    try:
+        return await _rt(request).service.tela_cancel_render(
+            body.job_id, force_restart=body.force_restart
+        )
+    except TelaServeError as exc:
+        raise _serve_error(exc) from exc
+
+
+# -- engine error catalog ------------------------------------------------
+@router.get("/engine/errors")
+def list_engine_errors(user: Reader):
+    items = catalog()
+    return {"count": len(items), "categories": CATEGORIES, "errors": items}
+
+
+@router.post("/engine/errors/explain")
+def explain_engine_error(body: ErrorExplainRequest, user: Reader):
+    return error_detail(body.text, tail=body.tail, lines=body.lines)
 
 
 # -- generation submissions ---------------------------------------------

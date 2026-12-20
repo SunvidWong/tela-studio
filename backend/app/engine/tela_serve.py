@@ -1,0 +1,1575 @@
+"""Async lifecycle manager for a local ``tela serve`` process.
+
+What it does
+------------
+* Builds the ``tela serve`` argv/env from a :class:`TelaServeProfile` (pure,
+  testable; paths are passed as single argv entries so Windows backslash paths
+  and non-ASCII path strings never go through a shell).
+* Picks a free TCP port starting from the preferred one and falling back to
+  the next free candidate when the port is occupied or reserved.
+* Spawns the process, captures merged stdout/stderr into a bounded ring buffer
+  (ANSI stripped, ``\\r`` progress lines split), binds a Windows Job Object when
+  available (falls back to ``taskkill /F /T``), and waits for ``GET /health`` to
+  report ready with bounded exponential backoff (max 900 s).
+* Restarts only when the launch-affecting profile changes; an unchanged
+  profile while the process is alive and ready is reused.
+* Cancels an in-flight render through the engine API (``DELETE /v1/videos/{id}``
+  via :meth:`TelaAdapter.cancel_video`) instead of killing the process; killing
+  the server is only an explicit last-resort fallback.
+* Surfaces structured errors (code + explanation + fix hints from
+  :mod:`app.engine.tela_messages` + log tail) for the API layer.
+
+Everything that performs I/O (spawn, health probe, port check, clock, sleep,
+kill-tree) is injectable, so the whole state machine is covered by tests
+without a GPU, a tela binary or a real network listener.
+"""
+from __future__ import annotations
+
+import asyncio
+import codecs
+import contextlib
+import hashlib
+import inspect
+import json
+import logging
+import math
+import os
+import re
+import signal
+import socket
+import sys
+import threading
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from app.core import jobobject
+from app.core.jobobject import CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED
+
+from .tela_messages import TelaExplanation, error_detail, explain_tail
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "DEFAULT_PORT",
+    "MAX_LOG_LINES",
+    "MAX_READY_TIMEOUT",
+    "HealthProbe",
+    "LogRing",
+    "ServeState",
+    "TelaServeError",
+    "TelaServeManager",
+    "TelaServeProfile",
+    "bind_windows_job",
+    "build_serve_command",
+    "build_serve_env",
+    "check_health_http",
+    "default_kill_tree",
+    "default_serve_executable",
+    "merge_env",
+    "parse_windows_excluded_port_ranges",
+    "pick_serve_port",
+    "port_in_ranges",
+    "redact_command",
+    "serve_profile_from_env",
+    "socket_port_is_free",
+    "strip_ansi",
+    "wait_for_ready",
+    "windows_process_handle",
+    "windows_taskkill_argv",
+]
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+DEFAULT_READY_TIMEOUT = 900.0
+MAX_READY_TIMEOUT = 900.0
+MAX_LOG_LINES = 600
+MAX_LOG_LINE_CHARS = 4000
+READY_POLL_INITIAL = 1.0
+READY_POLL_FACTOR = 1.5
+READY_POLL_MAX = 5.0
+TERMINATE_GRACE = 5.0
+PORT_FALLBACK_ATTEMPTS = 20
+_LOG_TAIL_LINES = 20
+_SECRET_ENV_HINTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD")
+
+_ANSI_RE = re.compile(
+    r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|\([A-Za-z0-9])"
+)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_VRAM_RE = re.compile(r"^(?:auto|(\d+)\s*(gb|mb))$", re.IGNORECASE)
+
+
+class ServeState(str, Enum):
+    STOPPED = "stopped"
+    STARTING = "starting"
+    READY = "ready"
+    STOPPING = "stopping"
+    FAILED = "failed"
+
+
+class TelaServeError(Exception):
+    """Structured failure from the serve lifecycle (code + explanation + hints)."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status: int = 503,
+        detail: Mapping[str, Any] | None = None,
+        retryable: bool | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+        self.detail = dict(detail or {})
+        self.retryable = retryable
+
+    def to_error_detail(self) -> dict[str, Any]:
+        out = {"message": self.message, **self.detail}
+        if self.retryable is not None:
+            out.setdefault("retryable", self.retryable)
+        return out
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"code": self.code, **self.to_error_detail()}
+
+
+def _error_from_explanation(
+    code: str,
+    message: str,
+    *,
+    explanation: TelaExplanation | dict[str, Any],
+    status: int = 503,
+    **extra: Any,
+) -> TelaServeError:
+    detail: dict[str, Any] = {}
+    if isinstance(explanation, TelaExplanation):
+        detail["explanation"] = explanation.to_dict()
+        detail["hints"] = list(explanation.hints)
+    else:
+        detail["explanation"] = dict(explanation)
+        detail["hints"] = list(explanation.get("hints") or [])
+    detail.update(extra)
+    return TelaServeError(code, message, status=status, detail=detail)
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers: profile, argv, env
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class TelaServeProfile:
+    """Launch-affecting settings of one ``tela serve`` instance.
+
+    ``port`` is only a *preferred* port: the manager falls back to the next
+    free port when it is occupied, so ``port`` (and ``ready_timeout``) are
+    excluded from :meth:`key` — a fallback rebind does not count as a profile
+    change and does not force a restart.
+    """
+
+    preset: str | None = None
+    checkpoint: str | None = None
+    models_dir: str | None = None
+    host: str = DEFAULT_HOST
+    port: int = DEFAULT_PORT
+    vram_budget: str | None = None
+    spark: bool | None = None
+    spark_reblock_reuse: bool = False
+    preload_codecs: bool = False
+    allow_local_paths: bool = False
+    gpu_limit: int | None = None
+    text_encoder: str | None = None
+    quant: tuple[tuple[str, str], ...] = ()
+    loras: tuple[tuple[str, float, str | None], ...] = ()
+    crf: int | None = None
+    pix_fmt: str | None = None
+    extra_args: tuple[str, ...] = ()
+    env: tuple[tuple[str, str], ...] = ()
+    ready_timeout: float = DEFAULT_READY_TIMEOUT
+    gpu_index: int | None = None
+    cache_dir: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.preset and self.checkpoint:
+            raise ValueError("tela serve takes --preset or --checkpoint, not both")
+        for name in ("preset", "checkpoint", "models_dir", "text_encoder", "cache_dir"):
+            value = getattr(self, name)
+            if value is not None:
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"{name} must be a non-empty string or None")
+                object.__setattr__(self, name, value.strip())
+        if not isinstance(self.host, str) or not self.host.strip():
+            raise ValueError("host must be a non-empty string")
+        object.__setattr__(self, "host", self.host.strip())
+        if isinstance(self.port, bool) or not isinstance(self.port, int) or not 1 <= self.port <= 65535:
+            raise ValueError("port must be an integer in 1..65535")
+        if self.vram_budget is not None:
+            budget = str(self.vram_budget).strip()
+            if not _VRAM_RE.match(budget):
+                raise ValueError("vram_budget must be 'auto' or '<N>gb' / '<N>mb'")
+            object.__setattr__(self, "vram_budget", budget)
+        if self.gpu_limit is not None and (
+            isinstance(self.gpu_limit, bool) or not 1 <= int(self.gpu_limit) <= 100
+        ):
+            raise ValueError("gpu_limit must be in 1..100")
+        if self.gpu_index is not None and (
+            isinstance(self.gpu_index, bool) or not isinstance(self.gpu_index, int) or self.gpu_index < 0
+        ):
+            raise ValueError("gpu_index must be a non-negative integer or None")
+        if self.crf is not None and (isinstance(self.crf, bool) or not 0 <= int(self.crf) <= 51):
+            raise ValueError("crf must be in 0..51")
+        if self.pix_fmt is not None and self.pix_fmt not in ("yuv420p", "yuv444p"):
+            raise ValueError("pix_fmt must be 'yuv420p' or 'yuv444p'")
+        timeout = float(self.ready_timeout)
+        if not math.isfinite(timeout) or timeout <= 0 or timeout > MAX_READY_TIMEOUT:
+            raise ValueError(f"ready_timeout must be in (0, {MAX_READY_TIMEOUT:g}] seconds")
+        object.__setattr__(self, "ready_timeout", timeout)
+        quant: list[tuple[str, str]] = []
+        for part, kind in self.quant or ():
+            if not str(part).strip() or not str(kind).strip():
+                raise ValueError("quant entries must be 'part=type' with non-empty values")
+            quant.append((str(part).strip(), str(kind).strip()))
+        object.__setattr__(self, "quant", tuple(quant))
+        loras: list[tuple[str, float, str | None]] = []
+        for name, weight, mode in self.loras or ():
+            if not str(name).strip():
+                raise ValueError("lora name must be non-empty")
+            w = float(weight)
+            if not math.isfinite(w):
+                raise ValueError("lora weight must be finite")
+            if mode not in (None, "fold", "branch", "ref"):
+                raise ValueError("lora mode must be fold|branch|ref")
+            loras.append((str(name).strip(), w, str(mode) if mode else None))
+        object.__setattr__(self, "loras", tuple(loras))
+        args = tuple(self.extra_args or ())
+        if not all(isinstance(arg, str) and arg for arg in args):
+            raise ValueError("extra_args must be non-empty strings")
+        object.__setattr__(self, "extra_args", args)
+        env_items = tuple((str(k), str(v)) for k, v in (self.env or ()))
+        if not all(key.strip() for key, _ in env_items):
+            raise ValueError("env keys must be non-empty")
+        object.__setattr__(self, "env", env_items)
+
+    def with_port(self, port: int) -> TelaServeProfile:
+        return replace(self, port=int(port))
+
+    def key(self) -> str:
+        """Stable identity (sha256) of the launch-affecting profile.
+
+        Ignores ``port`` / ``ready_timeout`` and hashes the canonical payload
+        so the key exposed in status never contains secret env values.
+        """
+        payload = {
+            "preset": self.preset,
+            "checkpoint": self.checkpoint,
+            "models_dir": self.models_dir,
+            "host": self.host,
+            "vram_budget": self.vram_budget,
+            "spark": self.spark,
+            "spark_reblock_reuse": self.spark_reblock_reuse,
+            "preload_codecs": self.preload_codecs,
+            "allow_local_paths": self.allow_local_paths,
+            "gpu_limit": self.gpu_limit,
+            "text_encoder": self.text_encoder,
+            "quant": [list(item) for item in self.quant],
+            "loras": [list(item) for item in self.loras],
+            "crf": self.crf,
+            "pix_fmt": self.pix_fmt,
+            "extra_args": list(self.extra_args),
+            "env": sorted([list(item) for item in self.env]),
+            "gpu_index": self.gpu_index,
+            "cache_dir": self.cache_dir,
+        }
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf8")).hexdigest()
+
+    def summary(self) -> dict[str, Any]:
+        """JSON-friendly profile view with secret-looking env values masked."""
+        env = {}
+        for key, value in self.env:
+            upper = key.upper()
+            env[key] = "***" if any(hint in upper for hint in _SECRET_ENV_HINTS) else value
+        return {
+            "preset": self.preset,
+            "checkpoint": self.checkpoint,
+            "models_dir": self.models_dir,
+            "host": self.host,
+            "port": self.port,
+            "vram_budget": self.vram_budget,
+            "spark": self.spark,
+            "spark_reblock_reuse": self.spark_reblock_reuse,
+            "preload_codecs": self.preload_codecs,
+            "allow_local_paths": self.allow_local_paths,
+            "gpu_limit": self.gpu_limit,
+            "text_encoder": self.text_encoder,
+            "quant": dict(self.quant),
+            "loras": [
+                {"name": name, "weight": weight, "mode": mode} for name, weight, mode in self.loras
+            ],
+            "crf": self.crf,
+            "pix_fmt": self.pix_fmt,
+            "extra_args": list(self.extra_args),
+            "env": env,
+            "ready_timeout": self.ready_timeout,
+            "gpu_index": self.gpu_index,
+            "cache_dir": self.cache_dir,
+        }
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any] | None) -> TelaServeProfile:
+        raw = dict(data or {})
+        quant_raw = raw.get("quant") or ()
+        if isinstance(quant_raw, Mapping):
+            quant = tuple(sorted((str(k), str(v)) for k, v in quant_raw.items()))
+        else:
+            quant = tuple((str(item[0]), str(item[1])) for item in quant_raw)
+        loras_raw = raw.get("loras") or ()
+        loras: list[tuple[str, float, str | None]] = []
+        for item in loras_raw:
+            if isinstance(item, Mapping):
+                loras.append(
+                    (
+                        str(item.get("name", "")),
+                        float(item.get("weight", 1.0)),
+                        str(item["mode"]) if item.get("mode") else None,
+                    )
+                )
+            else:
+                seq = tuple(item)
+                mode = seq[2] if len(seq) > 2 else None
+                loras.append((str(seq[0]), float(seq[1]), str(mode) if mode else None))
+        env_raw = raw.get("env") or {}
+        if isinstance(env_raw, Mapping):
+            env = tuple(sorted((str(k), str(v)) for k, v in env_raw.items()))
+        else:
+            env = tuple(sorted((str(k), str(v)) for k, v in env_raw))
+        extra_args = tuple(str(arg) for arg in (raw.get("extra_args") or ()))
+        kwargs: dict[str, Any] = {
+            "preset": raw.get("preset"),
+            "checkpoint": raw.get("checkpoint"),
+            "models_dir": raw.get("models_dir"),
+            "host": raw.get("host") or DEFAULT_HOST,
+            "port": raw.get("port") if raw.get("port") is not None else DEFAULT_PORT,
+            "vram_budget": raw.get("vram_budget"),
+            "spark": raw.get("spark"),
+            "spark_reblock_reuse": bool(raw.get("spark_reblock_reuse", False)),
+            "preload_codecs": bool(raw.get("preload_codecs", False)),
+            "allow_local_paths": bool(raw.get("allow_local_paths", False)),
+            "gpu_limit": raw.get("gpu_limit"),
+            "text_encoder": raw.get("text_encoder"),
+            "quant": quant,
+            "loras": tuple(loras),
+            "crf": raw.get("crf"),
+            "pix_fmt": raw.get("pix_fmt"),
+            "extra_args": extra_args,
+            "env": env,
+            "gpu_index": raw.get("gpu_index"),
+            "cache_dir": raw.get("cache_dir"),
+        }
+        if raw.get("ready_timeout") is not None:
+            kwargs["ready_timeout"] = raw.get("ready_timeout")
+        known = {item.name for item in fields(cls)}
+        return cls(**{k: v for k, v in kwargs.items() if k in known})
+
+
+def _format_weight(weight: float) -> str:
+    if isinstance(weight, float) and weight.is_integer():
+        return str(int(weight))
+    return str(weight)
+
+
+def format_serve_lora(name: str, weight: float, mode: str | None = None) -> str:
+    base = f"{name}:{_format_weight(weight)}"
+    return f"{base}:{mode}" if mode else base
+
+
+def build_serve_command(profile: TelaServeProfile, executable: str, *, port: int | None = None) -> list[str]:
+    """Build the ``tela serve`` argv list (no shell, paths stay single args)."""
+    exe = str(executable or "").strip()
+    if not exe:
+        raise ValueError("executable is required")
+    listen_port = profile.port if port is None else int(port)
+    argv: list[str] = [exe, "serve"]
+    if profile.models_dir:
+        argv += ["--models", profile.models_dir]
+    if profile.preset:
+        argv += ["--preset", profile.preset]
+    elif profile.checkpoint:
+        argv += ["--checkpoint", profile.checkpoint]
+    argv += ["--listen", f"{profile.host}:{listen_port}"]
+    if profile.vram_budget:
+        argv += ["--vram-budget", profile.vram_budget]
+    if profile.spark is not None:
+        argv += ["--spark", "on" if profile.spark else "off"]
+    if profile.spark_reblock_reuse:
+        argv.append("--spark-reblock-reuse")
+    if profile.preload_codecs:
+        argv.append("--preload-codecs")
+    if profile.allow_local_paths:
+        argv.append("--allow-local-paths")
+    if profile.gpu_limit is not None:
+        argv += ["--gpu-limit", str(profile.gpu_limit)]
+    if profile.text_encoder:
+        argv += ["--text-encoder", profile.text_encoder]
+    for part, kind in profile.quant:
+        argv += ["--quant", f"{part}={kind}"]
+    for name, weight, mode in profile.loras:
+        argv += ["--lora", format_serve_lora(name, weight, mode)]
+    if profile.crf is not None:
+        argv += ["--crf", str(profile.crf)]
+    if profile.pix_fmt:
+        argv += ["--pix-fmt", profile.pix_fmt]
+    argv += list(profile.extra_args)
+    return argv
+
+
+def redact_command(argv: Sequence[str]) -> list[str]:
+    """Mask values of secret-bearing flags before logging an argv list."""
+    out: list[str] = []
+    mask_next = False
+    for arg in argv:
+        text = str(arg)
+        if mask_next:
+            out.append("***")
+            mask_next = False
+            continue
+        if text in ("--api-key", "--token", "--password"):
+            out.append(text)
+            mask_next = True
+            continue
+        if text.startswith(("--api-key=", "--token=", "--password=")):
+            name = text.split("=", 1)[0]
+            out.append(f"{name}=***")
+            continue
+        out.append(text)
+    return out
+
+
+def merge_env(
+    base: Mapping[str, str] | None,
+    overrides: Mapping[str, str] | None,
+    *,
+    case_insensitive: bool = False,
+) -> dict[str, str]:
+    """Merge env dicts; on Windows keys are matched case-insensitively."""
+    out = {str(k): str(v) for k, v in (base or {}).items()}
+    for key, value in (overrides or {}).items():
+        name = str(key)
+        if case_insensitive:
+            for existing in [k for k in out if k.lower() == name.lower()]:
+                out.pop(existing, None)
+        out[name] = str(value)
+    return out
+
+
+def build_serve_env(
+    profile: TelaServeProfile,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> dict[str, str]:
+    """Build the child env: NO_COLOR, selected GPU, cache dir, profile overrides."""
+    active_platform = platform or sys.platform
+    env = dict(os.environ if base_env is None else base_env)
+    overrides: dict[str, str] = {"NO_COLOR": "1"}
+    if profile.cache_dir:
+        overrides["TELA_CACHE"] = profile.cache_dir
+    if profile.gpu_index is not None:
+        overrides["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        overrides["CUDA_VISIBLE_DEVICES"] = str(profile.gpu_index)
+    for key, value in profile.env:
+        overrides[key] = value
+    return merge_env(env, overrides, case_insensitive=active_platform == "win32")
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers: port selection
+# ---------------------------------------------------------------------------
+def port_in_ranges(port: int, ranges: Iterable[tuple[int, int]]) -> bool:
+    return any(1 <= lo <= port <= hi <= 65535 for lo, hi in ranges)
+
+
+def parse_windows_excluded_port_ranges(text: str) -> tuple[tuple[int, int], ...]:
+    """Parse ``netsh interface ipv4 show excludedportrange protocol=tcp`` output."""
+    ranges: list[tuple[int, int]] = []
+    for line in (text or "").splitlines():
+        numbers = [int(n) for n in re.findall(r"\d+", line)]
+        if len(numbers) < 2:
+            continue
+        start, end = numbers[0], numbers[1]
+        if 1 <= start <= end <= 65535 and (start, end) not in ranges:
+            ranges.append((start, end))
+    ranges.sort()
+    return tuple(ranges)
+
+
+def socket_port_is_free(host: str, port: int, *, timeout: float = 0.25) -> bool:
+    """True when a TCP listener could bind ``host:port`` right now."""
+    address = (host or DEFAULT_HOST).strip()
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    if address.startswith("[") and address.endswith("]"):
+        address = address[1:-1]
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            # No SO_REUSEADDR: on Windows it allows hijacking an active listener.
+            sock.bind((address, port))
+        return True
+    except OSError:
+        return False
+
+
+def pick_serve_port(
+    preferred: int,
+    *,
+    is_free: Callable[[int], bool] | None = None,
+    host: str = DEFAULT_HOST,
+    reserved: Iterable[int] = (),
+    reserved_ranges: Iterable[tuple[int, int]] = (),
+    attempts: int = PORT_FALLBACK_ATTEMPTS,
+) -> int:
+    """Return the preferred port when usable, otherwise the next free one."""
+    if not isinstance(preferred, int) or not 1 <= preferred <= 65535:
+        raise TelaServeError(
+            "invalid_profile",
+            f"invalid preferred port {preferred!r}",
+            status=422,
+            detail={"hint": "port 必须是 1..65535 的整数"},
+        )
+    checker = is_free or (lambda port: socket_port_is_free(host, port))
+    reserved_set = {int(p) for p in reserved}
+    ranges = tuple(reserved_ranges)
+    total = max(1, int(attempts))
+    tried: list[int] = []
+    for offset in range(total):
+        candidate = preferred + offset
+        if candidate > 65535:
+            break
+        tried.append(candidate)
+        if candidate in reserved_set or port_in_ranges(candidate, ranges):
+            continue
+        if checker(candidate):
+            return candidate
+    raise TelaServeError(
+        "port_unavailable",
+        f"no free TCP port near {preferred} (tried {len(tried)} candidate(s))",
+        status=503,
+        detail={
+            "preferred_port": preferred,
+            "tried_ports": tried,
+            "explanation": {
+                "code": "port_unavailable",
+                "title": "找不到可用端口",
+                "detail": "首选端口及其后的候选端口都被占用，或被 Windows 保留端口区间排除。",
+                "hints": [
+                    "停掉占用端口的旧进程，或允许启动器继续向后找空闲端口。",
+                    "用 netsh interface ipv4 show excludedportrange protocol=tcp 检查保留区间。",
+                ],
+            },
+            "hints": [
+                "停掉占用端口的旧进程，或允许启动器继续向后找空闲端口。",
+                "用 netsh interface ipv4 show excludedportrange protocol=tcp 检查保留区间。",
+            ],
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers: log ring buffer
+# ---------------------------------------------------------------------------
+def strip_ansi(text: str) -> str:
+    cleaned = _ANSI_RE.sub("", text)
+    return _CONTROL_RE.sub("", cleaned)
+
+
+class LogRing:
+    """Bounded ring buffer for process output (ANSI-stripped, line-split)."""
+
+    def __init__(self, capacity: int = MAX_LOG_LINES, max_line_chars: int = MAX_LOG_LINE_CHARS) -> None:
+        self.capacity = max(1, int(capacity))
+        self.max_line_chars = max(1, int(max_line_chars))
+        self._lines: deque[str] = deque(maxlen=self.capacity)
+        self._partial = ""
+        self._appended = 0
+        self._lock = threading.Lock()
+
+    @property
+    def dropped(self) -> int:
+        return max(0, self._appended - self.capacity)
+
+    def _clean(self, line: str) -> str:
+        cleaned = strip_ansi(line).rstrip()
+        if len(cleaned) > self.max_line_chars:
+            cleaned = cleaned[: self.max_line_chars - 3] + "..."
+        return cleaned
+
+    def feed(self, data: str | bytes) -> list[str]:
+        if isinstance(data, bytes):
+            data = data.decode("utf-8", errors="replace")
+        with self._lock:
+            text = self._partial + data
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            parts = text.split("\n")
+            self._partial = parts.pop()
+            fresh: list[str] = []
+            for raw in parts:
+                line = self._clean(raw)
+                if not line:
+                    continue
+                self._lines.append(line)
+                self._appended += 1
+                fresh.append(line)
+            return fresh
+
+    def flush(self) -> list[str]:
+        with self._lock:
+            rest, self._partial = self._partial, ""
+            if not rest.strip():
+                return []
+            line = self._clean(rest)
+            if not line:
+                return []
+            self._lines.append(line)
+            self._appended += 1
+            return [line]
+
+    def append_line(self, line: str) -> None:
+        self.feed(f"{line}\n")
+
+    def lines(self, tail: int | None = None) -> list[str]:
+        with self._lock:
+            snapshot = list(self._lines)
+        if tail is not None:
+            n = max(0, int(tail))
+            if n == 0:
+                return []
+            return snapshot[-n:]
+        return snapshot
+
+    def text(self, tail: int | None = None) -> str:
+        return "\n".join(self.lines(tail))
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._lines)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._lines.clear()
+            self._partial = ""
+            self._appended = 0
+
+
+# ---------------------------------------------------------------------------
+# Readiness polling
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class HealthProbe:
+    ok: bool
+    status: str = ""
+    error: str | None = None
+    detail: Mapping[str, Any] = field(default_factory=dict)
+
+
+async def check_health_http(
+    base_url: str,
+    *,
+    timeout: float = 2.0,
+    transport: Any = None,
+) -> HealthProbe:
+    """``GET /health`` probe; usable only when ``ready is True and ok is not False``."""
+    import httpx
+
+    url = base_url.rstrip("/") + "/health"
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=timeout, transport=transport) as client:
+            resp = await client.get(url)
+    except Exception as exc:
+        return HealthProbe(False, "error", f"{type(exc).__name__}: {exc}")
+    if resp.status_code >= 400:
+        return HealthProbe(False, str(resp.status_code), f"HTTP {resp.status_code}")
+    try:
+        data = resp.json()
+    except Exception:
+        return HealthProbe(False, "bad_response", "tela /health returned no JSON")
+    if not isinstance(data, Mapping):
+        return HealthProbe(False, "bad_response", "tela /health returned a non-object JSON value")
+    ready = data.get("ready")
+    ok_flag = data.get("ok")
+    status = str(data.get("status") if data.get("status") is not None else "unknown")
+    usable = ready is True and ok_flag is not False
+    if usable:
+        return HealthProbe(True, status, None, detail=dict(data))
+    return HealthProbe(
+        False,
+        status,
+        f"tela not ready (status={status}, ready={ready!r}, ok={ok_flag!r})",
+        detail=dict(data),
+    )
+
+
+HealthProbeFn = Callable[[str], Awaitable[HealthProbe]]
+
+
+async def wait_for_ready(
+    base_url: str,
+    *,
+    timeout: float = DEFAULT_READY_TIMEOUT,
+    probe: HealthProbeFn | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    initial: float = READY_POLL_INITIAL,
+    factor: float = READY_POLL_FACTOR,
+    cap: float = READY_POLL_MAX,
+) -> tuple[HealthProbe, int]:
+    """Poll ``/health`` with exponential backoff until ready or timeout.
+
+    ``timeout`` is clamped to ``MAX_READY_TIMEOUT`` (900 s). Returns
+    ``(probe, poll_count)``; raises :class:`TelaServeError` with code
+    ``ready_timeout`` when the deadline expires.
+    """
+    active_probe: HealthProbeFn = probe or check_health_http
+    limit = max(0.0, min(float(timeout), MAX_READY_TIMEOUT))
+    started = clock()
+    deadline = started + limit
+    interval = max(0.0, float(initial))
+    polls = 0
+    last = HealthProbe(False, "starting", "not polled yet")
+    while True:
+        polls += 1
+        last = await active_probe(base_url)
+        if last.ok:
+            return last, polls
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise TelaServeError(
+                "ready_timeout",
+                f"tela serve did not report ready within {limit:g}s "
+                f"(last status={last.status or 'unknown'}, polls={polls})",
+                status=503,
+                detail={
+                    "timeout": limit,
+                    "polls": polls,
+                    "last_status": last.status,
+                    "last_error": last.error,
+                },
+                retryable=True,
+            )
+        delay = min(max(interval, 0.0), float(cap), remaining)
+        await sleep(delay)
+        interval = min(float(cap), max(interval * float(factor), 0.05))
+
+
+# ---------------------------------------------------------------------------
+# Windows / POSIX process helpers
+# ---------------------------------------------------------------------------
+def windows_process_handle(proc: Any) -> int | None:
+    """Best-effort handle for an asyncio subprocess on Windows."""
+    transport = getattr(proc, "_transport", None)
+    inner = getattr(transport, "_proc", None)
+    handle = getattr(inner, "_handle", None)
+    if handle is None:
+        return None
+    try:
+        value = int(handle)
+    except (TypeError, ValueError):
+        return None
+    return value or None
+
+
+def bind_windows_job(proc: Any, job: Any) -> bool:
+    """Assign a suspended child to the Job Object and resume it."""
+    if job is None:
+        return False
+    handle = getattr(proc, "_handle", None)
+    if handle is None:
+        handle = windows_process_handle(proc)
+    if handle is None:
+        return False
+    try:
+        job.assign(int(handle))
+        job.resume(int(handle))
+        return True
+    except Exception:
+        return False
+
+
+def windows_taskkill_argv(pid: int) -> list[str]:
+    return ["taskkill", "/F", "/T", "/PID", str(int(pid))]
+
+
+async def default_kill_tree(pid: int, *, platform: str | None = None) -> None:
+    """Kill the whole child process tree (Windows taskkill / POSIX killpg)."""
+    active_platform = platform or sys.platform
+    if active_platform == "win32":
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *windows_taskkill_argv(pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except Exception:
+            pass
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(os.getpgid(int(pid)), signal.SIGKILL)
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.kill(int(pid), signal.SIGKILL)
+
+
+async def _wait_exit(proc: Any) -> int | None:
+    wait = getattr(proc, "wait", None)
+    if callable(wait):
+        result = wait()
+        if inspect.isawaitable(result):
+            result = await result
+        return result if isinstance(result, int) else getattr(proc, "returncode", None)
+    while getattr(proc, "returncode", None) is None:
+        await asyncio.sleep(0.02)
+    return getattr(proc, "returncode", None)
+
+
+def _process_alive(proc: Any) -> bool:
+    return proc is not None and getattr(proc, "returncode", None) is None
+
+
+def _close_job(job: Any) -> None:
+    if job is None:
+        return
+    with contextlib.suppress(Exception):
+        if not getattr(job, "terminated", False):
+            job.terminate()
+    with contextlib.suppress(Exception):
+        job.close()
+
+
+def client_base_url(host: str, port: int | None) -> str | None:
+    if port is None:
+        return None
+    address = host.strip()
+    if address in ("0.0.0.0", "::", "[::]"):
+        address = "127.0.0.1"
+    if ":" in address and not address.startswith("["):
+        address = f"[{address}]"
+    return f"http://{address}:{int(port)}"
+
+
+# ---------------------------------------------------------------------------
+# Env-driven defaults
+# ---------------------------------------------------------------------------
+def _env_flag(env: Mapping[str, str], name: str) -> bool:
+    return str(env.get(name, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(env: Mapping[str, str], name: str) -> int | None:
+    raw = str(env.get(name, "")).strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _env_float(env: Mapping[str, str], name: str) -> float | None:
+    raw = str(env.get(name, "")).strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def serve_profile_from_env(env: Mapping[str, str] | None = None) -> TelaServeProfile:
+    """Build a default profile from ``TELA_SERVE_*`` variables (invalid numbers ignored)."""
+    source = os.environ if env is None else env
+
+    def text(name: str) -> str | None:
+        value = str(source.get(name, "")).strip()
+        return value or None
+
+    spark_raw = (text("TELA_SERVE_SPARK") or "").lower()
+    spark: bool | None = None
+    if spark_raw in ("1", "true", "yes", "on"):
+        spark = True
+    elif spark_raw in ("0", "false", "no", "off"):
+        spark = False
+    preset = text("TELA_SERVE_PRESET")
+    checkpoint = None if preset else text("TELA_SERVE_CHECKPOINT")
+    gpu_limit = _env_int(source, "TELA_SERVE_GPU_LIMIT")
+    crf = _env_int(source, "TELA_SERVE_CRF")
+    gpu_index = _env_int(source, "TELA_SERVE_GPU_INDEX")
+    vram_budget = text("TELA_SERVE_VRAM_BUDGET")
+    if vram_budget is not None and not _VRAM_RE.match(vram_budget):
+        vram_budget = None
+    pix_fmt = text("TELA_SERVE_PIX_FMT")
+    if pix_fmt not in (None, "yuv420p", "yuv444p"):
+        pix_fmt = None
+    kwargs: dict[str, Any] = {
+        "preset": preset,
+        "checkpoint": checkpoint,
+        "models_dir": text("TELA_SERVE_MODELS_DIR"),
+        "host": text("TELA_SERVE_HOST") or DEFAULT_HOST,
+        "vram_budget": vram_budget,
+        "spark": spark,
+        "spark_reblock_reuse": _env_flag(source, "TELA_SERVE_SPARK_REBLOCK_REUSE"),
+        "preload_codecs": _env_flag(source, "TELA_SERVE_PRELOAD_CODECS"),
+        "allow_local_paths": _env_flag(source, "TELA_SERVE_ALLOW_LOCAL_PATHS"),
+        "gpu_limit": gpu_limit if gpu_limit is not None and 1 <= gpu_limit <= 100 else None,
+        "text_encoder": text("TELA_SERVE_TEXT_ENCODER"),
+        "crf": crf if crf is not None and 0 <= crf <= 51 else None,
+        "pix_fmt": pix_fmt,
+        "gpu_index": gpu_index if gpu_index is not None and gpu_index >= 0 else None,
+        "cache_dir": text("TELA_SERVE_CACHE_DIR"),
+    }
+    port = _env_int(source, "TELA_SERVE_PORT")
+    if port is not None and 1 <= port <= 65535:
+        kwargs["port"] = port
+    timeout = _env_float(source, "TELA_SERVE_READY_TIMEOUT")
+    if timeout is not None and 0 < timeout <= MAX_READY_TIMEOUT:
+        kwargs["ready_timeout"] = timeout
+    return TelaServeProfile(**kwargs)
+
+
+def default_serve_executable() -> str:
+    env_exe = os.getenv("TELA_SERVE_EXECUTABLE") or os.getenv("TELA_DOCTOR_EXECUTABLE")
+    if env_exe and env_exe.strip():
+        return env_exe.strip()
+    if sys.platform == "win32":
+        return r"<tela-root>\tools\tela\bin\tela.exe"
+    return "tela"
+
+
+# ---------------------------------------------------------------------------
+# Manager
+# ---------------------------------------------------------------------------
+SpawnFn = Callable[[Sequence[str], Mapping[str, str], str | Path | None], Awaitable[tuple[Any, Any]]]
+PortCheckFn = Callable[[str, int], bool]
+KillTreeFn = Callable[[int], Awaitable[None]]
+
+
+class TelaServeManager:
+    """Owns at most one ``tela serve`` child process."""
+
+    def __init__(
+        self,
+        *,
+        executable: str | None = None,
+        default_profile: TelaServeProfile | None = None,
+        base_env: Mapping[str, str] | None = None,
+        cwd: str | Path | None = None,
+        health_probe: HealthProbeFn | None = None,
+        spawn: SpawnFn | None = None,
+        clock: Callable[[], float] = time.time,
+        wait_clock: Callable[[], float] = time.monotonic,
+        wait_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        platform: str | None = None,
+        log_capacity: int = MAX_LOG_LINES,
+        job_factory: Callable[[], Any] | None = None,
+        kill_tree: KillTreeFn | None = None,
+        is_port_free: PortCheckFn | None = None,
+        reserved_ports: Iterable[int] = (),
+        reserved_ranges: Iterable[tuple[int, int]] = (),
+        poll_initial: float = READY_POLL_INITIAL,
+        poll_factor: float = READY_POLL_FACTOR,
+        poll_cap: float = READY_POLL_MAX,
+        terminate_grace: float = TERMINATE_GRACE,
+    ) -> None:
+        self.executable = str(executable).strip() if executable else default_serve_executable()
+        if default_profile is None:
+            try:
+                default_profile = serve_profile_from_env()
+            except ValueError as exc:
+                logger.warning("ignoring invalid TELA_SERVE_* profile settings: %s", exc)
+                default_profile = TelaServeProfile()
+        self.default_profile = default_profile
+        self._base_env = None if base_env is None else dict(base_env)
+        self._cwd = cwd
+        self._health_probe: HealthProbeFn = health_probe or check_health_http
+        self._spawn: SpawnFn = spawn or self._default_spawn
+        self._clock = clock
+        self._wait_clock = wait_clock
+        self._wait_sleep = wait_sleep
+        self._platform = platform or sys.platform
+        self._job_factory = job_factory or jobobject.create_job_object
+        self._kill_tree: KillTreeFn = kill_tree or (
+            lambda pid: default_kill_tree(pid, platform=self._platform)
+        )
+        self._is_port_free: PortCheckFn = is_port_free or socket_port_is_free
+        self._reserved_ports = tuple(int(p) for p in reserved_ports)
+        self._reserved_ranges = tuple(reserved_ranges)
+        self._poll_initial = float(poll_initial)
+        self._poll_factor = float(poll_factor)
+        self._poll_cap = float(poll_cap)
+        self._terminate_grace = max(0.0, float(terminate_grace))
+        self._logs = LogRing(log_capacity)
+        self._state = ServeState.STOPPED
+        self._proc: Any = None
+        self._job_object: Any = None
+        self._log_task: asyncio.Task[Any] | None = None
+        self._pid: int | None = None
+        self._port: int | None = None
+        self._active_profile: TelaServeProfile | None = None
+        self._profile_key: str | None = None
+        self._started_at: float | None = None
+        self._ready_at: float | None = None
+        self._last_error: dict[str, Any] | None = None
+        self._last_stop: dict[str, Any] | None = None
+        self._restarts = 0
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    # -- helpers ---------------------------------------------------------
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
+
+    def _alive(self) -> bool:
+        return _process_alive(self._proc)
+
+    def _effective_state(self) -> ServeState:
+        if self._state is ServeState.READY and not self._alive():
+            return ServeState.FAILED
+        return self._state
+
+    @property
+    def ready(self) -> bool:
+        return self._effective_state() is ServeState.READY
+
+    @property
+    def base_url(self) -> str | None:
+        if self._active_profile is None or self._port is None:
+            return None
+        return client_base_url(self._active_profile.host, self._port)
+
+    def _status_locked(self, action: str | None = None) -> dict[str, Any]:
+        effective = self._effective_state()
+        alive = self._alive()
+        now = self._clock()
+        active = self._active_profile
+        uptime = None
+        if effective is ServeState.READY and self._ready_at is not None:
+            uptime = max(0.0, now - self._ready_at)
+        payload: dict[str, Any] = {
+            "state": effective.value,
+            "ready": effective is ServeState.READY,
+            "pid": self._pid if alive else None,
+            "port": self._port if active is not None else None,
+            "host": active.host if active is not None else None,
+            "base_url": self.base_url if active is not None else None,
+            "profile": active.summary() if active is not None else None,
+            "profile_key": self._profile_key if active is not None else None,
+            "started_at": self._started_at,
+            "ready_at": self._ready_at,
+            "uptime_sec": round(uptime, 3) if uptime is not None else None,
+            "restarts": self._restarts,
+            "last_error": self._last_error,
+            "last_stop": self._last_stop,
+            "executable": self.executable,
+            "platform": self._platform,
+            "log_lines": len(self._logs),
+            "log_capacity": self._logs.capacity,
+        }
+        if action:
+            payload["action"] = action
+        return payload
+
+    def status(self) -> dict[str, Any]:
+        return self._status_locked()
+
+    def logs(self, tail: int = 100) -> dict[str, Any]:
+        lines = self._logs.lines(tail)
+        return {
+            "lines": lines,
+            "count": len(self._logs),
+            "returned": len(lines),
+            "capacity": self._logs.capacity,
+            "dropped": self._logs.dropped,
+            "state": self._effective_state().value,
+        }
+
+    # -- spawning --------------------------------------------------------
+    async def _default_spawn(
+        self, argv: Sequence[str], env: Mapping[str, str], cwd: str | Path | None
+    ) -> tuple[Any, Any]:
+        kwargs: dict[str, Any] = {
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.STDOUT,
+            "stdin": asyncio.subprocess.DEVNULL,
+            "cwd": str(cwd) if cwd is not None else None,
+            "env": dict(env),
+        }
+        if self._platform == "win32":
+            job = None
+            with contextlib.suppress(Exception):
+                job = self._job_factory()
+            if job is not None:
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *argv, creationflags=CREATE_SUSPENDED, **kwargs
+                    )
+                except Exception:
+                    _close_job(job)
+                    raise
+                if bind_windows_job(proc, job):
+                    return proc, job
+                # Could not attach the suspended child: clean it up and fall
+                # back to a normal spawn killed via taskkill /F /T.
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                    await proc.wait()
+                _close_job(job)
+            proc = await asyncio.create_subprocess_exec(
+                *argv, creationflags=CREATE_NEW_PROCESS_GROUP, **kwargs
+            )
+            return proc, None
+        proc = await asyncio.create_subprocess_exec(*argv, start_new_session=True, **kwargs)
+        return proc, None
+
+    async def _read_logs(self, proc: Any) -> None:
+        stdout = getattr(proc, "stdout", None)
+        if stdout is None:
+            return
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        try:
+            while True:
+                chunk = await stdout.read(4096)
+                if not chunk:
+                    break
+                text = decoder.decode(chunk)
+                if text:
+                    self._logs.feed(text)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                self._logs.feed(tail)
+            self._logs.flush()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - defensive
+            self._logs.feed(f"[serve] log reader stopped: {type(exc).__name__}: {exc}")
+
+    async def _cancel_task(self, task: asyncio.Task[Any] | None) -> None:
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+    async def _drain_log_task(self, timeout: float = 0.5) -> None:
+        task = self._log_task
+        self._log_task = None
+        if task is None:
+            return
+        if not task.done():
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        await self._cancel_task(task)
+
+    async def _terminate_proc(self, proc: Any, pid: int | None, job: Any) -> None:
+        if job is not None:
+            with contextlib.suppress(Exception):
+                job.terminate()
+            with contextlib.suppress(Exception):
+                job.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(_wait_exit(proc), timeout=self._terminate_grace)
+            if _process_alive(proc):
+                with contextlib.suppress(Exception):
+                    proc.kill()
+            return
+        if _process_alive(proc):
+            with contextlib.suppress(Exception):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(_wait_exit(proc), timeout=self._terminate_grace)
+                return
+            except Exception:
+                pass
+        if _process_alive(proc) or pid:
+            if pid:
+                with contextlib.suppress(Exception):
+                    await self._kill_tree(int(pid))
+            if _process_alive(proc):
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(_wait_exit(proc), timeout=2.0)
+
+    # -- lifecycle -------------------------------------------------------
+    def _pick_port(self, profile: TelaServeProfile) -> int:
+        return pick_serve_port(
+            profile.port,
+            is_free=lambda port: self._is_port_free(profile.host, port),
+            host=profile.host,
+            reserved=self._reserved_ports,
+            reserved_ranges=self._reserved_ranges,
+        )
+
+    async def _start_locked(self, profile: TelaServeProfile) -> dict[str, Any]:
+        if self._alive():
+            await self._stop_locked("restart")
+        self._state = ServeState.STARTING
+        self._last_error = None
+        self._ready_at = None
+        self._started_at = None
+        self._profile_key = None
+        self._active_profile = None
+        self._port = None
+        self._logs.clear()
+        try:
+            port = self._pick_port(profile)
+        except TelaServeError as exc:
+            self._state = ServeState.FAILED
+            self._last_error = exc.to_dict()
+            raise
+        active = profile.with_port(port)
+        self._active_profile = active
+        self._port = port
+        try:
+            argv = build_serve_command(active, self.executable)
+            env = build_serve_env(active, base_env=self._base_env, platform=self._platform)
+        except ValueError as exc:
+            self._state = ServeState.FAILED
+            error = TelaServeError("invalid_profile", f"invalid tela serve profile: {exc}", status=422)
+            self._last_error = error.to_dict()
+            raise error from exc
+        self._logs.append_line("[serve] launch: " + " ".join(redact_command(argv)))
+        proc = None
+        job = None
+        try:
+            proc, job = await self._spawn(argv, env, self._cwd)
+        except FileNotFoundError as exc:
+            self._state = ServeState.FAILED
+            error = TelaServeError(
+                "executable_not_found",
+                f"tela executable not found: {self.executable}",
+                status=503,
+                detail={
+                    "executable": self.executable,
+                    "hints": [
+                        "设置 TELA_SERVE_EXECUTABLE 或 TELA_DOCTOR_EXECUTABLE 指向 tela 可执行文件。",
+                        "Windows 上确认盘符（如 P:）已挂载且路径正确。",
+                    ],
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+            self._last_error = error.to_dict()
+            raise error from exc
+        except (PermissionError, OSError) as exc:
+            self._state = ServeState.FAILED
+            error = TelaServeError(
+                "spawn_failed",
+                f"failed to launch tela serve: {type(exc).__name__}: {exc}",
+                status=503,
+                detail={
+                    "executable": self.executable,
+                    "hints": [
+                        "检查可执行文件权限、路径拼写，以及是否被安全软件拦截。",
+                        "确认没有旧的 tela 进程持有同名文件。",
+                    ],
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+            self._last_error = error.to_dict()
+            raise error from exc
+        self._proc = proc
+        self._job_object = job
+        self._pid = getattr(proc, "pid", None)
+        self._started_at = self._clock()
+        self._profile_key = profile.key()
+        self._log_task = asyncio.create_task(self._read_logs(proc), name="tela-serve-logs")
+        base_url = client_base_url(active.host, port) or "http://127.0.0.1:8765"
+        ready_task = asyncio.create_task(
+            wait_for_ready(
+                base_url,
+                timeout=active.ready_timeout,
+                probe=self._health_probe,
+                clock=self._wait_clock,
+                sleep=self._wait_sleep,
+                initial=self._poll_initial,
+                factor=self._poll_factor,
+                cap=self._poll_cap,
+            ),
+            name="tela-serve-ready",
+        )
+        exit_task = asyncio.create_task(_wait_exit(proc), name="tela-serve-exit")
+        try:
+            done, _pending = await asyncio.wait(
+                {ready_task, exit_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if ready_task in done and not exit_task.done():
+                await self._cancel_task(exit_task)
+                try:
+                    probe_result, polls = ready_task.result()
+                except TelaServeError as exc:
+                    await self._handle_start_timeout(exc, proc, job)
+                if not self._alive():
+                    await self._handle_process_exit(proc, job, None)
+                self._state = ServeState.READY
+                self._ready_at = self._clock()
+                self._last_error = None
+                logger.info(
+                    "tela serve ready on %s (pid=%s, polls=%s, status=%s)",
+                    base_url,
+                    self._pid,
+                    polls,
+                    probe_result.status,
+                )
+                return self._status_locked(action="started")
+            # exit_task completed (maybe together with ready_task)
+            await self._cancel_task(ready_task)
+            code = None
+            if exit_task.done() and not exit_task.cancelled():
+                with contextlib.suppress(Exception):
+                    code = exit_task.result()
+            await self._handle_process_exit(proc, job, code)
+            raise AssertionError("unreachable")  # pragma: no cover - handled above
+        except TelaServeError:
+            await self._cancel_task(ready_task)
+            await self._cancel_task(exit_task)
+            raise
+        except Exception as exc:
+            await self._cancel_task(ready_task)
+            await self._cancel_task(exit_task)
+            if proc is not None and self._proc is proc:
+                await self._terminate_proc(proc, self._pid, job)
+                await self._drain_log_task(timeout=0.2)
+                self._proc = None
+                self._job_object = None
+                self._pid = None
+            self._state = ServeState.FAILED
+            tail = self._logs.lines(_LOG_TAIL_LINES)
+            error = _error_from_explanation(
+                "start_failed",
+                f"unexpected error while starting tela serve: {type(exc).__name__}: {exc}",
+                explanation=explain_tail("\n".join(tail)) if tail else explain_tail("process exited"),
+                status=503,
+                logs_tail=tail,
+            )
+            self._last_error = error.to_dict()
+            raise error from exc
+
+    async def _handle_start_timeout(self, exc: TelaServeError, proc: Any, job: Any) -> None:
+        await self._drain_log_task(timeout=0.2)
+        tail = self._logs.lines(_LOG_TAIL_LINES)
+        await self._terminate_proc(proc, self._pid, job)
+        self._proc = None
+        self._job_object = None
+        self._pid = None
+        self._state = ServeState.FAILED
+        explanation = explain_tail("\n".join(tail)) if tail else None
+        detail = dict(exc.detail)
+        detail["logs_tail"] = tail
+        if explanation is not None:
+            detail["explanation"] = explanation.to_dict()
+            detail["hints"] = list(explanation.hints)
+        else:
+            detail.setdefault(
+                "hints",
+                [
+                    "确认显卡驱动、显存余量与模型文件正常。",
+                    "查看日志尾部定位卡在哪一步；加载最长等待 900 秒。",
+                ],
+            )
+        error = TelaServeError("ready_timeout", exc.message, status=503, detail=detail, retryable=True)
+        self._last_error = error.to_dict()
+        raise error
+
+    async def _handle_process_exit(self, proc: Any, job: Any, code: int | None) -> None:
+        await self._drain_log_task(timeout=0.5)
+        tail = self._logs.lines(_LOG_TAIL_LINES)
+        if job is not None:
+            with contextlib.suppress(Exception):
+                job.close()
+        self._proc = None
+        self._job_object = None
+        self._pid = None
+        self._state = ServeState.FAILED
+        if code is None:
+            code = getattr(proc, "returncode", None)
+        explanation = explain_tail("\n".join(tail)) if tail else explain_tail("process exited")
+        message = f"tela serve exited before /health reported ready (exit code={code})"
+        error = _error_from_explanation(
+            "process_exited",
+            message,
+            explanation=explanation,
+            status=503,
+            returncode=code,
+            logs_tail=tail,
+            profile_key=self._profile_key,
+        )
+        self._last_error = error.to_dict()
+        raise error
+
+    async def start(self, profile: TelaServeProfile | None = None) -> dict[str, Any]:
+        target = profile or self.default_profile
+        if not isinstance(target, TelaServeProfile):
+            target = TelaServeProfile.from_mapping(target)  # type: ignore[arg-type]
+        async with self._get_lock():
+            return await self._start_locked(target)
+
+    async def ensure_running(self, profile: TelaServeProfile | None = None) -> dict[str, Any]:
+        """Reuse a ready process on the same profile; otherwise (re)start."""
+        target = profile or self.default_profile
+        if not isinstance(target, TelaServeProfile):
+            target = TelaServeProfile.from_mapping(target)  # type: ignore[arg-type]
+        async with self._get_lock():
+            alive = self._alive()
+            same_profile = self._profile_key == target.key()
+            if alive and self.ready and same_profile:
+                return self._status_locked(action="reused")
+            if alive:
+                reason = "profile_changed" if not same_profile else "restart"
+                await self._stop_locked(reason)
+                self._restarts += 1
+                status = await self._start_locked(target)
+                status["action"] = "restarted"
+                return status
+            had_previous = self._profile_key is not None or self._state is ServeState.FAILED
+            if had_previous:
+                self._restarts += 1
+            status = await self._start_locked(target)
+            status["action"] = "restarted" if had_previous else "started"
+            return status
+
+    async def _stop_locked(self, reason: str) -> dict[str, Any]:
+        proc = self._proc
+        job = self._job_object
+        pid = self._pid
+        if proc is None:
+            self._state = ServeState.STOPPED
+            return self._status_locked(action="noop")
+        self._state = ServeState.STOPPING
+        await self._terminate_proc(proc, pid, job)
+        await self._drain_log_task(timeout=0.5)
+        self._proc = None
+        self._job_object = None
+        self._pid = None
+        self._state = ServeState.STOPPED
+        self._last_stop = {
+            "reason": reason,
+            "pid": pid,
+            "port": self._port,
+            "at": self._clock(),
+            "returncode": getattr(proc, "returncode", None),
+        }
+        self._last_error = None
+        self._active_profile = None
+        self._port = None
+        self._profile_key = None
+        return self._status_locked(action="stopped")
+
+    async def stop(self, reason: str = "api") -> dict[str, Any]:
+        async with self._get_lock():
+            return await self._stop_locked(reason)
+
+    shutdown = stop
+
+    # -- cancellation via engine API -------------------------------------
+    async def cancel_render(
+        self,
+        job_id: str,
+        adapter: Any,
+        *,
+        force_restart: bool = False,
+    ) -> dict[str, Any]:
+        """Cancel an in-flight render with ``DELETE /v1/videos/{id}`` first.
+
+        ``adapter`` needs a ``cancel_video(job_id)`` method returning an object
+        with ``ok``/``deleted``/``status``/``error`` (like
+        :class:`app.engine.tela.CancelResult`). Killing/restarting the serve
+        process only happens when ``force_restart=True`` and the API cancel was
+        not confirmed.
+        """
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise TelaServeError(
+                "invalid_request", "job_id is required", status=422, detail={"field": "job_id"}
+            )
+        job_id = job_id.strip()
+        cancel_fn = getattr(adapter, "cancel_video", None)
+        if not callable(cancel_fn):
+            raise TelaServeError(
+                "invalid_request",
+                "adapter does not support cancel_video",
+                status=422,
+                detail={"field": "adapter"},
+            )
+        result = await asyncio.to_thread(cancel_fn, job_id)
+        if inspect.isawaitable(result):
+            result = await result
+        deleted = bool(getattr(result, "deleted", False))
+        ok = bool(getattr(result, "ok", False))
+        engine_status = getattr(result, "status", None)
+        error_text = getattr(result, "error", None)
+        base: dict[str, Any] = {
+            "job_id": job_id,
+            "engine_status": engine_status,
+            "deleted": deleted,
+            "restarted": False,
+        }
+        if ok and deleted:
+            return {
+                **base,
+                "cancelled": True,
+                "method": "delete",
+                "error": None,
+                "explanation": None,
+            }
+        if engine_status == "not_found":
+            return {
+                **base,
+                "cancelled": True,
+                "method": "not_found",
+                "error": None,
+                "explanation": None,
+            }
+        text = error_text or f"tela cancel failed for job {job_id} (status={engine_status})"
+        explanation = error_detail(text)
+        failure = {
+            **base,
+            "cancelled": False,
+            "method": "none",
+            "error": text,
+            "explanation": explanation,
+        }
+        if not force_restart:
+            return failure
+        async with self._get_lock():
+            active = self._active_profile
+            if not self._alive() or active is None:
+                return {
+                    **failure,
+                    "note": "no running tela serve process to restart; API cancel was not confirmed",
+                }
+            await self._stop_locked("cancel_fallback")
+            self._restarts += 1
+            try:
+                await self._start_locked(active)
+                restarted = True
+                restart_error = None
+            except TelaServeError as exc:
+                restarted = False
+                restart_error = exc.to_dict()
+            return {
+                **failure,
+                "cancelled": True,
+                "method": "process_restart",
+                "restarted": restarted,
+                "restart_error": restart_error,
+                "note": "API cancel was not confirmed; the serve process was restarted as a last resort",
+            }

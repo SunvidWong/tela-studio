@@ -2,7 +2,7 @@
 
 本文件以**實際程式碼**為準（`backend/app/main.py` 實際掛載的 routers 與各 `router.py`／`routes_*.py` 的路由定義），整理 REST `/api/v1` 端點、認證與 scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（`tela-studio`）與前端 live 模式。設計規格見 [`tela-h3-development-plan.md`](tela-h3-development-plan.md)；完成度與仍 mock 的範圍見 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md)。
 
-> 文件掃描基準：`origin/main` @ `e09a51e`（PR #49 驗收報告合併；**產品碼與部署提交仍為 `e682e0e`（PR #45）**；`e682e0e` 已含 PR #40–#45：M0 final、W4 consistency、W4 real smoke、deploy verify、W5 real adapters、M0 cleanup，以及 PR #32–#39；`e682e0e..main` 其後僅 docs 變更）。實際路由統計：166 個 (method, path)、133 個 OpenAPI paths（含重複掛載／別名；`/openapi.json` 在 `e682e0e` 部署驗證（`DEPLOY-VERIFY-FINAL.md` §W5）與 2026-12-20 驗收 Windows 重跑均實測 133 paths／166 個 method-path pairs）。若之後新增路由，以 `backend/app/**` 與 `/openapi.json` 為準。
+> 文件掃描基準：`origin/main` @ `e09a51e`（PR #49 驗收報告合併；**產品碼與部署提交仍為 `e682e0e`（PR #45）**；`e682e0e` 已含 PR #40–#45：M0 final、W4 consistency、W4 real smoke、deploy verify、W5 real adapters、M0 cleanup，以及 PR #32–#39；`e682e0e..main` 其後僅 docs 變更）。實際路由統計：166 個 (method, path)、133 個 OpenAPI paths（含重複掛載／別名；`/openapi.json` 在 `e682e0e` 部署驗證（`DEPLOY-VERIFY-FINAL.md` §W5）與 2026-12-20 驗收 Windows 重跑均實測 133 paths／166 個 method-path pairs）。本分支新增 tela serve 與報錯目錄 7 個端點後，`create_app().openapi()` 實測 **140 paths**（見 [`TELA_SERVE_AND_ERRORS.md`](TELA_SERVE_AND_ERRORS.md)）。若之後新增路由，以 `backend/app/**` 與 `/openapi.json` 為準。
 
 ## 1. 基本資訊
 
@@ -30,7 +30,7 @@
 | --- | --- | --- |
 | core（`api/routes.py`） | `read` | `produce`（prompt-tasks 全部，含 GET，因為含 lease） |
 | pipeline（`pipeline/router.py`） | `read` | `produce`（建立／修改系列、集數、劇本、prompt-tasks；`script:validate` 只需 `read`） |
-| generation（`generation/router.py`） | `read` | `produce`（render/retake/jobs cancel、patch）；`produce\|admin`（engine probe/free）；`models\|admin`（provider test）；`admin`（`POST /model-routes/{task}`、`PATCH /model-routes`） |
+| generation（`generation/router.py`） | `read` | `produce`（render/retake/jobs cancel、patch、`/engines/tela/serve/cancel`）；`produce\|admin`（engine probe/free）；`models\|admin`（provider test）；`admin`（`POST /model-routes/{task}`、`PATCH /model-routes`、`/engines/tela/serve/start\|stop`） |
 | reviews（`reviews/routes.py`） | `read` | `review`（`POST /reviews`、`POST /reviews/{id}/verdict`、`POST /renders/{id}/vlm-review`） |
 | delivery（`delivery/routes.py`） | `read`；`read\|produce`（dialogue-check、impact 為 `read`） | `produce`（cuts create/patch、tracks patch、assemble、subtitles、deliver）；`produce\|review`（cut approve） |
 | audio voices（`audio_api/routes_voices.py`） | `read` | `voice\|train`（create/design/clone）；`voice`（PATCH、consent、revoke） |
@@ -148,13 +148,20 @@
 | GET | `/engines` | read | 引擎清單與 capability（預設 `mock` enabled、`tela` disabled/provisional；不假裝健康） |
 | POST | `/engines/{engine_id}/probe` | produce\|admin | 呼叫 `adapter.probe()`；disabled engine 回 409 `engine_disabled`；失敗發 `engine.down` |
 | POST | `/engines/{engine_id}/free` | produce\|admin | 呼叫 `adapter.free()` 釋放顯存 |
+| GET | `/engines/tela/serve` | read | 本機 `tela serve` 進程狀態（`state`／`ready`／`pid`／`port`／`base_url`／`profile`（secret 遮罩）／`profile_key`（sha256）／`restarts`／`last_error`／`last_stop`；初始 `stopped`） |
+| GET | `/engines/tela/serve/logs` | read | 環形日誌（`tail` 0..600，預設 100；ANSI 已剝、`\\r` 已切行；容量 600） |
+| POST | `/engines/tela/serve/start` | admin | body 可省略（用 `TELA_SERVE_*` 預設 profile）；同 profile 且 ready → `action=reused`，profile 變更或進程死亡才重啟（`action=restarted`）；profile 鍵不含偏好端口，端口被佔用時自動往後找空閒端口；`/health` ready 輪詢退避（上限 900s）；失敗回 503 `ready_timeout`／`process_exited`／`executable_not_found`／`spawn_failed`／`port_unavailable`（`details` 含 `explanation/hints/logs_tail`）或 422 `invalid_profile` |
+| POST | `/engines/tela/serve/stop` | admin | 停子進程樹（Windows Job Object／`taskkill /F /T`、POSIX process group）；body 可省略或 `{"reason": "..."}` |
+| POST | `/engines/tela/serve/cancel` | produce | `{"job_id": "...", "force_restart": false}`：先 `DELETE /v1/videos/{id}`；`deleted=true` 視為取消成功且**不重啟**；只有 `force_restart=true` 且 API 取消未確認才停掉並重啟 serve（`method=process_restart`） |
+| GET | `/engine/errors` | read | tela 引擎報錯目錄（`count`、`categories`、`errors`：每條 `code/category/title/detail/hints/pattern/retryable`） |
+| POST | `/engine/errors/explain` | read | `{"text": "...", "tail": false, "lines": 8}` → `code/category/category_label/title/detail/hints/original/known/retryable`；`tail=true` 會過濾 perf／progress 噪聲後從尾端找第一條認得的錯；認不出時保留英文原文 |
 | POST | `/shots/{shot_id}/render` | produce | 提交鏡頭生成（`type` `first_frame`／`video`；202 job＋render）(k)；送出前先過 Q0 gate（`generation/prompt_gate.py`：pipeline 工作單被 Q0 擋下回 409 `q0_blocked`；缺提示詞回 422 `prompt_required`） |
 | POST | `/shots/{shot_id}/retake` | produce | 重做（新版本＋新 seed；舊 render 標 stale）(k) |
 | POST | `/renders` | produce | 自由生成（無 shot 綁定；202）(k)；`preset` 為歸因欄位、`refs` data URI 會轉 digest 儲存（見下方） |
 | GET | `/renders/{render_id}` | read | render 紀錄（`stale`、`superseded_by`、sidecar/output 旗標） |
 | GET | `/shots/{shot_id}/renders` | read | 鏡頭版本清單 |
 | GET | `/jobs` | read | 任務清單（query `status`：`queued`／`running`／`succeeded`／`failed`／`parked`／`cancelled`） |
-| GET | `/jobs/{job_id}` | read | job＋render＋事件紀錄 |
+| GET | `/jobs/{job_id}` | read | job＋render＋事件紀錄；`last_error_detail` 為 `last_error` 對照報錯目錄後的 `code/detail/hints/original`（去敏後） |
 | POST | `/jobs/{job_id}/cancel` | produce | 取消（queued/parked→cancelled；running→cancel_requested 並等待至多 `cancel_grace` 讓引擎合作停止：回應最終 `cancelled`，若尚未停止則回 `running`＋`cancel_requested=true`）；可帶 `expected_version`；409 `job_not_cancellable`／`stale_version` |
 | PATCH | `/jobs/{job_id}` | produce | 調整 `priority`（可帶 `expected_version`） |
 | GET | `/providers` | read | provider 摘要（預設只註冊 `FakeProvider`；不回傳秘密） |
@@ -378,6 +385,7 @@
 | `TELA_TELA_ENABLED` | off | 啟用 tela HTTP adapter（provisional，需真 probe 驗證） |
 | `TELA_API_KEY`／`TELA_API_KEY_HEADER`／`TELA_ALLOW_LEGACY_RENDER` | 無／無／off | tela adapter 的 API key、header 形式與 legacy `/render` 開關 |
 | `TELA_DOCTOR_EXECUTABLE`／`TELA_ENGINE_DOCTOR` | `<tela-root>\tools\tela\bin\tela.exe` | tela CLI doctor 路徑 |
+| `TELA_SERVE_EXECUTABLE`／`TELA_SERVE_PRESET`／`TELA_SERVE_CHECKPOINT`／`TELA_SERVE_MODELS_DIR`／`TELA_SERVE_HOST`／`TELA_SERVE_PORT`／`TELA_SERVE_VRAM_BUDGET`／`TELA_SERVE_SPARK`／`TELA_SERVE_SPARK_REBLOCK_REUSE`／`TELA_SERVE_PRELOAD_CODECS`／`TELA_SERVE_ALLOW_LOCAL_PATHS`／`TELA_SERVE_GPU_LIMIT`／`TELA_SERVE_TEXT_ENCODER`／`TELA_SERVE_CRF`／`TELA_SERVE_PIX_FMT`／`TELA_SERVE_GPU_INDEX`／`TELA_SERVE_CACHE_DIR`／`TELA_SERVE_READY_TIMEOUT` | 見 [`TELA_SERVE_AND_ERRORS.md`](TELA_SERVE_AND_ERRORS.md) §1.4（executable 未設時退回 `TELA_DOCTOR_EXECUTABLE`；`READY_TIMEOUT` 上限 900s；出界數字忽略） | `tela serve` 子進程管理員的預設 profile 與執行檔設定 |
 | `TELA_AUDIO_MASTERING`／`TELA_AUDIO_TARGET_LUFS`／`TELA_AUDIO_TRUE_PEAK_DB`／`TELA_AUDIO_LRA` | on／`-16`／`-1`／`11` | render 匯出音訊母帶（ebur128 判達標／近靜音；兩遍 loudnorm；影片 copy、驗證時長／幀數）；停用用 `TELA_AUDIO_MASTERING=off` |
 | `TELA_AUDIO_TOLERANCE_LU`／`TELA_AUDIO_TRUE_PEAK_MARGIN_DB`／`TELA_AUDIO_SILENCE_SKIP_LUFS`／`TELA_AUDIO_MAX_GAIN_DB`／`TELA_AUDIO_MIN_DURATION_SEC`／`TELA_AUDIO_MASTER_TIMEOUT_SEC`／`TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC` | `1`／`0.5`／`-60`／`30`／`0.5`／`120`／`300` | 響度容差、AAC true-peak headroom、近靜音／增益上限／極短跳過門檻、單步與總逾時 |
 | `TELA_AUDIO_TARGET_LOCK_LU`／`TELA_AUDIO_DYNAMIC_FALLBACK` | `0.5`／on | 距目標在此 LU 內才視為鎖定（否則做 closed-loop 修正 pass）；`off` 停用最後一次 dynamic 回落（最多 3 次線性嘗試，見 `docs/AUDIO_LOUDNESS_MASTERING.md`） |

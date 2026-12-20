@@ -10,6 +10,7 @@ from pathlib import Path
 from app.core.config import Settings
 from app.core.db import Database
 from app.core.gpu_lease import GpuLeaseManager
+from app.engine.tela_serve import TelaServeManager
 from app.jobs.queue import JobQueue, QueuePolicy
 from app.jobs.scheduler import Scheduler, SchedulerConfig
 
@@ -166,6 +167,9 @@ class GenerationRuntime:
         )
         self.gpu_manager = GpuLeaseManager()
         self.gpu = CoreGpuLeaseClient(self.gpu_manager, database)
+        # Optional local `tela serve` child-process lifecycle manager. It does
+        # no I/O until an endpoint explicitly starts it.
+        self.tela_serve = TelaServeManager(executable=self.engines.tela_executable or None)
         self.scheduler = Scheduler(
             self.queue,
             self.engines.adapters,
@@ -219,6 +223,14 @@ class GenerationRuntime:
         """Stop the worker and close provider ledger resources."""
         self.stop_worker()
         self.providers.close()
+
+    async def shutdown(self) -> None:
+        """Lifespan shutdown: stop the optional tela serve child, then the rest."""
+        try:
+            await self.tela_serve.stop("shutdown")
+        except Exception:
+            pass
+        self.drain_and_stop()
 
     # -- engine injection ------------------------------------------------
     def register_engine(self, engine_id: str, adapter, *, type: str = "custom", enabled: bool = True):

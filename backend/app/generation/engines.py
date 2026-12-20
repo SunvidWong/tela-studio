@@ -254,11 +254,25 @@ class EngineManager:
     def tela_allow_legacy_render(self) -> bool:
         return self._tela_allow_legacy_render
 
+    @property
+    def tela_executable(self) -> str | None:
+        """Configured tela binary path (used by the serve process manager)."""
+        return self._tela_doctor_executable
+
     def _make_tela_adapter(self) -> EngineAdapter:
+        return self.tela_adapter()
+
+    def tela_adapter(self, base_url: str | None = None) -> EngineAdapter:
+        """Create a tela adapter bound to ``base_url`` (defaults to configured URL).
+
+        Used by the serve manager's cancel path so the ``DELETE /v1/videos/{id}``
+        request goes to the port the manager actually bound (which may differ
+        from the preferred port after fallback).
+        """
         if self._tela_adapter_factory is not None:
             return self._tela_adapter_factory()
         return TelaAdapter(
-            base_url=self._tela_url,
+            base_url=base_url or self._tela_url,
             api_key=self._tela_api_key,
             api_key_header=self._tela_api_key_header,
             doctor_executable=self._tela_doctor_executable,

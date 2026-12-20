@@ -23,6 +23,8 @@ from app.core.auth import Principal
 from app.core.errors import Error
 from app.engine.base import AudioMode, CancelToken, RenderResult, RenderSpec
 from app.engine.refs import RefError, materialize_refs, materialize_sampling
+from app.engine.tela_messages import error_detail
+from app.engine.tela_serve import TelaServeProfile
 from app.jobs.gpu import RENDER_TAG, LeaseRequest
 from app.jobs.models import (
     TERMINAL,
@@ -1284,6 +1286,39 @@ class GenerationService:
         self._ready()
         return self.rt.engines.free(engine_id)
 
+    def tela_serve_status(self) -> dict[str, Any]:
+        self._ready()
+        return self.rt.tela_serve.status()
+
+    def tela_serve_logs(self, tail: int = 100) -> dict[str, Any]:
+        self._ready()
+        return self.rt.tela_serve.logs(tail)
+
+    async def tela_serve_start(self, profile: TelaServeProfile | None = None) -> dict[str, Any]:
+        self._ready()
+        manager = self.rt.tela_serve
+        target = manager.default_profile if profile is None else profile
+        # Same profile while the process is alive and ready -> reused; a
+        # changed profile or a dead process -> restarted.
+        return await manager.ensure_running(target)
+
+    async def tela_serve_stop(self, reason: str = "api") -> dict[str, Any]:
+        self._ready()
+        return await self.rt.tela_serve.stop(reason)
+
+    async def tela_cancel_render(self, job_id: str, *, force_restart: bool = False) -> dict[str, Any]:
+        """Cancel via ``DELETE /v1/videos/{id}``; optional restart as last resort."""
+        self._ready()
+        manager = self.rt.tela_serve
+        base_url = manager.base_url or self.rt.engines.tela_url
+        adapter = self.rt.engines.tela_adapter(base_url=base_url)
+        try:
+            return await manager.cancel_render(job_id, adapter, force_restart=force_restart)
+        finally:
+            close = getattr(adapter, "close", None)
+            if callable(close):
+                close()
+
     # ------------------------------------------------------------------
     # jobs
     # ------------------------------------------------------------------
@@ -1302,6 +1337,9 @@ class GenerationService:
         ).fetchone()
         if job_row is not None:
             job = Job.from_dict(json.loads(job_row["data_json"]))
+            last_error_detail = (
+                error_detail(redact(job.last_error, limit=2000)) if job.last_error else None
+            )
             out.update(
                 {
                     "kind": job.kind,
@@ -1312,6 +1350,7 @@ class GenerationService:
                     "consecutive_failures": job.consecutive_failures,
                     "cancel_requested": job.cancel_requested,
                     "last_error": redact(job.last_error),
+                    "last_error_detail": last_error_detail,
                     "gpu": {
                         "vram_mb": job.vram_mb,
                         "mode": job.gpu_mode,
