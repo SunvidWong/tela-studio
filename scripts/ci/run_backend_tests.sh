@@ -34,6 +34,6 @@ fi
 echo "==> Python: $("$PY" --version)"
 cd "$BACKEND_DIR"
 "$PY" -m pip install -e ".[mcp,test]"
-"$PY" -m ruff check .
-"$PY" -m compileall -q app tests
+"$PY" -m ruff check . ../scripts/adapters
+"$PY" -m compileall -q app tests ../scripts/adapters
 "$PY" -m pytest -q
