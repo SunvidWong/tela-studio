@@ -221,6 +221,9 @@ class ExpectedSpec(BaseModel):
     # Observed sidecar subtitle file from the delivered package (actual source);
     # never mixed with the expected file above.
     observed_subtitles_file: str | None = None
+    # Adapter-reported expected subtitle source problem (for example a
+    # delivery manifest that declares an SRT but has no usable path).
+    subtitles_file_error: str | None = None
     subtitles_mode: Literal["auto", "embedded", "sidecar", "burned_in", "none"] = "auto"
     allowed_black_ranges: list[TimeRange] = Field(default_factory=list)
     allowed_silence_ranges: list[TimeRange] = Field(default_factory=list)

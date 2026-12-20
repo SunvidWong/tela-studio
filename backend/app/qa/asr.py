@@ -115,15 +115,21 @@ def align_dialogue(
         best_index: int | None = None
         best_score = -1.0
         best_distance = float("inf")
+        qualified: list[tuple[float, float, int, float, dict[str, Any]]] = []
         for seg_index in sorted(unused_segments):
             segment = segments[seg_index]
             score = text_similarity(line.text, segment["text"])
             distance = abs(float(segment["start_sec"]) - line.start_sec)
+            if score >= similarity_threshold:
+                qualified.append((distance, -score, seg_index, score, segment))
             if score > best_score or (score == best_score and distance < best_distance):
                 best_score = score
                 best_segment = segment
                 best_index = seg_index
                 best_distance = distance
+        if qualified:
+            qualified.sort(key=lambda item: (item[0], item[1], item[2]))
+            _distance, _neg_score, best_index, best_score, best_segment = qualified[0]
         row: dict[str, Any] = {
             "id": label,
             "expected_start_sec": line.start_sec,

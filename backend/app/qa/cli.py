@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -138,14 +139,22 @@ def main(argv: list[str] | None = None) -> int:
     except ValidationError as exc:
         print(f"error: invalid threshold override: {exc}", file=sys.stderr)
         return config.EXIT_ERROR
-    if args.timeout is not None and args.timeout <= 0:
-        print("error: --timeout must be a positive number of seconds", file=sys.stderr)
-        return config.EXIT_ERROR
+    if args.timeout is not None:
+        if (
+            not math.isfinite(args.timeout)
+            or args.timeout <= 0
+            or args.timeout > config.MAX_TIMEOUT_SEC
+        ):
+            print(
+                f"error: --timeout must be a finite number between 0 and {config.MAX_TIMEOUT_SEC:.0f} seconds",
+                file=sys.stderr,
+            )
+            return config.EXIT_ERROR
 
     tooling = Tooling(
         ffmpeg=args.ffmpeg,
         ffprobe=args.ffprobe,
-        timeout_sec=args.timeout if args.timeout is not None else 120.0,
+        timeout_sec=args.timeout if args.timeout is not None else config.DEFAULT_TIMEOUT_SEC,
     )
     try:
         run = run_qa(

@@ -466,13 +466,14 @@ def test_delivery_manifest_srt_is_expected_only_not_actual(red_white_video, tmp_
     loaded = load_spec(manifest_path)
     assert loaded.spec.subtitles_file == str(srt)
     assert loaded.spec.observed_subtitles_file is None
-    assert len(loaded.spec.subtitles) == 1
+    assert loaded.spec.subtitles == []
     run = run_qa(str(red_white_video), loaded.spec, thumbnail_count=0, run_asr=False)
     check = _by_id(run)["subtitle_timing"]
     assert check.status is QAStatus.WARN
     assert check.hard_fail is False
     assert run.events["subtitles"]["source"] == "none"
-    assert run.events["subtitles"]["expected_source"] == "inline"
+    assert run.events["subtitles"]["expected_source"] == "file"
+    assert len(run.events["subtitles"]["expected"]) == 1
     assert run.events["subtitles"]["comparison_performed"] is False
 
 

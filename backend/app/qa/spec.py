@@ -13,6 +13,7 @@ Supported inputs
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,7 +25,6 @@ from pydantic import ValidationError
 from .models import (
     ExpectedSpec,
     QAError,
-    SubtitleSpec,
 )
 
 _WINDOWS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -154,12 +154,37 @@ def _from_delivery_manifest(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
         "schema_version": 1,
         "name": str(data.get("delivery_id") or data.get("episode_id") or "tela_delivery_manifest"),
     }
-    duration = video_info.get("expected_duration_sec") or video_info.get("duration_sec")
-    if isinstance(duration, (int, float)) and duration > 0:
-        payload["duration_sec"] = float(duration)
+    def _manifest_number(value: Any, field_name: str) -> float | None:
+        if value is None:
+            return None
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+        ):
+            raise QAError(f"invalid delivery manifest: {field_name} must be a finite number")
+        return float(value)
+
+    duration_values = [
+        _manifest_number(video_info.get(field_name), field_name)
+        for field_name in ("expected_duration_sec", "duration_sec")
+    ]
+    duration = next(
+        (value for value in duration_values if value is not None and value > 0),
+        None,
+    )
+    if duration is not None:
+        payload["duration_sec"] = duration
     video_payload: dict[str, Any] = {}
-    frame_count = video_info.get("expected_frames") or video_info.get("frame_count")
-    if isinstance(frame_count, (int, float)) and frame_count > 0:
+    frame_count_values = [
+        _manifest_number(video_info.get(field_name), field_name)
+        for field_name in ("expected_frames", "frame_count")
+    ]
+    frame_count = next(
+        (value for value in frame_count_values if value is not None and value > 0),
+        None,
+    )
+    if frame_count is not None:
         video_payload["frame_count"] = int(frame_count)
     if isinstance(video_info.get("has_audio"), bool):
         video_payload["has_audio"] = bool(video_info["has_audio"])
@@ -173,34 +198,27 @@ def _from_delivery_manifest(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
         if suffix:
             video_payload["container"] = suffix
     srt_path = _deliverable_path(deliverables, "srt", base_dir, notes)
-    subtitles: list[SubtitleSpec] = []
     if srt_path:
         payload["subtitles_file"] = srt_path
         if not Path(srt_path).is_file():
             notes.append(f"declared sidecar SRT missing: {srt_path}")
+    elif "srt" in deliverables:
+        message = "delivery manifest declares deliverables.srt but no usable path could be resolved"
+        payload["subtitles_file_error"] = message
+        notes.append(message)
     if srt_path and Path(srt_path).is_file():
         from .subtitles import parse_subtitle_file  # local import avoids module cycles
 
         try:
             cues = parse_subtitle_file(srt_path)
-            subtitles = [
-                SubtitleSpec(
-                    id=f"sub_{index + 1}",
-                    start_sec=cue["start_sec"],
-                    end_sec=cue["end_sec"],
-                    text=cue["text"],
-                )
-                for index, cue in enumerate(cues)
-            ]
             notes.append(
-                f"sidecar SRT {srt_path} parsed as expected subtitles only; it is not reused as the observed "
+                f"sidecar SRT {srt_path} parsed ({len(cues)} cue(s)) as expected subtitles only; "
+                "it is not reused as the observed "
                 "subtitle source (provide --subtitles or observed_subtitles_file to compare against a delivered sidecar)"
             )
         except (OSError, ValueError) as exc:
             notes.append(f"could not parse sidecar subtitles {srt_path}: {exc}")
     payload["subtitles_mode"] = "burned_in" if video_info.get("burned_in") else "auto"
-    if subtitles:
-        payload["subtitles"] = [item.model_dump() for item in subtitles]
     if video_payload:
         payload["video"] = video_payload
     notes.append(

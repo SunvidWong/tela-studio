@@ -505,11 +505,40 @@ def run_technical(
         if timing_error:
             measurements.errors["frame_times"] = timing_error
         measurements.frame_times = times
-        measured_frames = None if timing_error else (len(times) if times else None)
-        measurements.frame_count = measured_frames
-        frame_count_source = "decoded" if times else None
+        no_timestamp_frames: int | None = None
+        frame_count_query_error: str | None = None
         if not timing_error and not times:
-            measurements.errors["frame_times"] = "no decodable video frames"
+            counted, count_error = ffmpeg.count_video_frames(
+                tooling, video_path, stream_index=video.index
+            )
+            if count_error:
+                frame_count_query_error = count_error
+                measurements.errors["frame_count"] = count_error
+            elif counted is not None and counted > 0:
+                no_timestamp_frames = counted
+        measured_frames = (
+            None
+            if timing_error
+            else (len(times) if times else no_timestamp_frames)
+        )
+        measurements.frame_count = measured_frames
+        if times:
+            frame_count_source = "decoded"
+        elif no_timestamp_frames is not None:
+            frame_count_source = "decoded_no_timestamps"
+        else:
+            frame_count_source = None
+        if not timing_error and not times:
+            if no_timestamp_frames is not None:
+                measurements.errors["frame_times"] = (
+                    "frame timestamps missing; frame count obtained by decoding"
+                )
+            elif frame_count_query_error:
+                measurements.errors["frame_times"] = (
+                    f"frame timestamps missing; {ffmpeg.error_message(frame_count_query_error)}"
+                )
+            else:
+                measurements.errors["frame_times"] = "no decodable video frames"
         if times and effective_fps > 0:
             measurements.timing_anomalies = _analyze_frame_timing(times, effective_fps, thresholds)
 
@@ -570,7 +599,34 @@ def run_technical(
                     },
                 )
             )
-        elif not times:
+        elif not times and no_timestamp_frames is None and frame_count_query_error:
+            count_failed = ffmpeg.error_kind(frame_count_query_error) == "failed"
+            count_message = ffmpeg.error_message(frame_count_query_error)
+            checks.append(
+                make_check(
+                    "frame_count",
+                    layer,
+                    "Frame count",
+                    QAStatus.FAIL if count_failed else QAStatus.WARN,
+                    expected={"frame_count": expected_frames},
+                    actual={
+                        "frame_count": None,
+                        "declared_nb_frames": video.nb_frames,
+                        "error": count_message,
+                        "error_kind": ffmpeg.error_kind(frame_count_query_error),
+                    },
+                    message=(
+                        f"frame count query {'failed' if count_failed else 'unavailable'}: {count_message}; "
+                        f"declared nb_frames {video.nb_frames} is diagnostic only"
+                    ),
+                    hard_fail=count_failed,
+                    details={
+                        "declared_nb_frames": video.nb_frames,
+                        "error_kind": ffmpeg.error_kind(frame_count_query_error),
+                    },
+                )
+            )
+        elif not times and no_timestamp_frames is None:
             checks.append(
                 make_check(
                     "frame_count",
@@ -645,6 +701,11 @@ def run_technical(
                     tolerance=thresholds.frame_count_tolerance,
                     message=(
                         f"frame count matches {expected_frames}"
+                        + (
+                            " (decoded without container timestamps)"
+                            if frame_count_source == "decoded_no_timestamps"
+                            else ""
+                        )
                         if count_ok
                         else f"expected {expected_frames} frames, got {measured_frames} (delta {delta:+d})"
                     ),
@@ -679,6 +740,49 @@ def run_technical(
                     ),
                     hard_fail=failed,
                     details={"optional": not failed, "error_kind": timing_error_kind},
+                )
+            )
+        elif not times and no_timestamp_frames is not None:
+            checks.append(
+                make_check(
+                    "frame_timing",
+                    layer,
+                    "Frame timing",
+                    QAStatus.WARN,
+                    expected={"max_anomalies": thresholds.max_frame_timing_anomalies},
+                    actual={
+                        "frames": no_timestamp_frames,
+                        "timestamps_available": False,
+                        "declared_nb_frames": video.nb_frames,
+                    },
+                    message=(
+                        f"frame timestamps unavailable ({no_timestamp_frames} frames decoded without PTS); "
+                        "timing cannot be verified"
+                    ),
+                    details={
+                        "timestamps_available": False,
+                        "decoded_frames": no_timestamp_frames,
+                        "optional": True,
+                    },
+                )
+            )
+        elif not times and frame_count_query_error:
+            checks.append(
+                make_check(
+                    "frame_timing",
+                    layer,
+                    "Frame timing",
+                    QAStatus.WARN,
+                    expected={"max_anomalies": thresholds.max_frame_timing_anomalies},
+                    actual={
+                        "timestamps_available": False,
+                        "error": ffmpeg.error_message(frame_count_query_error),
+                    },
+                    message=(
+                        "frame timestamps unavailable and frame count query failed: "
+                        f"{ffmpeg.error_message(frame_count_query_error)}"
+                    ),
+                    details={"optional": True, "timestamps_available": False},
                 )
             )
         elif not times:
@@ -894,7 +998,7 @@ def run_technical(
                 tolerance={"tolerance_sec": thresholds.duration_tolerance_sec},
                 message=(
                     "invalid or unavailable media duration (container and stream durations are missing/zero "
-                    "and no decodable frame timestamps are available)"
+                    "and no usable frame timestamps are available)"
                 ),
                 hard_fail=True,
             )

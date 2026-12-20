@@ -160,10 +160,10 @@ def test_tela_delivery_manifest_adapter(tmp_path):
     assert spec.subtitles_mode == "burned_in"
     assert spec.subtitles_file == str(srt)
     assert spec.observed_subtitles_file is None
-    assert len(spec.subtitles) == 1
-    assert spec.subtitles[0].text == "Hello world"
+    assert spec.subtitles == []
     assert any("shot offsets are not stored" in note for note in loaded.notes)
     assert any("expected subtitles only" in note for note in loaded.notes)
+    assert any("parsed (1 cue(s))" in note for note in loaded.notes)
 
 
 def test_text_helpers_and_timecode():

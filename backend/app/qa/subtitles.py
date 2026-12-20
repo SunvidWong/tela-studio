@@ -195,6 +195,9 @@ def reconcile_subtitles(
                 )
                 for index, cue in enumerate(cues)
             ]
+    elif spec.subtitles_file_error:
+        expected_source = "file"
+        expected_error = spec.subtitles_file_error
     events: dict[str, Any] = {
         "mode": mode,
         "source": "none",

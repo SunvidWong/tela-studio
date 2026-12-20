@@ -214,7 +214,9 @@ def test_detection_commands_use_tooling_timeout_and_override():
     assert tooling.timeouts
     assert 7.0 in tooling.timeouts
     assert 3.5 in tooling.timeouts
-    assert all(value in (7.0, 3.5) for value in tooling.timeouts)
+    # VMAF/PSNR keep a 180 s floor unless an explicit timeout is passed.
+    assert 180.0 in tooling.timeouts
+    assert all(value in (7.0, 3.5, 180.0) for value in tooling.timeouts)
 
 
 def test_cli_timeout_option_parsing_validation_and_wiring(clean_video, tmp_path, monkeypatch, capsys):
@@ -673,6 +675,7 @@ def test_technical_zero_duration_falls_back_to_frames_and_single_frame_nonzero_p
 
 def test_technical_no_decodable_frames_and_invalid_duration_fail(monkeypatch):
     monkeypatch.setattr(ffmpeg, "frame_times", lambda *args, **kwargs: ([], None))
+    monkeypatch.setattr(ffmpeg, "count_video_frames", lambda *args, **kwargs: (0, None))
     monkeypatch.setattr(ffmpeg, "detect_black", lambda *args, **kwargs: ([], None))
     monkeypatch.setattr(ffmpeg, "detect_freeze", lambda *args, **kwargs: ([], None))
     spec = ExpectedSpec.model_validate(
@@ -739,7 +742,8 @@ def test_delivery_manifest_prefers_relative_paths_when_bundle_moved(tmp_path):
     loaded = load_spec(manifest_path)
     assert loaded.suggested_video_path == str(new_video.resolve())
     assert loaded.spec.subtitles_file == str(new_srt.resolve())
-    assert loaded.spec.subtitles[0].text == "New bundle subtitle"
+    assert loaded.spec.subtitles == []
+    assert "New bundle subtitle" in new_srt.read_text(encoding="utf8")
 
     unsafe = dict(manifest)
     unsafe["deliverables"] = {

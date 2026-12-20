@@ -103,8 +103,10 @@ def _resolve_binary(value: str | None, default_name: str) -> str | None:
     return shutil.which(default_name)
 
 
-def _effective_timeout(tooling: Tooling, timeout: float | None) -> float:
-    return float(timeout) if timeout is not None else float(tooling.timeout_sec)
+def _effective_timeout(tooling: Tooling, timeout: float | None, *, floor: float = 0.0) -> float:
+    if timeout is not None:
+        return float(timeout)
+    return max(float(tooling.timeout_sec), float(floor))
 
 
 class Tooling:
@@ -115,7 +117,7 @@ class Tooling:
         ffmpeg: str | None = None,
         ffprobe: str | None = None,
         *,
-        timeout_sec: float = 120.0,
+        timeout_sec: float = config.DEFAULT_TIMEOUT_SEC,
     ):
         self.ffmpeg = _resolve_binary(ffmpeg or os.environ.get(config.FFMPEG_ENV), "ffmpeg")
         self.ffprobe = _resolve_binary(ffprobe or os.environ.get(config.FFPROBE_ENV), "ffprobe")
@@ -486,6 +488,45 @@ def frame_times(
         if times:
             return times, None
     return [], None
+
+
+def count_video_frames(
+    tooling: Tooling,
+    path: str,
+    *,
+    stream_index: int | None = None,
+    timeout: float | None = None,
+) -> tuple[int | None, str | None]:
+    """Count decoded frames even when the container has no frame timestamps."""
+
+    if not tooling.ffprobe_available:
+        return None, f"{_UNAVAILABLE_PREFIX}ffprobe not found"
+    cmd = [
+        str(tooling.ffprobe),
+        "-v",
+        "error",
+        "-select_streams",
+        str(stream_index) if stream_index is not None else "v:0",
+        "-count_frames",
+        "-show_entries",
+        "stream=nb_read_frames",
+        "-of",
+        "csv=p=0",
+        path,
+    ]
+    result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
+    if not result.ok:
+        return None, process_failure(result, "ffprobe frame count query")
+    count: int | None = None
+    for line in result.stdout.splitlines():
+        token = line.strip().strip(",")
+        if not token:
+            continue
+        try:
+            count = int(token)
+        except ValueError:
+            continue
+    return count, None
 
 
 # ---------------------------------------------------------------------------
@@ -942,7 +983,14 @@ def segment_similarity_metrics(
                 "null",
                 "-",
             ]
-            result = tooling.run(cmd, timeout=_effective_timeout(tooling, timeout))
+            result = tooling.run(
+                cmd,
+                timeout=_effective_timeout(
+                    tooling,
+                    timeout,
+                    floor=config.METRIC_TIMEOUT_FLOOR_SEC,
+                ),
+            )
             if not result.ok:
                 partial = 1 if (_VMAF_RE.search(result.stderr) if metric == "vmaf" else _PSNR_RE.search(result.stderr)) else 0
                 entry[f"{metric}_error"] = process_failure(result, metric, partial_count=partial)

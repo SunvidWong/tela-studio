@@ -137,6 +137,13 @@ FFPROBE_ENV: Final = "TELA_FFPROBE"
 WHISPER_MODEL_ENV: Final = "TELA_QA_WHISPER_MODEL"
 WHISPER_DEFAULT_MODEL: Final = "base"
 
+# Tool timeouts --------------------------------------------------------------
+DEFAULT_TIMEOUT_SEC: Final = 120.0
+MAX_TIMEOUT_SEC: Final = 3600.0
+# VMAF/PSNR baseline comparisons can be much slower than ordinary filters and
+# keep their original 180 s minimum when no explicit timeout is supplied.
+METRIC_TIMEOUT_FLOOR_SEC: Final = 180.0
+
 # Documented limitations shown in reports/docs -------------------------------
 QA_LIMITATIONS: Final = (
     "Burned-in subtitles cannot be read without OCR; when no embedded subtitle stream or sidecar is "
