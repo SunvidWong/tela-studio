@@ -120,7 +120,7 @@
 
 ## 5. 一致性修正紀錄（W4 Consistency＋W5 文件更新）
 
-下表記錄原本的程式／文件不一致與最終決定（已同步 `API_AND_MCP.md`、`OPERATIONS-P-WORKBENCH.md`、`README.md`、`frontend/README.md`、`mcp_server/README.md`、`FINAL_DELIVERY_REPORT.md`）：
+下表記錄原本的程式／文件不一致與最終決定（已同步 `API_AND_MCP.md`、`OPERATIONS-P-WORKBENCH.md`、`README.md`、`frontend/README.md`、`mcp_server/README.md`、`FINAL_DELIVERY_REPORT.md`；W5 文件小修已同步 `backend/app/generation/README.md` 與 `scripts/windows/README.md`）：
 
 | 項目 | 修正前 | 最終決定 |
 | --- | --- | --- |
@@ -136,6 +136,6 @@
 | `apply-owner-m0-final.ps1` | W4 文件曾寫 repo 中不存在此檔 | **已更新**：PR #40 已加入 `apply-owner-m0-final.ps1`（M0 final），PR #45 加入 `apply-owner-m0-cleanup.ps1`；本文件與 OPERATIONS 已改為實際存在並記錄其效果。 |
 | tela PATH／模型狀態 | README/OPERATIONS 曾寫「PATH 仍指舊 C: tela」「text_encoders 未補」「P: 仍 symlink」 | **已更新**：M0 final 補齊模型（P: 自包含、無 symlink、`missing_components=[]`）；M0 cleanup 將 Machine/User PATH 改指 P: 工具（新 session `where.exe` 驗證）；但全域 `TELA_*` 未設定，仍需 dot-source `env.ps1`。 |
 | ACL 狀態 | OPERATIONS 曾寫「除 secrets 外其餘寬鬆」 | **已更新**：M0 final 已將整個 `<tela-root>` 收緊（root Protected=True、3 ACE；12 子目錄與 15 巢狀代表僅 user/SYSTEM/Administrators）；`secrets` 未放大。 |
-| `backend/app/generation/README.md` 的 `TELA_ENGINE_URL` 預設 | 寫 `http://127.0.0.1:8080` | **未改（不在本 worker 可改範圍）**：實際 `engine/tela.py` 與 `generation/engines.py` 預設為 `http://127.0.0.1:8765`；`API_AND_MCP.md` 與 `OPERATIONS` 已以 8765 為準，建議後續由 backend owner 修正該 README。 |
-| `scripts/windows/README.md` 的 env 數 | 寫「13+ 個環境變數」 | **未改（不在本 worker 可改範圍）**：`env.ps1` 實際設定 19 個 key；`OPERATIONS` 與 `verify-tools.ps1` 已以 19 為準，建議後續同步。 |
+| `backend/app/generation/README.md` 的 `TELA_ENGINE_URL` 預設 | 寫 `http://127.0.0.1:8080` | **已修正**：改為 `http://127.0.0.1:8765`（與 `engine/tela.py`、`generation/engines.py`、`API_AND_MCP.md`、`OPERATIONS` 一致）；同檔補列 `TELA_API_KEY`／`TELA_API_KEY_HEADER`／`TELA_DOCTOR_EXECUTABLE`／`TELA_ENGINE_DOCTOR`／`TELA_ALLOW_LEGACY_RENDER`／`TELA_CONFIG` 與設定優先序，並修正 `GET /engines` 的 provisional capability 描述（不是全部 `unknown`，HTTP surface features 由 M0 probe 已知）。 |
+| `scripts/windows/README.md` 的 env 數／腳本清單 | 寫「13+ 個環境變數」；檔案清單缺 `deploy-app.ps1`／`probe-tela.ps1`／部署與探測報告；env 表缺 `NODE_COMPILE_CACHE`；ACL／Ollama／M0 模型敘述停留在 item 5／6 之前 | **已修正**：改為 `env.ps1` 實際 **19 個 key**（列表補 `TELA_WORKBENCH_ROOT`、`NODE_COMPILE_CACHE`），`verify-tools.ps1` 說明同步；檔案清單補實際腳本與報告；ACL／Ollama／模型段落更新為 M0 final／cleanup 後狀態（含待驗證的 `TelaOllama` reboot）。 |
 | `frontend/README.md` 的真實 adapter 說明 | 寫「音訊／訓練 adapter 目前皆為 fake」 | **已更新**：改為「預設 fake；W5 可配置 http／command adapter；實際模型未安裝未真跑」，UI 依 metadata 顯示 fake 徽章。 |

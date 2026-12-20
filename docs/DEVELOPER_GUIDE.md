@@ -106,7 +106,7 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 ## 4. 多 agent／worktree 協作
 
 - 本專案以 **Agent A** 多 agent IDE 協作：每個 worker 在獨立 git worktree／分支工作（例：`w4-docs`、`w4-library`、`w4-produce-full`、`w4-ui-library`、`w4-reviews-auto`、`w4-delivery-real`、`w4-deploy-main`、`w5-adapters`、`w5-m0-cleanup`、`w5-final-report`），以 PR 合併到 `main`。
-- 文件工作（W4 Docs／W5 Final docs，agent-b）只修改 `README.md`、`docs/**`、`CONTRIBUTING.md`（W5 另允許必要時 `frontend/README.md` 做文件準確性修正）；**不改** `backend/**`、`frontend/**`、`scripts/**`、`.github/**`。若在文件中發現程式／文件不一致，記錄於 `docs/IMPLEMENTATION_STATUS.md` §5 並在 `worker_done` 回報，不要越權改產品碼（例：`backend/app/generation/README.md` 的 `TELA_ENGINE_URL` 預設仍寫 8080，實際為 8765；`scripts/windows/README.md` 寫 13+ env，實際 19 個）。
+- 文件工作（W4 Docs／W5 Final docs，agent-b）只修改 `README.md`、`docs/**`、`CONTRIBUTING.md`（W5 另允許必要時 `frontend/README.md` 做文件準確性修正）；**不改** `backend/**`、`frontend/**`、`scripts/**`、`.github/**`。若在文件中發現程式／文件不一致，記錄於 `docs/IMPLEMENTATION_STATUS.md` §5 並在 `worker_done` 回報，不要越權改產品碼（例：`backend/app/generation/README.md` 的 `TELA_ENGINE_URL` 預設曾誤寫 8080，實際為 8765；`scripts/windows/README.md` 曾寫 13+ env，實際 19 個；已於 W5 文件小修 PR 修正）。
 - 常見 worktree 邊界（避免互相覆蓋）：
   - backend 模組擁有者：`core`、`pipeline`、`generation`、`reviews`、`delivery`、`audio`／`audio_api`、`training`、`library`、`admin_api`、`production`、`mcp_server` 各自維護其 router／service／tests；跨模組整合（`main.py` 掛載順序、共用表）需協調。
   - 前端：`frontend/src/pages/live/*`、`components/*`、`lib/api.ts`／`backendTypes.ts` 由 UI worker 維護；README 的端點對照表由 UI worker 與 docs 同步（文件衝突時以實際 router 為準）。
