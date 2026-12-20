@@ -49,6 +49,7 @@ SCHEMA = (
         engine TEXT,
         engine_version TEXT,
         checkpoint TEXT,
+        preset TEXT,
         lora_json TEXT NOT NULL DEFAULT '[]',
         sampling_json TEXT NOT NULL DEFAULT '{}',
         refs_json TEXT NOT NULL DEFAULT '[]',
@@ -103,6 +104,8 @@ def init_schema(database: Database) -> None:
         }
         if "sidecar_sha256" not in columns:
             db.execute("ALTER TABLE gen_render ADD COLUMN sidecar_sha256 TEXT")
+        if "preset" not in columns:
+            db.execute("ALTER TABLE gen_render ADD COLUMN preset TEXT")
 
 
 def iso_ts(ts: float | None) -> str | None:
@@ -364,6 +367,33 @@ class CoreJobStore:
                 "UPDATE render SET status='succeeded', path=? WHERE id=?",
                 (result.get("output_path"), rid),
             )
+            attribution = (
+                result.get("attribution")
+                if isinstance(result.get("attribution"), Mapping)
+                else {}
+            )
+            if attribution:
+                observed_checkpoint = attribution.get("checkpoint")
+                observed_preset = attribution.get("preset")
+                observed_lora = attribution.get("lora")
+                lora_json = (
+                    json.dumps(observed_lora)
+                    if isinstance(observed_lora, list) and observed_lora
+                    else "[]"
+                )
+                db.execute(
+                    """UPDATE gen_render SET checkpoint=COALESCE(checkpoint, ?),
+                    preset=COALESCE(preset, ?),
+                    lora_json=CASE WHEN lora_json IS NULL OR lora_json IN ('', '[]')
+                        THEN ? ELSE lora_json END
+                    WHERE id=?""",
+                    (
+                        observed_checkpoint if isinstance(observed_checkpoint, str) else None,
+                        observed_preset if isinstance(observed_preset, str) else None,
+                        lora_json,
+                        rid,
+                    ),
+                )
         elif job.state is JobState.CANCELLED:
             db.execute(
                 "UPDATE gen_render SET status='cancelled', error=?, updated_at=?, finished_at=? WHERE id=?",

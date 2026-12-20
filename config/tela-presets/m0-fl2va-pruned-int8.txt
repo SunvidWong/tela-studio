@@ -1,0 +1,4 @@
+# Tela Studio M0 self-contained preset: FL2VA pruned INT8 checkpoint on P:
+checkpoint=minimax_h3_fl2va_pruned_int8_convrot.safetensors
+lora=none
+spark=on

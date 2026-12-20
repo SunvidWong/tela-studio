@@ -16,6 +16,13 @@ Implementation notes
 --------------------
 * Two-pass EBU R128 ``loudnorm`` (pass 1 analysis with ``print_format=json``,
   pass 2 apply with the measured values and ``linear=true``).
+* Closed-loop target lock: a linear pass can land 0.4-0.9 LU off the target
+  (loudnorm and ``ebur128`` gate 32 kHz dynamic material differently).  When
+  the measured result is compliant (±tolerance) but still more than
+  ``target_lock_lu`` (default 0.5 LU) from the target, a corrective pass
+  re-runs loudnorm with the target shifted by the measured delta; the final
+  attempt falls back to dynamic normalization when needed.  Every pass is
+  recorded in ``attempt_history`` alongside the final value.
 * Near-silent inputs (≤ ``near_silence_lufs``, default -60 LUFS) and very short
   clips (< ``min_duration_sec``, default 0.5 s) are left untouched so the
   noise floor is never boosted.  ``audio=none`` renders never reach this
@@ -68,6 +75,8 @@ ENV_MAX_GAIN_DB = "TELA_AUDIO_MAX_GAIN_DB"
 ENV_MIN_DURATION_SEC = "TELA_AUDIO_MIN_DURATION_SEC"
 ENV_TIMEOUT_SEC = "TELA_AUDIO_MASTER_TIMEOUT_SEC"
 ENV_TOTAL_TIMEOUT_SEC = "TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC"
+ENV_TARGET_LOCK_LU = "TELA_AUDIO_TARGET_LOCK_LU"
+ENV_DYNAMIC_FALLBACK = "TELA_AUDIO_DYNAMIC_FALLBACK"
 
 _NUM = r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|-?(?:inf|infinity)"
 _LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
@@ -191,7 +200,9 @@ class AudioMasteringSettings:
     duration_tolerance_sec: float = 0.1
     timeout_sec: float = 120.0
     total_timeout_sec: float = 300.0
-    max_attempts: int = 2
+    max_attempts: int = 3
+    target_lock_lu: float = 0.5
+    dynamic_fallback: bool = True
     audio_codec: str = "aac"
     audio_bitrate: str = "192k"
     ffmpeg: str | None = None
@@ -236,6 +247,11 @@ class AudioMasteringSettings:
         total_timeout = _finite_float(self.total_timeout_sec)
         if total_timeout is None or total_timeout <= 0:
             raise MasteringError("total_timeout_sec must be > 0")
+        lock = _finite_float(self.target_lock_lu)
+        if lock is None or not (0.0 <= lock <= 10.0):
+            raise MasteringError("target_lock_lu must be between 0 and 10 LU")
+        if not isinstance(self.dynamic_fallback, bool):
+            raise MasteringError("dynamic_fallback must be a bool")
         if isinstance(self.max_attempts, bool) or not isinstance(self.max_attempts, int):
             raise MasteringError("max_attempts must be an integer")
         if not (1 <= self.max_attempts <= 5):
@@ -255,6 +271,7 @@ class AudioMasteringSettings:
         *,
         measured: LoudnessMetrics | Mapping[str, Any] | None = None,
         print_format: str | None = None,
+        linear: bool = True,
     ) -> str:
         """Return a ``loudnorm=...`` filter string (no leading comma)."""
         parts = [
@@ -272,9 +289,11 @@ class AudioMasteringSettings:
                     f"measured_LRA={_fmt(values['loudness_range_lu'])}",
                     f"measured_thresh={_fmt(values['threshold_lufs'])}",
                     f"offset={_fmt(values['target_offset_lu'])}",
-                    "linear=true",
                 ]
             )
+            parts.append("linear=true" if linear else "linear=false")
+        elif not linear:
+            parts.append("linear=false")
         if print_format:
             parts.append(f"print_format={print_format}")
         return ":".join(parts)
@@ -305,6 +324,10 @@ class AudioMasteringSettings:
                 total_timeout_sec=_env_float(
                     env, ENV_TOTAL_TIMEOUT_SEC, 300.0, minimum=0.1, maximum=7200.0
                 ),
+                target_lock_lu=_env_float(
+                    env, ENV_TARGET_LOCK_LU, 0.5, minimum=0.0, maximum=10.0
+                ),
+                dynamic_fallback=_env_bool(env, ENV_DYNAMIC_FALLBACK, True),
                 data_root=resolved_root,
             )
         except MasteringError:
@@ -416,8 +439,14 @@ class AudioMasteringResult:
     after: LoudnessMetrics | None = None
     loudnorm_input: LoudnessMetrics | None = None
     normalization_type: str | None = None
+    normalization_requested: str | None = None
+    final_lufs: float | None = None
+    final_true_peak_db: float | None = None
+    target_delta_lu: float | None = None
+    target_locked: bool | None = None
     required_gain_db: float | None = None
     attempts: int = 0
+    attempt_history: tuple[Mapping[str, Any], ...] = ()
     method: str = "ebur128+loudnorm"
     duration_before_sec: float | None = None
     duration_after_sec: float | None = None
@@ -460,8 +489,20 @@ class AudioMasteringResult:
             doc["loudnorm_input"] = self.loudnorm_input.to_dict()
         if self.normalization_type is not None:
             doc["normalization_type"] = self.normalization_type
+        if self.normalization_requested is not None:
+            doc["normalization_requested"] = self.normalization_requested
+        if self.final_lufs is not None:
+            doc["final_lufs"] = self.final_lufs
+        if self.final_true_peak_db is not None:
+            doc["final_true_peak_db"] = self.final_true_peak_db
+        if self.target_delta_lu is not None:
+            doc["target_delta_lu"] = self.target_delta_lu
+        if self.target_locked is not None:
+            doc["target_locked"] = self.target_locked
         if self.required_gain_db is not None:
             doc["required_gain_db"] = self.required_gain_db
+        if self.attempt_history:
+            doc["attempt_history"] = [dict(entry) for entry in self.attempt_history]
         if self.commands:
             doc["commands"] = [list(command) for command in self.commands]
         return doc
@@ -581,13 +622,14 @@ def build_loudnorm_apply_command(
     input_path: str | os.PathLike[str],
     output_path: str | os.PathLike[str],
     settings: AudioMasteringSettings,
-    measured: LoudnessMetrics,
+    measured: LoudnessMetrics | Mapping[str, Any] | None = None,
     *,
     sample_rate: int | None = None,
     duration_sec: float | None = None,
     has_video: bool = True,
     ffmpeg: str = "ffmpeg",
     output_format: str = "mp4",
+    linear: bool = True,
 ) -> list[str]:
     """Build the pass-2 apply command (video copy + loudnorm audio encode)."""
     argv: list[str] = [
@@ -606,7 +648,11 @@ def build_loudnorm_apply_command(
     argv.extend(
         [
             "-af",
-            settings.loudnorm_filter(measured=measured, print_format="summary"),
+            settings.loudnorm_filter(
+                measured=measured if linear else None,
+                print_format="summary",
+                linear=linear,
+            ),
             "-c:a",
             settings.audio_codec,
             "-b:a",
@@ -1347,10 +1393,21 @@ def master_media_loudness(
             commands=tuple(commands),
         )
 
+    lock_lu = min(
+        float(resolved_settings.target_lock_lu),
+        float(resolved_settings.tolerance_lu),
+    )
+    if resolved_settings.dynamic_fallback and resolved_settings.max_attempts >= 3:
+        planned_modes = ["linear"] * (resolved_settings.max_attempts - 1) + ["dynamic"]
+    else:
+        planned_modes = ["linear"] * resolved_settings.max_attempts
+    force_dynamic = False
     attempt_settings = resolved_settings
     last_after: LoudnessMetrics | None = None
     last_after_probe: MediaProbe | None = None
     last_normalization_type: str | None = None
+    last_requested_type: str | None = None
+    attempt_history: list[dict[str, Any]] = []
     attempts = 0
     temp_path: Path | None = None
     try:
@@ -1382,16 +1439,22 @@ def master_media_loudness(
             )
             if temp_path.exists():
                 temp_path.unlink()
+            requested_mode = (
+                "dynamic" if force_dynamic else planned_modes[attempt - 1]
+            )
+            linear_pass = requested_mode == "linear"
+            last_requested_type = requested_mode
             apply_command = build_loudnorm_apply_command(
                 target,
                 temp_path,
                 attempt_settings,
-                loudnorm_metrics,
+                loudnorm_metrics if linear_pass else None,
                 sample_rate=before_probe.sample_rate or 48000,
                 duration_sec=duration,
                 has_video=before_probe.has_video,
                 ffmpeg=ffmpeg_bin,
                 output_format="mp4",
+                linear=linear_pass,
             )
             commands.append(tuple(apply_command))
             apply_run = run_command(apply_command, timeout=timeout, cwd=str(target.parent))
@@ -1484,11 +1547,48 @@ def master_media_loudness(
             )
             last_after = after_typed
             last_after_probe = after_probe
-            if (
-                _compliant(after_metrics, resolved_settings)
-                and after_probe.duration_sec is not None
-                and abs(after_probe.duration_sec - duration) <= resolved_settings.duration_tolerance_sec + 1e-6
-            ):
+            after_lufs = _finite_float(after_metrics.integrated_lufs)
+            after_peak = _finite_float(after_metrics.true_peak_db)
+            delta_lu = (
+                resolved_settings.target_lufs - after_lufs
+                if after_lufs is not None
+                else None
+            )
+            compliant = _compliant(after_metrics, resolved_settings)
+            duration_ok = (
+                after_probe.duration_sec is not None
+                and abs(after_probe.duration_sec - duration)
+                <= resolved_settings.duration_tolerance_sec + 1e-6
+            )
+            target_locked = bool(
+                after_lufs is not None
+                and abs(after_lufs - resolved_settings.target_lufs) <= lock_lu + 1e-6
+                and after_peak is not None
+                and after_peak <= resolved_settings.true_peak_db + 1e-6
+            )
+            accept = bool(
+                compliant
+                and duration_ok
+                and (target_locked or attempt >= resolved_settings.max_attempts)
+            )
+            attempt_history.append(
+                {
+                    "attempt": attempt,
+                    "requested_normalization_type": requested_mode,
+                    "normalization_type": last_normalization_type,
+                    "target_lufs": attempt_settings.target_lufs,
+                    "true_peak_margin_db": attempt_settings.true_peak_margin_db,
+                    "integrated_lufs": after_lufs,
+                    "true_peak_db": after_peak,
+                    "loudness_range_lu": _finite_float(after_metrics.loudness_range_lu),
+                    "delta_lu": round(delta_lu, 4) if delta_lu is not None else None,
+                    "within_tolerance": compliant,
+                    "duration_ok": duration_ok,
+                    "target_locked": target_locked,
+                    "accepted": accept,
+                }
+            )
+            if accept:
                 if is_cancelled():
                     return replace(
                         base,
@@ -1505,7 +1605,13 @@ def master_media_loudness(
                     status="normalized",
                     after=after_typed,
                     normalization_type=last_normalization_type,
+                    normalization_requested=requested_mode,
+                    final_lufs=after_lufs,
+                    final_true_peak_db=after_peak,
+                    target_delta_lu=round(delta_lu, 4) if delta_lu is not None else None,
+                    target_locked=target_locked,
                     attempts=attempts,
+                    attempt_history=tuple(attempt_history),
                     duration_after_sec=after_probe.duration_sec,
                     frames_after=after_probe.frame_count,
                     sample_rate=after_probe.sample_rate or before_probe.sample_rate,
@@ -1517,22 +1623,32 @@ def master_media_loudness(
             temp_path = None
             if attempt >= resolved_settings.max_attempts:
                 break
-            # One corrective retry: nudge the target and/or true-peak margin
-            # based on the measured output before giving up.
+            # Closed-loop correction: when the result is within tolerance but
+            # more than target_lock_lu from the target (the reported linear
+            # loudnorm undershoot), retry with the target shifted by the
+            # measured delta; the final attempt falls back to dynamic.
+            next_mode = (
+                planned_modes[attempt]
+                if attempt < len(planned_modes)
+                else requested_mode
+            )
+            if force_dynamic:
+                next_mode = "dynamic"
+            if last_normalization_type == "dynamic" and requested_mode == "linear":
+                # loudnorm declined the linear pass on its own: keep dynamic
+                # for the correction instead of asking for linear again.
+                next_mode = "dynamic"
+                force_dynamic = True
             next_settings = attempt_settings
-            after_lufs = _finite_float(after_metrics.integrated_lufs)
-            if after_lufs is not None:
-                delta = resolved_settings.target_lufs - after_lufs
-                if abs(delta) > 0.05:
-                    new_target = max(-70.0, min(-5.0, attempt_settings.target_lufs + delta))
-                    if abs(new_target - attempt_settings.target_lufs) > 1e-6:
-                        next_settings = replace(next_settings, target_lufs=new_target)
-            after_peak = _finite_float(after_metrics.true_peak_db)
+            if delta_lu is not None and abs(delta_lu) > 0.05:
+                new_target = max(-70.0, min(-5.0, attempt_settings.target_lufs + delta_lu))
+                if abs(new_target - attempt_settings.target_lufs) > 1e-6:
+                    next_settings = replace(next_settings, target_lufs=new_target)
             if after_peak is not None and after_peak > resolved_settings.true_peak_db + 1e-6:
                 excess = after_peak - resolved_settings.true_peak_db
                 new_margin = min(10.0, attempt_settings.true_peak_margin_db + excess + 0.2)
                 next_settings = replace(next_settings, true_peak_margin_db=new_margin)
-            if next_settings == attempt_settings:
+            if next_settings == attempt_settings and next_mode == requested_mode:
                 break
             attempt_settings = next_settings
     finally:
@@ -1542,6 +1658,17 @@ def master_media_loudness(
             except OSError:
                 pass
 
+    last_lufs = _finite_float(last_after.integrated_lufs) if last_after else None
+    last_peak = _finite_float(last_after.true_peak_db) if last_after else None
+    final_delta = (
+        resolved_settings.target_lufs - last_lufs if last_lufs is not None else None
+    )
+    final_locked = bool(
+        last_lufs is not None
+        and abs(last_lufs - resolved_settings.target_lufs) <= lock_lu + 1e-6
+        and last_peak is not None
+        and last_peak <= resolved_settings.true_peak_db + 1e-6
+    )
     return replace(
         base,
         status="error",
@@ -1553,7 +1680,13 @@ def master_media_loudness(
         ),
         after=last_after,
         normalization_type=last_normalization_type,
+        normalization_requested=last_requested_type,
+        final_lufs=last_lufs,
+        final_true_peak_db=last_peak,
+        target_delta_lu=round(final_delta, 4) if final_delta is not None else None,
+        target_locked=final_locked,
         attempts=attempts,
+        attempt_history=tuple(attempt_history),
         duration_after_sec=last_after_probe.duration_sec if last_after_probe else None,
         frames_after=last_after_probe.frame_count if last_after_probe else None,
         commands=tuple(commands),

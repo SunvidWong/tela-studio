@@ -50,12 +50,26 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
 * **Render records & sidecars** — every version is a row in `gen_render` (also
   mirrored into core `render` for review contracts) plus a generation sidecar
   `<data_root>/renders/<render_id>.sidecar.json` written atomically after the
-  engine finishes (engine id/type/version, checkpoint, LoRA, sampling, seed,
-  provider/model if given, elapsed, output, engine sidecar, spec hash, prompt).
+  engine finishes (engine id/type/version, preset, checkpoint, LoRA
+  name+weight, sampling, seed, provider/model if given, elapsed, output,
+  engine sidecar, spec hash, prompt). `preset` is an optional request/provenance
+  field (`gen_render.preset`, inherited by retakes); when the request omits
+  checkpoint/preset/LoRA, observable values from the engine response (`model`
+  safetensors filename, `preset`, `loras`) fill the sidecar and render record.
   The engine's own sidecar `<render_id>.json` and output stay untouched.
   Retakes / new versions never overwrite old files; old records are flagged
   `stale` (`superseded`, or `first_frame_replaced` for videos when a new first
   frame is submitted) with `superseded_by`.
+* **Reference refs are stored as digests** — large `data:` URIs in `refs` are
+  decoded into content-addressed blobs under `<data_root>/renders/refs/`
+  (`<sha256>.bin` + `<sha256>.json`).  `gen_render.refs_json`, the sidecar and
+  the job payload keep only a compact descriptor
+  (`{type, sha256, bytes, content_type, filename, chars}`) or a
+  `refstore://<sha256>` token; `app.engine.refs.resolve_refs()` rebuilds the
+  data URI right before the engine call (short non-data refs stay strings).
+  HTTP `tela serve` refs must be data URIs; local Windows paths are rejected by
+  the engine (`local file paths are not allowed over HTTP for refs`) — see
+  `docs/API_AND_MCP.md` §4.3.
 * **Seed lineage** — explicit seeds are honoured; retakes derive `base.seed + 1`
   and skip any seed already used for the shot; omitted seeds are derived
   deterministically from the render id.
@@ -88,7 +102,13 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
   decisions use `ebur128=peak=true` (same dialect as QA L1); the result is
   recorded in the render sidecar and job result under `audio_mastering`
   (status/reason/before/after/loudnorm_input/normalization_type/required_gain_db/
-  attempts). `audio=none`, near-silence (≤ -60 LUFS), required gain above
+  attempts/attempt_history).  A linear pass that is inside ±1 LU but more than
+  `TELA_AUDIO_TARGET_LOCK_LU` (0.5 LU) from the target triggers a closed-loop
+  corrective pass with the target shifted by the measured delta; the last of
+  `max_attempts=3` falls back to dynamic (`linear=false`, no `measured_*`).
+  Results also carry `normalization_requested`, `final_lufs`,
+  `final_true_peak_db`, `target_delta_lu` and `target_locked`.
+  `audio=none`, near-silence (≤ -60 LUFS), required gain above
   `max_gain_db` (default 30 dB, e.g. quiet noise floors), clips shorter than
   0.5 s, video without audio and already-compliant files are skipped without
   touching the file; tool/target failures are recorded as `status=error` with
@@ -116,6 +136,7 @@ The scheduler runner is **off by default** (no infinite loop in tests).
 | `TELA_AUDIO_TARGET_LUFS` / `TELA_AUDIO_TRUE_PEAK_DB` | `-16` / `-1` | Integrated loudness target / true peak ceiling for exported render audio |
 | `TELA_AUDIO_LRA` / `TELA_AUDIO_TOLERANCE_LU` | `11` / `1` | loudnorm LRA parameter and accepted loudness tolerance (LU) |
 | `TELA_AUDIO_TRUE_PEAK_MARGIN_DB` | `0.5` | Encoder headroom subtracted from the true-peak target (internal loudnorm TP) |
+| `TELA_AUDIO_TARGET_LOCK_LU` / `TELA_AUDIO_DYNAMIC_FALLBACK` | `0.5` / on | Target-lock distance that triggers a closed-loop correction pass; allow the last attempt to fall back to dynamic |
 | `TELA_AUDIO_SILENCE_SKIP_LUFS` / `TELA_AUDIO_MIN_DURATION_SEC` | `-60` / `0.5` | Skip near-silent / too-short clips so noise floors are not boosted |
 | `TELA_AUDIO_MAX_GAIN_DB` | `30` | Skip with `gain_limit_exceeded` when the required gain exceeds this ceiling |
 | `TELA_AUDIO_MASTER_TIMEOUT_SEC` / `TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC` | `120` / `300` | Per-ffmpeg/ffprobe and total mastering timeout (seconds) |

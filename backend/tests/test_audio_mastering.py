@@ -116,6 +116,9 @@ def test_default_settings_match_project_target():
     assert settings.near_silence_lufs == -60.0
     assert settings.max_gain_db == 30.0
     assert settings.total_timeout_sec == 300.0
+    assert settings.max_attempts == 3
+    assert settings.target_lock_lu == 0.5
+    assert settings.dynamic_fallback is True
 
 
 def test_settings_from_env_and_validation(monkeypatch):
@@ -127,12 +130,16 @@ def test_settings_from_env_and_validation(monkeypatch):
     monkeypatch.setenv("TELA_AUDIO_MAX_GAIN_DB", "20")
     monkeypatch.setenv("TELA_AUDIO_MIN_DURATION_SEC", "0.75")
     monkeypatch.setenv("TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC", "45")
+    monkeypatch.setenv("TELA_AUDIO_TARGET_LOCK_LU", "0.75")
+    monkeypatch.setenv("TELA_AUDIO_DYNAMIC_FALLBACK", "off")
     custom = AudioMasteringSettings.from_env(data_root="/tmp/data")
     assert custom.enabled is False
     assert custom.target_lufs == -20.0 and custom.true_peak_db == -2.0
     assert custom.effective_true_peak_db == -2.25
     assert custom.near_silence_lufs == -65.0 and custom.min_duration_sec == 0.75
     assert custom.max_gain_db == 20.0 and custom.total_timeout_sec == 45.0
+    assert custom.target_lock_lu == 0.75
+    assert custom.dynamic_fallback is False
     assert custom.data_root == "/tmp/data"
 
     # Invalid env values fall back to the project defaults.
@@ -151,6 +158,10 @@ def test_settings_from_env_and_validation(monkeypatch):
         AudioMasteringSettings(max_gain_db=-1.0)
     with pytest.raises(MasteringError):
         AudioMasteringSettings(total_timeout_sec=0.0)
+    with pytest.raises(MasteringError):
+        AudioMasteringSettings(target_lock_lu=-0.1)
+    with pytest.raises(MasteringError):
+        AudioMasteringSettings(dynamic_fallback="yes")  # type: ignore[arg-type]
 
 
 def test_parse_loudnorm_json_and_ebur128_summary():
@@ -251,6 +262,31 @@ def test_build_commands_are_two_pass_stream_copy(tmp_path):
 
     verify = " ".join(build_ebur128_measure_command(dst, ffmpeg="ffmpeg"))
     assert "ebur128=peak=true" in verify and "-map 0:a:0" in verify
+
+    dynamic_argv = build_loudnorm_apply_command(
+        src,
+        dst,
+        settings,
+        None,
+        sample_rate=32000,
+        duration_sec=10.125,
+        has_video=True,
+        ffmpeg="ffmpeg",
+        linear=False,
+    )
+    dynamic = " ".join(dynamic_argv)
+    assert "loudnorm=I=-16:TP=-1.5:LRA=11:linear=false:print_format=summary" in dynamic
+    assert "measured_" not in dynamic and "offset=" not in dynamic
+    assert "linear=true" not in dynamic
+
+    # Dynamic mode must ignore measured_* even if a caller passes them.
+    dynamic_with_measured = " ".join(
+        build_loudnorm_apply_command(
+            src, dst, settings, metrics, ffmpeg="ffmpeg", linear=False
+        )
+    )
+    assert "linear=false" in dynamic_with_measured
+    assert "measured_I=" not in dynamic_with_measured
 
 
 # ---------------------------------------------------------------------------
@@ -755,6 +791,140 @@ def test_retry_branch_adjusts_target_and_succeeds(tmp_path, monkeypatch):
 
 
 @real_ffmpeg
+def test_linear_undershoot_triggers_closed_loop_correction_pass(tmp_path, monkeypatch):
+    """Issue #58: a linear pass at -16.7 (inside ±1, 0.7 low) is re-run closed-loop."""
+    clip = _make_clip(
+        tmp_path / "linear.mp4",
+        duration=2.0,
+        audio_filter="pan=stereo|c0=c0|c1=c0",
+    )
+    real_ebur = mastering._measure_ebur128
+    temp_calls = {"count": 0}
+
+    def fake_ebur(ffmpeg_bin, path, *, settings, env, timeout_sec=None):
+        if ".master-" in path.name:
+            temp_calls["count"] += 1
+            lufs = -16.7 if temp_calls["count"] == 1 else -16.0
+            return (
+                LoudnessMetrics(
+                    integrated_lufs=lufs,
+                    true_peak_db=-1.6,
+                    loudness_range_lu=5.0,
+                    method="ebur128",
+                ),
+                None,
+                [ffmpeg_bin, "ebur128", str(path)],
+            )
+        return real_ebur(
+            ffmpeg_bin,
+            path,
+            settings=settings,
+            env=env,
+            timeout_sec=timeout_sec,
+        )
+
+    monkeypatch.setattr(mastering, "_measure_ebur128", fake_ebur)
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "normalized", result.to_dict()
+    assert result.attempts == 2
+    assert result.normalization_type == "linear"
+    assert result.normalization_requested == "linear"
+    assert result.final_lufs == pytest.approx(-16.0)
+    assert result.final_true_peak_db == pytest.approx(-1.6)
+    assert result.target_delta_lu == pytest.approx(0.0)
+    assert result.target_locked is True
+    history = [dict(entry) for entry in result.attempt_history]
+    assert [entry["attempt"] for entry in history] == [1, 2]
+    assert history[0]["requested_normalization_type"] == "linear"
+    assert history[0]["integrated_lufs"] == pytest.approx(-16.7)
+    assert history[0]["delta_lu"] == pytest.approx(0.7)
+    assert history[0]["within_tolerance"] is True
+    assert history[0]["target_locked"] is False
+    assert history[0]["accepted"] is False
+    assert history[1]["requested_normalization_type"] == "linear"
+    assert history[1]["target_lufs"] == pytest.approx(-15.3)
+    assert history[1]["accepted"] is True
+    apply_commands = [
+        " ".join(command)
+        for command in result.commands
+        if "-af" in command and any("loudnorm=I=" in part for part in command)
+    ]
+    assert any("loudnorm=I=-15.3" in command for command in apply_commands)
+    assert any("linear=true" in command for command in apply_commands)
+    payload = result.to_dict()
+    assert payload["attempt_history"][1]["target_lufs"] == pytest.approx(-15.3)
+    assert payload["final_lufs"] == pytest.approx(-16.0)
+    assert not list(tmp_path.glob(".*master*"))
+
+
+@real_ffmpeg
+def test_exhausted_linear_correction_falls_back_to_dynamic(tmp_path, monkeypatch):
+    """Default max_attempts=3: linear, corrected linear, then dynamic fallback."""
+    clip = _make_clip(
+        tmp_path / "linear.mp4",
+        duration=2.0,
+        audio_filter="pan=stereo|c0=c0|c1=c0",
+    )
+    real_ebur = mastering._measure_ebur128
+    temp_calls = {"count": 0}
+
+    def fake_ebur(ffmpeg_bin, path, *, settings, env, timeout_sec=None):
+        if ".master-" in path.name:
+            temp_calls["count"] += 1
+            lufs = -16.5 if temp_calls["count"] >= 3 else -16.8
+            return (
+                LoudnessMetrics(
+                    integrated_lufs=lufs,
+                    true_peak_db=-1.6,
+                    loudness_range_lu=5.0,
+                    method="ebur128",
+                ),
+                None,
+                [ffmpeg_bin, "ebur128", str(path)],
+            )
+        return real_ebur(
+            ffmpeg_bin,
+            path,
+            settings=settings,
+            env=env,
+            timeout_sec=timeout_sec,
+        )
+
+    monkeypatch.setattr(mastering, "_measure_ebur128", fake_ebur)
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "normalized", result.to_dict()
+    assert result.attempts == 3
+    assert result.normalization_requested == "dynamic"
+    assert result.normalization_type in ("linear", "dynamic")
+    history = [dict(entry) for entry in result.attempt_history]
+    assert [entry["requested_normalization_type"] for entry in history] == [
+        "linear",
+        "linear",
+        "dynamic",
+    ]
+    assert history[1]["target_lufs"] == pytest.approx(-15.2)
+    assert history[2]["target_lufs"] == pytest.approx(-14.4)
+    assert history[2]["accepted"] is True
+    dynamic_commands = [
+        command
+        for command in result.commands
+        if "-af" in command and any("linear=false" in part for part in command)
+    ]
+    assert len(dynamic_commands) == 1
+    joined = " ".join(dynamic_commands[0])
+    assert "measured_I=" not in joined and "linear=false" in joined
+    assert not list(tmp_path.glob(".*master*"))
+
+
+@real_ffmpeg
 def test_target_not_met_after_retries_preserves_original_and_cleans_temp(tmp_path, monkeypatch):
     clip = _make_clip(tmp_path / "quiet.mp4", duration=2.0)
     before = clip.read_bytes()
@@ -1082,8 +1252,15 @@ def test_generation_render_masters_audio_before_success_and_sidecar(generation_e
     assert mastering["status"] == "normalized", mastering
     assert mastering["before"]["integrated_lufs"] < -30.0
     assert mastering["after"]["true_peak_db"] <= -1.0
+    assert mastering["final_lufs"] == pytest.approx(mastering["after"]["integrated_lufs"])
+    assert mastering["final_true_peak_db"] == pytest.approx(
+        mastering["after"]["true_peak_db"]
+    )
+    assert mastering["normalization_requested"] in ("linear", "dynamic")
+    assert mastering["attempt_history"] and mastering["attempt_history"][-1]["accepted"] is True
     stored = env.runtime.store.get(job_id)
     assert stored.result["audio_mastering"]["status"] == "normalized"
+    assert stored.result["audio_mastering"]["attempt_history"]
     measured = _assert_meets_target(output)
     assert measured["true_peak_db"] <= -1.0
     # Original quiet engine fixture is untouched.

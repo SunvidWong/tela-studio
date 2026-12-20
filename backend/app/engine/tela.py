@@ -549,7 +549,7 @@ def build_image_payload(spec: RenderSpec) -> dict[str, Any]:
     if spec.seed is not None:
         payload["seed"] = spec.seed
     for key, value in extra.items():
-        if key in _INTERNAL_EXTRA_KEYS or value is None:
+        if key in _INTERNAL_EXTRA_KEYS or key == "preset" or value is None:
             continue
         payload[key] = value
     return payload
@@ -597,7 +597,13 @@ def build_video_payload(spec: RenderSpec) -> dict[str, Any]:
     if spec.checkpoint:
         payload["checkpoint"] = spec.checkpoint
     for key, value in (spec.extra or {}).items():
-        if key in _INTERNAL_EXTRA_KEYS or key in ("lora_modes", "lora_mode", "audio_window", "audio_range"):
+        if key in _INTERNAL_EXTRA_KEYS or key in (
+            "lora_modes",
+            "lora_mode",
+            "audio_window",
+            "audio_range",
+            "preset",
+        ):
             continue
         if value is not None:
             payload[key] = value
@@ -1494,6 +1500,12 @@ class TelaAdapter:
         started = time.monotonic()
         img = self.generate_image(spec)
         base_meta = {"image": img.metadata(), "endpoint": "/v1/images/generations"}
+        raw = img.raw if isinstance(img.raw, Mapping) else {}
+        model_name = raw.get("model")
+        if isinstance(model_name, str) and model_name.strip():
+            base_meta["model"] = model_name.strip()
+            if model_name.strip().lower().endswith(".safetensors"):
+                base_meta["checkpoint"] = model_name.strip()
         if not img.ok:
             return RenderResult(
                 success=False,
@@ -1591,6 +1603,18 @@ class TelaAdapter:
                 "video": dict(final.raw),
                 "endpoint": "/v1/videos",
             }
+            raw_job = final.raw if isinstance(final.raw, Mapping) else {}
+            model_name = raw_job.get("model")
+            if isinstance(model_name, str) and model_name.strip():
+                meta["model"] = model_name.strip()
+                if model_name.strip().lower().endswith(".safetensors"):
+                    meta["checkpoint"] = model_name.strip()
+            lora_value = raw_job.get("lora") or raw_job.get("loras")
+            if lora_value:
+                meta["lora"] = lora_value
+            preset_value = raw_job.get("preset")
+            if isinstance(preset_value, str) and preset_value.strip():
+                meta["preset"] = preset_value.strip()
             if final.local_cancelled:
                 return RenderResult(
                     success=False,
@@ -1775,6 +1799,8 @@ class TelaCliAdapter:
         else:
             cmd += ["--audio", format_audio_arg(spec)]
         extra = spec.extra or {}
+        if spec.preset and not extra.get("preset"):
+            cmd += ["--preset", spec.preset]
         lora_modes = extra.get("lora_modes")
         global_lora_mode = extra.get("lora_mode")
         for name, weight in spec.lora:

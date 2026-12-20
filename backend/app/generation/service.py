@@ -22,6 +22,7 @@ from app.core import events
 from app.core.auth import Principal
 from app.core.errors import Error
 from app.engine.base import AudioMode, CancelToken, RenderResult, RenderSpec
+from app.engine.refs import RefError, materialize_refs
 from app.jobs.gpu import RENDER_TAG, LeaseRequest
 from app.jobs.models import (
     TERMINAL,
@@ -321,6 +322,11 @@ class GenerationService:
             # succeeded sidecar and do not leave an "applied" mastering result.
             return None
         doc = self._sidecar_doc(render, job, result, audio_mastering=mastering)
+        attribution = {
+            "preset": doc.get("preset"),
+            "checkpoint": doc.get("checkpoint"),
+            "lora": doc.get("lora") or [],
+        }
         artifact = self._write_sidecar(path, doc)
         if artifact is None:
             raise SidecarError(f"sidecar writer returned no artifact for {path}")
@@ -343,6 +349,7 @@ class GenerationService:
             existed=existed,
             service=self,
             audio_mastering=mastering,
+            extra_updates={"attribution": attribution},
         )
         if self._cancel_pending(job, cancel):
             # Cancellation landed while the sidecar was written: roll it back
@@ -454,6 +461,70 @@ class GenerationService:
             and doc.get("status") == "succeeded"
         )
 
+    @staticmethod
+    def _result_attribution(result: RenderResult) -> dict[str, Any]:
+        """Extract preset/checkpoint/LoRA provenance from engine metadata."""
+        meta = result.metadata if isinstance(result.metadata, Mapping) else {}
+        sources: list[Mapping[str, Any]] = [meta]
+        for key in ("video", "job", "image", "result", "raw"):
+            value = meta.get(key)
+            if isinstance(value, Mapping):
+                sources.append(value)
+        preset: str | None = None
+        checkpoint: str | None = None
+        lora: Any = None
+        for source in sources:
+            if preset is None:
+                candidate = source.get("preset") or source.get("preset_name")
+                if isinstance(candidate, str) and candidate.strip():
+                    preset = candidate.strip()
+            if checkpoint is None:
+                for key in ("checkpoint", "checkpoint_file"):
+                    candidate = source.get(key)
+                    if isinstance(candidate, str) and candidate.strip():
+                        checkpoint = candidate.strip()
+                        break
+                if checkpoint is None:
+                    candidate = source.get("model")
+                    if (
+                        isinstance(candidate, str)
+                        and candidate.strip().lower().endswith(".safetensors")
+                    ):
+                        checkpoint = candidate.strip()
+            if lora is None:
+                candidate = source.get("lora") or source.get("loras")
+                if isinstance(candidate, list) and candidate:
+                    lora = candidate
+        return {"preset": preset, "checkpoint": checkpoint, "lora": lora}
+
+    @staticmethod
+    def _normalize_lora(value: Any) -> list[dict[str, Any]]:
+        """Normalise engine-reported LoRA entries to ``{name, weight}``."""
+        entries: list[dict[str, Any]] = []
+        if not isinstance(value, list):
+            return entries
+        for item in value:
+            if isinstance(item, Mapping):
+                name = item.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                weight_raw = item.get("weight", 1.0)
+                try:
+                    weight = float(weight_raw)
+                except (TypeError, ValueError):
+                    weight = 1.0
+                entries.append({"name": name.strip(), "weight": weight})
+            elif isinstance(item, str) and item.strip():
+                name, _, rest = item.strip().partition(":")
+                weight = 1.0
+                if rest:
+                    try:
+                        weight = float(rest.split(":", 1)[0])
+                    except ValueError:
+                        weight = 1.0
+                entries.append({"name": name, "weight": weight})
+        return entries
+
     def _sidecar_doc(
         self,
         render: Mapping[str, Any],
@@ -464,6 +535,10 @@ class GenerationService:
     ) -> dict[str, Any]:
         meta = dict(result.metadata or {})
         entry = self.rt.engines.entries.get(render.get("engine") or "")
+        attribution = self._result_attribution(result)
+        checkpoint = render.get("checkpoint") or attribution.get("checkpoint")
+        preset = render.get("preset") or attribution.get("preset")
+        lora = render.get("lora") or self._normalize_lora(attribution.get("lora"))
         doc = {
             "schema": "tela.render.sidecar/1",
             "render_id": render["id"],
@@ -479,8 +554,9 @@ class GenerationService:
                 "type": entry.type if entry else "unknown",
                 "version": render.get("engine_version") or meta.get("version"),
             },
-            "checkpoint": render.get("checkpoint"),
-            "lora": render.get("lora") or [],
+            "preset": preset,
+            "checkpoint": checkpoint,
+            "lora": lora,
             "sampling": render.get("sampling") or {},
             "refs": render.get("refs") or [],
             "seed": render.get("seed"),
@@ -635,6 +711,7 @@ class GenerationService:
                 fps=body.fps,
                 engine=body.engine,
                 checkpoint=body.checkpoint,
+                preset=body.preset,
                 lora=body.lora,
                 sampling=body.sampling,
                 refs=body.refs,
@@ -675,6 +752,7 @@ class GenerationService:
                 fps=body.fps,
                 engine=body.engine,
                 checkpoint=body.checkpoint,
+                preset=body.preset,
                 lora=body.lora,
                 sampling=body.sampling,
                 refs=body.refs,
@@ -729,6 +807,7 @@ class GenerationService:
             checkpoint = (
                 body.checkpoint if body.checkpoint is not None else base.get("checkpoint")
             )
+            preset = body.preset if body.preset is not None else base.get("preset")
             if body.lora:
                 lora = body.lora
             else:
@@ -748,6 +827,7 @@ class GenerationService:
                 fps=body.fps,
                 engine=engine,
                 checkpoint=checkpoint,
+                preset=preset,
                 lora=lora,
                 sampling=sampling,
                 refs=refs,
@@ -805,9 +885,10 @@ class GenerationService:
         fps: float | None,
         engine: str,
         checkpoint: str | None,
+        preset: str | None,
         lora: list[LoraSpec],
         sampling: Mapping[str, Any],
-        refs: list[str],
+        refs: list[Any],
         audio_mode: str,
         audio_path: str | None,
         provider: str | None,
@@ -837,6 +918,17 @@ class GenerationService:
             ).fetchone()[0]
         render_id = "r_" + uuid.uuid4().hex[:12]
         job_id = "job_" + uuid.uuid4().hex[:12]
+        try:
+            ref_tokens, stored_refs = materialize_refs(
+                refs, root=self.rt.output_dir / "refs"
+            )
+        except RefError as exc:
+            raise Error(
+                "invalid_input",
+                422,
+                fields=["refs"],
+                reason=str(exc),
+            ) from None
         if seed is None:
             seed = int(hashlib.sha256(render_id.encode()).hexdigest()[:8], 16)
         vram_mb, gpu_mode, preemptible = self._gpu_fields(render_type, gpu)
@@ -858,7 +950,7 @@ class GenerationService:
             )
         spec = RenderSpec(
             prompt=prompt,
-            refs=tuple(refs),
+            refs=ref_tokens,
             frames=frames,
             fps=fps,
             seed=seed,
@@ -867,6 +959,7 @@ class GenerationService:
             lora=tuple((item.name, item.weight) for item in lora),
             sampling=dict(sampling or {}),
             checkpoint=checkpoint,
+            preset=preset,
             output_dir=str(self.rt.output_dir),
             output_name=render_id,
             extra={"render_id": render_id, "render_type": render_type},
@@ -909,9 +1002,9 @@ class GenerationService:
         lora_doc = [item.model_dump(mode="json") for item in lora]
         db.execute(
             """INSERT INTO gen_render(id,shot_id,series_id,type,version,job_id,prompt,seed,
-            frames,fps,engine,engine_version,checkpoint,lora_json,sampling_json,refs_json,
+            frames,fps,engine,engine_version,checkpoint,preset,lora_json,sampling_json,refs_json,
             provider,model,audio_mode,audio_path,status,stale,sidecar_path,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 render_id,
                 shot_id,
@@ -926,9 +1019,10 @@ class GenerationService:
                 entry.id,
                 None,
                 checkpoint,
+                preset,
                 json.dumps(lora_doc),
                 json.dumps(dict(sampling or {})),
-                json.dumps(list(refs)),
+                json.dumps(stored_refs),
                 provider,
                 model,
                 audio_mode,

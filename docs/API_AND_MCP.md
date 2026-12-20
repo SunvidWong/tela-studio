@@ -150,7 +150,7 @@
 | POST | `/engines/{engine_id}/free` | produce\|admin | 呼叫 `adapter.free()` 釋放顯存 |
 | POST | `/shots/{shot_id}/render` | produce | 提交鏡頭生成（`type` `first_frame`／`video`；202 job＋render）(k)；送出前先過 Q0 gate（`generation/prompt_gate.py`：pipeline 工作單被 Q0 擋下回 409 `q0_blocked`；缺提示詞回 422 `prompt_required`） |
 | POST | `/shots/{shot_id}/retake` | produce | 重做（新版本＋新 seed；舊 render 標 stale）(k) |
-| POST | `/renders` | produce | 自由生成（無 shot 綁定；202）(k) |
+| POST | `/renders` | produce | 自由生成（無 shot 綁定；202）(k)；`preset` 為歸因欄位、`refs` data URI 會轉 digest 儲存（見下方） |
 | GET | `/renders/{render_id}` | read | render 紀錄（`stale`、`superseded_by`、sidecar/output 旗標） |
 | GET | `/shots/{shot_id}/renders` | read | 鏡頭版本清單 |
 | GET | `/jobs` | read | 任務清單（query `status`：`queued`／`running`／`succeeded`／`failed`／`parked`／`cancelled`） |
@@ -169,6 +169,12 @@
 > generation 相關 env：`TELA_GENERATION_WORKER`（預設 off）、`TELA_GENERATION_WORKER_INTERVAL`（0.1s）、`TELA_ENGINE_URL`（預設 `http://127.0.0.1:8765`，tela 0.5.20 serve 預設 port）、`TELA_TELA_ENABLED`（預設 off）、`TELA_API_KEY`、`TELA_API_KEY_HEADER`、`TELA_DOCTOR_EXECUTABLE`／`TELA_ENGINE_DOCTOR`（預設 `<tela-root>\tools\tela\bin\tela.exe`）、`TELA_ALLOW_LEGACY_RENDER`（預設關；`/render` 已 deprecated）、`TELA_AUDIO_MASTERING`（預設 on；ebur128 判達標／近靜音、增益上限 30 dB、兩遍 loudnorm 至 -16 LUFS ±1／true peak ≤ -1 dBTP）與 `TELA_AUDIO_TARGET_LUFS`／`TELA_AUDIO_TRUE_PEAK_DB`／`TELA_AUDIO_MAX_GAIN_DB` 等（sidecar `audio_mastering` 記錄 before/after、`normalization_type`；工具失敗為 `status=error` 並記 warning；見 [`AUDIO_LOUDNESS_MASTERING.md`](AUDIO_LOUDNESS_MASTERING.md)）。詳見 `backend/app/generation/README.md`。
 >
 > 真機補充（W4 real smoke，`main` @ `136fe55`）：`tela` 0.5.20 的 `/v1/videos`、`/v1/images/generations`、SSE、`DELETE /v1/videos/{id}`（queued／in_progress／completed 都成功）、`/free`（約 16.1s，無 `freed_mb`）與 `TelaAdapter.render` 端到端皆已實測；`POST /jobs/{id}/cancel` 的 cancel race 已修正（等待 bounded `cancel_grace` 並回最終狀態）。長片 12.25s／整集與預設 preset v1.3 仍未跑（改用 P: presets）。
+>
+> **`refs` 與 HTTP data URI（issue #57）**：`POST /shots/{id}/render`、`/renders`、`/shots/{id}/retake` 的 `refs` 欄位在 `tela` HTTP adapter 只接受 **data URI**（例：`data:image/png;base64,iVBORw0KGgo...`；可加 `;name=ref.png` 參數保留原檔名，最長 16 MiB 字元／ref）；把本地 Windows 路徑（`D:\...\ref.png`、`C:\...`）送給 `tela serve` 會被引擎以 `local file paths are not allowed over HTTP for refs` 拒絕（`tela` 0.5.20 實測；`mock`／CLI adapter 才收路徑）。目前**沒有**專用 refs 上傳端點；大尺寸 ref 請直接以 data URI 送 REST（`/library/uploads` 不會自動轉成 `/renders` refs；MCP tool schema 的 `refs` 每項上限 512 字元且 MCP body 上限 256 KiB，放不下數百 KB 的 data URI，大 ref 請走 REST）。為避免撐爆紀錄，提交時 data URI 會被解碼成內容定址 blob（`<data_root>/renders/refs/<sha256>.bin` + `<sha256>.json`），`gen_render.refs_json`、sidecar 與 job payload 只存短 digest／`refstore://<sha256>` token，引擎執行前才還原成 data URI；`GET /renders/{id}`、`GET /jobs/{id}` 與 `r_*.sidecar.json` 的 `refs` 為 `{"type":"data_uri","sha256":"...","bytes":699044,"content_type":"image/png","filename":null,"chars":932844}`（非 data 短字串如 asset id／路徑維持原字串；超過 512 字元者存 `type=text` digest；檔名取自 data URI 的 `;name=`／`;filename=`，沒有則 `null`）。格式錯誤的 data URI 回 422 `invalid_input`（`details.fields=["refs"]`）。
+>
+> **render 歸因與 preset（issue #57c/e）**：`/shots/{id}/render`、`/renders`、retake 的 body 新增可選 `preset`（≤256 字元，隨 render 記錄／retake 繼承）；`gen_render`／`GET /renders/{id}`／sidecar 皆記錄 `preset`、`checkpoint`、`lora`（`[{name, weight}]`）。request 未帶 `checkpoint`／`preset` 時，sidecar 與 render 記錄會從引擎回應補齊可觀測值（`tela` `/v1/videos` job 的 `model` 檔名、`preset`、`loras`）— 不猜測不存在的值。`preset` 是**歸因／CLI `--preset`**，不會切換正在跑的 `tela serve` 已載入 preset；HTTP serve 的 preset 固定在啟動參數，**切換 preset 需重啟 serve（ready 約 45–56 s；real smoke 實測 40.3–54.3 s）**。`tela serve` 啟動前可跑 `python -m app.engine.tela_preflight --preset <preset.txt> --models <dir>`（或 `--serve` 先過 preflight 再啟動）檢查模型族；不相容時明確列出 expected family `h3-tela`（有 `adaln_t_table`）與 actual family（如 `h3-comfy-ref2va-v2`：1035 tensors、`time_embedder`、無 `adaln_t_table`）。可用 Ref2VA preset 為 `config/tela-presets/m0-ref2va-pruned-int8.txt`（見 `docs/OPERATIONS-P-WORKBENCH.md` §6）。
+>
+> **`audio_mastering`（issue #58）**：完成屏障寫入的 `audio_mastering`（sidecar 與 job result 同一份）除既有欄位外，另記 `normalization_requested`（該次要求 linear／dynamic）、`final_lufs`、`final_true_peak_db`、`target_delta_lu`（= 目標 − 實測）、`target_locked`（是否落在目標 ±`TELA_AUDIO_TARGET_LOCK_LU`，預設 0.5 LU 內）與 `attempt_history[]`（每次 pass 的 requested／actual normalization type、套用目標、true-peak margin、實測 LUFS／TP、delta、within_tolerance、target_locked、accepted）。linear pass 若仍在 ±tolerance 內但距目標超過 0.5 LU，會以實測 delta 修正目標再跑（closed-loop）；預設 `max_attempts=3`，最後一次在需要時回落 dynamic（`linear=false`、不帶 measured_*）。
 
 ### 4.4 一鍵製作（`backend/app/production/router.py`）
 
@@ -372,6 +378,7 @@
 | `TELA_DOCTOR_EXECUTABLE`／`TELA_ENGINE_DOCTOR` | `<tela-root>\tools\tela\bin\tela.exe` | tela CLI doctor 路徑 |
 | `TELA_AUDIO_MASTERING`／`TELA_AUDIO_TARGET_LUFS`／`TELA_AUDIO_TRUE_PEAK_DB`／`TELA_AUDIO_LRA` | on／`-16`／`-1`／`11` | render 匯出音訊母帶（ebur128 判達標／近靜音；兩遍 loudnorm；影片 copy、驗證時長／幀數）；停用用 `TELA_AUDIO_MASTERING=off` |
 | `TELA_AUDIO_TOLERANCE_LU`／`TELA_AUDIO_TRUE_PEAK_MARGIN_DB`／`TELA_AUDIO_SILENCE_SKIP_LUFS`／`TELA_AUDIO_MAX_GAIN_DB`／`TELA_AUDIO_MIN_DURATION_SEC`／`TELA_AUDIO_MASTER_TIMEOUT_SEC`／`TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC` | `1`／`0.5`／`-60`／`30`／`0.5`／`120`／`300` | 響度容差、AAC true-peak headroom、近靜音／增益上限／極短跳過門檻、單步與總逾時 |
+| `TELA_AUDIO_TARGET_LOCK_LU`／`TELA_AUDIO_DYNAMIC_FALLBACK` | `0.5`／on | 距目標在此 LU 內才視為鎖定（否則做 closed-loop 修正 pass）；`off` 停用最後一次 dynamic 回落（最多 3 次線性嘗試，見 `docs/AUDIO_LOUDNESS_MASTERING.md`） |
 | `TELA_VLM_*` | 見 §4.5 | VLM 影子 runner 設定；`TELA_VLM_ALLOW_ONLINE` 預設 off、`TELA_VLM_ALLOWED_PROVIDERS` 預設空（拒絕外部） |
 | `TELA_WHISPER_CMD`／`TELA_WHISPER_TIMEOUT` | 無 | 外部 Whisper 相容 CLI；未設時字幕／台詞核對不偽造 transcript |
 | `TELA_FFMPEG`／`TELA_FFPROBE` | 無 | ffmpeg／ffprobe 路徑覆寫（搜尋順序：env → PATH → P: 工具目錄） |
