@@ -53,7 +53,7 @@ tela-video-qa ../path/to/EP01_full_subs.mp4 --expected expected.yaml --json --ou
 | `--skip-asr` | 停用可選 ASR 台詞對齊 |
 | `--fail-on-warn` | CI 嚴格模式：任何 WARN（含 VLM 影子複核低分或錯誤的 WARN）也回傳非 0；預設模式 VLM WARN 不影響退出碼 |
 | `--duration-tolerance`／`--cut-tolerance-frames`／`--cut-tolerance-sec`／`--loudness-target`／`--loudness-tolerance`／`--true-peak-max` | 覆蓋 spec 內的對應閾值 |
-| `--scdet-threshold`／`--scdet-low-threshold`／`--cut-confirm-ssim-drop`／`--frame-diff-threshold`／`--frame-diff-low-threshold` | 覆蓋切點偵測主門檻、近門檻候選複檢門檻與 SSIM 降幅確認門檻（預設 10／5／0.03／0.2／0.02） |
+| `--scdet-threshold`／`--scdet-low-threshold`／`--cut-confirm-ssim-drop`／`--cut-confirm-frame-diff`／`--cut-confirm-local-ratio`／`--frame-diff-threshold`／`--frame-diff-low-threshold` | 覆蓋切點偵測主門檻、近門檻候選複檢門檻、SSIM 降幅／幀差確認門檻與局部對比倍率（預設 10／5／0.03／0.05／3.0／0.2／0.02） |
 | `--ffmpeg PATH`／`--ffprobe PATH` | 指定執行檔（預設讀 `TELA_FFMPEG`／`TELA_FFPROBE`，否則找 `PATH`） |
 | `--timeout SEC` | 每個 ffmpeg／ffprobe 子程序的逾時秒數（預設 120，必須是有限正數且 ≤ 3600；長片請調高，逾時會依規則判硬失敗）。每段 VMAF／PSNR 比較保留原 180 秒下限，除非明確覆蓋 |
 
@@ -160,7 +160,9 @@ tela-video-qa ../path/to/EP01_full_subs.mp4 --expected expected.yaml --json --ou
 | `cut_tolerance_sec` | `null` | 若設定則覆蓋幀數容差（秒） |
 | `scdet_threshold` | `10.0` | ffmpeg `scdet` 主門檻（高於此分數直接視為切點） |
 | `scdet_low_threshold` | `5.0` | `scdet` 低門檻：介於低門檻與主門檻之間的候選切點做二次確認（見 §5 L2） |
-| `cut_confirm_ssim_drop` | `0.03` | 二次確認所需的最小相鄰幀 SSIM 降幅（`1 - SSIM`；預設同時接受幀差 ≥ `frame_diff_threshold`） |
+| `cut_confirm_ssim_drop` | `0.03` | 二次確認時候選本身那一對相鄰幀的最小 SSIM 降幅（`1 - SSIM`） |
+| `cut_confirm_frame_diff` | `0.05` | 二次確認時候選本身那一對相鄰幀的最小正規化幀差（0–1）；可排除平移／快速運動 |
+| `cut_confirm_local_ratio` | `3.0` | 候選自身變化（SSIM 降幅與幀差）必須高於前後各 5 幀背景下文中位數的倍率；用於排除持續運動 |
 | `scenedetect_threshold` | `27.0` | PySceneDetect `ContentDetector` 門檻 |
 | `frame_diff_threshold` | `0.2` | 自算幀差主切點門檻（0–1）；低於它但 ≥ 低門檻且 SSIM 降幅足夠的候選亦確認為切點 |
 | `frame_diff_low_threshold` | `0.02` | 自算幀差近門檻候選（0–1），需通過 SSIM 降幅二次確認才算切點 |
@@ -230,7 +232,7 @@ VLM rubric（`config.VLM_RUBRIC`，1–5 分，每個項目）：
 
 ### L2 結構對帳（events 表）
 
-- `events.cuts`：`detector`、`attempts`、`expected`、`detected`、`near_threshold`、逐條 `rows`（expected/detected 時間碼與幀、offset 秒與幀、tolerance_mode／frames／sec、transition、status、message、detected_confidence／detected_confirmation）。**二次確認（issue #59）**：`scdet` 以較低門檻 `scdet_low_threshold` 收集候選，分數達 `scdet_threshold` 直接採用；介於兩者之間的「柔切點」候選抽取前後幀（64×36 灰階）計算相鄰幀 SSIM 降幅與幀差，達 `cut_confirm_ssim_drop`（或幀差 ≥ `frame_diff_threshold`）即確認為切點（`confidence=confirmed`、`near_threshold=true`），不再誤報 missing。`framediff` 偵測器同樣在 `frame_diff_low_threshold`～`frame_diff_threshold` 之間用 SSIM 降幅做二次確認。未通過確認的近門檻候選不會被當成切點，但若它落在期望切點容差內，該列與 `scene_cuts` 記為 `WARN`（訊息標明 near-threshold、待人工複核），**不計為 missing 硬失敗**；完全沒有候選（真正缺切點）仍為 `FAIL`。幀容差模式（預設 ±1 幀）以 CFR 幀座標 `round(time×fps)` 比對，避免 `scdet` 六位小數輸出（如 `1.041667`）造成恰差一幀誤報；明確設定 `cut_tolerance_sec` 或 `cuts[].tolerance_sec` 時改按秒比對。缺切點或非期望切點為 `FAIL`；柔轉場列為 `WARN` 並加一個 `transitions` 檢查提醒人工複核。spec 未提供 `shots`／`cuts` 時只回報偵測結果（`scene_cuts` 為 `SKIP`）。有期望切點時偵測程序失敗（回退耗盡）為 `FAIL` 硬失敗；沒有可用的可選偵測器才是 `WARN`。偵測失敗時管線的 `cut_count` 指標記為 `null`（不是 0），基線比較該項為 `SKIP`、存基線不會寫入錯誤的 0。
+- `events.cuts`：`detector`、`attempts`、`expected`、`detected`、`near_threshold`、逐條 `rows`（expected/detected 時間碼與幀、offset 秒與幀、tolerance_mode／frames／sec、transition、status、message、detected_confidence／detected_confirmation、matched_via）。**二次確認（issue #59）**：`scdet` 以較低門檻 `scdet_low_threshold` 收集候選，分數達 `scdet_threshold` 者為正式主切點；介於兩者之間的「柔切點」候選（以及 `framediff` 介於 `frame_diff_low_threshold`～`frame_diff_threshold` 的候選）抽取候選本身那一對相鄰幀（frame `N-1 → N`，報告 `confirmation.frame_pair`）與前後各 5 幀（64×36 灰階）計算 SSIM 降幅、幀差與背景中位數；候選自身變化須同時達 `cut_confirm_ssim_drop`、`cut_confirm_frame_diff` 且 ≥ `cut_confirm_local_ratio` × 前後背景中位數，才確認為切點（`confidence=confirmed`、`near_threshold=true`）。這排除持續平移／快速運動（前後都高），也避免借用相鄰幀數值（主切點旁 5–10 分次峰只在需要補救期望切點時使用，**不計入 extra、不計入 `detected`／`cut_count`**；已確認候選若與某個正式主切點在容差內重疊會被視為同一峰而忽略）。確認成功的近門檻候選可補救主門檻漏掉的期望切點並記為 `PASS`（`matched_via=near_threshold_confirmed`），`scene_cuts` 訊息會註明幾個來自近門檻候選；未通過確認的近門檻候選若落在仍缺的期望切點容差內，該列與 `scene_cuts` 記為 `WARN`（訊息標明 near-threshold、待人工複核），不計為 missing 硬失敗；完全沒有候選（真正缺切點）仍為 `FAIL`。確認抽幀子程序本身非零退出／逾時屬 `failed`，依既有規則丟棄部分結果並判硬失敗（不會降成 WARN）。幀容差模式（預設 ±1 幀）以 CFR 幀座標 `round(time×fps)` 比對，避免 `scdet` 六位小數輸出（如 `1.041667`）造成恰差一幀誤報；明確設定 `cut_tolerance_sec` 或 `cuts[].tolerance_sec` 時改按秒比對。缺切點或非期望切點為 `FAIL`；柔轉場列為 `WARN` 並加一個 `transitions` 檢查提醒人工複核。spec 未提供 `shots`／`cuts` 時只回報偵測結果（`scene_cuts` 為 `SKIP`）。有期望切點時偵測程序失敗（回退耗盡）為 `FAIL` 硬失敗；沒有可用的可選偵測器才是 `WARN`。偵測失敗時管線的 `cut_count` 指標記為 `null`（不是 0），基線比較該項為 `SKIP`、存基線不會寫入錯誤的 0。
 - `events.subtitles`：`source`（實測來源 sidecar／embedded／none）、`expected_source`（inline／file／none）、`observed_file`、`comparison_performed`、`presence_only`、`rows`（期望／實際時間碼、文字、起訖偏移、文字相似度、status）。`sidecar`／`embedded` 為強制來源，缺失、解析失敗或空檔（0 cues）是硬 `FAIL`（不會被另一種來源替換）；`burned_in` 是 `WARN` 待人工；`none` 是 `SKIP`；`auto` 找不到來源時 `WARN` 待人工（燒錄字幕無法在無 OCR 下自動讀取）。期望 cues 可來自內聯 `subtitles` 或獨立的 `subtitles_file`（manifest 的 SRT 走 `file` 來源）；期望檔為空（0 cues）是硬 `FAIL`，不再被當成沒有期望；若期望與實測指向同一檔案（含 manifest SRT 同時傳給 `--subtitles`）則不做自比，改為 `WARN` 並只報告存在性。
 - `events.audio_events`：每條期望音效／配樂／配音事件的實際音訊活動重疊、可量測的起訖邊界與偏移、`start_boundary_verified`／`end_boundary_verified`。若事件區間完全靜音 → `FAIL`（可用 `hard_fail_audio_events=false` 降 WARN）；若為連續混音導致邊界無法隔離，只備註「boundary not isolatable」不判失敗。
 - `events.audio_sync`：對每條配音／旁白事件，在期望起始 ±`audio_sync_window_sec` 內用局部 `silencedetect` 找音訊活動起始（onset），輸出 `onset_sec`、`offset_sec`、是否在 ±`audio_sync_tolerance_sec` 內；無活動 → `FAIL`，連續音訊無法隔離 onset → `WARN`。
@@ -322,6 +324,7 @@ python -m pytest -q
 - **逾時與長片**：所有子程序逾時預設 120 秒，可用 CLI `--timeout SEC` 調高（需為有限正數且 ≤ 3600，逾時屬硬失敗）；VMAF／PSNR 比較預設不少於 180 秒；4K 長片的 `freezedetect`／逐幀查詢可能較慢，正式長片驗收請提高逾時或分段驗收。
 - **串流選擇例外**：PySceneDetect 與 faster-whisper 沒有 stream index 參數，會用其自身解碼的預設軌；其餘 ffmpeg／ffprobe 路徑（黑場、凍結、scdet、幀差、縮圖、逐幀查詢、靜音、響度、音訊事件、A/V sync、字幕抽軌）都固定用探針首軌。
 - **輸入編碼**：expected spec／baseline 必須是 UTF-8（**接受 UTF-8 BOM**，以 `utf-8-sig` 讀取，兼容 PowerShell 5.1 預設寫出的 BOM）；非 UTF-8 檔案、帶 BOM 的非法 JSON、空基線或錯誤型別基線都會以輸入錯誤（退出碼 2）結束，不會 traceback 或靜默通過。
+- **亮度突變**：同一鏡頭內的亮度／曝光突變（例如開燈、閃光、自動曝光跳變）在畫面變化上與柔切點相似，可能被 `scdet` 主門檻或近門檻二次確認當成切點；主門檻原本就會接受高分閃光，近門檻確認以局部對比與幀差降低誤判，但無法完全區分。遇到此類素材請人工複核或調高 `scdet_threshold`／`cut_confirm_*` 門檻。
 - **時間碼**：報告統一使用 `HH:MM:SS.mmm`；切點幀數僅由偵測 fps 換算，不處理 drop-frame timecode 或 VFR 變動幀率剪輯（VFR 會被 `frame_timing` 判異常，需在 spec 調整或視為已知限制）。
 - **Windows 路徑**：與 repo 其他工具一致，Windows 執行時暫存與輸出請放 `<tela-root>`（例如 `--out-dir <tela-root>\qa\EP01`），不要輸出到 `C:`。
 - 本工具是**成片驗收**，不取代 Q0–Q3 人工審核關卡，也不改動 delivery gates / reviews 流程；報告與基線可作為交付前／CI 的自動化品質閘門與回歸證據。

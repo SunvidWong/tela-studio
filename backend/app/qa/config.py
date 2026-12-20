@@ -62,6 +62,8 @@ DEFAULT_THRESHOLDS: Final[dict[str, object]] = {
     # missing cuts (issue #59).
     "scdet_low_threshold": 5.0,
     "cut_confirm_ssim_drop": 0.03,
+    "cut_confirm_frame_diff": 0.05,
+    "cut_confirm_local_ratio": 3.0,
     "scenedetect_threshold": 27.0,
     "frame_diff_threshold": 0.2,
     "frame_diff_low_threshold": 0.02,
@@ -173,4 +175,6 @@ QA_LIMITATIONS: Final = (
     "VLM review is a shadow suggestion only, requires an API key and is never part of the hard gate.",
     "Scene detection uses PySceneDetect when installed, otherwise ffmpeg scdet, otherwise frame diff; "
     "fades/dissolves are reported for manual review.",
+    "Near-threshold cut candidates are confirmed by an isolated frame-change spike (local SSIM drop and "
+    "frame difference); in-shot brightness/exposure jumps can still look like soft cuts and need review.",
 )

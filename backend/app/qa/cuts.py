@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import statistics
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -13,10 +14,10 @@ from .models import Thresholds
 @dataclass
 class CutDetectionResult:
     cuts: list[dict[str, Any]] = field(default_factory=list)
-    # Near-threshold candidates that were *not* confirmed by the frame-change
-    # check.  They are never reported as detected cuts, but the structure
-    # reconciliation uses them to downgrade a would-be "missing cut" FAIL to a
-    # manual-review WARN (issue #59).
+    # Near-threshold candidates (confirmed or not).  They are never reported as
+    # primary detected cuts (so they never count as extra cuts or in the
+    # baseline cut_count); the structure reconciliation only uses them to
+    # rescue expected cuts that the primary threshold missed (issue #59).
     near_threshold: list[dict[str, Any]] = field(default_factory=list)
     detector: str = "none"
     error: str | None = None
@@ -94,14 +95,91 @@ def _transition_metrics(
     }
 
 
+_CONFIRM_CONTEXT_FRAMES = 5
+_CONTRAST_FLOOR = 1e-4
+
+
+def _summarize_confirmation(
+    transitions: list[tuple[int, dict[str, float]]], own_frame: int
+) -> dict[str, Any] | None:
+    """Summarise the candidate's own frame pair against its local background."""
+
+    own = next((metrics for frame, metrics in transitions if frame == own_frame), None)
+    if own is None:
+        return None
+    background = [
+        metrics for frame, metrics in transitions if abs(frame - own_frame) > 1
+    ]
+    if not background:
+        background = [metrics for frame, metrics in transitions if frame != own_frame]
+    background_ssim = (
+        round(float(statistics.median([float(item["ssim_drop"]) for item in background])), 6)
+        if background
+        else 0.0
+    )
+    background_diff = (
+        round(float(statistics.median([float(item["frame_diff"]) for item in background])), 4)
+        if background
+        else 0.0
+    )
+    return {
+        "ssim_drop": round(float(own["ssim_drop"]), 6),
+        "frame_diff": round(float(own["frame_diff"]), 4),
+        # The reported values come from this exact adjacent pair (issue #59
+        # review suggestion: do not borrow a neighbouring frame's change).
+        "frame_pair": [own_frame - 1, own_frame],
+        "background_ssim_drop": background_ssim,
+        "background_frame_diff": background_diff,
+        "background_samples": len(background),
+    }
+
+
+def _raw_window_confirmation(
+    raw: bytes,
+    frame_size: int,
+    frame_count: int,
+    own_frame: int,
+    width: int,
+    height: int,
+    cache: dict[int, dict[str, float]],
+) -> dict[str, Any] | None:
+    start = max(0, own_frame - _CONFIRM_CONTEXT_FRAMES - 1)
+    end = min(frame_count - 1, own_frame + _CONFIRM_CONTEXT_FRAMES)
+    transitions: list[tuple[int, dict[str, float]]] = []
+    for new_frame in range(start + 1, end + 1):
+        metrics = cache.get(new_frame)
+        if metrics is None:
+            previous = raw[(new_frame - 1) * frame_size : new_frame * frame_size]
+            current = raw[new_frame * frame_size : (new_frame + 1) * frame_size]
+            metrics = _transition_metrics(previous, current, width, height)
+            cache[new_frame] = metrics
+        transitions.append((new_frame, metrics))
+    return _summarize_confirmation(transitions, own_frame)
+
+
 def _confirmed_by_metrics(metrics: dict[str, Any] | None, thresholds: Thresholds) -> bool:
+    """Local-contrast confirmation: an isolated cut-like change, not motion.
+
+    Both grayscale SSIM drop and mean frame difference must clear their absolute
+    floors *and* be clearly above the median of the surrounding transitions
+    (ordinary panning/motion has similar high values before and after, while a
+    cut is an isolated spike).
+    """
+
     if not metrics:
         return False
     ssim_drop = float(metrics.get("ssim_drop") or 0.0)
     frame_diff = float(metrics.get("frame_diff") or 0.0)
-    return ssim_drop >= float(thresholds.cut_confirm_ssim_drop) or frame_diff >= float(
-        thresholds.frame_diff_threshold
-    )
+    if ssim_drop < float(thresholds.cut_confirm_ssim_drop):
+        return False
+    if frame_diff < float(thresholds.cut_confirm_frame_diff):
+        return False
+    ratio = float(thresholds.cut_confirm_local_ratio)
+    background_ssim = float(metrics.get("background_ssim_drop") or 0.0)
+    background_diff = float(metrics.get("background_frame_diff") or 0.0)
+    if ssim_drop < ratio * max(background_ssim, _CONTRAST_FLOOR):
+        return False
+    return frame_diff >= ratio * max(background_diff, _CONTRAST_FLOOR)
 
 
 @runtime_checkable
@@ -219,28 +297,44 @@ class FfmpegScdetDetector:
             if frame is not None and frame <= 0:
                 metrics, confirm_error = None, "candidate frame has no preceding frame"
             else:
+                start_frame = (
+                    max(0, int(frame) - _CONFIRM_CONTEXT_FRAMES - 1)
+                    if frame is not None
+                    else 0
+                )
+                end_frame = (
+                    int(frame) + _CONFIRM_CONTEXT_FRAMES + 1
+                    if frame is not None
+                    else _CONFIRM_CONTEXT_FRAMES + 1
+                )
                 frames, confirm_error = ffmpeg.extract_gray_frames(
                     tooling,
                     path,
-                    start_frame=max(0, int(frame) - 2) if frame is not None else 0,
-                    end_frame=(int(frame) + 2) if frame is not None else 2,
+                    start_frame=start_frame,
+                    end_frame=end_frame,
                     width=self.width,
                     height=self.height,
                     video_stream_index=video_stream_index,
                 )
                 if confirm_error:
-                    metrics = None
+                    # A confirmation command that actually failed must not be
+                    # silently downgraded to an uncorroborated WARN.
+                    return [], confirm_error
                 elif len(frames) < 2:
                     metrics, confirm_error = None, "no frame pair decoded around candidate"
                 else:
-                    best_metrics: dict[str, float] | None = None
+                    transitions: list[tuple[int, dict[str, float]]] = []
                     for index in range(1, len(frames)):
-                        candidate_metrics = _transition_metrics(
-                            frames[index - 1], frames[index], self.width, self.height
+                        transition_metrics = _transition_metrics(
+                            frames[index - 1],
+                            frames[index],
+                            self.width,
+                            self.height,
                         )
-                        if best_metrics is None or candidate_metrics["ssim_drop"] > best_metrics["ssim_drop"]:
-                            best_metrics = candidate_metrics
-                    metrics = best_metrics
+                        transitions.append((start_frame + index, transition_metrics))
+                    metrics = _summarize_confirmation(
+                        transitions, int(frame) if frame is not None else 0
+                    )
             if metrics is not None and _confirmed_by_metrics(metrics, thresholds):
                 cut["confidence"] = "confirmed"
                 cut["near_threshold"] = True
@@ -308,6 +402,7 @@ class FrameDiffDetector:
         threshold = float(thresholds.frame_diff_threshold)
         low_threshold = min(threshold, float(thresholds.frame_diff_low_threshold))
         cuts: list[dict[str, Any]] = []
+        scores: list[float] = []
         previous = raw[0:frame_size]
         for index in range(1, frame_count):
             current = raw[index * frame_size : (index + 1) * frame_size]
@@ -315,6 +410,11 @@ class FrameDiffDetector:
             for left, right in zip(previous, current, strict=True):
                 total += abs(left - right)
             score = total / (frame_size * 255.0)
+            scores.append(score)
+            previous = current
+        metrics_cache: dict[int, dict[str, float]] = {}
+        for index in range(1, frame_count):
+            score = scores[index - 1]
             if score >= threshold:
                 seconds = index / rate
                 cuts.append(
@@ -327,7 +427,15 @@ class FrameDiffDetector:
                 )
             elif score >= low_threshold:
                 seconds = index / rate
-                metrics = _transition_metrics(previous, current, self.width, self.height)
+                metrics = _raw_window_confirmation(
+                    raw,
+                    frame_size,
+                    frame_count,
+                    index,
+                    self.width,
+                    self.height,
+                    metrics_cache,
+                )
                 if _confirmed_by_metrics(metrics, thresholds):
                     cuts.append(
                         {
@@ -353,7 +461,6 @@ class FrameDiffDetector:
                             "confirmation": metrics,
                         }
                     )
-            previous = current
         return cuts, None
 
 
@@ -417,7 +524,7 @@ def detect_cuts(
         cuts: list[dict[str, Any]] = []
         near_threshold: list[dict[str, Any]] = []
         for cut in raw_cuts:
-            if cut.get("near_threshold_unconfirmed"):
+            if cut.get("near_threshold"):
                 near_threshold.append(cut)
             else:
                 cuts.append(cut)

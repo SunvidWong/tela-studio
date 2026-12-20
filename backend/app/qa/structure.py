@@ -162,13 +162,18 @@ def _reconcile_cuts(
     detected = sorted(detection.cuts, key=lambda item: item["time_sec"])
     used_detected: set[int] = set()
     near_candidates = sorted(detection.near_threshold, key=lambda item: item["time_sec"])
-    used_near: set[int] = set()
+    confirmed_near = [cut for cut in near_candidates if cut.get("confidence") == "confirmed"]
+    unconfirmed_near = [cut for cut in near_candidates if cut.get("confidence") != "confirmed"]
+    used_confirmed_near: set[int] = set()
+    used_unconfirmed_near: set[int] = set()
     rows: list[dict[str, Any]] = []
 
     def _find_match(
         cut_spec: Any,
         candidates: list[dict[str, Any]],
         used: set[int],
+        *,
+        primary_cuts: list[dict[str, Any]] | None = None,
     ) -> tuple[int | None, dict[str, Any] | None, dict[str, Any], int | None]:
         tolerance_here = _cut_tolerance(cut_spec, thresholds, fps)
         expected_frame = round(float(cut_spec.time_sec) * fps) if fps > 0 else None
@@ -177,6 +182,27 @@ def _reconcile_cuts(
         for index, cut in enumerate(candidates):
             if index in used:
                 continue
+            if primary_cuts:
+                duplicate = False
+                for primary in primary_cuts:
+                    if tolerance_here["mode"] == "frames":
+                        candidate_frame = _cut_frame(cut, fps)
+                        primary_frame = _cut_frame(primary, fps)
+                        if (
+                            candidate_frame is not None
+                            and primary_frame is not None
+                            and abs(candidate_frame - primary_frame)
+                            <= float(tolerance_here["frames"]) + 1e-9
+                        ):
+                            duplicate = True
+                            break
+                    elif abs(float(cut["time_sec"]) - float(primary["time_sec"])) <= (
+                        float(tolerance_here["seconds"]) + 1e-9
+                    ):
+                        duplicate = True
+                        break
+                if duplicate:
+                    continue
             time_distance = abs(float(cut["time_sec"]) - float(cut_spec.time_sec))
             if tolerance_here["mode"] == "frames":
                 detected_frame = _cut_frame(cut, fps)
@@ -244,6 +270,7 @@ def _reconcile_cuts(
         }
 
     near_rows: list[dict[str, Any]] = []
+    confirmed_near_matched = 0
     for index, cut_spec in enumerate(hard_expected):
         label = cut_spec.id or f"cut_{index + 1}"
         detected_index, match, tolerance_here, expected_frame = _match(cut_spec)
@@ -268,40 +295,66 @@ def _reconcile_cuts(
                 )
             )
         else:
-            near_index, near_match, _near_tol, _near_frame = _find_match(
-                cut_spec, near_candidates, used_near
+            near_index, near_match, _near_tol, expected_frame = _find_match(
+                cut_spec, confirmed_near, used_confirmed_near, primary_cuts=detected
             )
             if near_match is not None and near_index is not None:
-                used_near.add(near_index)
+                used_confirmed_near.add(near_index)
+                confirmed_near_matched += 1
+                confirmation = near_match.get("confirmation") or {}
                 score = near_match.get("score")
                 score_text = f"{float(score):.3f}" if isinstance(score, (int, float)) else "n/a"
-                near_row = _row(
+                row = _row(
                     label,
                     cut_spec,
                     near_match,
                     tolerance_here,
                     expected_frame,
-                    status=QAStatus.WARN.value,
+                    status=QAStatus.PASS.value,
                     message=(
-                        f"near-threshold cut candidate at {format_timecode(float(near_match['time_sec']))} "
-                        f"(score {score_text}) could not be confirmed by frame-change check; "
-                        "manual review required (not reported as missing)"
+                        f"cut matched at frame {_cut_frame(near_match, fps)} via near-threshold "
+                        f"candidate (score {score_text}, SSIM drop {confirmation.get('ssim_drop')}, "
+                        f"frame diff {confirmation.get('frame_diff')}) confirmed by frame-change check"
                     ),
                 )
-                near_rows.append(near_row)
-                rows.append(near_row)
+                row["matched_via"] = "near_threshold_confirmed"
+                rows.append(row)
             else:
-                rows.append(
-                    _row(
+                unconfirmed_index, unconfirmed_match, _tol, _frame = _find_match(
+                    cut_spec, unconfirmed_near, used_unconfirmed_near, primary_cuts=detected
+                )
+                if unconfirmed_match is not None and unconfirmed_index is not None:
+                    used_unconfirmed_near.add(unconfirmed_index)
+                    score = unconfirmed_match.get("score")
+                    score_text = f"{float(score):.3f}" if isinstance(score, (int, float)) else "n/a"
+                    near_row = _row(
                         label,
                         cut_spec,
-                        None,
+                        unconfirmed_match,
                         tolerance_here,
                         expected_frame,
-                        status=QAStatus.FAIL.value,
-                        message="expected cut not found within tolerance",
+                        status=QAStatus.WARN.value,
+                        message=(
+                            f"near-threshold cut candidate at "
+                            f"{format_timecode(float(unconfirmed_match['time_sec']))} "
+                            f"(score {score_text}) could not be confirmed by frame-change check; "
+                            "manual review required (not reported as missing)"
+                        ),
                     )
-                )
+                    near_rows.append(near_row)
+                    rows.append(near_row)
+                else:
+                    rows.append(
+                        _row(
+                            label,
+                            cut_spec,
+                            None,
+                            tolerance_here,
+                            expected_frame,
+                            status=QAStatus.FAIL.value,
+                            message="expected cut not found within tolerance",
+                        )
+                    )
     for index, cut_spec in enumerate(soft_expected):
         label = cut_spec.id or f"{cut_spec.transition}_{index + 1}"
         detected_index, match, tolerance_here, expected_frame = _match(cut_spec)
@@ -399,6 +452,8 @@ def _reconcile_cuts(
             )
         else:
             message = f"all {len(hard_expected)} hard cut(s) matched within ±{tolerance * 1000:.1f} ms"
+        if confirmed_near_matched:
+            message += f" ({confirmed_near_matched} via confirmed near-threshold candidate(s))"
     checks.append(
         make_check(
             "scene_cuts",
@@ -413,6 +468,7 @@ def _reconcile_cuts(
             actual={
                 "detected_cuts": len(detected),
                 "matched": matched,
+                "near_threshold_matched": confirmed_near_matched,
                 "near_threshold": len(near_rows),
                 "detector": detection.detector,
             },
@@ -424,6 +480,7 @@ def _reconcile_cuts(
             details={
                 "missing": len(hard_failures),
                 "extra": len(extras),
+                "near_threshold_matched": confirmed_near_matched,
                 "near_threshold": len(near_rows),
                 "attempts": detection.attempts,
             },

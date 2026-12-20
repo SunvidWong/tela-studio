@@ -60,6 +60,12 @@ class Thresholds(BaseModel):
     cut_confirm_ssim_drop: float = Field(
         default=config.DEFAULT_THRESHOLDS["cut_confirm_ssim_drop"], ge=0, le=1
     )
+    cut_confirm_frame_diff: float = Field(
+        default=config.DEFAULT_THRESHOLDS["cut_confirm_frame_diff"], ge=0, le=1
+    )
+    cut_confirm_local_ratio: float = Field(
+        default=config.DEFAULT_THRESHOLDS["cut_confirm_local_ratio"], gt=0
+    )
     scenedetect_threshold: float = Field(default=config.DEFAULT_THRESHOLDS["scenedetect_threshold"], gt=0)
     frame_diff_threshold: float = Field(default=config.DEFAULT_THRESHOLDS["frame_diff_threshold"], gt=0, le=1)
     frame_diff_low_threshold: float = Field(

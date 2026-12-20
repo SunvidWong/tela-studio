@@ -82,6 +82,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="minimum frame-to-frame SSIM drop that confirms a near-threshold cut candidate (default 0.03)",
     )
     parser.add_argument(
+        "--cut-confirm-frame-diff",
+        type=float,
+        help="minimum frame-to-frame mean difference that confirms a near-threshold cut candidate (default 0.05)",
+    )
+    parser.add_argument(
+        "--cut-confirm-local-ratio",
+        type=float,
+        help="candidate frame change must be this many times its surrounding background median (default 3.0)",
+    )
+    parser.add_argument(
         "--frame-diff-threshold",
         type=float,
         help="primary framediff detector threshold (0-1, default 0.2)",
@@ -115,6 +125,8 @@ def _apply_threshold_overrides(spec: ExpectedSpec, args: argparse.Namespace) -> 
         ("scdet_threshold", "scdet_threshold"),
         ("scdet_low_threshold", "scdet_low_threshold"),
         ("cut_confirm_ssim_drop", "cut_confirm_ssim_drop"),
+        ("cut_confirm_frame_diff", "cut_confirm_frame_diff"),
+        ("cut_confirm_local_ratio", "cut_confirm_local_ratio"),
         ("frame_diff_threshold", "frame_diff_threshold"),
         ("frame_diff_low_threshold", "frame_diff_low_threshold"),
         ("loudness_target", "loudness_target_lufs"),
