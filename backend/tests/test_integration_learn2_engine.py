@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -111,10 +112,10 @@ def _win_workspace(tmp_path: Path) -> dict[str, Path]:
 # --------------------------------------------------------------------------- P0-3 serve paths
 
 
-def test_prepare_serve_paths_aliases_windows_paths_and_env(tmp_path):
-    ws = _win_workspace(tmp_path)
+def test_prepare_serve_paths_aliases_windows_paths_and_env(ascii_tmp):
+    ws = _win_workspace(ascii_tmp)
     ops = FakeWinOps()
-    alias_root = tmp_path / "aliases"
+    alias_root = ascii_tmp / "aliases"
     exe = ws["work"] / "tools" / "tela.exe"
     exe.parent.mkdir(parents=True)
     exe.write_bytes(b"TELA")
@@ -173,8 +174,8 @@ def test_prepare_serve_paths_aliases_windows_paths_and_env(tmp_path):
     assert secret not in " ".join(redact_command(args))
 
 
-def test_build_serve_command_and_env_posix_noop_and_windows_alias(tmp_path):
-    ws = _win_workspace(tmp_path)
+def test_build_serve_command_and_env_posix_noop_and_windows_alias(ascii_tmp):
+    ws = _win_workspace(ascii_tmp)
     exe = ws["work"] / "tela.exe"
     exe.write_bytes(b"TELA")
     profile = TelaServeProfile(
@@ -184,7 +185,7 @@ def test_build_serve_command_and_env_posix_noop_and_windows_alias(tmp_path):
         loras=((str(ws["lora"]), 1.0, None),),
     )
     # POSIX (default platform on this host) is a pure no-op.
-    posix_argv = build_serve_command(profile, str(exe))
+    posix_argv = build_serve_command(profile, str(exe), platform="linux")
     assert posix_argv[0] == str(exe)
     assert posix_argv[posix_argv.index("--models") + 1] == str(ws["models"])
     assert posix_argv[posix_argv.index("--preset") + 1] == str(ws["preset"])
@@ -197,7 +198,7 @@ def test_build_serve_command_and_env_posix_noop_and_windows_alias(tmp_path):
     assert posix_env["TMP"] == str(ws["temp"])
 
     ops = FakeWinOps()
-    alias_root = tmp_path / "aliases"
+    alias_root = ascii_tmp / "aliases"
     win_argv = build_serve_command(
         profile,
         str(exe),
@@ -221,8 +222,8 @@ def test_build_serve_command_and_env_posix_noop_and_windows_alias(tmp_path):
     assert win_env["KEEP"] == "1"
 
 
-def test_serve_and_cli_alias_spill_dir_and_tokenizer_flags(tmp_path):
-    ws = _win_workspace(tmp_path)
+def test_serve_and_cli_alias_spill_dir_and_tokenizer_flags(ascii_tmp):
+    ws = _win_workspace(ascii_tmp)
     ops = FakeWinOps()
     tokenizer = ws["work"] / "assets" / "qwen2-tokenizer"
     spill = ws["work"] / "spill 目錄"
@@ -244,7 +245,7 @@ def test_serve_and_cli_alias_spill_dir_and_tokenizer_flags(tmp_path):
         base_env={"PATH": ""},
         platform="win32",
         path_ops=ops,
-        alias_root=tmp_path / "aliases",
+        alias_root=ascii_tmp / "aliases",
     )
     assert plan.warnings == ()
     args = list(plan.profile.extra_args)
@@ -259,7 +260,7 @@ def test_serve_and_cli_alias_spill_dir_and_tokenizer_flags(tmp_path):
         str(ws["work"] / "tela.exe"),
         platform="win32",
         path_ops=ops,
-        alias_root=tmp_path / "aliases",
+        alias_root=ascii_tmp / "aliases",
     )
     assert argv[argv.index("--spill-dir") + 1].isascii()
     assert argv[argv.index("--tokenizer") + 1].isascii()
@@ -268,7 +269,7 @@ def test_serve_and_cli_alias_spill_dir_and_tokenizer_flags(tmp_path):
         executable=str(ws["work"] / "tela.exe"),
         path_ops=ops,
         platform="win32",
-        alias_root=tmp_path / "aliases",
+        alias_root=ascii_tmp / "aliases",
     )
     spec = RenderSpec(
         prompt="x",
@@ -291,12 +292,27 @@ def test_serve_and_cli_alias_spill_dir_and_tokenizer_flags(tmp_path):
     assert cmd[cmd.index("--spill-dir") + 1].isascii()
     assert cmd[cmd.index("--tokenizer") + 1].isascii()
 
+    inline_spec = replace(
+        spec,
+        extra={
+            "cli_args": [
+                f"--spill-dir={spill}",
+                f"--tokenizer={tokenizer}",
+            ]
+        },
+    )
+    inline_cmd = cli.build_command(inline_spec)
+    spill_inline = next(a for a in inline_cmd if a.startswith("--spill-dir="))
+    tokenizer_inline = next(a for a in inline_cmd if a.startswith("--tokenizer="))
+    assert spill_inline.isascii() and Path(spill_inline.split("=", 1)[1]).is_dir()
+    assert tokenizer_inline.isascii() and Path(tokenizer_inline.split("=", 1)[1]).is_dir()
 
-def test_serve_path_alias_failure_is_structured_warning_not_silent(tmp_path):
+
+def test_serve_path_alias_failure_is_structured_warning_not_silent(ascii_tmp):
     ops = FakeWinOps()
-    missing_models = tmp_path / "工作台" / "不存在的模型"
+    missing_models = ascii_tmp / "工作台" / "不存在的模型"
     profile = TelaServeProfile(
-        preset=str(tmp_path / "no-such-預設.txt"),
+        preset=str(ascii_tmp / "no-such-預設.txt"),
         models_dir=str(missing_models),
     )
     plan = prepare_serve_paths(
@@ -305,7 +321,7 @@ def test_serve_path_alias_failure_is_structured_warning_not_silent(tmp_path):
         base_env={"PATH": ""},
         platform="win32",
         path_ops=ops,
-        alias_root=tmp_path / "aliases",
+        alias_root=ascii_tmp / "aliases",
     )
     assert plan.aliased is False
     reasons = set(plan.warnings)
@@ -322,7 +338,7 @@ def test_serve_path_alias_failure_is_structured_warning_not_silent(tmp_path):
     assert plan.to_dict()["warnings"]
 
     # Junction creation failure also becomes a structured fallback warning.
-    ws = _win_workspace(tmp_path)
+    ws = _win_workspace(ascii_tmp)
     broken = BrokenJunctionOps()
     broken_plan = prepare_serve_paths(
         TelaServeProfile(models_dir=str(ws["models"])),
@@ -330,7 +346,7 @@ def test_serve_path_alias_failure_is_structured_warning_not_silent(tmp_path):
         base_env={"PATH": ""},
         platform="win32",
         path_ops=broken,
-        alias_root=tmp_path / "aliases2",
+        alias_root=ascii_tmp / "aliases2",
     )
     assert any(
         warning.startswith("path_alias_fallback:models_dir:junction_failed")
@@ -365,7 +381,7 @@ class _FakeProc:
         return self.returncode or 0
 
 
-async def test_serve_manager_attaches_codepage_diagnostics_for_1113(tmp_path):
+async def test_serve_manager_attaches_codepage_diagnostics_for_1113(ascii_tmp):
     proc = _FakeProc(
         4001,
         [b"error 1113: No mapping for the Unicode character exists in the target multi-byte code page\n"],
@@ -380,14 +396,14 @@ async def test_serve_manager_attaches_codepage_diagnostics_for_1113(tmp_path):
     async def noop_kill(pid: int) -> None:
         return None
 
-    ws = _win_workspace(tmp_path)
+    ws = _win_workspace(ascii_tmp)
     manager = TelaServeManager(
         executable=str(ws["work"] / "tela.exe"),
         spawn=spawn,
         health_probe=never_ready,
         platform="win32",
         path_ops=FakeWinOps(),
-        alias_root=tmp_path / "aliases",
+        alias_root=ascii_tmp / "aliases",
         kill_tree=noop_kill,
         is_port_free=lambda host, port: True,
         base_env={"PATH": "/usr/bin"},
@@ -415,8 +431,8 @@ async def test_serve_manager_attaches_codepage_diagnostics_for_1113(tmp_path):
     assert all(str(ws["models"]) not in line for line in launch_lines)
 
 
-def test_cli_render_aliases_env_and_attaches_1113_diagnostics(tmp_path):
-    ws = _win_workspace(tmp_path)
+def test_cli_render_aliases_env_and_attaches_1113_diagnostics(ascii_tmp):
+    ws = _win_workspace(ascii_tmp)
     ops = FakeWinOps()
     calls: list[tuple[list[str], dict[str, str]]] = []
 
@@ -436,7 +452,7 @@ def test_cli_render_aliases_env_and_attaches_1113_diagnostics(tmp_path):
         runner=runner,
         path_ops=ops,
         platform="win32",
-        alias_root=tmp_path / "aliases",
+        alias_root=ascii_tmp / "aliases",
     )
     spec = RenderSpec(
         prompt="x",
@@ -639,15 +655,15 @@ def test_prepare_video_submission_option_rules_and_follow_up():
     assert chained.follow_up["payload"] == {"upscaler": "realesrgan"}
 
 
-def test_prepare_video_submission_aliases_windows_payload_paths(tmp_path):
-    work = tmp_path / "素材"
+def test_prepare_video_submission_aliases_windows_payload_paths(ascii_tmp):
+    work = ascii_tmp / "素材"
     work.mkdir()
     ref = work / "參考.png"
     ref.write_bytes(b"PNG")
-    lora = tmp_path / "模型" / "風格.safetensors"
+    lora = ascii_tmp / "模型" / "風格.safetensors"
     lora.parent.mkdir()
     lora.write_bytes(b"LORA")
-    alias_root = tmp_path / "aliases"
+    alias_root = ascii_tmp / "aliases"
     prepared = prepare_video_submission(
         RenderSpec(
             prompt="x",
@@ -692,6 +708,19 @@ def test_http_lora_is_rejected_structurally_and_never_sent():
         item["code"] == "lora_not_allowed_over_http"
         for item in prepared.option_validation["errors"]
     )
+    sampling_lora = prepare_video_submission(
+        RenderSpec(
+            prompt="x",
+            frames=294,
+            sampling={"lora": ["3dsrx:0.8"]},
+        )
+    )
+    assert sampling_lora.ok is False
+    assert "lora" not in sampling_lora.payload
+    assert any(
+        item["code"] == "lora_not_allowed_over_http"
+        for item in sampling_lora.errors
+    )
 
     adapter, seen = _tela_adapter_with_video_capture()
     with pytest.raises(TelaError) as excinfo:
@@ -711,8 +740,12 @@ def test_http_lora_is_rejected_structurally_and_never_sent():
     assert cmd[cmd.index("--lora") + 1] == "3dsrx:0.8"
 
 
-def test_windows_doctor_keeps_original_executable_path():
-    exe = r"<tela-root>\tools\tela\bin\tela.exe"
+def test_windows_doctor_keeps_original_executable_path(ascii_tmp):
+    exe_path = ascii_tmp / "工作台" / "tools" / "tela" / "bin" / "tela.exe"
+    exe_path.parent.mkdir(parents=True)
+    exe_path.write_bytes(b"TELA")
+    exe = str(exe_path)
+    alias_root = ascii_tmp / "aliases"
     http_seen: list[list[str]] = []
     http_adapter = TelaAdapter(
         "http://tela.test",
@@ -724,10 +757,11 @@ def test_windows_doctor_keeps_original_executable_path():
             "",
         ),
         path_ops=FakeWinOps(),
-        alias_root="/tmp/should-not-be-used",
+        alias_root=alias_root,
     )
     http_adapter._run_doctor([])
     assert http_seen and http_seen[0][0] == exe
+    assert not alias_root.exists()
 
     cli_seen: list[list[str]] = []
     cli = TelaCliAdapter(
@@ -739,10 +773,11 @@ def test_windows_doctor_keeps_original_executable_path():
         ),
         path_ops=FakeWinOps(),
         platform="win32",
-        alias_root="/tmp/should-not-be-used",
+        alias_root=alias_root,
     )
     cli._run_doctor()
     assert cli_seen and cli_seen[0][0] == exe
+    assert not alias_root.exists()
 
 
 def test_cli_sampling_size_width_height_and_ignored_option_note(tmp_path):
@@ -771,6 +806,19 @@ def test_cli_sampling_size_width_height_and_ignored_option_note(tmp_path):
         note.startswith("cli_option_ignored:mystery:")
         for note in cli._last_cli_option_notes
     )
+    conflict_cmd = cli.build_command(
+        RenderSpec(
+            prompt="x",
+            frames=294,
+            audio=AudioMode.NONE,
+            sampling={"steps": 5, "cfg": 1.5},
+            extra={"steps": 9},
+            output_dir=str(tmp_path),
+            output_name="clip",
+        )
+    )
+    assert conflict_cmd[conflict_cmd.index("--steps") + 1] == "9"
+    assert conflict_cmd[conflict_cmd.index("--cfg") + 1] == "1.5"
 
     calls: list[list[str]] = []
 

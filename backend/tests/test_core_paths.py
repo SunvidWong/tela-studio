@@ -161,10 +161,10 @@ def test_windows_ascii_path_is_noop_without_creating_alias_root(tmp_path):
     assert not alias_root.exists()
 
 
-def test_windows_directory_alias_creates_junction_and_reuses_cache(tmp_path):
+def test_windows_directory_alias_creates_junction_and_reuses_cache(ascii_tmp):
     ops = FakeWinOps()
-    alias_root = tmp_path / "aliases"
-    source = tmp_path / "<tela-root>" / "models" / "h3"
+    alias_root = ascii_tmp / "aliases"
+    source = ascii_tmp / "<tela-root>" / "models" / "h3"
     source.mkdir(parents=True)
     (source / "marker.txt").write_text("ok", encoding="utf8")
 
@@ -185,10 +185,10 @@ def test_windows_directory_alias_creates_junction_and_reuses_cache(tmp_path):
     assert len(list((alias_root / "dirs").iterdir())) == 1
 
 
-def test_windows_file_alias_hardlinks_and_reuses(tmp_path):
+def test_windows_file_alias_hardlinks_and_reuses(ascii_tmp):
     ops = FakeWinOps()
-    alias_root = tmp_path / "aliases"
-    source_dir = tmp_path / "素材"
+    alias_root = ascii_tmp / "aliases"
+    source_dir = ascii_tmp / "素材"
     source_dir.mkdir()
     source = source_dir / "模型_v2.safetensors"
     source.write_bytes(b"weights")
@@ -213,10 +213,10 @@ def test_windows_file_alias_hardlinks_and_reuses(tmp_path):
     assert third.path.isascii() and os.path.samefile(third.path, ascii_name_file)
 
 
-def test_windows_file_copy_fallback_and_size_limit(tmp_path):
+def test_windows_file_copy_fallback_and_size_limit(ascii_tmp):
     ops = FailingHardlinkOps()
-    alias_root = tmp_path / "aliases"
-    source = tmp_path / "中文" / "模型_v2.safetensors"
+    alias_root = ascii_tmp / "aliases"
+    source = ascii_tmp / "中文" / "模型_v2.safetensors"
     source.parent.mkdir()
     source.write_bytes(b"data!")
 
@@ -236,29 +236,29 @@ def test_windows_file_copy_fallback_and_size_limit(tmp_path):
     # Existing cached copy is still reusable even if the limit is lower now.
     assert too_large.kind == "file-copy" and too_large.aliased is True
 
-    source2 = tmp_path / "中文" / "另一支.safetensors"
+    source2 = ascii_tmp / "中文" / "另一支.safetensors"
     source2.write_bytes(b"12345")
     large = to_ascii_path_info(source2, is_dir=False, alias_root=alias_root, ops=ops, max_copy_bytes=2)
     assert large.kind == "fallback" and large.aliased is False and large.path == str(source2)
     assert large.reason == "hardlink_failed_copy_too_large"
 
 
-def test_windows_alias_fallbacks_are_structured(tmp_path, monkeypatch):
+def test_windows_alias_fallbacks_are_structured(ascii_tmp, monkeypatch):
     monkeypatch.delenv("TELA_PATH_ALIAS_ROOT", raising=False)
     monkeypatch.delenv("TELA_DATA_ROOT", raising=False)
     ops = FakeWinOps()
-    source = tmp_path / "中文" / "模型.safetensors"
+    source = ascii_tmp / "中文" / "模型.safetensors"
     source.parent.mkdir()
     source.write_bytes(b"x")
 
     missing_source = to_ascii_path_info(
-        tmp_path / "中文" / "不存在.safetensors",
+        ascii_tmp / "中文" / "不存在.safetensors",
         is_dir=False,
-        alias_root=tmp_path / "aliases",
+        alias_root=ascii_tmp / "aliases",
         ops=ops,
     )
     assert missing_source.kind == "fallback" and missing_source.reason == "source_missing"
-    assert missing_source.path == str(tmp_path / "中文" / "不存在.safetensors")
+    assert missing_source.path == str(ascii_tmp / "中文" / "不存在.safetensors")
 
     no_root = to_ascii_path_info(source, is_dir=False, ops=ops)
     assert no_root.kind == "fallback" and no_root.reason == "alias_root_missing"
@@ -271,26 +271,26 @@ def test_windows_alias_fallbacks_are_structured(tmp_path, monkeypatch):
     assert paths._is_forbidden_alias_root("<tela-root>/cache/path-aliases") is False
 
     failing_dir = FailingJunctionOps()
-    directory = tmp_path / "中文目錄"
+    directory = ascii_tmp / "中文目錄"
     directory.mkdir()
     junction_failed = to_ascii_path_info(
-        directory, is_dir=True, alias_root=tmp_path / "aliases", ops=failing_dir
+        directory, is_dir=True, alias_root=ascii_tmp / "aliases", ops=failing_dir
     )
     assert junction_failed.kind == "fallback" and junction_failed.path == str(directory)
     assert (junction_failed.reason or "").startswith("junction_failed:")
 
-    created = tmp_path / "新目錄"
+    created = ascii_tmp / "新目錄"
     ok = to_ascii_path_info(
-        created, is_dir=True, alias_root=tmp_path / "aliases", ops=ops, create_missing=True
+        created, is_dir=True, alias_root=ascii_tmp / "aliases", ops=ops, create_missing=True
     )
     assert created.is_dir() and ok.kind == "dir-junction" and ok.aliased is True
 
 
-def test_windows_unicode_alias_root_uses_ascii_anchor(tmp_path):
+def test_windows_unicode_alias_root_uses_ascii_anchor(ascii_tmp):
     ops = FakeWinOps()
-    physical_root = tmp_path / "資料" / "path-aliases"
-    anchor_parent = tmp_path / "anchors"
-    source = tmp_path / "資料" / "模型_v3.safetensors"
+    physical_root = ascii_tmp / "資料" / "path-aliases"
+    anchor_parent = ascii_tmp / "anchors"
+    source = ascii_tmp / "資料" / "模型_v3.safetensors"
     source.parent.mkdir(parents=True)
     source.write_bytes(b"abc")
 
@@ -329,7 +329,7 @@ def test_windows_unicode_alias_root_uses_ascii_anchor(tmp_path):
     # Repeated cleanup and non-anchor paths are no-ops.
     repeated = cleanup_anchor(physical_root, anchor_root=anchor_parent, ops=ops)
     assert repeated.removed is False and repeated.reason == "anchor_missing"
-    ascii_root = cleanup_anchor(tmp_path / "ascii-aliases", ops=ops)
+    ascii_root = cleanup_anchor(ascii_tmp / "ascii-aliases", ops=ops)
     assert ascii_root.removed is False and ascii_root.reason == "alias_root_ascii"
     posix = cleanup_anchor(physical_root, anchor_root=anchor_parent, ops=posix_ops())
     assert posix.removed is False and posix.reason == "posix_noop"
@@ -341,22 +341,40 @@ def test_windows_unicode_alias_root_uses_ascii_anchor(tmp_path):
     assert refused.removed is False and refused.reason == "anchor_not_reparse"
     assert (Path(anchor) / "keep.txt").read_text(encoding="utf-8") == "keep"
 
-    # Without an ASCII anchor the non-ASCII root falls back with a clear reason.
-    source2 = tmp_path / "資料" / "模型_v4.safetensors"
+    # A replaced link with a different target is never deleted either.
+    os.remove(Path(anchor) / "keep.txt")
+    os.rmdir(anchor)
+    other_target = ascii_tmp / "other-target"
+    other_target.mkdir()
+    os.symlink(other_target, anchor, target_is_directory=True)
+    mismatch = cleanup_anchor(physical_root, anchor_root=anchor_parent, ops=ops)
+    assert mismatch.removed is False and mismatch.reason == "anchor_target_mismatch"
+    assert os.path.lexists(anchor)
+    os.unlink(anchor)
+
+    # A non-ASCII explicit anchor directory falls back with a clear reason.
+    source2 = ascii_tmp / "資料" / "模型_v4.safetensors"
     source2.write_bytes(b"def")
-    fallback = to_ascii_path_info(source2, is_dir=False, alias_root=physical_root, ops=ops)
-    assert fallback.kind == "fallback" and fallback.reason == "anchor_root_required"
+    non_ascii_anchor = ascii_tmp / "資料" / "anchors"
+    fallback = to_ascii_path_info(
+        source2,
+        is_dir=False,
+        alias_root=physical_root,
+        anchor_root=non_ascii_anchor,
+        ops=ops,
+    )
+    assert fallback.kind == "fallback" and fallback.reason == "anchor_root_not_ascii"
     assert fallback.path == str(source2)
 
 
-def test_windows_symlink_path_escape_is_refused(tmp_path):
+def test_windows_symlink_path_escape_is_refused(ascii_tmp):
     ops = FakeWinOps()
-    alias_root = tmp_path / "aliases"
+    alias_root = ascii_tmp / "aliases"
     alias_root.mkdir()
-    outside = tmp_path / "outside"
+    outside = ascii_tmp / "outside"
     outside.mkdir()
     (alias_root / "files").symlink_to(outside, target_is_directory=True)
-    source = tmp_path / "中文" / "模型.safetensors"
+    source = ascii_tmp / "中文" / "模型.safetensors"
     source.parent.mkdir()
     source.write_bytes(b"secret")
 
@@ -365,24 +383,24 @@ def test_windows_symlink_path_escape_is_refused(tmp_path):
     assert info.reason == "path_escape"
     assert list(outside.iterdir()) == []
 
-    link_root = tmp_path / "alias_link"
+    link_root = ascii_tmp / "alias_link"
     link_root.symlink_to(outside, target_is_directory=True)
     unsafe = to_ascii_path_info(source, is_dir=False, alias_root=link_root, ops=ops)
     assert unsafe.kind == "fallback" and unsafe.reason == "unsafe_alias_root"
     assert list(outside.iterdir()) == []
 
 
-def test_windows_alias_conflict_returns_fallback(tmp_path):
+def test_windows_alias_conflict_returns_fallback(ascii_tmp):
     ops = FakeWinOps()
-    alias_root = tmp_path / "aliases"
-    source = tmp_path / "中文" / "模型.safetensors"
+    alias_root = ascii_tmp / "aliases"
+    source = ascii_tmp / "中文" / "模型.safetensors"
     source.parent.mkdir()
     source.write_bytes(b"abc")
     digest = paths._path_digest(ops.abspath(str(source)), ops)
     safe = _ascii_safe_name(source.name, key=ops.abspath(str(source)))
     dest_dir = alias_root / "files" / digest
     dest_dir.mkdir(parents=True)
-    other = tmp_path / "other.txt"
+    other = ascii_tmp / "other.txt"
     other.write_bytes(b"other")
     (dest_dir / safe).symlink_to(other)
 
@@ -466,13 +484,13 @@ def test_cleanup_include_copies_is_opt_in(tmp_path):
     assert outside_files.exists()
 
 
-def test_build_ascii_env_preserves_unrelated_and_aliases_paths(tmp_path):
+def test_build_ascii_env_preserves_unrelated_and_aliases_paths(ascii_tmp):
     ops = FakeWinOps()
-    alias_root = tmp_path / "aliases"
-    temp_dir = tmp_path / "暫存"
-    cache_dir = tmp_path / "快取"
-    models_dir = tmp_path / "模型"
-    preset = tmp_path / "設定" / "preset.json"
+    alias_root = ascii_tmp / "aliases"
+    temp_dir = ascii_tmp / "暫存"
+    cache_dir = ascii_tmp / "快取"
+    models_dir = ascii_tmp / "模型"
+    preset = ascii_tmp / "設定" / "preset.json"
     for directory in (temp_dir, cache_dir, models_dir, preset.parent):
         directory.mkdir(parents=True)
     preset.write_text("{}", encoding="utf8")
@@ -510,19 +528,19 @@ def test_build_ascii_env_preserves_unrelated_and_aliases_paths(tmp_path):
     assert out_posix["UNRELATED"] == "keep-me"
 
 
-def test_prepare_tela_paths_returns_env_and_paths(tmp_path):
+def test_prepare_tela_paths_returns_env_and_paths(ascii_tmp):
     ops = FakeWinOps()
-    alias_root = tmp_path / "aliases"
+    alias_root = ascii_tmp / "aliases"
     dirs = {
-        "models_dir": tmp_path / "模型",
-        "cache_dir": tmp_path / "快取",
-        "output_dir": tmp_path / "輸出",
-        "temp_dir": tmp_path / "暫存",
-        "converted_dir": tmp_path / "轉檔",
+        "models_dir": ascii_tmp / "模型",
+        "cache_dir": ascii_tmp / "快取",
+        "output_dir": ascii_tmp / "輸出",
+        "temp_dir": ascii_tmp / "暫存",
+        "converted_dir": ascii_tmp / "轉檔",
     }
     for directory in dirs.values():
         directory.mkdir()
-    preset = tmp_path / "設定" / "preset.json"
+    preset = ascii_tmp / "設定" / "preset.json"
     preset.parent.mkdir()
     preset.write_text("{}", encoding="utf8")
 
@@ -569,10 +587,10 @@ def test_prepare_tela_paths_returns_env_and_paths(tmp_path):
     assert posix.env["UNRELATED"] == "x"
 
 
-def test_ascii_lora_arg_windows_absolute_and_preserves_colon_suffix(tmp_path):
+def test_ascii_lora_arg_windows_absolute_and_preserves_colon_suffix(ascii_tmp):
     ops = FakeWinOps()
-    alias_root = tmp_path / "aliases"
-    source = tmp_path / "模型" / "風格_v1.safetensors"
+    alias_root = ascii_tmp / "aliases"
+    source = ascii_tmp / "模型" / "風格_v1.safetensors"
     source.parent.mkdir()
     source.write_bytes(b"lora")
 
@@ -691,15 +709,39 @@ def test_codepage_diagnostics_windows_modern_utf8_and_plain_text():
     assert fallback["messages"] and "1113" in fallback["messages"][0]
 
 
+def test_codepage_diagnostics_redacts_sensitive_values_starting_with_dashes():
+    ops = DiagOps(build=26200, acp=936, oemcp=936)
+    result = codepage_diagnostics(
+        "error 1113",
+        args=[
+            "--token",
+            "--示例",
+            "--api-key",
+            "--秘密=值",
+            "--preset",
+            "<tela-root>/preset.txt",
+        ],
+        ops=ops,
+    )
+    found = result["non_ascii_args"]
+    assert [(item["index"], item["flag"], item["value"]) for item in found] == [
+        (1, "--token", "[redacted]"),
+        (3, "--api-key", "[redacted]"),
+        (5, "--preset", "<tela-root>/preset.txt"),
+    ]
+    rendered = str(result)
+    assert "示例" not in rendered and "秘密" not in rendered
+
+
 def test_default_alias_root_is_under_data_root():
     root = Path("/tmp/data")  # pure path computation, no I/O
     assert default_alias_root(root) == Path("/tmp/data/cache/path-aliases")
     assert default_alias_root(Path("<tela-root>")) == Path("<tela-root>/cache/path-aliases")
 
 
-def test_windows_default_alias_root_under_data_root(tmp_path):
+def test_windows_default_alias_root_under_data_root(ascii_tmp):
     ops = FakeWinOps()
-    data_root = tmp_path / "data"
+    data_root = ascii_tmp / "data"
     source = data_root / "模型" / "lora_v1.safetensors"
     source.parent.mkdir(parents=True)
     source.write_bytes(b"lora")
@@ -716,8 +758,8 @@ def test_windows_default_alias_root_under_data_root(tmp_path):
     assert dir_info.kind == "dir-junction" and dir_info.path.isascii()
     assert Path(dir_info.path).is_relative_to(expected_root / "dirs")
 
-    monkeypatch_path = tmp_path / "env-root"
-    source2 = tmp_path / "其他" / "模型_v5.safetensors"
+    monkeypatch_path = ascii_tmp / "env-root"
+    source2 = ascii_tmp / "其他" / "模型_v5.safetensors"
     source2.parent.mkdir(parents=True)
     source2.write_bytes(b"x")
     monkeypatch = pytest.MonkeyPatch()
@@ -730,9 +772,9 @@ def test_windows_default_alias_root_under_data_root(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires a real Windows machine for junction/hardlink APIs")
-def test_windows_real_junction_and_hardlink_aliases(tmp_path):
-    alias_root = tmp_path / "aliases"
-    source_dir = tmp_path / "資料" / "模型"
+def test_windows_real_junction_and_hardlink_aliases(ascii_tmp):
+    alias_root = ascii_tmp / "aliases"
+    source_dir = ascii_tmp / "資料" / "模型"
     source_dir.mkdir(parents=True)
     (source_dir / "marker.txt").write_text("ok", encoding="utf8")
 
@@ -744,7 +786,7 @@ def test_windows_real_junction_and_hardlink_aliases(tmp_path):
     reused = to_ascii_path_info(source_dir, is_dir=True, alias_root=alias_root)
     assert reused.reused is True and reused.path == dir_info.path
 
-    source_file = tmp_path / "資料" / "模型_v2.safetensors"
+    source_file = ascii_tmp / "資料" / "模型_v2.safetensors"
     source_file.write_bytes(b"weights")
     file_info = to_ascii_path_info(source_file, is_dir=False, alias_root=alias_root)
     assert file_info.kind in ("file-hardlink", "file-copy") and file_info.path.isascii()
@@ -761,10 +803,10 @@ def test_windows_real_junction_and_hardlink_aliases(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires a real Windows machine for junction/hardlink APIs")
-def test_windows_real_unicode_alias_root_anchor(tmp_path):
-    alias_root = tmp_path / "資料" / "path-aliases"
-    anchor_root = tmp_path / "anchor-ascii"
-    source = tmp_path / "資料" / "模型_v9.safetensors"
+def test_windows_real_unicode_alias_root_anchor(ascii_tmp):
+    alias_root = ascii_tmp / "資料" / "path-aliases"
+    anchor_root = ascii_tmp / "anchor-ascii"
+    source = ascii_tmp / "資料" / "模型_v9.safetensors"
     source.parent.mkdir(parents=True)
     source.write_bytes(b"abc")
     info = to_ascii_path_info(
@@ -773,3 +815,39 @@ def test_windows_real_unicode_alias_root_anchor(tmp_path):
     assert info.aliased is True and info.path.isascii()
     assert Path(info.path).is_relative_to(anchor_root)
     assert Path(info.path).read_bytes() == b"abc"
+    cleaned = cleanup_anchor(alias_root, anchor_root=anchor_root)
+    assert cleaned.removed is True and not os.path.lexists(cleaned.anchor or "")
+
+
+def test_anchor_cleanup_helper_only_removes_links_targeting_test_root(tmp_path):
+    from conftest import _cleanup_new_test_anchors, _snapshot_anchor_names
+
+    anchor_parent = tmp_path / "shared-anchors"
+    anchor_parent.mkdir()
+    test_root = tmp_path / "test-tmp"
+    inside = test_root / "aliases"
+    inside.mkdir(parents=True)
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    before = _snapshot_anchor_names(anchor_parent)
+    inside_link = anchor_parent / "root-inside"
+    inside_link.symlink_to(inside, target_is_directory=True)
+    outside_link = anchor_parent / "root-outside"
+    outside_link.symlink_to(outside, target_is_directory=True)
+    unrelated = anchor_parent / "unrelated"
+    unrelated.symlink_to(outside, target_is_directory=True)
+    real_dir = anchor_parent / "root-real"
+    real_dir.mkdir()
+
+    removed = _cleanup_new_test_anchors(anchor_parent, before, test_root)
+    assert removed == 1
+    assert not os.path.lexists(inside_link)
+    # Links pointing outside this test's tmp_path (another pytest/serve) and
+    # non-reparse entries must survive.
+    assert os.path.lexists(outside_link)
+    assert os.path.lexists(unrelated)
+    assert real_dir.is_dir()
+    # Enumeration failures skip cleanup instead of treating the baseline as empty.
+    assert _snapshot_anchor_names(tmp_path / "missing") is None
+    assert _cleanup_new_test_anchors(tmp_path / "missing", before, test_root) == 0
+    assert _cleanup_new_test_anchors(anchor_parent, None, test_root) == 0

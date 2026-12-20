@@ -350,7 +350,7 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 ### 8.8 尚未接線／待辦與 Windows 真機驗證清單
 
 1. **Windows 真機（2026-12-21 已完成，結果與本 PR 修復見 §8.10；macOS 無法覆蓋）**：
-   - [x] `prepare_serve_paths` 在 `<tela-root>` 中文／空白路徑下建立真正 `_winapi.CreateJunction`／`mklink /J` 錨點、NTFS 硬連結與複製 fallback；`D:\.tela-path-aliases` 權限；`cleanup_aliases` 對 junction 的移除；`cleanup_anchor` 移除 alias root 錨點（本 PR 補）。
+   - [x] `prepare_serve_paths` 在 `<tela-root>` 中文／空白路徑下建立真正 `_winapi.CreateJunction`／`mklink /J` 錨點、NTFS 硬連結與複製 fallback；`D:\.tela-path-aliases` 權限；`cleanup_aliases` 對 junction 的移除（以上為原真機驗證）。**`cleanup_anchor` 為本 PR 新增，macOS 以 FakeWinOps／symlink 模擬驗證，尚未在 Windows 真機跑過，Windows 真機複測另排（合併後部署時一併驗）**。
    - [x] 真 `tela.exe` 0.5.20 在 `<tela-root>\temp` 隔離工作目錄以 alias env 啟動 `tela serve`、`doctor --json`、`--controlnet`/`--window-frames`/Spectral/LiteCa 等選項真引擎行為、ACP=936 下 1113 診斷輸出格式。
    - [x] 真實 0.5.20 binary 的 `probe_tela_capabilities` 特徵表校正（與 `TELA-0.5.20-PROBE.md` 對照）與快取寫入 `<tela-root>\cache\tela_caps_cache.json`。
    - [x] CLI `-o` 輸出目錄 alias、payload 非 ASCII ref/LoRA 路徑在真 tela serve 的實際讀取。
@@ -378,10 +378,10 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 | #2 P1 | `/v1/videos` body 帶 `lora` 被真 0.5.20 永遠 `400 invalid_value: option 'lora' is not allowed over HTTP`（即使 `--allow-local-paths`） | `build_video_payload` 不再輸出 `lora`（含 extra `lora`）；HTTP `prepare_video_submission` 對 `spec.lora`/payload `lora` 回結構化錯誤 `lora_not_allowed_over_http`（工作室提交 → 422，adapter → error_code）並提示用 serve profile `loras`／預設；CLI `transport="cli"` 保留 `--lora` |
 | #3 P2 | `_SERVE_PATH_FLAGS` 缺 `--spill-dir`（`extra_args` 未 alias，`argv_all_ascii=false`）；`--tokenizer` 兩邊都沒列 | serve path flags 補 `--spill-dir`（dir）、`--tokenizer`（dir）；CLI `path_flags` 同步補兩者並按 is_dir 處理 |
 | #4 P2 | CLI adapter 丟棄 `sampling={"size":"512x512"}`（輸出 1312×736 而非 512×512，無警告） | `_CLI_SAMPLING_FLAGS` 補 `size/width/height`（`--size/--width/--height`），sampling 與 extra 重複時只發一次；無對應旗標的 sampling/extra 鍵記 `cli_option_ignored:<key>` note（`cli_option_notes`／`option_validation.notes`） |
-| #5 P2 | Windows 真機 `test_serve_path_alias_failure_is_structured_warning_not_silent` 失敗（未傳 `base_env` 複製真實 `os.environ` → env alias 成功）；pytest 在 `D:\.tela-path-aliases` 留 6 個錨點 | 該測試與 broken-junction 測試顯式傳 `base_env={"PATH": ""}`；`tests/conftest.py` 新增 Windows autouse fixture，測試後只刪本測試新建的 `root-*` 錨點（非 reparse 不動） |
+| #5 P2 | Windows 真機 `test_serve_path_alias_failure_is_structured_warning_not_silent` 失敗（未傳 `base_env` 複製真實 `os.environ` → env alias 成功）；pytest 在 `D:\.tela-path-aliases` 留 6 個錨點 | 該測試與 broken-junction 測試顯式傳 `base_env={"PATH": ""}`；`tests/conftest.py` 的 Windows autouse fixture 只刪本測試新建、名稱 `root-*` 且目標仍指向本測試 `tmp_path` 的錨點（枚舉失敗跳過；不動其他 pytest／serve 錨點）；路徑 alias 測試改用 `ascii_tmp` 獨立 ASCII 暫存根 |
 | #6 P3 | `codepage_diagnostics.non_ascii_args[].flag` 對 `--flag value` 分離寫法為 `null` | `_collect_non_ascii_args` 記住前一個 `--*` 旗標填入 `flag`，敏感旗標值仍 `[redacted]` |
-| #7 規則校準 | 真引擎 `spectral/liteca/guidance/extend/dub` CLI 是 `unknown option` exit 1、HTTP `400 unknown_parameter`、serve 啟動未知 `--x y` 被吞；`controlnet` 還需 `--control <image\|video>`；HTTP 不驗 `window_frames=50`／`cfg>1+window_frames`／`frames=288`（都 202） | 規則不變但校准如下：工作台 snap／規則仍必要，不可假設 HTTP 會拒絕；`spectral/liteca=false` 時規則直接不下發，不依賴錯誤字串降級；`controlnet` 規則未來需帶 `--control`（見 §8.5／`TELA_RULES_CAPS_PARAMS.md`） |
-| #8 P3 | `cleanup_aliases` 不清 `D:\.tela-path-aliases` 錨點；alias_root 變動留下 dangling 錨點；anchor 目錄繼承 `Everyone/M` 等 ACL | 新增 `core.paths.cleanup_anchor(alias_root, *, anchor_root=None, ops=None)` 只刪對應 `root-<digest>` reparse point（不穿越、不刪真目錄）；文件記明 anchor 目錄 ACL 繼承現狀（必要時 `icacls` 收緊） |
+| #7 規則校準 | 真引擎 `spectral/liteca/guidance/extend/dub` CLI 是 `unknown option` exit 1、HTTP `400 unknown_parameter`、serve 啟動未知 `--x y` 被吞；`controlnet` 還需 `--control <image\|video>`；HTTP 不驗 `window_frames=50`／`cfg>1+window_frames`／`frames=288`（都 202） | 規則不變但校準如下：工作台 snap／規則仍必要，不可假設 HTTP 會拒絕；`spectral/liteca=false` 時規則直接不下發，不依賴錯誤字串降級；`controlnet` 規則未來需帶 `--control`（見 §8.5／`TELA_RULES_CAPS_PARAMS.md`）。**`guidance/extend/dub` 尚未按 `caps=false` 過濾，列後續 follow-up** |
+| #8 P3 | `cleanup_aliases` 不清 `D:\.tela-path-aliases` 錨點；alias_root 變動留下 dangling 錨點；anchor 目錄繼承 `Everyone/M` 等 ACL | 新增 `core.paths.cleanup_anchor(alias_root, *, anchor_root=None, ops=None)` 只刪對應 `root-<digest>` 且 `same_target` 核對相符的 reparse point（不穿越、不刪真目錄、同名替換連結不刪）；文件記明 anchor 目錄 ACL 繼承現狀（必要時 `icacls` 收緊） |
 
 **真機選項行為參考（0.5.20，供規則校準）**：
 
@@ -390,4 +390,4 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 - serve 啟動參數：未知 `--x y` 被 `[--key value …]` 吞掉不報錯；所以 serve profile 驗證與規則不能依賴引擎拒絕。
 - `doctor --json` 與 `tela render` 在 ACP=936 下接受原始中文／emoji 路徑；`doctor` 以 alias exe 也能過，但 serve／render 不行（#1）。
 
-**本 PR 驗證紀錄（macOS 本機 backend `.venv`）**：`python -m ruff check .` → All checks passed；`python -m compileall -q app tests` → OK；`python -m pytest -q` 全量 → **1473 passed, 3 skipped**（161 s；含本次新增回歸測試）；相關專項 `tests/test_core_paths.py tests/test_engine_tela.py tests/test_integration_learn2_engine.py` → **92 passed, 2 skipped**。
+**本 PR 驗證紀錄（macOS 本機 backend `.venv`）**：`python -m ruff check .` → All checks passed；`python -m compileall -q app tests` → OK；`python -m pytest -q` 全量 → **1475 passed, 3 skipped**（167 s；含本次新增回歸測試）；相關專項 `tests/test_core_paths.py tests/test_engine_tela.py tests/test_integration_learn2_engine.py tests/test_engine_tela_rules.py` → **226 passed, 2 skipped**；另以 `--basetemp=/tmp/.../中文TEMP` 重跑 `test_core_paths.py`（25 passed, 2 skipped）與 `test_integration_learn2_engine.py`（21 passed）確認不依賴 ASCII 的 pytest 暫存路徑。

@@ -610,6 +610,8 @@ def build_video_payload(spec: RenderSpec) -> dict[str, Any]:
         # tela 0.5.20 has no nested ``sampling`` field ("'sampling' must be a
         # scalar value"); sampling keys are top-level CLI-style options.
         for key, value in dict(spec.sampling).items():
+            if key in ("lora", "lora_modes", "lora_mode"):
+                continue
             if value is not None and key not in payload:
                 payload[key] = value
     if spec.checkpoint:
@@ -1276,7 +1278,10 @@ def prepare_video_submission(
     corrections = [entry.to_dict() for entry in validation.corrections]
     notes = list(validation.notes)
     if transport_name != "cli" and (
-        spec.lora or "lora" in (spec.extra or {}) or "lora" in corrected
+        spec.lora
+        or "lora" in (spec.sampling or {})
+        or "lora" in (spec.extra or {})
+        or "lora" in corrected
     ):
         # Never send lora over HTTP: real 0.5.20 returns 400 invalid_value
         # ("option 'lora' is not allowed over HTTP") even with
@@ -3047,13 +3052,23 @@ class TelaCliAdapter:
         }
         index = 1
         while index < len(args):
-            flag = args[index]
+            token = args[index]
+            flag = token
+            inline_value: str | None = None
+            if token.startswith("--") and "=" in token:
+                flag, inline_value = token.split("=", 1)
             spec = path_flags.get(flag)
-            if spec is None or index + 1 >= len(args):
+            if spec is None:
                 index += 1
                 continue
             field_name, output_flag, is_dir = spec
-            value = args[index + 1]
+            if inline_value is not None:
+                value = inline_value
+            elif index + 1 < len(args):
+                value = args[index + 1]
+            else:
+                index += 1
+                continue
             if flag == "--audio" and value.strip().lower() in (
                 "none",
                 "generate",
@@ -3061,7 +3076,7 @@ class TelaCliAdapter:
                 "off",
                 "auto",
             ):
-                index += 2
+                index += 1 if inline_value is not None else 2
                 continue
             if output_flag:
                 parent = os.path.dirname(value) or "."
@@ -3112,8 +3127,12 @@ class TelaCliAdapter:
                     )
                     + suffix
                 )
-            args[index + 1] = new_value
-            index += 2
+            if inline_value is not None:
+                args[index] = f"{flag}={new_value}"
+                index += 1
+            else:
+                args[index + 1] = new_value
+                index += 2
         summary = (
             {
                 "aliased": any(item.get("aliased") for item in results),
@@ -3157,7 +3176,7 @@ class TelaCliAdapter:
         # Sampling flags (from spec.sampling, then extra overrides).
         sampling: dict[str, Any] = dict(spec.sampling or {})
         for key, _flag in _CLI_SAMPLING_FLAGS.items():
-            if key in extra and key not in sampling:
+            if key in extra and extra[key] is not None:
                 sampling[key] = extra[key]
         emitted_flags: set[str] = set()
         for key, flag in _CLI_SAMPLING_FLAGS.items():

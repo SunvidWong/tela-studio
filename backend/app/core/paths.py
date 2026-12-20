@@ -928,6 +928,10 @@ def cleanup_anchor(
         return AnchorCleanupReport(
             alias_root=root_abs, anchor=anchor, reason="anchor_not_reparse"
         )
+    if not ops.same_target(anchor, root_abs):
+        return AnchorCleanupReport(
+            alias_root=root_abs, anchor=anchor, reason="anchor_target_mismatch"
+        )
     try:
         st = ops.lstat(anchor)
         if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
@@ -1358,6 +1362,21 @@ def _collect_non_ascii_args(args: Sequence[Any] | None) -> list[dict[str, Any]]:
     previous_flag: str | None = None
     expect_value = False
     for index, value in enumerate(values):
+        if (
+            expect_value
+            and previous_flag is not None
+            and previous_flag.lower() in _SENSITIVE_ARG_FLAGS
+        ):
+            # Always consume the next item as the sensitive flag's value so a
+            # value like ``--示例`` cannot be mistaken for a new flag or
+            # bypass redaction (including ``--secret=value`` shaped values).
+            if _needs_alias(value):
+                found.append(
+                    {"index": index, "flag": previous_flag, "value": "[redacted]"}
+                )
+            expect_value = False
+            previous_flag = None
+            continue
         if value.startswith("--"):
             if "=" in value:
                 name = value.split("=", 1)[0]
@@ -1372,13 +1391,10 @@ def _collect_non_ascii_args(args: Sequence[Any] | None) -> list[dict[str, Any]]:
                 )
                 found.append({"index": index, "flag": name, "value": display})
                 continue
-            if not _needs_alias(value):
-                previous_flag = value
-                expect_value = True
-                continue
-            found.append({"index": index, "flag": value, "value": value})
             previous_flag = value
             expect_value = True
+            if _needs_alias(value):
+                found.append({"index": index, "flag": value, "value": value})
             continue
         flag: str | None = None
         display = value
