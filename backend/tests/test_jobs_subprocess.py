@@ -177,6 +177,85 @@ def test_windows_job_object_wrapper_lifecycle_is_idempotent():
         job.terminate()
 
 
+def test_windows_job_object_enables_kill_on_job_close_when_supported():
+    class _KillApi(_FakeApi):
+        def __init__(self):
+            super().__init__()
+            self.kill_on_close = []
+
+        def enable_kill_on_close(self, job):
+            self.kill_on_close.append(job)
+            self.calls.append(("enable_kill_on_close", job))
+            return True
+
+    api = _KillApi()
+    job = WindowsJobObject(api)
+    assert api.kill_on_close == [123]
+    assert ("enable_kill_on_close", 123) in api.calls
+    assert job.handle == 123
+
+
+def test_kill_on_job_close_flag_constant_matches_win32_bit():
+    assert jobobject.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0x00002000
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object API test")
+def test_real_job_object_sets_kill_on_job_close_limit():
+    import ctypes as ct
+    from ctypes import wintypes
+
+    class BasicLimit(ct.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ct.c_longlong),
+            ("PerJobUserTimeLimit", ct.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ct.c_size_t),
+            ("MaximumWorkingSetSize", ct.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ct.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class IoCounters(ct.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ct.c_ulonglong),
+            ("WriteOperationCount", ct.c_ulonglong),
+            ("OtherOperationCount", ct.c_ulonglong),
+            ("ReadTransferCount", ct.c_ulonglong),
+            ("WriteTransferCount", ct.c_ulonglong),
+            ("OtherTransferCount", ct.c_ulonglong),
+        ]
+
+    class ExtendedLimit(ct.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimit),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ct.c_size_t),
+            ("JobMemoryLimit", ct.c_size_t),
+            ("PeakProcessMemoryUsed", ct.c_size_t),
+            ("PeakJobMemoryUsed", ct.c_size_t),
+        ]
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    query = kernel.QueryInformationJobObject
+    query.argtypes = [wintypes.HANDLE, ct.c_int, ct.c_void_p, wintypes.DWORD]
+    query.restype = wintypes.BOOL
+    job = jobobject.create_job_object()
+    try:
+        info = ExtendedLimit()
+        ok = query(
+            job.handle,
+            jobobject.JobObjectExtendedLimitInformation,
+            ct.byref(info),
+            ct.sizeof(info),
+        )
+        assert ok
+        assert info.BasicLimitInformation.LimitFlags & jobobject.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    finally:
+        job.close()
+
+
 def test_create_job_object_never_touches_win32_off_windows(monkeypatch):
     if sys.platform == "win32":  # pragma: no cover - Linux/macOS CI
         pytest.skip("non-Windows guard test")

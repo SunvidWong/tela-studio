@@ -10,6 +10,7 @@ from pathlib import Path
 from app.core.config import Settings
 from app.core.db import Database
 from app.core.gpu_lease import GpuLeaseManager
+from app.engine.tela_serve import TelaServeManager
 from app.jobs.queue import JobQueue, QueuePolicy
 from app.jobs.scheduler import Scheduler, SchedulerConfig
 
@@ -147,10 +148,10 @@ class GenerationRuntime:
             or tela_config.get("tela_serve_preset")
             or tela_config.get("tela_preset")
         )
-        self.tela_serve_preset = _resolve_serve_preset(
+        self._tela_serve_preset = _resolve_serve_preset(
             serve_preset_value, settings.data_root
         )
-        if serve_preset_value and self.tela_serve_preset is None:
+        if serve_preset_value and self._tela_serve_preset is None:
             logger.warning(
                 "TELA_SERVE_PRESET/TELA_PRESET %r not found; serve preset attribution disabled",
                 serve_preset_value,
@@ -166,6 +167,13 @@ class GenerationRuntime:
         )
         self.gpu_manager = GpuLeaseManager()
         self.gpu = CoreGpuLeaseClient(self.gpu_manager, database)
+        # Optional local `tela serve` child-process lifecycle manager. It does
+        # no I/O until an endpoint explicitly starts it.
+        serve_executable = (os.getenv("TELA_SERVE_EXECUTABLE") or "").strip() or None
+        self.tela_serve = TelaServeManager(
+            executable=serve_executable or self.engines.tela_executable or None,
+            on_base_url_change=self.engines.set_tela_base_url,
+        )
         self.scheduler = Scheduler(
             self.queue,
             self.engines.adapters,
@@ -196,6 +204,31 @@ class GenerationRuntime:
         self._init_lock = threading.Lock()
         self._initialized = False
 
+    @property
+    def tela_serve_preset(self) -> str | None:
+        """Preset used for attribution: the running serve profile wins.
+
+        ``TELA_SERVE_PRESET``/config is only the startup default; when an
+        operator starts ``tela serve`` through the manager with another
+        preset (or a checkpoint), attribution must follow the actual profile
+        rather than the stale startup env value.
+        """
+        manager = getattr(self, "tela_serve", None)
+        if manager is not None:
+            active = getattr(manager, "active_profile", None)
+            if active is not None:
+                if active.preset:
+                    return _resolve_serve_preset(
+                        active.preset, self.settings.data_root
+                    )
+                if active.checkpoint:
+                    return None
+        return self._tela_serve_preset
+
+    @tela_serve_preset.setter
+    def tela_serve_preset(self, value: object) -> None:
+        self._tela_serve_preset = None if value is None else str(value)
+
     # -- lifecycle -------------------------------------------------------
     def init(self) -> None:
         if self._initialized:
@@ -219,6 +252,14 @@ class GenerationRuntime:
         """Stop the worker and close provider ledger resources."""
         self.stop_worker()
         self.providers.close()
+
+    async def shutdown(self) -> None:
+        """Lifespan shutdown: stop the optional tela serve child, then the rest."""
+        try:
+            await self.tela_serve.stop("shutdown")
+        except Exception:
+            pass
+        self.drain_and_stop()
 
     # -- engine injection ------------------------------------------------
     def register_engine(self, engine_id: str, adapter, *, type: str = "custom", enabled: bool = True):

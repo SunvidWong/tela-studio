@@ -55,6 +55,8 @@ def require_any(*scopes: str):
                 "UPDATE api_key SET last_ip=?,last_used_at=?,minute=?,hits=?,day=?,writes=? WHERE id=?",
                 (ip, now, minute, hits, day, writes, row["id"]),
             )
-            return Principal(row["id"], row["agent_name"], row["series_scope"])
+            return Principal(
+                row["id"], row["agent_name"], row["series_scope"], frozenset(granted)
+            )
 
     return authenticate

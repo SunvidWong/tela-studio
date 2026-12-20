@@ -13,10 +13,12 @@ Aligned with the M0 probe of tela ``v0.5.20 (abi v5)`` (see
   metadata: ``/v1/models``, ``/v1/models/tela``, ``/metrics``, ``POST /free``.
 * ``doctor --json`` writes complete JSON on stdout even when it exits 1 (models
   missing); callers must parse stdout before looking at the exit code.
+* ``DELETE /v1/videos/{id}`` is the cancellation route (verified on the
+  gpu-host: accepted for queued / in-progress / completed jobs, returns
+  ``{"deleted": true, ...}``; a 409 conflict while in progress is surfaced).
 * Known unknowns (kept explicit, never faked): success schemas of
   ``/v1/videos`` and ``/v1/images/*``, SSE event names/sequence beyond
-  ``video_job_failed``, cancelling an in-progress video job (no HTTP route),
-  and the success body of ``/free``.
+  ``video_job_failed``, and the success body of ``/free``.
 """
 from __future__ import annotations
 
@@ -50,6 +52,7 @@ from .base import (
     RenderSpec,
     Tri,
 )
+from .tela_messages import TelaExplanation, error_detail, explain
 
 DEFAULT_URL = "http://127.0.0.1:8765"
 DEFAULT_MODEL = "tela"
@@ -89,12 +92,15 @@ class TelaError(EngineError):
         error_type: str | None = None,
         param: str | None = None,
         http_status: int | None = None,
+        explanation: TelaExplanation | None = None,
     ) -> None:
         super().__init__(message, code=code, retryable=retryable)
         self.code = code
         self.type = error_type
         self.param = param
         self.http_status = http_status
+        # Catalog diagnosis (code + Chinese explanation + fix hints), when known.
+        self.explanation = explanation
 
 
 def _scrub(text: str, secret: str | None) -> str:
@@ -175,6 +181,8 @@ def _map_http_error(resp: Any, *, secret: str | None = None) -> TelaError:
         retryable = True
     if envelope.get("type") is None and status in (401, 403):
         message = f"tela auth error ({status})"
+    diagnosis_text = body_msg or raw_text
+    explanation = explain(_scrub(diagnosis_text, secret)) if diagnosis_text else None
     return TelaError(
         _scrub(message, secret),
         code=str(code),
@@ -182,6 +190,7 @@ def _map_http_error(resp: Any, *, secret: str | None = None) -> TelaError:
         error_type=envelope.get("type"),
         param=envelope.get("param"),
         http_status=status,
+        explanation=explanation,
     )
 
 
@@ -772,6 +781,13 @@ class TelaAdapter:
     def base_url(self) -> str:
         return self._base_url
 
+    def set_base_url(self, base_url: str) -> None:
+        """Rebind this adapter to a different engine origin (e.g. port fallback)."""
+        value = str(base_url).strip()
+        if not value:
+            raise ValueError("base_url must not be empty")
+        self._base_url = value.rstrip("/")
+
     @property
     def allow_legacy_render(self) -> bool:
         return self._allow_legacy_render
@@ -1338,7 +1354,7 @@ class TelaAdapter:
         return VideoJob(
             job_id=job_id,
             status="cancelled",
-            error="cancelled locally while waiting; tela in-progress cancel is UNKNOWN and the job may still finish",
+            error="cancelled locally while waiting; the engine-side job must be stopped with DELETE /v1/videos/{id}",
             error_code="local_cancelled",
             raw={"_local_cancelled": True},
         )
@@ -1616,6 +1632,14 @@ class TelaAdapter:
             if isinstance(preset_value, str) and preset_value.strip():
                 meta["preset"] = preset_value.strip()
             if final.local_cancelled:
+                # Local cancel stops our wait; ask the engine to stop the job
+                # too via DELETE /v1/videos/{id} instead of only dropping the
+                # connection or killing the serve process.
+                if job_id:
+                    cancel_result = self.cancel_video(job_id)
+                    meta["cancel"] = cancel_result.to_dict()
+                    if cancel_result.ok and cancel_result.deleted:
+                        meta["engine_cancel_confirmed"] = True
                 return RenderResult(
                     success=False,
                     elapsed=time.monotonic() - started,
@@ -1629,10 +1653,12 @@ class TelaAdapter:
                 )
             if final.failed:
                 retryable = (final.error_code or "").lower() in ("oom", "service_unavailable", "timeout")
+                failure_text = final.error or f"tela video job {job_id} failed"
+                meta["diagnosis"] = error_detail(failure_text)
                 return RenderResult(
                     success=False,
                     elapsed=time.monotonic() - started,
-                    error=final.error or f"tela video job {job_id} failed",
+                    error=failure_text,
                     error_code=final.error_code or "job_failed",
                     retryable=retryable,
                     metadata=meta,
@@ -1640,6 +1666,7 @@ class TelaAdapter:
                     status=final.status,
                 )
             if final.cancelled:
+                meta["diagnosis"] = error_detail(final.error or "tela video job cancelled")
                 return RenderResult(
                     success=False,
                     elapsed=time.monotonic() - started,
@@ -1652,10 +1679,12 @@ class TelaAdapter:
                     status=final.status,
                 )
             if not final.succeeded:
+                unknown_text = f"tela video job ended in unrecognized status: {final.status}"
+                meta["diagnosis"] = error_detail(unknown_text)
                 return RenderResult(
                     success=False,
                     elapsed=time.monotonic() - started,
-                    error=f"tela video job ended in unrecognized status: {final.status}",
+                    error=unknown_text,
                     error_code="unknown_status",
                     retryable=False,
                     metadata=meta,
@@ -1678,13 +1707,15 @@ class TelaAdapter:
                 status=final.status,
             )
         except EngineError as exc:
+            failure_meta: dict[str, Any] = {"job_id": job_id} if job_id else {}
+            failure_meta["diagnosis"] = error_detail(str(exc))
             return RenderResult(
                 success=False,
                 elapsed=time.monotonic() - started,
                 error=str(exc),
                 error_code=exc.code,
                 retryable=exc.retryable,
-                metadata={"job_id": job_id} if job_id else {},
+                metadata=failure_meta,
                 job_id=job_id,
             )
 

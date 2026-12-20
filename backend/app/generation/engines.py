@@ -196,6 +196,9 @@ class EngineManager:
             )
         )
         self._tela_url = str(resolved_url).rstrip("/")
+        # Effective URL override published by the local tela serve manager
+        # (e.g. after port fallback). None means "use the configured URL".
+        self._tela_url_override: str | None = None
         self._tela_api_key = resolved_key
         self._tela_api_key_header = str(resolved_header)
         self._tela_doctor_executable = _safe_doctor_executable(resolved_doctor)
@@ -248,22 +251,68 @@ class EngineManager:
 
     @property
     def tela_url(self) -> str:
+        return self._tela_url_override or self._tela_url
+
+    @property
+    def configured_tela_url(self) -> str:
         return self._tela_url
 
     @property
     def tela_allow_legacy_render(self) -> bool:
         return self._tela_allow_legacy_render
 
+    @property
+    def tela_executable(self) -> str | None:
+        """Configured tela binary path (used by the serve process manager)."""
+        return self._tela_doctor_executable
+
     def _make_tela_adapter(self) -> EngineAdapter:
+        return self.tela_adapter()
+
+    def tela_adapter(self, base_url: str | None = None) -> EngineAdapter:
+        """Create a tela adapter bound to ``base_url`` (defaults to configured URL).
+
+        Used by the serve manager's cancel path so the ``DELETE /v1/videos/{id}``
+        request goes to the port the manager actually bound (which may differ
+        from the preferred port after fallback).
+        """
         if self._tela_adapter_factory is not None:
             return self._tela_adapter_factory()
         return TelaAdapter(
-            base_url=self._tela_url,
+            base_url=base_url or self.tela_url,
             api_key=self._tela_api_key,
             api_key_header=self._tela_api_key_header,
             doctor_executable=self._tela_doctor_executable,
             allow_legacy_render=self._tela_allow_legacy_render,
         )
+
+    def set_tela_base_url(self, url: str | None) -> None:
+        """Point tela render/probe/free at the serve manager's active URL.
+
+        Called with the bound base URL when ``tela serve`` becomes ready
+        (which may differ from the configured URL after port fallback) and
+        with ``None`` when it stops or fails, restoring the configured URL.
+        """
+        effective = str(url).rstrip("/") if url else None
+        if effective == self._tela_url_override:
+            return
+        self._tela_url_override = effective
+        entry = self.entries.get("tela")
+        adapter = entry._adapter if entry is not None else None
+        if adapter is None:
+            return  # lazily constructed later from self.tela_url
+        setter = getattr(adapter, "set_base_url", None)
+        target = self.tela_url
+        if callable(setter):
+            setter(target)
+            return
+        # Injected/custom adapters without a setter: rebuild via the factory
+        # so the scheduler's engine mapping and engine descriptions both use
+        # the new URL.
+        new_adapter = self.tela_adapter(target)
+        entry._adapter = new_adapter
+        if entry.enabled:
+            self.adapters["tela"] = new_adapter
 
     # -- registry --------------------------------------------------------
     def register(

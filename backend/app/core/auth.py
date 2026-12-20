@@ -46,10 +46,14 @@ class Principal:
     id: str
     agent: str
     series: str | None
+    scopes: frozenset[str] = frozenset()
 
     def check(self, series_id):
         if self.series is not None and series_id not in json.loads(self.series):
             raise Error("forbidden", 403)
+
+    def has_scope(self, scope: str) -> bool:
+        return scope in self.scopes
 
 
 def require(scope):
@@ -83,6 +87,8 @@ def require(scope):
                 "UPDATE api_key SET last_ip=?,last_used_at=?,minute=?,hits=?,day=?,writes=? WHERE id=?",
                 (ip, now, minute, hits, day, writes, row["id"]),
             )
-            return Principal(row["id"], row["agent_name"], row["series_scope"])
+            return Principal(
+                row["id"], row["agent_name"], row["series_scope"], frozenset(scopes)
+            )
 
     return authenticate

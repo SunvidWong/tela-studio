@@ -127,7 +127,7 @@ def create_app(settings: Settings | None = None):
                 with suppress(asyncio.CancelledError):
                     await task
                 app.state.event_cleanup_task = None
-            generation.drain_and_stop()
+            await generation.shutdown()
 
     app = FastAPI(title="Tela Studio", lifespan=lifespan)
     app.state.settings = settings

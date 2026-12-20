@@ -135,3 +135,92 @@ class RouteBody(BaseModel):
 
 class ModelRoutePatch(RouteBody):
     task: Text = Field(max_length=128)
+
+
+# -- tela serve lifecycle / engine error catalog -------------------------
+class ServeLoraSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Text = Field(max_length=512)
+    weight: float = Field(default=1.0, ge=-10.0, le=10.0)
+    mode: Literal["fold", "branch", "ref"] | None = None
+
+
+class ServeStartRequest(BaseModel):
+    """Launch profile for ``POST /engines/tela/serve/start``."""
+
+    model_config = ConfigDict(extra="forbid")
+    preset: str | None = Field(default=None, max_length=1024)
+    checkpoint: str | None = Field(default=None, max_length=1024)
+    models_dir: str | None = Field(default=None, max_length=1024)
+    host: str = Field(default="127.0.0.1", min_length=1, max_length=255)
+    port: int = Field(default=8765, ge=1, le=65535)
+    vram_budget: str | None = Field(default=None, max_length=32)
+    spark: bool | None = None
+    spark_reblock_reuse: bool = False
+    preload_codecs: bool = False
+    allow_local_paths: bool = False
+    gpu_limit: int | None = Field(default=None, ge=1, le=100)
+    text_encoder: str | None = Field(default=None, max_length=1024)
+    quant: dict[str, str] = Field(default_factory=dict, max_length=8)
+    loras: list[ServeLoraSpec] = Field(default_factory=list, max_length=32)
+    crf: int | None = Field(default=None, ge=0, le=51)
+    pix_fmt: Literal["yuv420p", "yuv444p"] | None = None
+    extra_args: list[str] = Field(default_factory=list, max_length=64)
+    env: dict[str, str] = Field(default_factory=dict, max_length=32)
+    ready_timeout: float = Field(default=900.0, gt=0, le=900)
+    gpu_index: int | None = Field(default=None, ge=0, le=31)
+    cache_dir: str | None = Field(default=None, max_length=1024)
+
+    @field_validator("quant")
+    @classmethod
+    def _quant_entries(cls, value: dict[str, str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for part, kind in value.items():
+            if not str(part).strip() or not str(kind).strip():
+                raise ValueError("quant entries must be 'part=type' with non-empty values")
+            out[str(part).strip()] = str(kind).strip()
+        return out
+
+    @field_validator("env")
+    @classmethod
+    def _env_entries(cls, value: dict[str, str]) -> dict[str, str]:
+        for key, item in value.items():
+            if not str(key).strip():
+                raise ValueError("env keys must be non-empty")
+            if len(item) > 4096:
+                raise ValueError("env values are limited to 4096 chars")
+        return value
+
+    @field_validator("extra_args")
+    @classmethod
+    def _extra_args(cls, value: list[str]) -> list[str]:
+        for arg in value:
+            if not arg:
+                raise ValueError("extra_args entries must be non-empty strings")
+            if len(arg) > 1024:
+                raise ValueError("extra_args entries are limited to 1024 chars")
+        return value
+
+    @model_validator(mode="after")
+    def _one_start_source(self) -> ServeStartRequest:
+        if self.preset and self.checkpoint:
+            raise ValueError("preset and checkpoint are mutually exclusive")
+        return self
+
+
+class ServeStopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: Text = Field(default="api", max_length=64)
+
+
+class ServeCancelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    job_id: Text = Field(max_length=256)
+    force_restart: bool = False
+
+
+class ErrorExplainRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=20000)
+    tail: bool = False
+    lines: int = Field(default=8, ge=1, le=50)
