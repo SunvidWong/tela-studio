@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from app.engine.base import CancelToken, EngineAdapter, EngineError, RenderResult, RenderSpec
-from app.engine.refs import resolve_refs
+from app.engine.refs import resolve_refs, resolve_sampling
 
 from .gpu import RENDER_TAG, FakeGpuLeaseClient, GpuLease, GpuLeaseClient, LeaseRequest
 from .memory_store import InMemoryJobStore  # noqa: F401
@@ -75,10 +75,13 @@ class ReconcileReport:
 
 def _spec_for(job: Job, default_output_dir: Path) -> RenderSpec:
     spec = RenderSpec.from_dict(job.payload["spec"])
-    refs = resolve_refs(spec.refs, root=default_output_dir / "refs")
+    ref_store = default_output_dir / "refs"
+    refs = resolve_refs(spec.refs, root=ref_store)
+    sampling = resolve_sampling(spec.sampling, root=ref_store)
     return replace(
         spec,
         refs=refs,
+        sampling=sampling,
         output_dir=spec.output_dir or str(default_output_dir),
         output_name=spec.output_name or job.id,
     )

@@ -84,6 +84,18 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
   HTTP `tela serve` refs must be data URIs; local Windows paths are rejected by
   the engine (`local file paths are not allowed over HTTP for refs`) — see
   `docs/API_AND_MCP.md` §4.3.
+* **Sampling data URIs are stored as digests too** — I2VA's
+  `sampling.first_frame` (and any other data-URI string inside `sampling`,
+  including `last_frame`/`image` keys flattened by `build_video_payload`) is
+  decoded into the same content-addressed blob store and stored as a digest
+  descriptor in `gen_render.sampling_json`/the sidecar (the job payload keeps a
+  short `refstore://` token and `resolve_sampling()` restores the data URI
+  right before the engine call). Retakes inherit/resolve the digest via the
+  blob and may override it with a new data URI. `first_frame` over HTTP must
+  be a data URI (tela rejects local paths with
+  `local file paths are not allowed over HTTP for 'first_frame'`); invalid
+  sampling data URIs return 422 `invalid_input` (`fields=["sampling"]`).
+  Pre-existing records with raw sampling data URIs are not backfilled.
 * **Seed lineage** — explicit seeds are honoured; retakes derive `base.seed + 1`
   and skip any seed already used for the shot; omitted seeds are derived
   deterministically from the render id.

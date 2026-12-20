@@ -391,6 +391,94 @@ def resolve_refs(
     return tuple(resolved)
 
 
+def _looks_like_ref_descriptor(value: Any) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    sha = value.get("sha256")
+    return (
+        isinstance(sha, str)
+        and bool(_SHA_RE.match(sha))
+        and value.get("type") in ("data_uri", "text")
+    )
+
+
+def materialize_sampling(
+    sampling: Mapping[str, Any] | None,
+    *,
+    root: str | os.PathLike[str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Digest-store data URIs inside ``sampling`` (e.g. ``first_frame``).
+
+    Returns ``(engine_sampling, stored_sampling)``: ``engine_sampling`` keeps
+    short ``refstore://`` tokens for the job payload, while
+    ``stored_sampling`` keeps digest descriptors for the render record and
+    sidecar.  Non-data scalar sampling fields are left unchanged.
+    """
+    if not sampling:
+        return {}, {}
+
+    def transform(value: Any) -> tuple[Any, Any]:
+        if isinstance(value, Mapping):
+            if _looks_like_ref_descriptor(value):
+                tokens, stored = materialize_refs([value], root=root)
+                return tokens[0], stored[0]
+            token_doc: dict[str, Any] = {}
+            stored_doc: dict[str, Any] = {}
+            for key, item in value.items():
+                token_doc[key], stored_doc[key] = transform(item)
+            return token_doc, stored_doc
+        if isinstance(value, (list, tuple)):
+            token_items: list[Any] = []
+            stored_items: list[Any] = []
+            for item in value:
+                token_item, stored_item = transform(item)
+                token_items.append(token_item)
+                stored_items.append(stored_item)
+            return token_items, stored_items
+        if isinstance(value, str) and (
+            value.startswith("data:") or value.startswith(REF_STORE_PREFIX)
+        ):
+            tokens, stored = materialize_refs([value], root=root)
+            return tokens[0], stored[0]
+        return value, value
+
+    token_sampling, stored_sampling = transform(dict(sampling))
+    return dict(token_sampling), dict(stored_sampling)
+
+
+def resolve_sampling(
+    sampling: Mapping[str, Any] | None,
+    *,
+    root: str | os.PathLike[str],
+) -> dict[str, Any]:
+    """Rehydrate ``refstore://`` tokens inside sampling for the engine call."""
+    if not sampling:
+        return {}
+
+    def resolve(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {key: resolve(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [resolve(item) for item in value]
+        if isinstance(value, str) and value.startswith(REF_STORE_PREFIX):
+            return resolve_refs([value], root=root)[0]
+        return value
+
+    resolved = resolve(dict(sampling))
+    return dict(resolved)
+
+
+def summarize_sampling(value: Any) -> Any:
+    """Summarize data-URI values inside sampling for engine-side sidecars."""
+    if isinstance(value, Mapping):
+        return {key: summarize_sampling(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [summarize_sampling(item) for item in value]
+    if isinstance(value, str):
+        return summarize_ref(value)
+    return value
+
+
 def summarize_ref(value: Any) -> Any:
     """Return a compact, safe representation of one ref for engine sidecars."""
     if not isinstance(value, str):
