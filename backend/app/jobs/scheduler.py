@@ -376,12 +376,16 @@ class Scheduler:
                     barrier_done.wait(cfg.cancel_grace)
                 self._rollback_prepared(box2.get("prepared"), job.id)
                 self._free(engine)
-                barrier_still_running = not barrier_done.is_set()
+                # A timeout during the completion barrier is a terminal
+                # failure: whether the late barrier notices the cancel token
+                # and exits inside cancel_grace or is still running must not
+                # change the job state (retrying would requeue it only on
+                # slower hosts and rerun an already-completed engine render).
                 failed = self.queue.fail(
                     job.id,
                     token,
                     f"timeout after {cfg.job_timeout}s during completion barrier",
-                    retryable=not barrier_still_running,
+                    retryable=False,
                 )
                 state = "cancelled" if failed.state is JobState.CANCELLED else "timeout"
                 return RunOutcome(failed, state, detail=f"-> {failed.state.value}")

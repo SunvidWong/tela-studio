@@ -266,6 +266,9 @@ def test_completion_barrier_timeout_rolls_back_sidecar(tmp_path):
     assert out.state == "timeout"
     assert rolled["n"] == 1
     assert not sidecar.exists()
+    # Barrier timeout is terminal even when the late barrier exits inside
+    # cancel_grace after seeing the cancel token (no queued/failed race).
+    assert q.store.get(_job.id).state is JobState.FAILED
 
 
 def test_completion_barrier_gpu_lease_loss_rolls_back_sidecar(tmp_path):
