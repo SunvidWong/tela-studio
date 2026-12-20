@@ -455,6 +455,8 @@ _SERVE_PATH_FLAGS: Mapping[str, bool] = {
     "--output-dir": True,
     "--converted-dir": True,
     "--cache": True,
+    "--spill-dir": True,
+    "--tokenizer": True,
 }
 
 def _platform_path_ops(platform: str | None, path_ops: PathOps | None = None) -> PathOps:
@@ -563,7 +565,12 @@ def _alias_profile_paths(
         )
         return _record_alias(field_name, value, result, entries, warnings)
 
-    new_executable = convert("executable", executable, is_dir=False) or executable
+    # tela 0.5.20 resolves its bundled assets (assets/qwen2-tokenizer and
+    # built-in presets) relative to the executable path.  An isolated hardlink
+    # alias has no assets/ sibling, so serve fails late with "tokenizer not
+    # found".  On Windows tela accepts the original Unicode executable path,
+    # so never alias the executable itself (models/preset/LoRA/env still do).
+    new_executable = executable
     models_dir = convert("models_dir", profile.models_dir, is_dir=True)
     preset = convert("preset", profile.preset, is_dir=False)
     checkpoint = convert("checkpoint", profile.checkpoint, is_dir=False)
@@ -791,7 +798,9 @@ def build_serve_command(
     """Build the ``tela serve`` argv list (no shell, paths stay single args).
 
     On Windows, non-ASCII disk paths are passed through the ASCII alias layer;
-    POSIX returns the original paths unchanged.
+    the executable itself is kept as-is so tela can find its bundled
+    ``assets/`` (tokenizer/presets).  POSIX returns the original paths
+    unchanged.
     """
     if not str(executable or "").strip():
         raise ValueError("executable is required")

@@ -29,6 +29,8 @@ This module implements an independent, original alias layer:
 * :func:`cleanup_aliases` only removes links/reparse points and regular files
   with ``st_nlink > 1`` by default; it never deletes a single-link real file
   and never traverses a symlink/junction.
+* :func:`cleanup_anchor` removes the ``root-<digest>`` ASCII junction anchor
+  created for a non-ASCII alias root without touching the physical alias root.
 
 All OS/Win32 calls are isolated in :class:`PathOps` so the decision logic is
 unit-testable on any OS via injection.  Real Windows junction/hard-link tests
@@ -307,7 +309,12 @@ class PathOps:
         link_raw = self.link_target(link_path)
         if link_raw is None:
             return False
-        return self.normcase(self.abspath(link_raw).replace("\\", "/").rstrip("/")) == self.normcase(
+        if os.path.isabs(link_raw):
+            resolved_link = link_raw
+        else:
+            link_parent = os.path.dirname(self.abspath(os.fspath(link_path)))
+            resolved_link = os.path.join(link_parent, link_raw)
+        return self.normcase(self.abspath(resolved_link).replace("\\", "/").rstrip("/")) == self.normcase(
             self.abspath(target).replace("\\", "/").rstrip("/")
         )
 
@@ -560,6 +567,34 @@ def _prepare_alias_root(
         ops.mkdirs(root_abs)
     except OSError:
         return None, "alias_root_unwritable"
+    anchor_parent, reason = _resolve_anchor_parent(root_abs, anchor_root, ops)
+    if reason is not None:
+        return None, reason
+    assert anchor_parent is not None
+    try:
+        ops.mkdirs(anchor_parent)
+    except OSError:
+        return None, "anchor_root_unwritable"
+    anchor = os.path.join(anchor_parent, f"root-{_path_digest(root_abs, ops)}")
+    if ops.lexists(anchor):
+        if ops.is_reparse_point(anchor) and ops.same_target(anchor, root_abs):
+            return anchor, None
+        return None, "alias_root_conflict"
+    try:
+        ops.create_junction(root_abs, anchor)
+    except OSError:
+        return None, "anchor_junction_failed"
+    if not _is_ascii_text(anchor):
+        return None, "anchor_not_ascii"
+    return anchor, None
+
+
+def _resolve_anchor_parent(
+    root_abs: str,
+    anchor_root: str | os.PathLike[str] | None,
+    ops: PathOps,
+) -> tuple[str | None, str | None]:
+    """Resolve the ASCII parent directory that holds the alias-root anchors."""
     if anchor_root is not None and os.fspath(anchor_root):
         anchor_parent = ops.abspath(anchor_root)
     else:
@@ -577,22 +612,7 @@ def _prepare_alias_root(
         return None, "anchor_root_forbidden"
     if not _is_ascii_text(anchor_parent):
         return None, "anchor_root_not_ascii"
-    try:
-        ops.mkdirs(anchor_parent)
-    except OSError:
-        return None, "anchor_root_unwritable"
-    anchor = os.path.join(anchor_parent, f"root-{_path_digest(root_abs, ops)}")
-    if ops.lexists(anchor):
-        if ops.is_reparse_point(anchor) and ops.same_target(anchor, root_abs):
-            return anchor, None
-        return None, "alias_root_conflict"
-    try:
-        ops.create_junction(root_abs, anchor)
-    except OSError:
-        return None, "anchor_junction_failed"
-    if not _is_ascii_text(anchor):
-        return None, "anchor_not_ascii"
-    return anchor, None
+    return anchor_parent, None
 
 
 def _copy_atomic(source: str, dest: str, ops: PathOps) -> None:
@@ -855,6 +875,81 @@ class CleanupReport:
             "errors": list(self.errors),
             "refused": self.refused,
         }
+
+
+@dataclass(frozen=True)
+class AnchorCleanupReport:
+    """Outcome of :func:`cleanup_anchor` for one non-ASCII alias root."""
+
+    alias_root: str
+    anchor: str | None = None
+    removed: bool = False
+    reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "alias_root": self.alias_root,
+            "anchor": self.anchor,
+            "removed": self.removed,
+            "reason": self.reason,
+        }
+
+
+def cleanup_anchor(
+    alias_root: str | os.PathLike[str],
+    *,
+    anchor_root: str | os.PathLike[str] | None = None,
+    ops: PathOps | None = None,
+) -> AnchorCleanupReport:
+    """Remove the ASCII anchor junction created for a non-ASCII *alias_root*.
+
+    Only the exact deterministic ``root-<digest>`` reparse point that
+    :func:`_prepare_alias_root` creates is removed (never traversed).  The
+    physical alias root and any other anchors in the shared anchor directory
+    are left alone.  POSIX is a no-op; a real directory/file at the anchor
+    path is never deleted (``reason="anchor_not_reparse"``).
+    """
+    ops = ops or PathOps()
+    raw = os.fspath(alias_root)
+    if isinstance(raw, bytes):
+        raw = os.fsdecode(raw)
+    root_abs = ops.abspath(str(raw))
+    if not ops.is_windows():
+        return AnchorCleanupReport(
+            alias_root=root_abs, reason="posix_noop"
+        )
+    if _is_ascii_text(root_abs):
+        return AnchorCleanupReport(
+            alias_root=root_abs, reason="alias_root_ascii"
+        )
+    anchor_parent, reason = _resolve_anchor_parent(root_abs, anchor_root, ops)
+    if reason is not None:
+        return AnchorCleanupReport(alias_root=root_abs, reason=reason)
+    assert anchor_parent is not None
+    anchor = os.path.join(anchor_parent, f"root-{_path_digest(root_abs, ops)}")
+    if not ops.lexists(anchor):
+        return AnchorCleanupReport(alias_root=root_abs, anchor=anchor, reason="anchor_missing")
+    if not ops.is_reparse_point(anchor):
+        return AnchorCleanupReport(
+            alias_root=root_abs, anchor=anchor, reason="anchor_not_reparse"
+        )
+    if not ops.same_target(anchor, root_abs):
+        return AnchorCleanupReport(
+            alias_root=root_abs, anchor=anchor, reason="anchor_target_mismatch"
+        )
+    try:
+        st = ops.lstat(anchor)
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            ops.rmdir(anchor)
+        else:
+            ops.unlink(anchor)
+    except OSError as exc:
+        return AnchorCleanupReport(
+            alias_root=root_abs,
+            anchor=anchor,
+            reason=f"remove_failed:{exc.__class__.__name__}",
+        )
+    return AnchorCleanupReport(alias_root=root_abs, anchor=anchor, removed=True)
 
 
 def _in_files_tree(path: str, root: str) -> bool:
@@ -1269,21 +1364,53 @@ def _collect_non_ascii_args(args: Sequence[Any] | None) -> list[dict[str, Any]]:
         else:
             values.append(str(item))
     found: list[dict[str, Any]] = []
+    previous_flag: str | None = None
+    expect_value = False
     for index, value in enumerate(values):
-        if not _needs_alias(value):
+        if (
+            expect_value
+            and previous_flag is not None
+            and previous_flag.lower() in _SENSITIVE_ARG_FLAGS
+        ):
+            # Always consume the next item as the sensitive flag's value so a
+            # value like ``--示例`` cannot be mistaken for a new flag or
+            # bypass redaction (including ``--secret=value`` shaped values).
+            if _needs_alias(value):
+                found.append(
+                    {"index": index, "flag": previous_flag, "value": "[redacted]"}
+                )
+            expect_value = False
+            previous_flag = None
+            continue
+        if value.startswith("--"):
+            if "=" in value:
+                name = value.split("=", 1)[0]
+                previous_flag = None
+                expect_value = False
+                if not _needs_alias(value):
+                    continue
+                display = (
+                    f"{name}=[redacted]"
+                    if name.lower() in _SENSITIVE_ARG_FLAGS
+                    else value
+                )
+                found.append({"index": index, "flag": name, "value": display})
+                continue
+            previous_flag = value
+            expect_value = True
+            if _needs_alias(value):
+                found.append({"index": index, "flag": value, "value": value})
             continue
         flag: str | None = None
         display = value
-        if value.startswith("--") and "=" in value:
-            name = value.split("=", 1)[0]
-            flag = name
-            if name.lower() in _SENSITIVE_ARG_FLAGS:
-                display = f"{name}=[redacted]"
-        elif index > 0 and values[index - 1].lower() in _SENSITIVE_ARG_FLAGS:
-            flag = values[index - 1]
-            display = "[redacted]"
-        elif value.startswith("--"):
-            flag = value
+        if expect_value and previous_flag is not None:
+            flag = previous_flag
+            if flag.lower() in _SENSITIVE_ARG_FLAGS:
+                display = "[redacted]"
+        expect_value = False
+        previous_flag = None
+        if not _needs_alias(value):
+            continue
         found.append({"index": index, "flag": flag, "value": display})
     return found
 

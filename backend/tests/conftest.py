@@ -1,9 +1,176 @@
+import os
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
 from app.core.auth import provision
 from app.core.config import Settings
 from app.main import create_app
+
+
+def _snapshot_anchor_names(directory: Path) -> set[str] | None:
+    try:
+        return {entry.name for entry in directory.iterdir()}
+    except OSError:
+        return None
+
+
+def _is_reparse_entry(path: Path, info: os.stat_result) -> bool:
+    if os.path.islink(path):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            if isjunction(path):
+                return True
+        except OSError:
+            pass
+    attrs = getattr(info, "st_file_attributes", 0)
+    flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attrs & flag)
+
+
+def _link_target_abs(path: Path) -> str | None:
+    try:
+        target = os.readlink(path)
+    except OSError:
+        try:
+            target = os.path.realpath(path)
+        except OSError:
+            return None
+    for prefix in ("\\\\?\\", "\\??\\"):
+        if target.startswith(prefix):
+            target = target[len(prefix) :]
+            break
+    if not target:
+        return None
+    try:
+        if not os.path.isabs(target):
+            target = os.path.join(os.path.dirname(os.path.abspath(str(path))), target)
+        return os.path.abspath(target)
+    except (OSError, ValueError):
+        return None
+
+
+def _target_within(path: Path, root: Path) -> bool:
+    target = _link_target_abs(path)
+    if target is None:
+        return False
+    root_abs = os.path.abspath(str(root))
+    target_norm = os.path.normcase(target).rstrip("\\/")
+    root_norm = os.path.normcase(root_abs).rstrip("\\/")
+    if not root_norm:
+        return False
+    return target_norm == root_norm or target_norm.startswith(root_norm + os.sep)
+
+
+def _cleanup_new_test_anchors(
+    anchor_parent: Path, before_names: set[str] | None, tmp_root: Path
+) -> int:
+    """Remove only new ``root-*`` anchors that point inside this test's tmp_path."""
+    if before_names is None:
+        return 0
+    after_names = _snapshot_anchor_names(anchor_parent)
+    if after_names is None:
+        return 0
+    removed = 0
+    for name in sorted(after_names - before_names):
+        if not name.startswith("root-"):
+            continue
+        path = anchor_parent / name
+        try:
+            info = os.lstat(path)
+            if not _is_reparse_entry(path, info):
+                continue
+            if not _target_within(path, tmp_root):
+                continue
+            if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                os.rmdir(path)
+            else:
+                os.unlink(path)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _ascii_temp_base_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    try:
+        candidates.append(Path(tempfile.gettempdir()))
+    except Exception:
+        pass
+    try:
+        candidates.append(Path.cwd())
+    except Exception:
+        pass
+    if os.name != "nt":
+        candidates.append(Path("/tmp"))
+    for candidate in list(candidates):
+        try:
+            anchor = Path(candidate.anchor)
+        except Exception:
+            continue
+        if os.name == "nt" and anchor.drive.upper() == "C:":
+            continue
+        candidates.append(anchor)
+    return candidates
+
+
+@pytest.fixture
+def ascii_tmp():
+    """Isolated ASCII-only temporary directory (independent of pytest basetemp)."""
+    seen: set[str] = set()
+    for base in _ascii_temp_base_candidates():
+        text = str(base)
+        if not text.isascii() or text in seen:
+            continue
+        seen.add(text)
+        try:
+            path = Path(tempfile.mkdtemp(prefix="tela-ascii-", dir=text))
+        except OSError:
+            continue
+        if str(path).isascii():
+            try:
+                yield path
+            finally:
+                shutil.rmtree(path, ignore_errors=True)
+            return
+        shutil.rmtree(path, ignore_errors=True)
+    pytest.skip("no writable ASCII temp directory available")
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_windows_alias_anchors(tmp_path):
+    """Remove ``.tela-path-aliases`` anchors created by a test on Windows.
+
+    The real Windows test host has its TEMP under a non-ASCII data root
+    (``<tela-root>\\temp``), so pytest ``tmp_path`` alias roots get an
+    ASCII junction anchor on the drive root. Tests must not leave those
+    behind when ``TEMP`` changes or the temp dir disappears.
+    """
+    if sys.platform != "win32":
+        yield
+        return
+    drive = os.path.splitdrive(str(tmp_path))[0]
+    if not drive or drive.upper() == "C:":
+        yield
+        return
+    anchor_parent = Path(drive + "\\.tela-path-aliases")
+    existed = anchor_parent.exists()
+    before = set() if not existed else _snapshot_anchor_names(anchor_parent)
+    yield
+    _cleanup_new_test_anchors(anchor_parent, before, tmp_path)
+    if not existed and before is not None:
+        try:
+            anchor_parent.rmdir()
+        except OSError:
+            pass
 
 
 @pytest.fixture
