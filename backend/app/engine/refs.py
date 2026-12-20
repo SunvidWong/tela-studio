@@ -153,19 +153,67 @@ def _load_blob(root: Path, sha256: str) -> tuple[bytes, dict[str, Any]]:
     return data, meta
 
 
-def _descriptor_from_meta(sha256: str, data: bytes, meta: Mapping[str, Any]) -> dict[str, Any]:
-    return _descriptor(
-        kind=str(meta.get("type") or "data_uri"),
-        sha256=sha256,
-        data=data,
-        content_type=str(meta.get("content_type") or "application/octet-stream"),
-        filename=(
-            str(meta.get("filename"))
-            if isinstance(meta.get("filename"), str)
-            else None
-        ),
-        chars=int(meta.get("chars") or 0),
+def _token_for(
+    sha256: str,
+    *,
+    kind: str,
+    content_type: str,
+    filename: str | None,
+) -> str:
+    """Build a short token that carries per-ref MIME/filename metadata."""
+    if kind == "text":
+        return f"{REF_STORE_PREFIX}{sha256}?kind=text"
+    parts = [f"ct={quote(content_type, safe='')}"]
+    if filename:
+        parts.append(f"name={quote(filename, safe='')}")
+    return f"{REF_STORE_PREFIX}{sha256}?" + "&".join(parts)
+
+
+def _parse_token(token: str) -> tuple[str, dict[str, str]]:
+    if not token.startswith(REF_STORE_PREFIX):
+        raise RefError("not a stored ref token")
+    rest = token[len(REF_STORE_PREFIX) :]
+    sha256, _, query = rest.partition("?")
+    if not _SHA_RE.match(sha256):
+        raise RefError(f"invalid stored ref digest: {sha256!r}")
+    params: dict[str, str] = {}
+    if query:
+        for pair in query.split("&"):
+            if not pair:
+                continue
+            key, _, value = pair.partition("=")
+            params[unquote(key)] = unquote(value)
+    return sha256, params
+
+
+def _metadata_from_token(
+    sha256: str,
+    data: bytes,
+    meta: Mapping[str, Any],
+    params: Mapping[str, str],
+) -> tuple[str, str, str | None, int]:
+    kind = (
+        params.get("kind")
+        or (str(meta.get("type")) if meta.get("type") else None)
+        or "data_uri"
     )
+    if kind == "text":
+        content_type = "text/plain"
+        filename: str | None = None
+    else:
+        content_type = (
+            params.get("ct")
+            or (str(meta.get("content_type")) if meta.get("content_type") else None)
+            or "application/octet-stream"
+        )
+        if "name" in params:
+            filename = params.get("name") or None
+        else:
+            raw_filename = meta.get("filename")
+            filename = str(raw_filename) if isinstance(raw_filename, str) and raw_filename else None
+    raw_chars = meta.get("chars")
+    chars = int(raw_chars) if isinstance(raw_chars, int) and raw_chars > 0 else 0
+    return kind, content_type, filename, chars
 
 
 def materialize_refs(
@@ -186,8 +234,55 @@ def materialize_refs(
             if not isinstance(sha, str) or not sha:
                 raise RefError("ref descriptor is missing sha256")
             data, meta = _load_blob(store_root, sha)
-            tokens.append(f"{REF_STORE_PREFIX}{sha}")
-            stored.append(_descriptor_from_meta(sha, data, meta))
+            kind = (
+                str(raw_ref.get("type"))
+                if isinstance(raw_ref.get("type"), str) and raw_ref.get("type")
+                else str(meta.get("type") or "data_uri")
+            )
+            content_type = (
+                str(raw_ref.get("content_type"))
+                if isinstance(raw_ref.get("content_type"), str)
+                and raw_ref.get("content_type")
+                else str(meta.get("content_type") or "application/octet-stream")
+            )
+            if kind == "text":
+                content_type = "text/plain"
+                filename = None
+            elif "filename" in raw_ref:
+                raw_filename = raw_ref.get("filename")
+                filename = (
+                    str(raw_filename)
+                    if isinstance(raw_filename, str) and raw_filename
+                    else None
+                )
+            else:
+                raw_filename = meta.get("filename")
+                filename = (
+                    str(raw_filename)
+                    if isinstance(raw_filename, str) and raw_filename
+                    else None
+                )
+            chars = raw_ref.get("chars")
+            if not isinstance(chars, int) or chars <= 0:
+                raw_chars = meta.get("chars")
+                chars = int(raw_chars) if isinstance(raw_chars, int) and raw_chars > 0 else 0
+            token = _token_for(
+                sha,
+                kind=kind,
+                content_type=content_type,
+                filename=filename,
+            )
+            tokens.append(token)
+            stored.append(
+                _descriptor(
+                    kind=kind,
+                    sha256=sha,
+                    data=data,
+                    content_type=content_type,
+                    filename=filename,
+                    chars=chars,
+                )
+            )
             continue
         if not isinstance(raw_ref, str) or not raw_ref:
             raise RefError("refs must be non-empty strings")
@@ -196,10 +291,28 @@ def materialize_refs(
                 f"ref exceeds maximum length ({len(raw_ref)} > {REF_MAX_CHARS} chars)"
             )
         if raw_ref.startswith(REF_STORE_PREFIX):
-            sha = raw_ref[len(REF_STORE_PREFIX) :]
+            sha, params = _parse_token(raw_ref)
             data, meta = _load_blob(store_root, sha)
-            tokens.append(raw_ref)
-            stored.append(_descriptor_from_meta(sha, data, meta))
+            kind, content_type, filename, chars = _metadata_from_token(
+                sha, data, meta, params
+            )
+            token = _token_for(
+                sha,
+                kind=kind,
+                content_type=content_type,
+                filename=filename,
+            )
+            tokens.append(token)
+            stored.append(
+                _descriptor(
+                    kind=kind,
+                    sha256=sha,
+                    data=data,
+                    content_type=content_type,
+                    filename=filename,
+                    chars=chars,
+                )
+            )
             continue
         if raw_ref.startswith("data:"):
             content_type, filename, data = decode_data_uri(raw_ref)
@@ -215,7 +328,14 @@ def materialize_refs(
                 chars=len(raw_ref),
             )
             _write_blob(store_root, sha, data, meta)
-            tokens.append(f"{REF_STORE_PREFIX}{sha}")
+            tokens.append(
+                _token_for(
+                    sha,
+                    kind="data_uri",
+                    content_type=content_type,
+                    filename=filename,
+                )
+            )
             stored.append(meta)
             continue
         if len(raw_ref) <= REF_INLINE_MAX_CHARS:
@@ -233,7 +353,7 @@ def materialize_refs(
             chars=len(raw_ref),
         )
         _write_blob(store_root, sha, data, meta)
-        tokens.append(f"{REF_STORE_PREFIX}{sha}")
+        tokens.append(_token_for(sha, kind="text", content_type="text/plain", filename=None))
         stored.append(meta)
     return tuple(tokens), stored
 
@@ -246,18 +366,18 @@ def resolve_refs(
     resolved: list[str] = []
     for ref in refs:
         if isinstance(ref, str) and ref.startswith(REF_STORE_PREFIX):
-            sha = ref[len(REF_STORE_PREFIX) :]
+            sha, params = _parse_token(ref)
             data, meta = _load_blob(store_root, sha)
-            kind = meta.get("type")
+            kind, content_type, filename, _chars = _metadata_from_token(
+                sha, data, meta, params
+            )
             if kind == "text":
                 try:
                     resolved.append(data.decode("utf-8"))
                 except UnicodeDecodeError as exc:
                     raise RefError(f"stored text ref is not UTF-8: {sha}") from exc
             else:
-                content_type = str(meta.get("content_type") or "application/octet-stream")
                 encoded = base64.b64encode(data).decode("ascii")
-                filename = meta.get("filename")
                 name_param = (
                     f";name={quote(str(filename), safe='')}"
                     if isinstance(filename, str) and filename

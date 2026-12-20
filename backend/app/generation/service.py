@@ -325,7 +325,8 @@ class GenerationService:
         attribution = {
             "preset": doc.get("preset"),
             "checkpoint": doc.get("checkpoint"),
-            "lora": doc.get("lora") or [],
+            "lora": doc.get("lora"),
+            "source": doc.get("attribution_source"),
         }
         artifact = self._write_sidecar(path, doc)
         if artifact is None:
@@ -492,10 +493,41 @@ class GenerationService:
                     ):
                         checkpoint = candidate.strip()
             if lora is None:
-                candidate = source.get("lora") or source.get("loras")
-                if isinstance(candidate, list) and candidate:
-                    lora = candidate
+                for key in ("lora", "loras"):
+                    candidate = source.get(key)
+                    if isinstance(candidate, list):
+                        lora = candidate
+                        break
         return {"preset": preset, "checkpoint": checkpoint, "lora": lora}
+
+    def _serve_preset_attribution(self) -> dict[str, Any]:
+        """Optional deployment-configured ``tela serve`` preset attribution.
+
+        A real tela 0.5.20 ``/v1/videos`` job only reports ``model``; it does
+        not echo preset or LoRA names.  When the operator sets
+        ``TELA_SERVE_PRESET`` (or ``TELA_PRESET`` / config ``tela_serve_preset``)
+        the backend reads that preset text to attribute preset/checkpoint/LoRA
+        without guessing.
+        """
+        configured = getattr(self.rt, "tela_serve_preset", None)
+        if not configured:
+            return {}
+        try:
+            from app.engine.tela_preflight import (
+                parse_lora_preset_entries,
+                parse_preset_file,
+            )
+
+            values = parse_preset_file(configured)
+        except Exception as exc:
+            logger.warning("tela serve preset attribution unavailable: %s", exc)
+            return {}
+        raw_lora = values.get("lora") if "lora" in values else None
+        return {
+            "preset": Path(str(configured)).name,
+            "checkpoint": values.get("checkpoint") or None,
+            "lora": parse_lora_preset_entries(raw_lora),
+        }
 
     @staticmethod
     def _normalize_lora(value: Any) -> list[dict[str, Any]]:
@@ -536,9 +568,47 @@ class GenerationService:
         meta = dict(result.metadata or {})
         entry = self.rt.engines.entries.get(render.get("engine") or "")
         attribution = self._result_attribution(result)
-        checkpoint = render.get("checkpoint") or attribution.get("checkpoint")
-        preset = render.get("preset") or attribution.get("preset")
-        lora = render.get("lora") or self._normalize_lora(attribution.get("lora"))
+        request_checkpoint = render.get("checkpoint")
+        request_preset = render.get("preset")
+        request_lora = render.get("lora") or []
+        request_lora_known = bool(render.get("lora_specified")) or bool(request_lora)
+        observed_checkpoint = render.get("observed_checkpoint") or attribution.get("checkpoint")
+        observed_preset = render.get("observed_preset") or attribution.get("preset")
+        observed_lora_raw = (
+            render.get("observed_lora")
+            if render.get("observed_lora") is not None
+            else attribution.get("lora")
+        )
+        observed_lora = (
+            self._normalize_lora(observed_lora_raw)
+            if observed_lora_raw is not None
+            else None
+        )
+        deployment = self._serve_preset_attribution()
+        if request_checkpoint:
+            checkpoint, checkpoint_source = request_checkpoint, "request"
+        elif observed_checkpoint:
+            checkpoint, checkpoint_source = observed_checkpoint, "engine"
+        elif deployment.get("checkpoint"):
+            checkpoint, checkpoint_source = deployment["checkpoint"], "serve_preset"
+        else:
+            checkpoint, checkpoint_source = None, "unknown"
+        if request_preset:
+            preset, preset_source = request_preset, "request"
+        elif observed_preset:
+            preset, preset_source = observed_preset, "engine"
+        elif deployment.get("preset"):
+            preset, preset_source = deployment["preset"], "serve_preset"
+        else:
+            preset, preset_source = None, "unknown"
+        if request_lora_known:
+            lora, lora_source = request_lora, "request"
+        elif observed_lora is not None:
+            lora, lora_source = observed_lora, "engine"
+        elif deployment.get("lora") is not None:
+            lora, lora_source = deployment["lora"], "serve_preset"
+        else:
+            lora, lora_source = None, "unknown"
         doc = {
             "schema": "tela.render.sidecar/1",
             "render_id": render["id"],
@@ -557,6 +627,17 @@ class GenerationService:
             "preset": preset,
             "checkpoint": checkpoint,
             "lora": lora,
+            "requested_preset": request_preset,
+            "requested_checkpoint": request_checkpoint,
+            "requested_lora": request_lora if request_lora_known else None,
+            "observed_preset": observed_preset,
+            "observed_checkpoint": observed_checkpoint,
+            "observed_lora": observed_lora,
+            "attribution_source": {
+                "preset": preset_source,
+                "checkpoint": checkpoint_source,
+                "lora": lora_source,
+            },
             "sampling": render.get("sampling") or {},
             "refs": render.get("refs") or [],
             "seed": render.get("seed"),
@@ -713,6 +794,7 @@ class GenerationService:
                 checkpoint=body.checkpoint,
                 preset=body.preset,
                 lora=body.lora,
+                lora_specified=bool(body.lora) or "lora" in body.model_fields_set,
                 sampling=body.sampling,
                 refs=body.refs,
                 audio_mode=audio_mode,
@@ -754,6 +836,7 @@ class GenerationService:
                 checkpoint=body.checkpoint,
                 preset=body.preset,
                 lora=body.lora,
+                lora_specified=bool(body.lora) or "lora" in body.model_fields_set,
                 sampling=body.sampling,
                 refs=body.refs,
                 audio_mode=audio_mode,
@@ -808,10 +891,13 @@ class GenerationService:
                 body.checkpoint if body.checkpoint is not None else base.get("checkpoint")
             )
             preset = body.preset if body.preset is not None else base.get("preset")
-            if body.lora:
+            lora_explicit = bool(body.lora) or "lora" in body.model_fields_set
+            if lora_explicit:
                 lora = body.lora
+                lora_specified = True
             else:
                 lora = [LoraSpec(**item) for item in base.get("lora") or []]
+                lora_specified = bool(base.get("lora_specified")) or bool(lora)
             sampling = body.sampling or base.get("sampling") or {}
             refs = body.refs or base.get("refs") or []
             audio_mode, audio_path = self._audio_for(body, shot, render_type, base)
@@ -829,6 +915,7 @@ class GenerationService:
                 checkpoint=checkpoint,
                 preset=preset,
                 lora=lora,
+                lora_specified=lora_specified,
                 sampling=sampling,
                 refs=refs,
                 audio_mode=audio_mode,
@@ -887,6 +974,7 @@ class GenerationService:
         checkpoint: str | None,
         preset: str | None,
         lora: list[LoraSpec],
+        lora_specified: bool,
         sampling: Mapping[str, Any],
         refs: list[Any],
         audio_mode: str,
@@ -1002,9 +1090,9 @@ class GenerationService:
         lora_doc = [item.model_dump(mode="json") for item in lora]
         db.execute(
             """INSERT INTO gen_render(id,shot_id,series_id,type,version,job_id,prompt,seed,
-            frames,fps,engine,engine_version,checkpoint,preset,lora_json,sampling_json,refs_json,
+            frames,fps,engine,engine_version,checkpoint,preset,lora_json,lora_specified,sampling_json,refs_json,
             provider,model,audio_mode,audio_path,status,stale,sidecar_path,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 render_id,
                 shot_id,
@@ -1021,6 +1109,7 @@ class GenerationService:
                 checkpoint,
                 preset,
                 json.dumps(lora_doc),
+                int(bool(lora_specified)),
                 json.dumps(dict(sampling or {})),
                 json.dumps(stored_refs),
                 provider,

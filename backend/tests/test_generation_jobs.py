@@ -884,7 +884,7 @@ def test_data_uri_refs_are_stored_as_digests_not_raw_uris(env):
     assert "data:image" not in job_detail.text
     assert len(job_detail.text) < 20_000
     assert job_detail.json()["render"]["refs"] == refs
-    assert job_detail.json()["result"]["attribution"]["lora"] == []
+    assert job_detail.json()["result"]["attribution"]["lora"] is None
 
     store_dir = env.runtime.output_dir / "refs"
     assert (store_dir / f"{png_sha}.bin").read_bytes() == png_bytes
@@ -915,6 +915,59 @@ def test_short_refs_remain_plain_strings(env):
     assert isinstance(mock, MockEngine)
     assert mock.specs[-1].refs == ("assets/ref.png", "character:ollie")
     assert env.render_sidecar(render_id)["refs"] == ["assets/ref.png", "character:ollie"]
+
+
+def test_same_bytes_refs_keep_per_ref_mime_and_filename(env):
+    env.fast_scheduler()
+    raw = b"\x89PNG\r\n\x1a\n" + b"S" * 4096
+    encoded = base64.b64encode(raw).decode("ascii")
+    png_uri = f"data:image/png;name=avatar.png;base64,{encoded}"
+    jpg_uri = f"data:image/jpeg;name=avatar.jpg;base64,{encoded}"
+    submitted = env.post(
+        "writer",
+        "/shots/s/render",
+        key="same-bytes-diff-mime",
+        json={
+            "type": "video",
+            "prompt": "same bytes different mime",
+            "frames": 24,
+            "fps": 24,
+            "audio": "none",
+            "refs": [png_uri, jpg_uri],
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    render_id = submitted.json()["render_id"]
+    render = env.get("reader", f"/renders/{render_id}").json()
+    assert render["refs"][0]["sha256"] == render["refs"][1]["sha256"]
+    assert render["refs"][0]["content_type"] == "image/png"
+    assert render["refs"][0]["filename"] == "avatar.png"
+    assert render["refs"][1]["content_type"] == "image/jpeg"
+    assert render["refs"][1]["filename"] == "avatar.jpg"
+    assert env.run_job().state == "succeeded"
+    mock = env.runtime.engines.entries["mock"].adapter
+    assert isinstance(mock, MockEngine)
+    assert mock.specs[-1].refs == (png_uri, jpg_uri)
+
+    retake = env.post(
+        "writer",
+        "/shots/s/retake",
+        key="same-bytes-diff-mime-retake",
+        json={"type": "video", "prompt": "same bytes different mime retake"},
+    )
+    assert retake.status_code == 202, retake.text
+    retake_id = retake.json()["render_id"]
+    retake_render = env.get("reader", f"/renders/{retake_id}").json()
+    assert [ref["content_type"] for ref in retake_render["refs"]] == [
+        "image/png",
+        "image/jpeg",
+    ]
+    assert [ref["filename"] for ref in retake_render["refs"]] == [
+        "avatar.png",
+        "avatar.jpg",
+    ]
+    assert env.run_job().state == "succeeded"
+    assert mock.specs[-1].refs == (png_uri, jpg_uri)
 
 
 def test_retake_reuses_digest_refs_without_persisting_data_uri(env):
@@ -1005,11 +1058,23 @@ def test_render_record_sidecar_and_job_carry_preset_checkpoint_lora(env):
     assert sidecar["preset"] == "m0-ref2va-pruned-int8.txt"
     assert sidecar["checkpoint"] == "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
     assert sidecar["lora"] == render["lora"]
+    assert sidecar["requested_lora"] == render["lora"]
+    assert sidecar["observed_lora"] is None
+    assert sidecar["attribution_source"] == {
+        "preset": "request",
+        "checkpoint": "request",
+        "lora": "request",
+    }
     job = env.get("models", f"/jobs/{job_id}").json()
     assert job["result"]["attribution"] == {
         "preset": "m0-ref2va-pruned-int8.txt",
         "checkpoint": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
         "lora": render["lora"],
+        "source": {
+            "preset": "request",
+            "checkpoint": "request",
+            "lora": "request",
+        },
     }
 
 
@@ -1020,14 +1085,13 @@ class _AttributionEngine(MockEngine):
             **dict(result.metadata or {}),
             "video": {
                 "model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
-                "preset": "m0-ref2va-pruned-int8.txt",
-                "loras": ["pika_h3_flex_ref2va_v1_bf16.safetensors:1"],
             },
         }
         return replace(result, metadata=meta)
 
 
 def test_sidecar_and_render_record_fill_attribution_from_engine_metadata(env):
+    """Real tela jobs only report `model`; preset/LoRA stay explicitly unknown."""
     env.fast_scheduler()
     env.runtime.register_engine("attrib", _AttributionEngine(name="attrib"), type="mock")
     submitted = env.post(
@@ -1047,11 +1111,140 @@ def test_sidecar_and_render_record_fill_attribution_from_engine_metadata(env):
     assert env.run_job().state == "succeeded"
     sidecar = env.render_sidecar(render_id)
     assert sidecar["checkpoint"] == "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    assert sidecar["preset"] is None
+    assert sidecar["lora"] is None  # unknown, not "no LoRA"
+    assert sidecar["requested_lora"] is None
+    assert sidecar["observed_checkpoint"] == (
+        "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    )
+    assert sidecar["observed_preset"] is None
+    assert sidecar["observed_lora"] is None
+    assert sidecar["attribution_source"] == {
+        "preset": "unknown",
+        "checkpoint": "engine",
+        "lora": "unknown",
+    }
+    render = env.get("models", f"/renders/{render_id}").json()
+    # Request values stay separate from observed values (S2).
+    assert render["checkpoint"] is None
+    assert render["preset"] is None
+    assert render["lora"] == [] and render["lora_specified"] is False
+    assert render["observed_checkpoint"] == (
+        "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    )
+    assert render["observed_preset"] is None
+    assert render["observed_lora"] is None
+
+
+def test_explicit_empty_lora_is_known_none_not_unknown(env):
+    env.fast_scheduler()
+    submitted = env.post(
+        "writer",
+        "/renders",
+        key="lora-explicit-none",
+        json={
+            "prompt": "explicit no lora",
+            "frames": 24,
+            "fps": 24,
+            "audio": "none",
+            "lora": [],
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    render_id = submitted.json()["render_id"]
+    assert env.run_job().state == "succeeded"
+    sidecar = env.render_sidecar(render_id)
+    assert sidecar["lora"] == []
+    assert sidecar["requested_lora"] == []
+    assert sidecar["attribution_source"]["lora"] == "request"
+    render = env.get("models", f"/renders/{render_id}").json()
+    assert render["lora"] == [] and render["lora_specified"] is True
+
+
+def test_retake_does_not_send_observed_checkpoint(env):
+    env.fast_scheduler()
+    engine = _AttributionEngine(name="attrib_retake")
+    env.runtime.register_engine("attrib_retake", engine, type="mock")
+    first = env.post(
+        "writer",
+        "/shots/s/render",
+        key="observed-checkpoint-retake-1",
+        json={
+            "engine": "attrib_retake",
+            "type": "video",
+            "prompt": "first request without checkpoint",
+            "frames": 24,
+            "fps": 24,
+            "audio": "none",
+        },
+    )
+    assert first.status_code == 202, first.text
+    first_id = first.json()["render_id"]
+    assert env.run_job().state == "succeeded"
+    first_render = env.get("reader", f"/renders/{first_id}").json()
+    assert first_render["checkpoint"] is None
+    assert first_render["observed_checkpoint"] == (
+        "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    )
+    assert engine.specs[-1].checkpoint is None
+
+    retake = env.post(
+        "writer",
+        "/shots/s/retake",
+        key="observed-checkpoint-retake-2",
+        json={"type": "video", "prompt": "retake must not inherit observed checkpoint"},
+    )
+    assert retake.status_code == 202, retake.text
+    retake_id, retake_job_id = retake.json()["render_id"], retake.json()["job_id"]
+    new_job = env.db_rows("SELECT data_json FROM gen_job WHERE id=?", (retake_job_id,))[0]
+    spec = json.loads(new_job["data_json"])["payload"]["spec"]
+    assert spec["checkpoint"] is None
+    assert env.run_job().state == "succeeded"
+    assert engine.specs[-1].checkpoint is None
+    retake_render = env.get("reader", f"/renders/{retake_id}").json()
+    assert retake_render["checkpoint"] is None
+    assert retake_render["observed_checkpoint"] == (
+        "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    )
+
+
+def test_serve_preset_config_attributes_preset_and_lora(env, tmp_path):
+    env.fast_scheduler()
+    preset = tmp_path / "m0-ref2va-pruned-int8.txt"
+    preset.write_text(
+        "checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors\n"
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1\n"
+        "spark=on\n",
+        encoding="utf-8",
+    )
+    env.runtime.tela_serve_preset = str(preset)
+    env.runtime.register_engine("attrib_cfg", _AttributionEngine(name="attrib_cfg"), type="mock")
+    submitted = env.post(
+        "writer",
+        "/renders",
+        key="serve-preset-config",
+        json={
+            "engine": "attrib_cfg",
+            "prompt": "deployment serve preset attribution",
+            "frames": 24,
+            "fps": 24,
+            "audio": "none",
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    render_id = submitted.json()["render_id"]
+    assert env.run_job().state == "succeeded"
+    sidecar = env.render_sidecar(render_id)
     assert sidecar["preset"] == "m0-ref2va-pruned-int8.txt"
     assert sidecar["lora"] == [
         {"name": "pika_h3_flex_ref2va_v1_bf16.safetensors", "weight": 1.0}
     ]
+    assert sidecar["attribution_source"] == {
+        "preset": "serve_preset",
+        "checkpoint": "engine",
+        "lora": "serve_preset",
+    }
     render = env.get("models", f"/renders/{render_id}").json()
-    assert render["checkpoint"] == "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
-    assert render["preset"] == "m0-ref2va-pruned-int8.txt"
-    assert render["lora"] == sidecar["lora"]
+    assert render["preset"] is None and render["lora"] == []
+    assert render["observed_preset"] == "m0-ref2va-pruned-int8.txt"
+    assert render["observed_lora"] == sidecar["lora"]

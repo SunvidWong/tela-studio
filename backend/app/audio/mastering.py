@@ -446,6 +446,8 @@ class AudioMasteringResult:
     target_locked: bool | None = None
     required_gain_db: float | None = None
     attempts: int = 0
+    accepted_attempt: int | None = None
+    candidate_fallback: bool = False
     attempt_history: tuple[Mapping[str, Any], ...] = ()
     method: str = "ebur128+loudnorm"
     duration_before_sec: float | None = None
@@ -501,6 +503,10 @@ class AudioMasteringResult:
             doc["target_locked"] = self.target_locked
         if self.required_gain_db is not None:
             doc["required_gain_db"] = self.required_gain_db
+        if self.accepted_attempt is not None:
+            doc["accepted_attempt"] = self.accepted_attempt
+        if self.candidate_fallback:
+            doc["candidate_fallback"] = True
         if self.attempt_history:
             doc["attempt_history"] = [dict(entry) for entry in self.attempt_history]
         if self.commands:
@@ -1408,8 +1414,51 @@ def master_media_loudness(
     last_normalization_type: str | None = None
     last_requested_type: str | None = None
     attempt_history: list[dict[str, Any]] = []
+    candidate: dict[str, Any] | None = None
+    candidate_path: Path | None = None
     attempts = 0
     temp_path: Path | None = None
+
+    def adopt_candidate(*, attempts_run: int) -> AudioMasteringResult | None:
+        """Adopt the closest compliant intermediate result after later passes failed."""
+        nonlocal candidate, candidate_path
+        if candidate is None or candidate_path is None or is_cancelled():
+            return None
+        if not candidate_path.is_file():
+            candidate = None
+            candidate_path = None
+            return None
+        os.replace(candidate_path, target)
+        candidate_path = None
+        history = [dict(entry) for entry in attempt_history]
+        index = int(candidate["history_index"])
+        if 0 <= index < len(history):
+            history[index]["accepted"] = True
+            history[index]["adopted_after_retries"] = True
+        adopted = candidate
+        candidate = None
+        adopted_probe = adopted["after_probe"]
+        return replace(
+            base,
+            status="normalized",
+            after=adopted["after"],
+            normalization_type=adopted["normalization_type"],
+            normalization_requested=adopted["requested_mode"],
+            final_lufs=adopted["lufs"],
+            final_true_peak_db=adopted["peak"],
+            target_delta_lu=adopted["delta_lu"],
+            target_locked=adopted["target_locked"],
+            attempts=attempts_run,
+            accepted_attempt=adopted["attempt"],
+            candidate_fallback=True,
+            attempt_history=tuple(history),
+            duration_after_sec=adopted_probe.duration_sec,
+            frames_after=adopted_probe.frame_count,
+            sample_rate=adopted_probe.sample_rate or before_probe.sample_rate,
+            channels=adopted_probe.channels or before_probe.channels,
+            commands=tuple(commands),
+        )
+
     try:
         for attempt in range(1, resolved_settings.max_attempts + 1):
             attempts = attempt
@@ -1424,6 +1473,14 @@ def master_media_loudness(
                 )
             timeout = bounded_timeout()
             if timeout is None:
+                if is_cancelled():
+                    return cancelled_result(
+                        after=last_after or before_metrics,
+                        attempts=max(attempts - 1, 0),
+                    )
+                adopted = adopt_candidate(attempts_run=max(attempts - 1, 0))
+                if adopted is not None:
+                    return adopted
                 return replace(
                     base,
                     status="error",
@@ -1464,6 +1521,9 @@ def master_media_loudness(
                         after=last_after or before_metrics,
                         attempts=attempts,
                     )
+                adopted = adopt_candidate(attempts_run=attempts)
+                if adopted is not None:
+                    return adopted
                 return replace(
                     base,
                     status="error",
@@ -1484,6 +1544,14 @@ def master_media_loudness(
                 )
             timeout = bounded_timeout()
             if timeout is None:
+                if is_cancelled():
+                    return cancelled_result(
+                        after=last_after or before_metrics,
+                        attempts=attempts,
+                    )
+                adopted = adopt_candidate(attempts_run=attempts)
+                if adopted is not None:
+                    return adopted
                 return replace(
                     base,
                     status="error",
@@ -1501,6 +1569,9 @@ def master_media_loudness(
                 )
             verify_error = _verify_output(before_probe, after_probe, resolved_settings)
             if verify_error is not None:
+                adopted = adopt_candidate(attempts_run=attempts)
+                if adopted is not None:
+                    return adopted
                 return replace(
                     base,
                     status="error",
@@ -1513,6 +1584,14 @@ def master_media_loudness(
                 )
             timeout = bounded_timeout()
             if timeout is None:
+                if is_cancelled():
+                    return cancelled_result(
+                        after=last_after or before_metrics,
+                        attempts=attempts,
+                    )
+                adopted = adopt_candidate(attempts_run=attempts)
+                if adopted is not None:
+                    return adopted
                 return replace(
                     base,
                     status="error",
@@ -1532,6 +1611,9 @@ def master_media_loudness(
                         after=last_after or before_metrics,
                         attempts=attempts,
                     )
+                adopted = adopt_candidate(attempts_run=attempts)
+                if adopted is not None:
+                    return adopted
                 return replace(
                     base,
                     status="error",
@@ -1571,6 +1653,8 @@ def master_media_loudness(
                 and duration_ok
                 and (target_locked or attempt >= resolved_settings.max_attempts)
             )
+            candidate_eligible = bool(compliant and duration_ok)
+            history_index = len(attempt_history)
             attempt_history.append(
                 {
                     "attempt": attempt,
@@ -1611,6 +1695,8 @@ def master_media_loudness(
                     target_delta_lu=round(delta_lu, 4) if delta_lu is not None else None,
                     target_locked=target_locked,
                     attempts=attempts,
+                    accepted_attempt=attempt,
+                    candidate_fallback=False,
                     attempt_history=tuple(attempt_history),
                     duration_after_sec=after_probe.duration_sec,
                     frames_after=after_probe.frame_count,
@@ -1618,15 +1704,44 @@ def master_media_loudness(
                     channels=after_probe.channels or before_probe.channels,
                     commands=tuple(commands),
                 )
-            if temp_path.exists():
-                temp_path.unlink()
-            temp_path = None
+            if candidate_eligible:
+                distance = abs(delta_lu) if delta_lu is not None else float("inf")
+                if candidate is None or distance < float(candidate["distance"]) - 1e-9:
+                    if candidate_path is not None and candidate_path != temp_path:
+                        try:
+                            candidate_path.unlink()
+                        except OSError:
+                            pass
+                    candidate = {
+                        "attempt": attempt,
+                        "history_index": history_index,
+                        "after": after_typed,
+                        "after_probe": after_probe,
+                        "normalization_type": last_normalization_type,
+                        "requested_mode": requested_mode,
+                        "lufs": after_lufs,
+                        "peak": after_peak,
+                        "delta_lu": round(delta_lu, 4) if delta_lu is not None else None,
+                        "target_locked": target_locked,
+                        "distance": distance,
+                    }
+                    candidate_path = temp_path
+                    temp_path = None
+                else:
+                    if temp_path.exists():
+                        temp_path.unlink()
+                    temp_path = None
+            else:
+                if temp_path.exists():
+                    temp_path.unlink()
+                temp_path = None
             if attempt >= resolved_settings.max_attempts:
                 break
             # Closed-loop correction: when the result is within tolerance but
             # more than target_lock_lu from the target (the reported linear
             # loudnorm undershoot), retry with the target shifted by the
-            # measured delta; the final attempt falls back to dynamic.
+            # measured delta; the final attempt falls back to dynamic from the
+            # project target without carrying linear target shifts.
             next_mode = (
                 planned_modes[attempt]
                 if attempt < len(planned_modes)
@@ -1640,7 +1755,11 @@ def master_media_loudness(
                 next_mode = "dynamic"
                 force_dynamic = True
             next_settings = attempt_settings
-            if delta_lu is not None and abs(delta_lu) > 0.05:
+            if next_mode == "dynamic":
+                next_settings = replace(
+                    next_settings, target_lufs=resolved_settings.target_lufs
+                )
+            elif delta_lu is not None and abs(delta_lu) > 0.05:
                 new_target = max(-70.0, min(-5.0, attempt_settings.target_lufs + delta_lu))
                 if abs(new_target - attempt_settings.target_lufs) > 1e-6:
                     next_settings = replace(next_settings, target_lufs=new_target)
@@ -1651,43 +1770,55 @@ def master_media_loudness(
             if next_settings == attempt_settings and next_mode == requested_mode:
                 break
             attempt_settings = next_settings
+        if is_cancelled():
+            return cancelled_result(
+                after=last_after or before_metrics,
+                attempts=attempts,
+            )
+        adopted = adopt_candidate(attempts_run=attempts)
+        if adopted is not None:
+            return adopted
+        last_lufs = _finite_float(last_after.integrated_lufs) if last_after else None
+        last_peak = _finite_float(last_after.true_peak_db) if last_after else None
+        final_delta = (
+            resolved_settings.target_lufs - last_lufs if last_lufs is not None else None
+        )
+        final_locked = bool(
+            last_lufs is not None
+            and abs(last_lufs - resolved_settings.target_lufs) <= lock_lu + 1e-6
+            and last_peak is not None
+            and last_peak <= resolved_settings.true_peak_db + 1e-6
+        )
+        return replace(
+            base,
+            status="error",
+            reason="loudness_target_not_met",
+            error=(
+                "output did not satisfy "
+                f"{resolved_settings.target_lufs:.1f}±{resolved_settings.tolerance_lu:.1f} LUFS / "
+                f"≤ {resolved_settings.true_peak_db:.1f} dBTP after {attempts} attempt(s)"
+            ),
+            after=last_after,
+            normalization_type=last_normalization_type,
+            normalization_requested=last_requested_type,
+            final_lufs=last_lufs,
+            final_true_peak_db=last_peak,
+            target_delta_lu=round(final_delta, 4) if final_delta is not None else None,
+            target_locked=final_locked,
+            attempts=attempts,
+            attempt_history=tuple(attempt_history),
+            duration_after_sec=last_after_probe.duration_sec if last_after_probe else None,
+            frames_after=last_after_probe.frame_count if last_after_probe else None,
+            commands=tuple(commands),
+        )
     finally:
         if temp_path is not None:
             try:
                 temp_path.unlink()
             except OSError:
                 pass
-
-    last_lufs = _finite_float(last_after.integrated_lufs) if last_after else None
-    last_peak = _finite_float(last_after.true_peak_db) if last_after else None
-    final_delta = (
-        resolved_settings.target_lufs - last_lufs if last_lufs is not None else None
-    )
-    final_locked = bool(
-        last_lufs is not None
-        and abs(last_lufs - resolved_settings.target_lufs) <= lock_lu + 1e-6
-        and last_peak is not None
-        and last_peak <= resolved_settings.true_peak_db + 1e-6
-    )
-    return replace(
-        base,
-        status="error",
-        reason="loudness_target_not_met",
-        error=(
-            "output did not satisfy "
-            f"{resolved_settings.target_lufs:.1f}±{resolved_settings.tolerance_lu:.1f} LUFS / "
-            f"≤ {resolved_settings.true_peak_db:.1f} dBTP after {attempts} attempt(s)"
-        ),
-        after=last_after,
-        normalization_type=last_normalization_type,
-        normalization_requested=last_requested_type,
-        final_lufs=last_lufs,
-        final_true_peak_db=last_peak,
-        target_delta_lu=round(final_delta, 4) if final_delta is not None else None,
-        target_locked=final_locked,
-        attempts=attempts,
-        attempt_history=tuple(attempt_history),
-        duration_after_sec=last_after_probe.duration_sec if last_after_probe else None,
-        frames_after=last_after_probe.frame_count if last_after_probe else None,
-        commands=tuple(commands),
-    )
+        if candidate_path is not None:
+            try:
+                candidate_path.unlink()
+            except OSError:
+                pass

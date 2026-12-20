@@ -43,6 +43,8 @@ _TELA_CONFIG_KEYS = (
     "tela_engine_doctor",
     "tela_allow_legacy_render",
     "tela_enabled",
+    "tela_serve_preset",
+    "tela_preset",
 )
 
 
@@ -82,6 +84,37 @@ def _tela_config_values(settings: Settings) -> dict[str, object]:
     return values
 
 
+def _resolve_serve_preset(
+    value: object, data_root: str | os.PathLike[str]
+) -> str | None:
+    """Resolve the configured ``tela serve`` preset file if it exists."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    path = Path(text).expanduser()
+    candidates: list[Path] = []
+    if path.is_absolute():
+        candidates.append(path)
+    else:
+        root = Path(data_root)
+        candidates.extend(
+            [
+                root / "config" / "tela-presets" / text,
+                root / "tools" / "tela" / "presets" / text,
+                root / text,
+            ]
+        )
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 class GenerationRuntime:
     def __init__(
         self,
@@ -105,6 +138,15 @@ class GenerationRuntime:
             tela_enabled = _env_flag_optional("TELA_TELA_ENABLED")
         if tela_enabled is None:
             tela_enabled = bool(tela_config.get("tela_enabled", False))
+        serve_preset_value = (
+            os.getenv("TELA_SERVE_PRESET")
+            or os.getenv("TELA_PRESET")
+            or tela_config.get("tela_serve_preset")
+            or tela_config.get("tela_preset")
+        )
+        self.tela_serve_preset = _resolve_serve_preset(
+            serve_preset_value, settings.data_root
+        )
         self.engines = EngineManager(
             output_dir=str(self.output_dir),
             tela_url=tela_url,

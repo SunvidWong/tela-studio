@@ -117,9 +117,14 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
     `abs(after_lufs - target_lufs) > target_lock_lu`（預設 **0.5 LU**；包含偏低或偏高），
     不直接接受，而是把 `target_lufs` 依實測 delta 修正（`target + (target - after)`）再做
     一次修正 pass；一般第二次就落在 -16.0 附近。預設 `max_attempts=3`：前兩次用 linear
-    （第二次帶修正目標），最後一次在需要時回落 dynamic（`linear=false`、不帶 `measured_*`）。
+    （第二次帶修正目標），最後一次在需要時回落 dynamic（`linear=false`、不帶 `measured_*`；
+    dynamic 的目標從專案目標重新起算，不沿用 linear 累積的修正量，避免 dynamic 偏高）。
     若 ffmpeg 在 requested linear 時自行判成 dynamic，後續 pass 直接維持 dynamic。若最後一次
     已達 ±tolerance（即使未落在 ±0.5 內）仍接受，維持原本 ±1 LU 驗收契約。
+    每次**已合格**（±tolerance 且 true peak 合格、時長／幀數驗證通過）的暫存輸出都會保留為
+    候選，取代較遠的舊候選；若後續修正 pass 未鎖定、超時、ffmpeg 失敗或量測失敗，採用
+    最接近目標的候選（`accepted_attempt` 記採用哪一次、`candidate_fallback=true`），
+    不會把已合格的結果丟掉變 error；取消仍回 `cancelled` 並清掉所有暫存。
   3. 驗證暫存輸出：`ffprobe` 比對時長（預設容差 0.1 s）、視訊幀數、視訊編碼不變；
      `ebur128=peak=true` 量測輸出 integrated LUFS 與 true peak。
   4. 只有當輸出同時滿足目標與 true peak、且時長／幀數不變，才 `os.replace` 原子替換；
@@ -148,7 +153,9 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
   每次 pass 的 `requested_normalization_type`、實際 `normalization_type`、套用目標、
   true-peak margin、實測 LUFS／TP、`delta_lu`、`within_tolerance`、`target_locked`、
   `accepted` 都記在 `attempt_history[]`；結果與 sidecar 另記 `normalization_requested`、
-  `final_lufs`、`final_true_peak_db`、`target_delta_lu`、`target_locked`。
+  `final_lufs`、`final_true_peak_db`、`target_delta_lu`、`target_locked`、`accepted_attempt`；
+  若採用先前候選則加 `candidate_fallback=true`，並在 `attempt_history` 對應項標
+  `accepted=true`／`adopted_after_retries=true`。
 
 - **邊界處理**：
   - `audio=none`（或 first_frame）：生成完成屏障直接跳過，sidecar 記
@@ -219,6 +226,10 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
   （過濾字串 `linear=false`、無 `measured_*`）；`attempt_history`／`final_lufs` 等欄位
   隨 sidecar 與 job result 寫出（`test_linear_undershoot_triggers_closed_loop_correction_pass`、
   `test_exhausted_linear_correction_falls_back_to_dynamic`、`test_build_commands_are_two_pass_stream_copy`）。
+- issue #58 M1 回歸：首 pass -17.0 合格但未鎖定、後兩次 -14.9／-14.5 不合格 → 仍 normalized
+  並採用首 pass（`accepted_attempt=1`、`candidate_fallback=true`）；首 pass -16.8 後第二次
+  apply 超時 → 同樣採用首 pass（`test_candidate_first_compliant_pass_is_adopted_when_retries_fail`、
+  `test_candidate_first_pass_adopted_when_second_attempt_times_out`）。
 - 邊界：近靜音（anullsrc）不拉噪底、0.3 s 短片跳過、無音軌跳過、invalid bytes 跳過、
   disabled／path outside root／already compliant 不改檔；約 -55 LUFS 粉紅噪音因
   `gain_limit_exceeded` 不改檔（並驗證 service warning），-32 LUFS 正常素材仍處理。

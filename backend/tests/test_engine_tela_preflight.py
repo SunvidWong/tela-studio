@@ -60,8 +60,7 @@ def test_parse_preset_text_and_errors():
         "# comment\ncheckpoint='good.safetensors'\nlora=none\nspark=on\n"
     )
     assert values == {"checkpoint": "good.safetensors", "lora": "none", "spark": "on"}
-    with pytest.raises(ValueError, match="missing required checkpoint"):
-        parse_preset_text("# only a comment\nspark=on\n")
+    assert parse_preset_text("# only a comment\nspark=on\n") == {"spark": "on"}
     with pytest.raises(ValueError, match="expected key=value"):
         parse_preset_text("checkpoint=a.safetensors\nnot a pair\n")
 
@@ -166,7 +165,7 @@ def test_preflight_missing_checkpoint_preset_and_invalid_header(tmp_path):
     assert absent.ok is False and absent.code == "preset_not_found"
 
     bad_preset = tmp_path / "bad.txt"
-    bad_preset.write_text("spark=on\n", encoding="utf-8")
+    bad_preset.write_text("checkpoint=good.safetensors\nnot-a-key-value-pair\n", encoding="utf-8")
     invalid = preflight_preset(bad_preset, models_dir=models)
     assert invalid.ok is False and invalid.code == "invalid_preset"
 
@@ -197,6 +196,49 @@ def test_preflight_warns_for_missing_lora_but_accepts_checkpoint(tmp_path):
     assert result.lora == ("missing_lora.safetensors:1",)
     assert result.warnings and "lora not found" in result.warnings[0]
     assert "missing_lora.safetensors" in result.warnings[0]
+
+
+def test_preflight_preset_without_checkpoint_is_not_rejected(tmp_path):
+    models = _models(tmp_path)
+    preset = tmp_path / "anyflow2-t2va.txt"
+    preset.write_text("# built-in preset without checkpoint\nlora=none\nspark=on\n", encoding="utf-8")
+    result = preflight_preset(preset, models_dir=models)
+    assert result.ok is True and result.error is None
+    assert result.code is None
+    assert result.checkpoint is None
+    assert result.actual_family is None
+    assert result.lora == ()
+    assert result.warnings
+    assert "no checkpoint" in result.warnings[0]
+
+
+def test_preflight_handles_utf8_bom_gbk_and_bad_encoding(tmp_path):
+    models = _models(tmp_path)
+    _write_safetensors(
+        models / "diffusion_models" / "good.safetensors", ["adaln_t_table"]
+    )
+    bom_preset = tmp_path / "bom.txt"
+    bom_preset.write_bytes(
+        "\ufeff# BOM preset\ncheckpoint=good.safetensors\nlora=none\n".encode("utf-8")
+    )
+    bom_result = preflight_preset(bom_preset, models_dir=models)
+    assert bom_result.ok is True and bom_result.checkpoint == "good.safetensors"
+
+    gbk_preset = tmp_path / "gbk.txt"
+    gbk_preset.write_bytes(
+        "# 中文注释\ncheckpoint=good.safetensors\nlora=none\n".encode("gb18030")
+    )
+    gbk_result = preflight_preset(gbk_preset, models_dir=models)
+    assert gbk_result.ok is True and gbk_result.checkpoint == "good.safetensors"
+
+    bad_preset = tmp_path / "bad_encoding.txt"
+    bad_preset.write_bytes(b"\xff\xfe\x00\x00checkpoint=good.safetensors\n")
+    # Invalid UTF-16-ish bytes are not valid UTF-8/GB18030: return a structured
+    # error instead of raising UnicodeDecodeError.
+    bad_result = preflight_preset(bad_preset, models_dir=models)
+    assert bad_result.ok is False
+    assert bad_result.code == "invalid_preset_encoding"
+    assert "UTF-8" in (bad_result.error or "")
 
 
 def test_preflight_cli_json_and_serve_gate(tmp_path, capsys):

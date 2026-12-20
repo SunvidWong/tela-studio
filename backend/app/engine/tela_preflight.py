@@ -103,21 +103,28 @@ def parse_preset_text(text: str) -> dict[str, str]:
         if not key:
             raise TelaPreflightError("invalid_preset", "preset line has an empty key")
         values[key] = value
-    if "checkpoint" not in values or not values["checkpoint"]:
-        raise TelaPreflightError(
-            "invalid_preset", "preset is missing required checkpoint=<file>"
-        )
     return values
 
 
 def parse_preset_file(path: str | os.PathLike[str]) -> dict[str, str]:
     target = Path(path)
     try:
-        text = target.read_text(encoding="utf-8")
+        raw = target.read_bytes()
     except OSError as exc:
         raise TelaPreflightError(
             "preset_not_found", f"preset file unreadable: {target}: {exc}"
         ) from exc
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            text = raw.decode("gb18030")
+        except UnicodeDecodeError as exc:
+            raise TelaPreflightError(
+                "invalid_preset_encoding",
+                f"preset file is not valid UTF-8 (with or without BOM) or GB18030: "
+                f"{target}: {exc}",
+            ) from exc
     return parse_preset_text(text)
 
 
@@ -261,6 +268,31 @@ def _parse_lora_entries(raw: str | None) -> tuple[str, ...]:
     return tuple(entries)
 
 
+def parse_lora_preset_entries(raw: str | None) -> list[dict[str, Any]] | None:
+    """Parse preset ``lora=name[:weight[:mode]]`` into ``[{name, weight}]``.
+
+    Returns ``None`` when the preset has no ``lora`` key at all (unknown) and
+    ``[]`` when it explicitly says ``lora=none``.
+    """
+    if raw is None:
+        return None
+    entries = _parse_lora_entries(raw)
+    parsed: list[dict[str, Any]] = []
+    for entry in entries:
+        parts = entry.split(":")
+        name = parts[0].strip()
+        if not name:
+            continue
+        weight = 1.0
+        if len(parts) > 1 and parts[1].strip():
+            try:
+                weight = float(parts[1])
+            except ValueError:
+                weight = 1.0
+        parsed.append({"name": name, "weight": weight})
+    return parsed
+
+
 def preflight_preset(
     preset: str | os.PathLike[str],
     *,
@@ -281,8 +313,18 @@ def preflight_preset(
     try:
         values = parse_preset_file(resolved_preset)
         models_text = str(resolved_models) if resolved_models is not None else None
-        checkpoint = values["checkpoint"]
         lora_entries = _parse_lora_entries(values.get("lora"))
+        checkpoint = values.get("checkpoint")
+        if not checkpoint:
+            return PreflightResult(
+                ok=True,
+                models_dir=models_text,
+                lora=lora_entries,
+                warnings=(
+                    "preset has no checkpoint=<file>; checkpoint model family not checked",
+                ),
+                **base,
+            )
         checkpoint_path, _searched = _resolve_checkpoint(
             checkpoint,
             preset_path=resolved_preset,

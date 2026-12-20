@@ -50,12 +50,20 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
 * **Render records & sidecars** — every version is a row in `gen_render` (also
   mirrored into core `render` for review contracts) plus a generation sidecar
   `<data_root>/renders/<render_id>.sidecar.json` written atomically after the
-  engine finishes (engine id/type/version, preset, checkpoint, LoRA
-  name+weight, sampling, seed, provider/model if given, elapsed, output,
-  engine sidecar, spec hash, prompt). `preset` is an optional request/provenance
-  field (`gen_render.preset`, inherited by retakes); when the request omits
-  checkpoint/preset/LoRA, observable values from the engine response (`model`
-  safetensors filename, `preset`, `loras`) fill the sidecar and render record.
+  engine finishes (engine id/type/version, effective preset/checkpoint/LoRA,
+  requested vs observed attribution, sampling, seed, provider/model if given,
+  elapsed, output, engine sidecar, spec hash, prompt). Request values
+  (`gen_render.preset`, `checkpoint`, `lora_json`, `lora_specified`) are stored
+  separately from observed/derived values (`observed_preset`,
+  `observed_checkpoint`, `observed_lora_json`); retakes inherit only request
+  values and never send an observed checkpoint back to the engine. Real tela
+  0.5.20 `/v1/videos` jobs only report `model` (checkpoint filename) — preset
+  and LoRA must be request-provided or come from `TELA_SERVE_PRESET`
+  (`TELA_PRESET`) pointing at the serve preset file; otherwise sidecar
+  `preset: null` / `lora: null` mean **unknown** while an explicit `lora: []`
+  or preset `lora=none` means **known none**. Sidecar also records
+  `requested_*`, `observed_*` and `attribution_source`
+  (`request`/`engine`/`serve_preset`/`unknown`).
   The engine's own sidecar `<render_id>.json` and output stay untouched.
   Retakes / new versions never overwrite old files; old records are flagged
   `stale` (`superseded`, or `first_frame_replaced` for videos when a new first
@@ -65,8 +73,12 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
   (`<sha256>.bin` + `<sha256>.json`).  `gen_render.refs_json`, the sidecar and
   the job payload keep only a compact descriptor
   (`{type, sha256, bytes, content_type, filename, chars}`) or a
-  `refstore://<sha256>` token; `app.engine.refs.resolve_refs()` rebuilds the
-  data URI right before the engine call (short non-data refs stay strings).
+  `refstore://<sha256>?ct=...&name=...` token carrying per-ref MIME/filename;
+  `app.engine.refs.resolve_refs()` rebuilds the data URI right before the
+  engine call (short non-data refs stay strings).  Blobs in `renders/refs/`
+  have no automatic cleanup yet and must not be deleted while queued jobs or
+  future retakes may need them; pre-existing ~1.9 MB records are not
+  backfilled (retakes convert them to digests on next submission).
   HTTP `tela serve` refs must be data URIs; local Windows paths are rejected by
   the engine (`local file paths are not allowed over HTTP for refs`) — see
   `docs/API_AND_MCP.md` §4.3.
@@ -107,7 +119,11 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
   corrective pass with the target shifted by the measured delta; the last of
   `max_attempts=3` falls back to dynamic (`linear=false`, no `measured_*`).
   Results also carry `normalization_requested`, `final_lufs`,
-  `final_true_peak_db`, `target_delta_lu` and `target_locked`.
+  `final_true_peak_db`, `target_delta_lu`, `target_locked`, `accepted_attempt`
+  and (when a retry regressed) `candidate_fallback`.  The closest compliant
+  intermediate pass is kept as a candidate and adopted if later closed-loop
+  attempts fail, overshoot, time out or error; the dynamic fallback restarts
+  from the project target instead of carrying accumulated linear target shifts.
   `audio=none`, near-silence (≤ -60 LUFS), required gain above
   `max_gain_db` (default 30 dB, e.g. quiet noise floors), clips shorter than
   0.5 s, video without audio and already-compliant files are skipped without
@@ -130,6 +146,7 @@ The scheduler runner is **off by default** (no infinite loop in tests).
 | `TELA_API_KEY` | unset | Optional tela API key (always redacted from responses and logs) |
 | `TELA_API_KEY_HEADER` | `bearer` | How the tela API key is sent: `bearer`/`authorization`/`auth` → `Authorization: Bearer`, `x-api-key` → `X-API-Key` |
 | `TELA_DOCTOR_EXECUTABLE` / `TELA_ENGINE_DOCTOR` | `<tela-root>\tools\tela\bin\tela.exe` (Windows only; unset on non-Windows) | `tela doctor` binary used by probe; values under `C:` are ignored |
+| `TELA_SERVE_PRESET` / `TELA_PRESET` | unset | Optional path/name of the preset currently served by `tela serve`; parsed for render attribution (`preset`, `checkpoint`, `lora`). Switching presets still requires restarting serve. |
 | `TELA_ALLOW_LEGACY_RENDER` | off | Opt in to the deprecated tela `POST /render` fallback (`/v1/videos` and `/v1/images/*` are used by default) |
 | `TELA_CONFIG` | unset | Optional YAML read by the settings loader; tela keys (`tela_url`/`tela_engine_url`/`tela_enabled`/… and the `tela:` section) are used when the matching env vars are unset |
 | `TELA_AUDIO_MASTERING` | on | Enable post-render audio loudness mastering (`off` disables it) |

@@ -51,6 +51,10 @@ SCHEMA = (
         checkpoint TEXT,
         preset TEXT,
         lora_json TEXT NOT NULL DEFAULT '[]',
+        lora_specified INTEGER NOT NULL DEFAULT 0,
+        observed_checkpoint TEXT,
+        observed_preset TEXT,
+        observed_lora_json TEXT,
         sampling_json TEXT NOT NULL DEFAULT '{}',
         refs_json TEXT NOT NULL DEFAULT '[]',
         provider TEXT,
@@ -106,6 +110,16 @@ def init_schema(database: Database) -> None:
             db.execute("ALTER TABLE gen_render ADD COLUMN sidecar_sha256 TEXT")
         if "preset" not in columns:
             db.execute("ALTER TABLE gen_render ADD COLUMN preset TEXT")
+        if "lora_specified" not in columns:
+            db.execute(
+                "ALTER TABLE gen_render ADD COLUMN lora_specified INTEGER NOT NULL DEFAULT 0"
+            )
+        if "observed_checkpoint" not in columns:
+            db.execute("ALTER TABLE gen_render ADD COLUMN observed_checkpoint TEXT")
+        if "observed_preset" not in columns:
+            db.execute("ALTER TABLE gen_render ADD COLUMN observed_preset TEXT")
+        if "observed_lora_json" not in columns:
+            db.execute("ALTER TABLE gen_render ADD COLUMN observed_lora_json TEXT")
 
 
 def iso_ts(ts: float | None) -> str | None:
@@ -124,6 +138,11 @@ def render_dict(row: Mapping[str, Any] | None) -> dict[str, Any] | None:
         return None
     d = dict(row)
     d["lora"] = json.loads(d.pop("lora_json") or "[]")
+    d["lora_specified"] = bool(d.get("lora_specified"))
+    observed_lora_json = d.pop("observed_lora_json", None)
+    d["observed_lora"] = (
+        json.loads(observed_lora_json) if observed_lora_json is not None else None
+    )
     d["sampling"] = json.loads(d.pop("sampling_json") or "{}")
     d["refs"] = json.loads(d.pop("refs_json") or "[]")
     d["stale"] = bool(d.get("stale"))
@@ -376,21 +395,18 @@ class CoreJobStore:
                 observed_checkpoint = attribution.get("checkpoint")
                 observed_preset = attribution.get("preset")
                 observed_lora = attribution.get("lora")
-                lora_json = (
+                observed_lora_json = (
                     json.dumps(observed_lora)
-                    if isinstance(observed_lora, list) and observed_lora
-                    else "[]"
+                    if isinstance(observed_lora, list)
+                    else None
                 )
                 db.execute(
-                    """UPDATE gen_render SET checkpoint=COALESCE(checkpoint, ?),
-                    preset=COALESCE(preset, ?),
-                    lora_json=CASE WHEN lora_json IS NULL OR lora_json IN ('', '[]')
-                        THEN ? ELSE lora_json END
-                    WHERE id=?""",
+                    """UPDATE gen_render SET observed_checkpoint=?,
+                    observed_preset=?, observed_lora_json=? WHERE id=?""",
                     (
                         observed_checkpoint if isinstance(observed_checkpoint, str) else None,
                         observed_preset if isinstance(observed_preset, str) else None,
-                        lora_json,
+                        observed_lora_json,
                         rid,
                     ),
                 )

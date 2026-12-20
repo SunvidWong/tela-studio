@@ -911,7 +911,9 @@ def test_exhausted_linear_correction_falls_back_to_dynamic(tmp_path, monkeypatch
         "dynamic",
     ]
     assert history[1]["target_lufs"] == pytest.approx(-15.2)
-    assert history[2]["target_lufs"] == pytest.approx(-14.4)
+    # dynamic fallback restarts from the project target instead of the
+    # accumulated linear correction (-14.4 would overshoot with dynamic).
+    assert history[2]["target_lufs"] == pytest.approx(-16.0)
     assert history[2]["accepted"] is True
     dynamic_commands = [
         command
@@ -921,6 +923,139 @@ def test_exhausted_linear_correction_falls_back_to_dynamic(tmp_path, monkeypatch
     assert len(dynamic_commands) == 1
     joined = " ".join(dynamic_commands[0])
     assert "measured_I=" not in joined and "linear=false" in joined
+    assert not list(tmp_path.glob(".*master*"))
+
+
+@real_ffmpeg
+def test_candidate_first_compliant_pass_is_adopted_when_retries_fail(
+    tmp_path, monkeypatch
+):
+    """M1: first pass is compliant (-17.0) but not locked; later passes overshoot."""
+    clip = _make_clip(
+        tmp_path / "candidate.mp4",
+        duration=2.0,
+        audio_filter="pan=stereo|c0=c0|c1=c0",
+    )
+    before = clip.read_bytes()
+    real_ebur = mastering._measure_ebur128
+    readings = iter([-17.0, -14.9, -14.5])
+
+    def fake_ebur(ffmpeg_bin, path, *, settings, env, timeout_sec=None):
+        if ".master-" in path.name:
+            lufs = next(readings, -14.5)
+            return (
+                LoudnessMetrics(
+                    integrated_lufs=lufs,
+                    true_peak_db=-1.6,
+                    loudness_range_lu=5.0,
+                    method="ebur128",
+                ),
+                None,
+                [ffmpeg_bin, "ebur128", str(path)],
+            )
+        return real_ebur(
+            ffmpeg_bin,
+            path,
+            settings=settings,
+            env=env,
+            timeout_sec=timeout_sec,
+        )
+
+    monkeypatch.setattr(mastering, "_measure_ebur128", fake_ebur)
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "normalized", result.to_dict()
+    assert result.attempts == 3
+    assert result.accepted_attempt == 1
+    assert result.candidate_fallback is True
+    assert result.after is not None
+    assert result.after.integrated_lufs == pytest.approx(-17.0)
+    assert result.final_lufs == pytest.approx(-17.0)
+    assert result.final_true_peak_db == pytest.approx(-1.6)
+    assert result.target_delta_lu == pytest.approx(1.0)
+    assert result.target_locked is False
+    history = [dict(entry) for entry in result.attempt_history]
+    assert [entry["attempt"] for entry in history] == [1, 2, 3]
+    assert [entry["integrated_lufs"] for entry in history] == pytest.approx(
+        [-17.0, -14.9, -14.5]
+    )
+    assert history[0]["accepted"] is True
+    assert history[0]["adopted_after_retries"] is True
+    assert history[1]["accepted"] is False and history[2]["accepted"] is False
+    assert history[2]["target_lufs"] == pytest.approx(-16.0)
+    assert clip.read_bytes() != before
+    assert not list(tmp_path.glob(".*master*"))
+
+
+@real_ffmpeg
+def test_candidate_first_pass_adopted_when_second_attempt_times_out(
+    tmp_path, monkeypatch
+):
+    """M1: timeout on the corrective attempt must keep the first compliant result."""
+    clip = _make_clip(
+        tmp_path / "candidate_timeout.mp4",
+        duration=2.0,
+        audio_filter="pan=stereo|c0=c0|c1=c0",
+    )
+    before = clip.read_bytes()
+    real_ebur = mastering._measure_ebur128
+    real_run = mastering._run
+    apply_calls = {"count": 0}
+
+    def fake_ebur(ffmpeg_bin, path, *, settings, env, timeout_sec=None):
+        if ".master-" in path.name:
+            return (
+                LoudnessMetrics(
+                    integrated_lufs=-16.8,
+                    true_peak_db=-1.6,
+                    loudness_range_lu=5.0,
+                    method="ebur128",
+                ),
+                None,
+                [ffmpeg_bin, "ebur128", str(path)],
+            )
+        return real_ebur(
+            ffmpeg_bin,
+            path,
+            settings=settings,
+            env=env,
+            timeout_sec=timeout_sec,
+        )
+
+    def timeout_second_apply(argv, *, timeout, env, cwd=None):
+        if "-y" in argv and "-af" in argv and any(
+            "loudnorm=I=" in str(part) for part in argv
+        ):
+            apply_calls["count"] += 1
+            if apply_calls["count"] >= 2:
+                return mastering._ProcResult(
+                    False, None, "", "", f"timed out after {timeout}s"
+                )
+        return real_run(argv, timeout=timeout, env=env, cwd=cwd)
+
+    monkeypatch.setattr(mastering, "_measure_ebur128", fake_ebur)
+    monkeypatch.setattr(mastering, "_run", timeout_second_apply)
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(data_root=str(tmp_path)),
+        allowed_roots=[tmp_path],
+    )
+    assert result.status == "normalized", result.to_dict()
+    assert result.attempts == 2
+    assert result.accepted_attempt == 1
+    assert result.candidate_fallback is True
+    assert result.after is not None
+    assert result.after.integrated_lufs == pytest.approx(-16.8)
+    assert result.final_lufs == pytest.approx(-16.8)
+    history = [dict(entry) for entry in result.attempt_history]
+    assert len(history) == 1
+    assert history[0]["accepted"] is True
+    assert history[0]["adopted_after_retries"] is True
+    assert apply_calls["count"] == 2
+    assert clip.read_bytes() != before
     assert not list(tmp_path.glob(".*master*"))
 
 
