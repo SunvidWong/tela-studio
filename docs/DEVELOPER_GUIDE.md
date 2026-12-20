@@ -41,7 +41,7 @@ python -m pytest -q
   - FastAPI 預設 `/docs`、`/openapi.json` 可直接看路由。
 
 - MCP 相關測試：`python -m pytest tests/test_mcp_*.py -q`；MCP server 本機啟動見 `backend/app/mcp_server/README.md`（`TELA_STUDIO_API_URL` 預設已對齊後端 `Settings.port` 8000，可用 env 或 `--base-url` 覆寫）。
-- 測試規模（`main` @ `e682e0e`）：`backend/tests` 86 個測試檔、741 個 `def test_` 函式；W5 adapter 本機（macOS Python 3.12 venv）紀錄 785 passed，Windows 真機最新紀錄為 `main` @ `8244e66` 748 passed＋2 skipped（見 `scripts/windows/DEPLOY-VERIFY-FINAL.md` 最新節）。W5 音訊／訓練真實 adapter 測試全部使用 `httpx.MockTransport`／注入 runner／假 subprocess，不發真網路、不佔 GPU、不需要模型。
+- 測試規模（`main` @ `e682e0e`）：`backend/tests` 86 個測試檔、741 個 `def test_` 函式；W5 adapter 本機（macOS Python 3.12 venv）紀錄 785 passed（驗收 2026-12-20 於 macOS Python 3.15.2 獨立實跑 785 passed in 96.01s），Windows 真機最新紀錄為 `main` @ `e682e0e` **783 passed, 2 skipped in 212.48s**（驗收獨立重跑 783 passed, 2 skipped in 214.54s；見 `scripts/windows/DEPLOY-VERIFY-FINAL.md` §W5）。W5 音訊／訓練真實 adapter 測試全部使用 `httpx.MockTransport`／注入 runner／假 subprocess，不發真網路、不佔 GPU、不需要模型。
 
 ### 2.2 前端（React + Vite + TypeScript）
 
@@ -58,6 +58,7 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 - npm 快取權限問題時：`NPM_CONFIG_CACHE=/tmp/tela-npm-cache npm ci`。
 - 前端沒有 router／UI library／圖表 library；樣式沿用 `src/styles.css`；live 頁面在 `src/pages/live/*`、API client 在 `src/lib/api.ts`、型別在 `src/lib/backendTypes.ts`、mock 在 `src/lib/mock.ts`。
 - 新增／修改 live 頁面時請同步：`backendTypes.ts` 型別、`api.ts`（`TelaApiClient`／`MockTelaApi`／`HttpTelaApi`）、`frontend/README.md` 的端點與仍 mock 清單、`smoke.tsx`／`smoke-ssr.mjs` 的形狀檢查。
+- **測試現況**：前端目前只有 `npm run typecheck`（`tsc --noEmit`）、`npm run build`（tsc＋Vite）與 `npm run smoke`（Vite SSR＋mock 形狀＋fake fetch，0 次真 HTTP）；**尚無真實瀏覽器 E2E／Playwright（或 Cypress）測試**，也未在 CI 建 E2E job；live 與後端的整合僅由型別檢查、SSR 冒煙與後端 pytest 間接覆蓋。
 
 ### 2.3 lint／格式現況
 
@@ -100,7 +101,7 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
   1. `backend`：Python 3.12、`pip install -e ".[mcp,test]"`、`python -m ruff check .`（gating lint，`ruff==0.17.8`）、安裝 ffmpeg＋`fonts-dejavu-core`、`compileall`、`pytest -q`。
   2. `frontend`：Node 22、`npm ci`、`npm run build`。
   3. `detect-windows-scripts` → `windows-scripts`（`scripts/windows` 有 `.ps1` 時）：PowerShell 語法解析＋`scripts/ci/validate_yaml.py`。
-  - 沒有 coverage 上傳／Windows backend 測試；PR 前請在本機先跑 `scripts/ci/run_backend_tests.sh` 與 `scripts/ci/run_frontend_build.sh`（或等效指令）。最近 PR #44／#45 與 merge 後 `main` @ `e682e0e` CI 皆 success（2026-12-20）。
+  - 沒有 coverage 上傳／Windows backend 測試／瀏覽器 E2E job；PR 前請在本機先跑 `scripts/ci/run_backend_tests.sh` 與 `scripts/ci/run_frontend_build.sh`（或等效指令）。最近 PR #44／#45 與 merge 後 `main` @ `e682e0e` CI 皆 success（2026-12-20）。
 - 修改 `scripts/windows/*.ps1` 時保留 **UTF-8 with BOM**；CI 只驗語法，實際 PowerShell 5.1 行為（BOM、中文路徑、`-EncodedCommand`）要在 Windows 主機驗證。
 
 ## 4. 多 agent／worktree 協作
@@ -132,7 +133,7 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 5. 部署前後跑 `zero-c-scan.ps1` 觀察 C:（`C:\Users\user` 的桌面程式背景寫入不算本專案，但要記錄與判讀）。
 6. 把結果更新到 `scripts/windows/DEPLOY-VERIFY-*.md`（若該檔案屬其他 worker 範圍，先在 PR／回報中說明，不要越權改）。
 
-> 最近一次完整紀錄：`main` @ `8244e66`（PR #43，見 `DEPLOY-VERIFY-FINAL.md` 最新節）：ruff 0、748 passed＋2 skipped、Job Object 真機 smoke 27/27、uvicorn/OpenAPI 133 paths、前端 build、C: 0 專案寫入。M0 final／cleanup 後 Machine PATH 已指 P: 工具，但**仍必須 dot-source `env.ps1`**（全域 `TELA_*` 未設定；`tela doctor` 未 dot-source 會讀 `D:\Models\ComfyUI` 回 `ok=false`）；tela serve 請用 P: preset（`config\tela-presets\m0-fl2va-pruned-int8.txt`）。
+> 最近一次完整紀錄：`main` @ `e682e0e`（見 `DEPLOY-VERIFY-FINAL.md` §W5）：360 檔／6,535,744 bytes、ruff 0、compileall 0、783 passed＋2 skipped in 212.48s（驗收獨立重跑 214.54s）、uvicorn/OpenAPI 133 paths／4 端點 401、前端 build、C: 0 專案寫入；Job Object 真機 smoke 27/27 為前次 `8244e66` 紀錄。`e682e0e..main` 其後僅 docs 變更。M0 final／cleanup 後 Machine PATH 已指 P: 工具，但**仍必須 dot-source `env.ps1`**（全域 `TELA_*` 未設定；`tela doctor` 未 dot-source 會讀 `D:\Models\ComfyUI` 回 `ok=false`）；tela serve 請用 P: preset（`config\tela-presets\m0-fl2va-pruned-int8.txt`）。
 
 ## 6. 常見問題（FAQ）
 
