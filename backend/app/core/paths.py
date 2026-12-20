@@ -1253,6 +1253,12 @@ def _detect_1113(text: Any) -> bool:
     return re.search(r"(?<!\d)1113(?!\d)", value) is not None
 
 
+def is_codepage_error(text: Any) -> bool:
+    """True when ``text`` contains Windows error 1113 or its Unicode message."""
+
+    return _detect_1113(text)
+
+
 def _collect_non_ascii_args(args: Sequence[Any] | None) -> list[dict[str, Any]]:
     if not args:
         return []

@@ -28,15 +28,25 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
+from app.core.paths import (
+    PathOps,
+    codepage_diagnostics,
+    is_codepage_error,
+    prepare_tela_paths,
+    to_ascii_path_info,
+)
+
+from . import tela_frames
 from .base import (
     AudioMode,
     CancelToken,
@@ -53,6 +63,12 @@ from .base import (
     Tri,
 )
 from .tela_messages import TelaExplanation, error_detail, explain
+from .tela_rules import (
+    RuleContext,
+    is_absolute_path,
+    plan_chained_extras,
+    validate_option_conflicts,
+)
 
 DEFAULT_URL = "http://127.0.0.1:8765"
 DEFAULT_MODEL = "tela"
@@ -612,6 +628,8 @@ def build_video_payload(spec: RenderSpec) -> dict[str, Any]:
             "audio_window",
             "audio_range",
             "preset",
+            "vram_gb",
+            "windowed",
         ):
             continue
         if value is not None:
@@ -645,6 +663,914 @@ def build_render_payload(spec: RenderSpec) -> dict[str, Any]:
         payload["output_name"] = spec.output_name
     payload.update(dict(spec.extra))
     return payload
+
+
+_FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off", "disable", "disabled"})
+_TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on", "enable", "enabled"})
+_STRUCTURAL_PAYLOAD_KEYS = frozenset(
+    {
+        "prompt",
+        "model",
+        "refs",
+        "frames",
+        "seed",
+        "audio",
+        "lora",
+        "checkpoint",
+        "fps",
+    }
+)
+
+
+def _env_bool(env: Mapping[str, str] | None, name: str, default: bool) -> bool:
+    source = os.environ if env is None else env
+    raw = source.get(name)
+    if raw is None:
+        return default
+    value = str(raw).strip().lower()
+    if value in _FALSE_ENV_VALUES:
+        return False
+    if value in _TRUE_ENV_VALUES:
+        return True
+    return default
+
+
+def frame_snap_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """``TELA_FRAME_SNAP`` (default on for the real tela engine)."""
+    return _env_bool(env, "TELA_FRAME_SNAP", True)
+
+
+def auto_window_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """``TELA_AUTO_WINDOW`` (default off: only warn + recommend a window)."""
+    return _env_bool(env, "TELA_AUTO_WINDOW", False)
+
+
+def _env_vram_gb(env: Mapping[str, str] | None) -> float | None:
+    source = os.environ if env is None else env
+    raw = source.get("TELA_VRAM_GB")
+    if raw is None or not str(raw).strip():
+        return None
+    text = str(raw).strip().lower()
+    for suffix in ("gb", "g"):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)].strip()
+            break
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _split_lora_value(value: str) -> tuple[str, str]:
+    """Split ``path[:strength[:mode]]`` without breaking a Windows drive colon."""
+    colon_start = 2 if len(value) > 1 and value[1] == ":" else 0
+    marker = value.find(":", colon_start)
+    if marker == -1:
+        return value, ""
+    path, rest = value[:marker], value[marker + 1 :]
+    if not path or not rest:
+        return value, ""
+    parts = rest.split(":")
+    if len(parts) > 2:
+        return value, ""
+    if parts[0] and not re.fullmatch(r"-?\d+(?:\.\d+)?", parts[0]):
+        return value, ""
+    if len(parts) == 2 and parts[1] not in ("fold", "branch", "ref"):
+        return value, ""
+    return path, value[marker:]
+
+
+def _split_path_suffix(value: str) -> tuple[str, str]:
+    start = 2 if len(value) > 1 and value[1] == ":" else 0
+    marker = value.find(":", start)
+    if marker == -1:
+        return value, ""
+    return value[:marker], value[marker:]
+
+
+def build_video_frame_plan(
+    *,
+    frames: int,
+    fps: float,
+    static: bool = False,
+    vram_gb: float | None = None,
+    window_frames: int | None = None,
+    window_overlap: int = tela_frames.WINDOW_OVERLAP,
+    env: Mapping[str, str] | None = None,
+    snap_frames: bool | None = None,
+) -> dict[str, Any]:
+    """Snap/validate tela video frames and compute the windowing plan (P1-1).
+
+    Returns a JSON-friendly dict with ``requested_frames``, ``effective_frames``,
+    ``trim_extra_frames``, structured ``warnings``/``errors`` and a
+    ``window_plan``. Static images (``frames=1``) are never snapped.
+    """
+    snap_on = frame_snap_enabled(env) if snap_frames is None else bool(snap_frames)
+    plan: dict[str, Any] = {
+        "requested_frames": int(frames),
+        "effective_frames": int(frames),
+        "fps": float(fps),
+        "static_image": bool(static),
+        "snap_enabled": snap_on,
+        "snapped": False,
+        "trim_extra_frames": 0,
+        "problems": [],
+        "warnings": [],
+        "errors": [],
+        "window_plan": None,
+    }
+    warnings: list[dict[str, Any]] = plan["warnings"]
+    errors: list[dict[str, Any]] = plan["errors"]
+    if static:
+        return plan
+    effective = int(frames)
+    if not tela_frames.is_valid_frames(frames):
+        if not snap_on:
+            plan["problems"].append("frames_not_17k_plus_5")
+            warnings.append(
+                {
+                    "code": "frames_not_17k_plus_5",
+                    "message": (
+                        f"frames={frames} is not a tela 17k+5 frame count and "
+                        "TELA_FRAME_SNAP is disabled; the engine may reject it"
+                    ),
+                }
+            )
+        else:
+            try:
+                snapped = tela_frames.snap_frames(frames)
+            except ValueError:
+                code = (
+                    "frames_exceed_max"
+                    if frames > tela_frames.MAX_FRAMES
+                    else "invalid_frames"
+                )
+                plan["problems"].append(code)
+                errors.append(
+                    {
+                        "code": code,
+                        "message": (
+                            f"frames={frames} is not a valid tela video frame count "
+                            f"(17k+5, max {tela_frames.MAX_FRAMES})"
+                        ),
+                        "option": "frames",
+                    }
+                )
+            else:
+                effective = int(snapped)
+                plan["problems"].append("frames_not_17k_plus_5")
+                plan["snapped"] = True
+                try:
+                    plan["trim_extra_frames"] = tela_frames.trim_extra_frames(
+                        effective, frames
+                    )
+                except ValueError:
+                    plan["trim_extra_frames"] = 0
+                warnings.append(
+                    {
+                        "code": "frames_snapped",
+                        "message": (
+                            f"frames requested={frames} snapped up to {effective} "
+                            "(tela 17k+5); trim_extra_frames="
+                            f"{plan['trim_extra_frames']}"
+                        ),
+                        "requested_frames": int(frames),
+                        "effective_frames": effective,
+                        "trim_extra_frames": plan["trim_extra_frames"],
+                    }
+                )
+    plan["effective_frames"] = effective
+    if abs(float(fps) - float(tela_frames.FPS)) > 1e-6:
+        warnings.append(
+            {
+                "code": "fps_not_24",
+                "message": (
+                    f"tela renders at fixed {tela_frames.FPS} fps; requested fps={fps} "
+                    "is not changed automatically"
+                ),
+                "requested_fps": float(fps),
+            }
+        )
+
+    resolved_vram = vram_gb if vram_gb is not None else _env_vram_gb(env)
+    limit = (
+        tela_frames.single_max_frames(resolved_vram)
+        if resolved_vram is not None
+        else tela_frames.DEFAULT_WINDOW_FRAMES
+    )
+    if window_frames is not None:
+        window_plan: dict[str, Any] = {
+            "mode": "windowed",
+            "windowed": True,
+            "window_frames": window_frames,
+            "overlap_frames": window_overlap,
+            "vram_gb": resolved_vram,
+            "single_max_frames": limit,
+            "window_count": 0,
+            "windows": [],
+        }
+        try:
+            if not tela_frames.is_valid_frames(window_frames):
+                raise ValueError("window_frames must be 17n+5")
+            if not tela_frames.is_valid_frames(window_overlap):
+                raise ValueError("window_overlap must be 17n+5")
+            plans = tela_frames.plan_windows(
+                effective,
+                vram_gb=resolved_vram,
+                window_frames=int(window_frames),
+                overlap_frames=int(window_overlap),
+            )
+        except (ValueError, TypeError) as exc:
+            errors.append(
+                {
+                    "code": "invalid_window_plan",
+                    "message": f"invalid tela window plan: {exc}",
+                    "option": "window_frames",
+                }
+            )
+            window_plan["error"] = str(exc)
+        else:
+            window_plan["window_count"] = len(plans)
+            window_plan["windows"] = [item.to_dict() for item in plans]
+        plan["window_plan"] = window_plan
+    elif effective > limit:
+        try:
+            preview = tela_frames.plan_windows(
+                effective,
+                window_frames=limit,
+                overlap_frames=tela_frames.WINDOW_OVERLAP,
+            )
+            windows = [item.to_dict() for item in preview]
+            window_count = len(preview)
+        except ValueError:
+            windows = []
+            window_count = 0
+        plan["window_plan"] = {
+            "mode": "needs_windowed",
+            "windowed": False,
+            "needs_windowed": True,
+            "window_frames": limit,
+            "recommended_window_frames": limit,
+            "overlap_frames": tela_frames.WINDOW_OVERLAP,
+            "vram_gb": resolved_vram,
+            "single_max_frames": limit,
+            "window_count": window_count,
+            "windows": windows,
+        }
+        warnings.append(
+            {
+                "code": "needs_windowed",
+                "message": (
+                    f"effective frames={effective} exceed the single-run limit {limit}; "
+                    f"use window_frames={limit} / window_overlap="
+                    f"{tela_frames.WINDOW_OVERLAP} (plan has {window_count} windows)"
+                ),
+                "single_max_frames": limit,
+                "recommended_window_frames": limit,
+                "overlap_frames": tela_frames.WINDOW_OVERLAP,
+                "window_count": window_count,
+            }
+        )
+    else:
+        plan["window_plan"] = {
+            "mode": "single",
+            "windowed": False,
+            "needs_windowed": False,
+            "vram_gb": resolved_vram,
+            "single_max_frames": limit,
+            "window_count": 1,
+            "windows": [],
+        }
+    return plan
+
+
+def _dimension_plan(payload: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Snap width/height/size to tela 32-multiples and report changes."""
+    items: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    for key in ("width", "height"):
+        raw = payload.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            value = int(str(raw).strip())
+        except (TypeError, ValueError):
+            continue
+        snapped = tela_frames.snap_dim(value)
+        if snapped != value:
+            payload[key] = snapped
+            items.append({"field": key, "requested": value, "effective": snapped})
+            warnings.append(
+                {
+                    "code": "dimension_snapped",
+                    "field": key,
+                    "requested": value,
+                    "effective": snapped,
+                    "message": f"{key}={value} is not a 32-multiple; snapped to {snapped}",
+                }
+            )
+    raw_size = payload.get("size")
+    if isinstance(raw_size, str):
+        match = re.fullmatch(r"\s*(\d+)\s*[xX*]\s*(\d+)\s*", raw_size)
+        if match:
+            width, height = int(match.group(1)), int(match.group(2))
+            new_w, new_h = tela_frames.snap_size(width, height)
+            if (new_w, new_h) != (width, height):
+                payload["size"] = f"{new_w}x{new_h}"
+                items.append(
+                    {
+                        "field": "size",
+                        "requested": f"{width}x{height}",
+                        "effective": f"{new_w}x{new_h}",
+                    }
+                )
+                warnings.append(
+                    {
+                        "code": "dimension_snapped",
+                        "field": "size",
+                        "requested": f"{width}x{height}",
+                        "effective": f"{new_w}x{new_h}",
+                        "message": (
+                            f"size {width}x{height} is not 32-multiple; snapped to "
+                            f"{new_w}x{new_h}"
+                        ),
+                    }
+                )
+    return (
+        {
+            "snapped": bool(items),
+            "items": items,
+        },
+        warnings,
+    )
+
+
+def _alias_payload_paths(
+    payload: dict[str, Any],
+    *,
+    ops: PathOps,
+    alias_root: str | os.PathLike[str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
+    anchor_root: str | os.PathLike[str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Alias absolute non-ASCII payload media paths on Windows (POSIX no-op)."""
+    if not ops.is_windows():
+        return payload, [], []
+    working = dict(payload)
+    results: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    def convert(field_name: str, value: str) -> str:
+        if not value.strip() or value.isascii() or not is_absolute_path(value):
+            return value
+        try:
+            result = to_ascii_path_info(
+                value,
+                is_dir=False,
+                alias_root=alias_root,
+                data_root=data_root,
+                anchor_root=anchor_root,
+                ops=ops,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            warnings.append(
+                {
+                    "code": "path_alias_fallback",
+                    "field": field_name,
+                    "reason": type(exc).__name__,
+                }
+            )
+            return value
+        results.append({"field": field_name, **result.to_dict()})
+        if result.kind == "fallback":
+            warnings.append(
+                {
+                    "code": "path_alias_fallback",
+                    "field": field_name,
+                    "reason": result.reason,
+                }
+            )
+        return result.path
+
+    lora = working.get("lora")
+    if isinstance(lora, str):
+        path, suffix = _split_lora_value(lora)
+        if is_absolute_path(path):
+            working["lora"] = convert("lora", path) + suffix
+    elif isinstance(lora, list):
+        converted_entries: list[Any] = []
+        changed = False
+        for index, entry in enumerate(lora):
+            if isinstance(entry, str):
+                path, suffix = _split_lora_value(entry)
+                if is_absolute_path(path):
+                    converted_entries.append(convert(f"lora[{index}]", path) + suffix)
+                    changed = True
+                    continue
+            converted_entries.append(entry)
+        if changed:
+            working["lora"] = converted_entries
+    for key in ("refs", "ref"):
+        value = working.get(key)
+        if isinstance(value, str):
+            path, suffix = _split_path_suffix(value)
+            if is_absolute_path(path):
+                working[key] = convert(key, path) + suffix
+        elif isinstance(value, list):
+            converted_refs: list[Any] = []
+            changed = False
+            for index, entry in enumerate(value):
+                if isinstance(entry, str):
+                    path, suffix = _split_path_suffix(entry)
+                    if is_absolute_path(path):
+                        converted_refs.append(convert(f"{key}[{index}]", path) + suffix)
+                        changed = True
+                        continue
+                converted_refs.append(entry)
+            if changed:
+                working[key] = converted_refs
+    for key in (
+        "first_frame",
+        "last_frame",
+        "controlnet",
+        "mask",
+        "audio",
+        "upscaler",
+        "text_encoder",
+    ):
+        value = working.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        if key == "audio" and value.strip().lower() in (
+            "none",
+            "generate",
+            "forced",
+            "off",
+            "auto",
+            "path",
+        ):
+            continue
+        path, suffix = _split_path_suffix(value)
+        if is_absolute_path(path):
+            working[key] = convert(key, path) + suffix
+    return working, results, warnings
+
+
+@dataclass(frozen=True)
+class PreparedVideoSubmission:
+    """Validated tela video submission (payload + structured diagnostics)."""
+
+    payload: dict[str, Any]
+    spec: RenderSpec
+    frame_plan: dict[str, Any] | None = None
+    dimension_plan: dict[str, Any] | None = None
+    window_plan: dict[str, Any] | None = None
+    option_validation: dict[str, Any] | None = None
+    follow_up: dict[str, Any] | None = None
+    path_aliasing: dict[str, Any] | None = None
+    errors: tuple[dict[str, Any], ...] = ()
+    warnings: tuple[dict[str, Any], ...] = ()
+    corrections: tuple[dict[str, Any], ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+    def metadata(self) -> dict[str, Any]:
+        meta: dict[str, Any] = {}
+        if self.frame_plan is not None:
+            meta["frame_plan"] = self.frame_plan
+        if self.dimension_plan is not None and self.dimension_plan.get("snapped"):
+            meta["dimension_plan"] = self.dimension_plan
+        if self.window_plan is not None:
+            meta["window_plan"] = self.window_plan
+        if self.option_validation is not None:
+            meta["option_validation"] = self.option_validation
+        if self.follow_up is not None:
+            meta["follow_up"] = self.follow_up
+        if self.path_aliasing is not None:
+            meta["path_aliasing"] = self.path_aliasing
+        return meta
+
+
+def prepare_video_submission(
+    spec: RenderSpec,
+    *,
+    context: RuleContext | None = None,
+    env: Mapping[str, str] | None = None,
+    snap_frames: bool | None = None,
+    capabilities: Mapping[str, Any] | None = None,
+    ops: PathOps | None = None,
+    alias_root: str | os.PathLike[str] | None = None,
+    data_root: str | os.PathLike[str] | None = None,
+    anchor_root: str | os.PathLike[str] | None = None,
+) -> PreparedVideoSubmission:
+    """Build a tela ``/v1/videos`` payload with P1-1/P1-3 rules applied.
+
+    * video frames snap to ``17k+5`` (``TELA_FRAME_SNAP`` default on) and the
+      requested→effective mapping / trim tail is recorded;
+    * width/height/size snap to 32-multiples and are recorded;
+    * ``tela_rules.validate_option_conflicts`` runs before submission;
+      blocking conflicts stay structured errors (never silently dropped);
+    * windowed plans are computed and over-limit runs warn or auto-window
+      (``TELA_AUTO_WINDOW=1``);
+    * on Windows absolute non-ASCII payload paths go through the ASCII alias
+      layer (POSIX no-op).
+    """
+    ops = ops or PathOps()
+    errs: list[dict[str, Any]] = []
+    warns: list[dict[str, Any]] = []
+    frame_plan = build_video_frame_plan(
+        frames=spec.frames,
+        fps=spec.fps,
+        static=spec.frames == 1 or _spec_kind(spec) == "image",
+        window_frames=None,
+        window_overlap=tela_frames.WINDOW_OVERLAP,
+        env=env,
+        snap_frames=snap_frames,
+    )
+    effective_frames = int(frame_plan["effective_frames"])
+    effective_spec = (
+        spec if effective_frames == spec.frames else replace(spec, frames=effective_frames)
+    )
+    payload = build_video_payload(effective_spec)
+    errs.extend(frame_plan["errors"])
+    warns.extend(frame_plan["warnings"])
+    dimension_plan, dim_warnings = _dimension_plan(payload)
+    warns.extend(dim_warnings)
+
+    cfg_raw = payload.get("cfg")
+    try:
+        cfg = float(cfg_raw) if cfg_raw is not None else None
+    except (TypeError, ValueError):
+        cfg = None
+    steps_raw = payload.get("steps")
+    try:
+        steps_value = int(steps_raw) if steps_raw is not None else None
+    except (TypeError, ValueError):
+        steps_value = None
+    window_frames_raw = payload.get("window_frames")
+    try:
+        window_frames = int(window_frames_raw) if window_frames_raw is not None else None
+    except (TypeError, ValueError):
+        window_frames = None
+    window_overlap_raw = payload.get("window_overlap")
+    try:
+        window_overlap = (
+            int(window_overlap_raw)
+            if window_overlap_raw is not None
+            else tela_frames.WINDOW_OVERLAP
+        )
+    except (TypeError, ValueError):
+        window_overlap = tela_frames.WINDOW_OVERLAP
+    if window_frames_raw is not None and window_frames is None:
+        errs.append(
+            {
+                "code": "invalid_window_plan",
+                "message": f"window_frames={window_frames_raw!r} is not an integer",
+                "option": "window_frames",
+            }
+        )
+    if context is None:
+        features: dict[str, Any] = {}
+        for key in (
+            "extend",
+            "dub",
+            "remake",
+            "guidance",
+            "slg",
+            "facefix",
+            "local_redraw",
+            "controlnet",
+            "latent_second_pass",
+            "windowed",
+            "chain",
+        ):
+            value = payload.get(key, (spec.extra or {}).get(key))
+            if value not in (None, False, "", "off", "none", "disabled"):
+                features[key] = True
+        if window_frames is not None:
+            features["windowed"] = True
+        context = RuleContext(
+            mode="video" if not frame_plan["static_image"] else "image",
+            features=features,
+            capabilities=dict(capabilities or {}),
+            windowed=window_frames is not None,
+            cfg=cfg,
+            sampler=payload.get("sampler"),
+            steps=steps_value,
+            window_cfg={
+                key: payload[key]
+                for key in ("window_frames", "window_overlap")
+                if key in payload
+            },
+            chain=bool((spec.extra or {}).get("chain") or payload.get("chain")),
+            task_kind=str((spec.extra or {}).get("task_kind") or "render"),
+        )
+    validation = validate_option_conflicts(payload, context)
+    corrected = dict(validation.payload)
+    errs.extend(issue.to_dict() for issue in validation.errors)
+    warns.extend(issue.to_dict() for issue in validation.warnings)
+    corrections = [entry.to_dict() for entry in validation.corrections]
+    notes = list(validation.notes)
+    chain_plan = plan_chained_extras(corrected)
+    follow_up = (
+        chain_plan.follow_up.to_dict() if chain_plan.follow_up is not None else None
+    )
+    if chain_plan.follow_up is not None or chain_plan.corrections:
+        corrected = dict(chain_plan.payload)
+        corrections.extend(entry.to_dict() for entry in chain_plan.corrections)
+        notes.extend(chain_plan.notes)
+
+    # Window plan is computed on the corrected payload (rules may have dropped
+    # options but never window_frames).
+    window_plan = frame_plan.get("window_plan") or {}
+    if not frame_plan["static_image"] and window_frames is None:
+        recomputed = build_video_frame_plan(
+            frames=effective_frames,
+            fps=spec.fps,
+            static=False,
+            vram_gb=(spec.extra or {}).get("vram_gb"),
+            window_frames=None,
+            window_overlap=window_overlap,
+            env=env,
+            snap_frames=False,
+        )
+        window_plan = recomputed.get("window_plan") or window_plan
+        if auto_window_enabled(env) and window_plan.get("mode") == "needs_windowed":
+            recommended = int(window_plan.get("recommended_window_frames") or 481)
+            corrected["window_frames"] = recommended
+            corrected["window_overlap"] = int(
+                window_plan.get("overlap_frames") or tela_frames.WINDOW_OVERLAP
+            )
+            applied = build_video_frame_plan(
+                frames=effective_frames,
+                fps=spec.fps,
+                static=False,
+                vram_gb=(spec.extra or {}).get("vram_gb"),
+                window_frames=recommended,
+                window_overlap=corrected["window_overlap"],
+                env=env,
+                snap_frames=False,
+            )
+            window_plan = applied.get("window_plan") or window_plan
+            if window_plan.get("windowed"):
+                window_plan["auto_windowed"] = True
+                warns = [
+                    item
+                    for item in warns
+                    if item.get("code") != "needs_windowed"
+                ]
+                warns.append(
+                    {
+                        "code": "auto_windowed",
+                        "message": (
+                            f"TELA_AUTO_WINDOW=enabled: added window_frames={recommended} "
+                            f"window_overlap={corrected['window_overlap']}"
+                        ),
+                        "window_frames": recommended,
+                        "window_count": window_plan.get("window_count"),
+                    }
+                )
+    else:
+        # Explicit window_frames: rebuild the plan from the corrected payload
+        # (an earlier pass used the pre-rule payload).
+        explicit = build_video_frame_plan(
+            frames=effective_frames,
+            fps=spec.fps,
+            static=frame_plan["static_image"],
+            vram_gb=(spec.extra or {}).get("vram_gb"),
+            window_frames=window_frames,
+            window_overlap=window_overlap,
+            env=env,
+            snap_frames=False,
+        )
+        errs.extend(
+            issue
+            for issue in explicit["errors"]
+            if issue.get("code") not in {item.get("code") for item in errs}
+        )
+        window_plan = explicit.get("window_plan") or window_plan
+    frame_plan = dict(frame_plan)
+    frame_plan["window_plan"] = window_plan
+
+    aliased_payload, alias_results, alias_warnings = _alias_payload_paths(
+        corrected,
+        ops=ops,
+        alias_root=alias_root,
+        data_root=data_root,
+        anchor_root=anchor_root,
+    )
+    path_aliasing: dict[str, Any] | None = None
+    if alias_results or alias_warnings:
+        path_aliasing = {
+            "aliased": any(item.get("aliased") for item in alias_results),
+            "results": alias_results,
+            "warnings": alias_warnings,
+        }
+        for item in alias_warnings:
+            warns.append({**item, "code": item.get("code", "path_alias_warning")})
+
+    option_validation = {
+        "ok": not errs,
+        "errors": list(errs),
+        "warnings": list(warns),
+        "corrections": corrections,
+        "notes": notes,
+    }
+    return PreparedVideoSubmission(
+        payload=aliased_payload,
+        spec=effective_spec,
+        frame_plan=frame_plan,
+        dimension_plan=dimension_plan if dimension_plan.get("items") else None,
+        window_plan=window_plan,
+        option_validation=option_validation,
+        follow_up=follow_up,
+        path_aliasing=path_aliasing,
+        errors=tuple(errs),
+        warnings=tuple(warns),
+        corrections=tuple(corrections),
+    )
+
+
+def spec_from_video_payload(spec: RenderSpec, payload: Mapping[str, Any]) -> RenderSpec:
+    """Rebuild a RenderSpec from a corrected tela video payload (CLI/generation)."""
+    frames = payload.get("frames")
+    try:
+        new_frames = int(frames) if frames is not None else spec.frames
+    except (TypeError, ValueError):
+        new_frames = spec.frames
+    sampling: dict[str, Any] = {}
+    for key in (
+        "sampler",
+        "steps",
+        "cfg",
+        "shift",
+        "knots",
+        "denoise",
+    ):
+        if key in payload:
+            sampling[key] = payload[key]
+    extra: dict[str, Any] = {}
+    for key, value in payload.items():
+        if key in _STRUCTURAL_PAYLOAD_KEYS or key in _INTERNAL_EXTRA_KEYS:
+            continue
+        if key in ("lora_modes", "lora_mode", "audio_window", "audio_range", "preset"):
+            continue
+        extra[key] = value
+    preserved_keys = (
+        "lora_modes",
+        "lora_mode",
+        "audio_window",
+        "audio_range",
+        "preset",
+        "cli_args",
+        "vram_gb",
+        *_INTERNAL_EXTRA_KEYS,
+    )
+    for key in preserved_keys:
+        if key in (spec.extra or {}):
+            extra[key] = (spec.extra or {})[key]
+    lora = spec.lora
+    payload_lora = payload.get("lora")
+    if isinstance(payload_lora, list) and len(payload_lora) == len(spec.lora):
+        converted: list[tuple[str, float]] = []
+        for (name, weight), entry in zip(spec.lora, payload_lora, strict=False):
+            if isinstance(entry, str):
+                path, _suffix = _split_lora_value(entry)
+                if path:
+                    converted.append((path, weight))
+                    continue
+            converted.append((name, weight))
+        lora = tuple(converted)
+    audio_path = spec.audio_path
+    if spec.audio is AudioMode.PATH and isinstance(payload.get("audio"), str):
+        audio_path = str(payload["audio"])
+    refs = spec.refs
+    payload_refs = payload.get("refs")
+    if isinstance(payload_refs, list):
+        refs = tuple(str(item) for item in payload_refs if isinstance(item, str))
+    return replace(
+        spec,
+        frames=new_frames,
+        refs=refs,
+        sampling=sampling,
+        extra=extra,
+        lora=lora,
+        audio_path=audio_path,
+    )
+
+
+def codepage_advice_for(
+    text: str | None,
+    *,
+    args: Sequence[Any] | None = None,
+    ops: PathOps | None = None,
+) -> dict[str, Any] | None:
+    """Return ``codepage_diagnostics`` when text looks like tela error 1113."""
+    if not is_codepage_error(text):
+        return None
+    try:
+        return codepage_diagnostics(text, args=list(args) if args else None, ops=ops)
+    except Exception as exc:  # pragma: no cover - defensive
+        return {
+            "platform": (ops.platform if ops is not None else sys.platform),
+            "error_1113_detected": True,
+            "messages": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def append_codepage_message(text: str, diagnostics: Mapping[str, Any] | None) -> str:
+    if not diagnostics:
+        return text
+    messages = [str(item) for item in diagnostics.get("messages") or () if item]
+    if not messages:
+        return text
+    return f"{text}（{messages[0]}）"
+
+
+def _payload_path_args(payload: Mapping[str, Any]) -> list[str]:
+    args: list[str] = []
+    for key in (
+        "refs",
+        "lora",
+        "first_frame",
+        "last_frame",
+        "controlnet",
+        "mask",
+        "audio",
+        "text_encoder",
+        "checkpoint",
+    ):
+        value = payload.get(key)
+        if isinstance(value, str):
+            args.append(value)
+        elif isinstance(value, (list, tuple)):
+            args.extend(str(item) for item in value if isinstance(item, str))
+    return args
+
+
+def resolve_capability_cache(
+    cache: Any | None = None, *, env: Mapping[str, str] | None = None
+) -> Any | None:
+    """Resolve the binary capability cache (never defaults to the C: drive)."""
+    if cache is not None:
+        return cache
+    source = os.environ if env is None else env
+    raw = source.get("TELA_CAPS_CACHE")
+    if raw and str(raw).strip():
+        return str(raw).strip()
+    data_root = source.get("TELA_DATA_ROOT")
+    if data_root and str(data_root).strip():
+        from . import tela_caps
+
+        return tela_caps.default_cache_file(str(data_root).strip())
+    return None
+
+
+def probe_binary_capability_hints(
+    executable: str | None,
+    *,
+    cache: Any | None = None,
+    reader: Any | None = None,
+    max_bytes: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Scan the tela binary for capability hints (P1-4); never raises.
+
+    Returns ``None`` when no executable is configured or the file is absent,
+    so existing doctor/HTTP probes keep working unchanged.
+    """
+    if not executable or not str(executable).strip():
+        return None
+    path = Path(str(executable).strip())
+    try:
+        if not path.is_file():
+            return None
+    except OSError:
+        return None
+    from . import tela_caps
+
+    kwargs: dict[str, Any] = {
+        "cache": resolve_capability_cache(cache, env=env),
+        "reader": reader,
+    }
+    if max_bytes is not None:
+        kwargs["max_bytes"] = max_bytes
+    try:
+        evidence = tela_caps.probe_tela_capabilities(path, **kwargs)
+        return tela_caps.to_capability_hints(evidence)
+    except Exception as exc:  # pragma: no cover - defensive
+        return {
+            "engine": "tela",
+            "source": "binary_probe",
+            "features": {},
+            "notes": [f"binary capability probe failed: {type(exc).__name__}"],
+            "error": f"{type(exc).__name__}: {exc}",
+            "error_code": "probe_failed",
+        }
 
 
 def _result_from_json(spec: RenderSpec, data: Mapping[str, Any], elapsed: float) -> RenderResult:
@@ -744,6 +1670,12 @@ class TelaAdapter:
         api_key_header: str = API_KEY_HEADER_BEARER,
         allow_legacy_render: bool = False,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
+        path_ops: PathOps | None = None,
+        alias_root: str | os.PathLike[str] | None = None,
+        data_root: str | os.PathLike[str] | None = None,
+        capability_reader: Any | None = None,
+        capability_cache: Any | None = None,
+        capability_probe: bool | None = None,
     ) -> None:
         resolved = base_url
         if resolved is None:
@@ -768,6 +1700,17 @@ class TelaAdapter:
             raise ValueError("api_key_header must be 'bearer' or 'x-api-key'")
         self._allow_legacy_render = bool(allow_legacy_render)
         self._poll_interval = poll_interval
+        self._path_ops = path_ops or PathOps()
+        self._alias_root = alias_root
+        self._data_root = data_root
+        self._capability_reader = capability_reader
+        self._capability_cache = capability_cache
+        self._capability_probe_enabled = (
+            _env_bool(None, "TELA_CAPS_PROBE", True)
+            if capability_probe is None
+            else bool(capability_probe)
+        )
+        self._last_capabilities: dict[str, Any] = {}
 
     def __repr__(self) -> str:  # never include the API key
         return (
@@ -919,6 +1862,37 @@ class TelaAdapter:
             )
         return data
 
+    def _prepared_doctor_executable(self) -> str | None:
+        executable = self._doctor_executable
+        if not executable or not self._path_ops.is_windows():
+            return executable
+        try:
+            info = to_ascii_path_info(
+                executable,
+                is_dir=False,
+                alias_root=self._alias_root,
+                data_root=self._data_root,
+                ops=self._path_ops,
+            )
+        except Exception:  # pragma: no cover - defensive
+            return executable
+        return info.path
+
+    def _runner_env(self) -> dict[str, str]:
+        if not self._path_ops.is_windows():
+            return dict(self._env)
+        try:
+            prepared = prepare_tela_paths(
+                env=self._env,
+                alias_root=self._alias_root,
+                data_root=self._data_root,
+                create_missing=True,
+                ops=self._path_ops,
+            )
+        except Exception:  # pragma: no cover - defensive
+            return dict(self._env)
+        return dict(prepared.env)
+
     # -- probe -----------------------------------------------------------
     def _run_doctor(self, notes: list[str]) -> tuple[dict[str, Any], str | None]:
         if self._doctor_runner is not None:
@@ -929,9 +1903,12 @@ class TelaAdapter:
                 return {}, None
             return self._normalize_doctor_result(result, notes)
         if self._doctor_executable:
-            args = [self._doctor_executable, "doctor", "--json"]
+            executable = self._prepared_doctor_executable() or self._doctor_executable
+            args = [executable, "doctor", "--json"]
             try:
-                code, out, err = self._cli_runner(args, self._env, self._control_timeout * 3)
+                code, out, err = self._cli_runner(
+                    args, self._runner_env(), self._control_timeout * 3
+                )
             except Exception as exc:
                 notes.append(f"doctor --json failed: {_scrub(str(exc), self._api_key)}")
                 return {}, None
@@ -1050,7 +2027,7 @@ class TelaAdapter:
         elif doctor and not models_known:
             error = "doctor JSON missing models field"
 
-        return CapabilityReport(
+        report = CapabilityReport(
             engine=self.name,
             version=str(version) if version is not None else None,
             abi_version=str(abi) if abi is not None else None,
@@ -1065,6 +2042,23 @@ class TelaAdapter:
             notes=tuple(notes),
             error=error,
         )
+        if self._capability_probe_enabled:
+            binary = (
+                self._doctor_executable
+                or os.getenv("TELA_SERVE_EXECUTABLE")
+                or os.getenv("TELA_DOCTOR_EXECUTABLE")
+            )
+            hints = probe_binary_capability_hints(
+                binary,
+                cache=self._capability_cache,
+                reader=self._capability_reader,
+            )
+            if hints is not None:
+                report = report.merge_capability_hints(hints)
+        self._last_capabilities = {
+            key: value.value for key, value in report.features.items()
+        }
+        return report
 
     # -- images -----------------------------------------------------------
     def generate_image(self, spec: RenderSpec) -> ImageResult:
@@ -1162,10 +2156,36 @@ class TelaAdapter:
         return self._download_artifact(self.image_content_url(image_id), dest)
 
     # -- videos -----------------------------------------------------------
-    def submit_video(self, spec: RenderSpec) -> VideoJob:
-        payload = build_video_payload(spec)
-        data = self._request_json("POST", "/v1/videos", json=payload, timeout=self._render_timeout)
+    def _prepare_video(
+        self, spec: RenderSpec, *, context: RuleContext | None = None
+    ) -> PreparedVideoSubmission:
+        return prepare_video_submission(
+            spec,
+            context=context,
+            env={**self._env},
+            capabilities=self._last_capabilities or None,
+            ops=self._path_ops,
+            alias_root=self._alias_root,
+            data_root=self._data_root,
+        )
+
+    def _submit_video_prepared(self, prepared: PreparedVideoSubmission) -> VideoJob:
+        data = self._request_json(
+            "POST", "/v1/videos", json=prepared.payload, timeout=self._render_timeout
+        )
         return self._parse_video_job(data, None)
+
+    def submit_video(self, spec: RenderSpec) -> VideoJob:
+        prepared = self._prepare_video(spec)
+        if not prepared.ok:
+            first = prepared.errors[0]
+            raise TelaError(
+                str(first.get("message") or "invalid tela video options"),
+                code=str(first.get("code") or "invalid_request"),
+                retryable=False,
+                param=str(first["option"]) if first.get("option") else None,
+            )
+        return self._submit_video_prepared(prepared)
 
     def get_video(self, job_id: str) -> VideoJob:
         data = self._request_json(
@@ -1523,10 +2543,15 @@ class TelaAdapter:
             if model_name.strip().lower().endswith(".safetensors"):
                 base_meta["checkpoint"] = model_name.strip()
         if not img.ok:
+            image_error = img.error or "tela image render failed"
+            codepage = codepage_advice_for(image_error, ops=self._path_ops)
+            if codepage is not None:
+                base_meta["codepage_diagnostics"] = codepage
+                image_error = append_codepage_message(image_error, codepage)
             return RenderResult(
                 success=False,
                 elapsed=img.elapsed or time.monotonic() - started,
-                error=img.error,
+                error=image_error,
                 error_code=img.error_code,
                 retryable=img.retryable,
                 metadata=base_meta,
@@ -1592,8 +2617,25 @@ class TelaAdapter:
     ) -> RenderResult:
         started = time.monotonic()
         job_id: str | None = None
+        prepared = self._prepare_video(spec)
+        prepared_meta = prepared.metadata()
+        if not prepared.ok:
+            first = prepared.errors[0]
+            message = str(first.get("message") or "invalid tela video options")
+            return RenderResult(
+                success=False,
+                elapsed=time.monotonic() - started,
+                error=message,
+                error_code=str(first.get("code") or "invalid_request"),
+                retryable=False,
+                metadata={
+                    **prepared_meta,
+                    "diagnosis": error_detail(message),
+                },
+            )
+        effective_spec = prepared.spec
         try:
-            job = self.submit_video(spec)
+            job = self._submit_video_prepared(prepared)
             job_id = job.job_id
             if not job_id:
                 return RenderResult(
@@ -1602,7 +2644,11 @@ class TelaAdapter:
                     error="tela /v1/videos response has no job id",
                     error_code="bad_response",
                     retryable=False,
-                    metadata={"job": dict(job.raw), "endpoint": "/v1/videos"},
+                    metadata={
+                        **prepared_meta,
+                        "job": dict(job.raw),
+                        "endpoint": "/v1/videos",
+                    },
                 )
             self._progress_callback(on_progress, job.progress, job.status)
             final = job
@@ -1614,6 +2660,7 @@ class TelaAdapter:
                     cancel=cancel,
                 )
             meta = {
+                **prepared_meta,
                 "job_id": job_id,
                 "status": final.status,
                 "video": dict(final.raw),
@@ -1654,6 +2701,14 @@ class TelaAdapter:
             if final.failed:
                 retryable = (final.error_code or "").lower() in ("oom", "service_unavailable", "timeout")
                 failure_text = final.error or f"tela video job {job_id} failed"
+                codepage = codepage_advice_for(
+                    failure_text,
+                    args=_payload_path_args(prepared.payload),
+                    ops=self._path_ops,
+                )
+                if codepage is not None:
+                    meta["codepage_diagnostics"] = codepage
+                    failure_text = append_codepage_message(failure_text, codepage)
                 meta["diagnosis"] = error_detail(failure_text)
                 return RenderResult(
                     success=False,
@@ -1666,11 +2721,20 @@ class TelaAdapter:
                     status=final.status,
                 )
             if final.cancelled:
-                meta["diagnosis"] = error_detail(final.error or "tela video job cancelled")
+                cancelled_text = final.error or "tela video job cancelled"
+                codepage = codepage_advice_for(
+                    cancelled_text,
+                    args=_payload_path_args(prepared.payload),
+                    ops=self._path_ops,
+                )
+                if codepage is not None:
+                    meta["codepage_diagnostics"] = codepage
+                    cancelled_text = append_codepage_message(cancelled_text, codepage)
+                meta["diagnosis"] = error_detail(cancelled_text)
                 return RenderResult(
                     success=False,
                     elapsed=time.monotonic() - started,
-                    error=final.error or "tela video job cancelled",
+                    error=cancelled_text,
                     error_code=final.error_code or "cancelled",
                     retryable=False,
                     cancelled=True,
@@ -1691,15 +2755,16 @@ class TelaAdapter:
                     job_id=job_id,
                     status=final.status,
                 )
-            dest = _output_destination(spec, ".mp4")
+            dest = _output_destination(effective_spec, ".mp4")
             self.download_content(job_id, dest)
             if on_progress:
                 on_progress(1.0, "completed")
+            effective_frames = int(prepared.frame_plan["effective_frames"])
             return RenderResult(
                 success=True,
                 output_path=str(dest),
-                frames=spec.frames,
-                duration=spec.duration,
+                frames=effective_frames,
+                duration=effective_spec.duration if spec.fps else None,
                 audio_present=self._audio_present(final.raw),
                 elapsed=time.monotonic() - started,
                 metadata=meta,
@@ -1707,12 +2772,24 @@ class TelaAdapter:
                 status=final.status,
             )
         except EngineError as exc:
-            failure_meta: dict[str, Any] = {"job_id": job_id} if job_id else {}
-            failure_meta["diagnosis"] = error_detail(str(exc))
+            failure_text = str(exc)
+            failure_meta: dict[str, Any] = {
+                **prepared_meta,
+                **({"job_id": job_id} if job_id else {}),
+            }
+            codepage = codepage_advice_for(
+                failure_text,
+                args=_payload_path_args(prepared.payload),
+                ops=self._path_ops,
+            )
+            if codepage is not None:
+                failure_meta["codepage_diagnostics"] = codepage
+                failure_text = append_codepage_message(failure_text, codepage)
+            failure_meta["diagnosis"] = error_detail(failure_text)
             return RenderResult(
                 success=False,
                 elapsed=time.monotonic() - started,
-                error=str(exc),
+                error=failure_text,
                 error_code=exc.code,
                 retryable=exc.retryable,
                 metadata=failure_meta,
@@ -1737,6 +2814,11 @@ def default_cli_runner(args: Sequence[str], env: Mapping[str, str], timeout: flo
     # TELA_CACHE, TEMP/TMP, USERPROFILE, PATH and SystemRoot (tela would fall
     # back to C: defaults).
     child_env = {**os.environ, **{str(k): str(v) for k, v in dict(env).items()}}
+    if sys.platform == "win32":
+        try:
+            child_env = prepare_tela_paths(env=child_env, create_missing=True).env
+        except Exception:  # pragma: no cover - defensive
+            pass
     try:
         proc = subprocess.run(list(args), env=child_env, capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
@@ -1803,6 +2885,14 @@ class TelaCliAdapter:
         env: Mapping[str, str] | None = None,
         timeout: float = DEFAULT_RENDER_TIMEOUT,
         runner: CliRunner = default_cli_runner,
+        path_ops: PathOps | None = None,
+        platform: str | None = None,
+        alias_root: str | os.PathLike[str] | None = None,
+        data_root: str | os.PathLike[str] | None = None,
+        anchor_root: str | os.PathLike[str] | None = None,
+        capability_reader: Any | None = None,
+        capability_cache: Any | None = None,
+        capability_probe: bool | None = None,
     ) -> None:
         self.name = name
         self._exe = executable
@@ -1810,6 +2900,187 @@ class TelaCliAdapter:
         self._env = {"COMFYUI_MODELS": "off", **dict(env or {})}
         self._timeout = timeout
         self._runner = runner
+        self._platform = platform or sys.platform
+        self._path_ops = path_ops or PathOps(platform=self._platform)
+        self._alias_root = alias_root
+        self._data_root = data_root
+        self._anchor_root = anchor_root
+        self._capability_reader = capability_reader
+        self._capability_cache = capability_cache
+        self._capability_probe_enabled = (
+            _env_bool(None, "TELA_CAPS_PROBE", True)
+            if capability_probe is None
+            else bool(capability_probe)
+        )
+        self._last_path_aliasing: dict[str, Any] | None = None
+
+    def _prepared_env(self) -> dict[str, str]:
+        if not self._path_ops.is_windows():
+            return dict(self._env)
+        try:
+            prepared = prepare_tela_paths(
+                env=self._env,
+                alias_root=self._alias_root,
+                data_root=self._data_root,
+                anchor_root=self._anchor_root,
+                create_missing=True,
+                ops=self._path_ops,
+            )
+        except Exception:  # pragma: no cover - defensive
+            return dict(self._env)
+        return dict(prepared.env)
+
+    def _alias_path_value(
+        self,
+        field_name: str,
+        value: str,
+        *,
+        is_dir: bool,
+        create_missing: bool,
+        results: list[dict[str, Any]],
+        warnings: list[dict[str, Any]],
+    ) -> str:
+        if not value.strip() or value.isascii() or not is_absolute_path(value):
+            return value
+        try:
+            result = to_ascii_path_info(
+                value,
+                is_dir=is_dir,
+                alias_root=self._alias_root,
+                data_root=self._data_root,
+                anchor_root=self._anchor_root,
+                create_missing=create_missing,
+                ops=self._path_ops,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            warnings.append(
+                {
+                    "code": "path_alias_fallback",
+                    "field": field_name,
+                    "reason": type(exc).__name__,
+                }
+            )
+            return value
+        results.append({"field": field_name, **result.to_dict()})
+        if result.kind == "fallback":
+            warnings.append(
+                {
+                    "code": "path_alias_fallback",
+                    "field": field_name,
+                    "reason": result.reason,
+                }
+            )
+        return result.path
+
+    def _alias_command(
+        self, cmd: Sequence[str]
+    ) -> tuple[list[str], dict[str, Any] | None]:
+        args = [str(item) for item in cmd]
+        if not self._path_ops.is_windows() or not args:
+            return args, None
+        results: list[dict[str, Any]] = []
+        warnings: list[dict[str, Any]] = []
+        args[0] = self._alias_path_value(
+            "executable",
+            args[0],
+            is_dir=False,
+            create_missing=False,
+            results=results,
+            warnings=warnings,
+        )
+        path_flags = {
+            "--ref": ("ref", False, False),
+            "--lora": ("lora", False, False),
+            "--preset": ("preset", False, False),
+            "--first-frame": ("first_frame", False, False),
+            "--last-frame": ("last_frame", False, False),
+            "--mask": ("mask", False, False),
+            "--controlnet": ("controlnet", False, False),
+            "--upscaler": ("upscaler", False, False),
+            "--text-encoder": ("text_encoder", False, False),
+            "--image-vae": ("image_vae", False, False),
+            "--audio": ("audio", False, False),
+            "-o": ("output", True, False),
+        }
+        index = 1
+        while index < len(args):
+            flag = args[index]
+            spec = path_flags.get(flag)
+            if spec is None or index + 1 >= len(args):
+                index += 1
+                continue
+            field_name, output_flag, _unused = spec
+            value = args[index + 1]
+            if flag == "--audio" and value.strip().lower() in (
+                "none",
+                "generate",
+                "forced",
+                "off",
+                "auto",
+            ):
+                index += 2
+                continue
+            if output_flag:
+                parent = os.path.dirname(value) or "."
+                aliased_parent = self._alias_path_value(
+                    "output_dir",
+                    parent,
+                    is_dir=True,
+                    create_missing=True,
+                    results=results,
+                    warnings=warnings,
+                )
+                basename = os.path.basename(value)
+                if not basename.isascii():
+                    warnings.append(
+                        {
+                            "code": "output_name_not_ascii",
+                            "field": "output",
+                            "message": (
+                                "output filename contains non-ASCII characters and "
+                                "cannot be aliased before it exists"
+                            ),
+                        }
+                    )
+                new_value = os.path.join(aliased_parent, basename)
+            elif flag == "--lora":
+                path, suffix = _split_lora_value(value)
+                new_value = (
+                    self._alias_path_value(
+                        field_name,
+                        path,
+                        is_dir=False,
+                        create_missing=False,
+                        results=results,
+                        warnings=warnings,
+                    )
+                    + suffix
+                )
+            else:
+                path, suffix = _split_path_suffix(value)
+                new_value = (
+                    self._alias_path_value(
+                        field_name,
+                        path,
+                        is_dir=False,
+                        create_missing=False,
+                        results=results,
+                        warnings=warnings,
+                    )
+                    + suffix
+                )
+            args[index + 1] = new_value
+            index += 2
+        summary = (
+            {
+                "aliased": any(item.get("aliased") for item in results),
+                "results": results,
+                "warnings": warnings,
+            }
+            if results or warnings
+            else None
+        )
+        return args, summary
 
     def build_command(self, spec: RenderSpec) -> list[str]:
         image = _spec_kind(spec) == "image"
@@ -1869,10 +3140,26 @@ class TelaCliAdapter:
             cmd += [str(a) for a in raw_args]
         suffix = ".png" if image else ".mp4"
         cmd += ["-o", str(_output_destination(spec, suffix))]
-        return cmd
+        aliased_cmd, summary = self._alias_command(cmd)
+        self._last_path_aliasing = summary
+        return aliased_cmd
 
     def _run_doctor(self) -> tuple[int, dict[str, Any] | None, str, str, str | None]:
-        code, out, err = self._runner([self._exe, "doctor", "--json"], self._env, 30.0)
+        executable = self._exe
+        if self._path_ops.is_windows():
+            results: list[dict[str, Any]] = []
+            warnings: list[dict[str, Any]] = []
+            executable = self._alias_path_value(
+                "executable",
+                self._exe,
+                is_dir=False,
+                create_missing=False,
+                results=results,
+                warnings=warnings,
+            )
+        code, out, err = self._runner(
+            [executable, "doctor", "--json"], self._prepared_env(), 30.0
+        )
         doctor, error = parse_doctor_output(int(code), out, err)
         return int(code), doctor, out, err, error
 
@@ -1920,7 +3207,7 @@ class TelaCliAdapter:
             error = "doctor reports missing models: " + ", ".join(missing)
         version = doctor.get("version")
         abi = doctor.get("abi_version")
-        return CapabilityReport(
+        report = CapabilityReport(
             engine=self.name,
             version=str(version) if version is not None else None,
             abi_version=str(abi) if abi is not None else None,
@@ -1935,6 +3222,15 @@ class TelaCliAdapter:
             notes=tuple(notes),
             error=error,
         )
+        if self._capability_probe_enabled:
+            hints = probe_binary_capability_hints(
+                self._exe,
+                cache=self._capability_cache,
+                reader=self._capability_reader,
+            )
+            if hints is not None:
+                report = report.merge_capability_hints(hints)
+        return report
 
     def health(self) -> HealthReport:
         started = time.monotonic()
@@ -1982,7 +3278,14 @@ class TelaCliAdapter:
             )
         started = time.monotonic()
         try:
-            cmd = self.build_command(spec)
+            prepared = prepare_video_submission(
+                spec,
+                env={**self._env},
+                ops=self._path_ops,
+                alias_root=self._alias_root,
+                data_root=self._data_root,
+                anchor_root=self._anchor_root,
+            )
         except EngineError as exc:
             return RenderResult(
                 success=False,
@@ -1991,8 +3294,21 @@ class TelaCliAdapter:
                 error_code=exc.code,
                 retryable=exc.retryable,
             )
+        prepared_meta = prepared.metadata()
+        if not prepared.ok:
+            first = prepared.errors[0]
+            message = str(first.get("message") or "invalid tela video options")
+            return RenderResult(
+                success=False,
+                elapsed=time.monotonic() - started,
+                error=message,
+                error_code=str(first.get("code") or "invalid_request"),
+                retryable=False,
+                metadata=prepared_meta,
+            )
+        adjusted_spec = spec_from_video_payload(prepared.spec, prepared.payload)
         try:
-            code, out, err = self._runner(cmd, self._env, self._timeout)
+            cmd = self.build_command(adjusted_spec)
         except EngineError as exc:
             return RenderResult(
                 success=False,
@@ -2000,26 +3316,67 @@ class TelaCliAdapter:
                 error=str(exc),
                 error_code=exc.code,
                 retryable=exc.retryable,
+                metadata=prepared_meta,
+            )
+        if self._last_path_aliasing is not None:
+            prepared_meta = {
+                **prepared_meta,
+                "command_path_aliasing": self._last_path_aliasing,
+            }
+        try:
+            code, out, err = self._runner(cmd, self._prepared_env(), self._timeout)
+        except EngineError as exc:
+            failure_text = str(exc)
+            codepage = codepage_advice_for(
+                failure_text, args=cmd, ops=self._path_ops
+            )
+            failure_meta = dict(prepared_meta)
+            if codepage is not None:
+                failure_meta["codepage_diagnostics"] = codepage
+                failure_text = append_codepage_message(failure_text, codepage)
+            return RenderResult(
+                success=False,
+                elapsed=time.monotonic() - started,
+                error=failure_text,
+                error_code=exc.code,
+                retryable=exc.retryable,
+                metadata=failure_meta,
             )
         elapsed = time.monotonic() - started
         if code != 0:
+            failure_text = f"tela render exited {code}: {err[:300]}"
+            codepage = codepage_advice_for(
+                failure_text + "\n" + (err or ""), args=cmd, ops=self._path_ops
+            )
+            failure_meta = dict(prepared_meta)
+            if codepage is not None:
+                failure_meta["codepage_diagnostics"] = codepage
+                failure_text = append_codepage_message(failure_text, codepage)
             return RenderResult(
                 success=False,
                 elapsed=elapsed,
-                error=f"tela render exited {code}: {err[:300]}",
+                error=failure_text,
                 error_code="exit_nonzero",
+                metadata=failure_meta,
             )
         output = cmd[cmd.index("-o") + 1]
-        image = _spec_kind(spec) == "image"
+        image = _spec_kind(adjusted_spec) == "image"
+        effective_frames = (
+            1 if image else int(prepared.frame_plan["effective_frames"])
+        )
         if on_progress:
             on_progress(1.0, "completed")
         return RenderResult(
             success=True,
             output_path=output,
-            frames=1 if image else spec.frames,
-            duration=(1 / spec.fps) if image else spec.duration,
+            frames=effective_frames,
+            duration=(
+                (1 / adjusted_spec.fps)
+                if image
+                else effective_frames / adjusted_spec.fps
+            ),
             audio_present=False if image else None,
             elapsed=elapsed,
-            metadata={"stdout": out[-500:]},
+            metadata={"stdout": out[-500:], **prepared_meta},
             status="completed",
         )

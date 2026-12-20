@@ -140,3 +140,17 @@ diag = codepage_diagnostics(
 - **P0-3 路徑 alias**：`core/guards.py` 已新增 opt-in `apply_ascii_path_env(...)` 與 `build_env(..., ascii_paths=False, alias_root=None)`；POSIX 為 no-op、不改預設 env/既有 tests，Windows 或 `force=True` 時走 `core.paths.build_ascii_env`（與 `prepare_tela_paths` 同一別名層）。真正 tela spawn 在保留檔 `engine/tela.py` / `engine/tela_serve.py`，**尚未呼叫**，列第二階段待接。
 - **P1-1 幀數規整 / P1-5 VRAM 預算**：`engine/base.py` 的 `RenderSpec` 已新增不破壞的 `is_static_image`、`validate_video_frames()`、`effective_frames()`、`needs_windowed(vram_gb)`、`window_plan(vram_gb=..., window_frames=..., overlap_frames=...)`；`__post_init__` 僅保留原有 `frames<=0`/`fps<=0` 拒絕，**不強制**所有 spec 改 `17k+5`（靜態圖 `frames=1` 仍合法），真正的自動 snap/拒絕與 `--vram-budget` 接入在 `generation/**`/`tela_serve.py`（第二階段，等 PR #62）。
 - **P1-2 分窗提示詞**：pipeline 已新增 `window_service.plan_prompt_windows`、`POST /api/v1/pipeline/window-plan`、prompt task opt-in `windowed`/`window_frames`/`window_overlap_frames`/`vram_gb`。詳細資料流、端點契約與錯誤碼見 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md)。
+
+## 6. 第二階段整合狀態（本 PR 已接線）
+
+詳細資料流、新 env 與 sidecar/job 欄位見 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md) §8。摘要：
+
+- **P0-3 路徑 alias**：
+  - `engine/tela_serve.py` 新增 `prepare_serve_paths`（`ServePathPlan`）與 `build_serve_command`/`build_serve_env` 可注入參數；Windows 啟動 tela 前把 executable、`models_dir`、`preset`/`checkpoint`/`text_encoder`、`cache_dir`、path-like `loras`、`extra_args` 已知路徑旗標與 `TEMP/TMP/TELA_CACHE/...` env 轉 ASCII alias（POSIX no-op）；別名失敗保留原路徑但回 structured `warnings`、記 launch log 與 status `path_aliasing`（不靜默）。`TelaServeManager` 啟動失敗若日誌含 `1113`/`No mapping for the Unicode` 會附 `codepage_diagnostics` 中文處置。
+  - `engine/tela.py` HTTP/CLI adapter 接路徑 alias（doctor executable／runner env／CLI 命令與輸出目錄／payload 絕對非 ASCII 路徑）；1113 失敗文字附 `codepage_diagnostics` 於 job error／engine metadata。
+  - `core/paths.py` 新增公開 `is_codepage_error(text)`。
+- **P1-1 幀數／尺寸／分窗**：
+  - `engine/tela.py` 新增 `build_video_frame_plan()` 與 `prepare_video_submission()`：tela 影片（非靜態 `frames=1`）預設 snap 到 `17k+5`（`TELA_FRAME_SNAP` 可關；>14404 結構化錯誤）、記錄 requested→effective＋`trim_extra_frames`、尺寸/`size` snap 到 32 倍數、超過 `single_max_frames(vram_gb)` 記 `needs_windowed` 建議（`TELA_AUTO_WINDOW=1` 才自動加 `window_frames`）。
+  - `generation/service.py` 對 tela video 在建立 job 前套同一套 snap／驗證，`gen_render.frames`／job spec 用 effective frames；`frame_plan`／`windowing`／`dimension_plan` 寫入 sidecar 與 job result。mock 引擎完全不改（frames=24 仍通過）。
+  - 靜態圖 `frames=1` 不受影響。
+- **Windows 真機待驗**：真正 Win32 junction／硬連結／複製 fallback、`<tela-root>` 中文路徑 `tela serve` 啟動、ACP=936 1113 實機輸出、`tela.exe` 0.5.20 binary 特徵表校正與 `--vram-budget` 真機行為（清單見 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md) §8.8）。

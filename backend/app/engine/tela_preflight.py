@@ -26,10 +26,11 @@ import struct
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from . import tela_caps
 from .tela_messages import explain
 
 EXPECTED_FAMILY = "h3-tela"
@@ -89,6 +90,7 @@ class PreflightResult:
     code: str | None = None
     error: str | None = None
     hints: tuple[str, ...] = ()
+    capabilities: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         doc = asdict(self)
@@ -96,7 +98,57 @@ class PreflightResult:
         doc["lora"] = list(self.lora)
         doc["warnings"] = list(self.warnings)
         doc["hints"] = list(self.hints)
+        if self.capabilities is not None:
+            doc["capabilities"] = dict(self.capabilities)
         return doc
+
+
+def probe_binary_capabilities(
+    tela: str | os.PathLike[str],
+    *,
+    cache: Any | None = None,
+    reader: Any | None = None,
+    max_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Scan the tela executable for capability hints without executing it.
+
+    Missing files or read errors return a structured ``available=False``
+    result instead of raising; doctor/HTTP probes remain authoritative.
+    """
+    path = Path(tela)
+    try:
+        if not path.is_file():
+            return {
+                "available": False,
+                "reason": "missing_binary",
+                "features": {},
+                "evidence": {},
+            }
+    except OSError:
+        return {
+            "available": False,
+            "reason": "missing_binary",
+            "features": {},
+            "evidence": {},
+        }
+    kwargs: dict[str, Any] = {"cache": cache, "reader": reader}
+    if max_bytes is not None:
+        kwargs["max_bytes"] = max_bytes
+    try:
+        evidence = tela_caps.probe_tela_capabilities(path, **kwargs)
+        hints = tela_caps.to_capability_hints(evidence)
+    except Exception as exc:
+        return {
+            "available": False,
+            "reason": "probe_failed",
+            "features": {},
+            "evidence": {},
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    return {
+        "available": hints.get("error") is None,
+        **hints,
+    }
 
 
 def parse_preset_text(text: str) -> dict[str, str]:
@@ -696,6 +748,10 @@ def run_preflight_serve(
 ) -> tuple[PreflightResult, int]:
     """Run preflight and launch ``tela serve`` only when it passes."""
     result = preflight_preset(preset, models_dir=models_dir, env=env)
+    try:
+        result = replace(result, capabilities=probe_binary_capabilities(tela))
+    except Exception:  # pragma: no cover - defensive
+        pass
     if not result.ok:
         return result, 2
     command = build_serve_command(

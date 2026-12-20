@@ -13,6 +13,7 @@ from typing import Any
 
 from app.engine.base import CancelToken, EngineAdapter, EngineError, RenderResult, RenderSpec
 from app.engine.refs import resolve_refs, resolve_sampling
+from app.engine.tela_rules import RetrySuggestion, RuleContext, suggest_retry_without
 
 from .gpu import RENDER_TAG, FakeGpuLeaseClient, GpuLease, GpuLeaseClient, LeaseRequest
 from .memory_store import InMemoryJobStore  # noqa: F401
@@ -61,6 +62,7 @@ class RunOutcome:
     state: str  # succeeded | failed | retrying | parked | cancelled | timeout | lease_lost
     result: RenderResult | None = None
     detail: str = ""
+    retry_downgrade: Mapping[str, Any] | None = None
 
 
 @dataclass
@@ -123,8 +125,21 @@ class Scheduler:
     # -- public single-step API -----------------------------------------
     def claim_next(self) -> tuple[Job, GpuLease | None] | None:
         """Claim the best runnable job whose GPU request is admitted."""
+        deferred: set[str] = set()
         while True:
-            job = self.queue.claim_next(self.worker_id, last_group=self._last_group, accept=self.gate)
+            gate = self.gate
+            if deferred:
+                base_gate = self.gate
+
+                def gate(
+                    candidate: Job,
+                    base_gate: Callable[[Job], bool] | None = base_gate,
+                ) -> bool:
+                    if candidate.id in deferred:
+                        return False
+                    return base_gate is None or base_gate(candidate)
+
+            job = self.queue.claim_next(self.worker_id, last_group=self._last_group, accept=gate)
             if job is None:
                 return None
             if self.gpu is None or (job.vram_mb == 0 and job.gpu_mode == "shared"):
@@ -136,6 +151,7 @@ class Scheduler:
             if lease is not None:
                 return job, lease
             self.queue.defer(job.id, job.lease_token, self.config.defer_delay)
+            deferred.add(job.id)
 
     def heartbeat(self, job_id: str) -> Job:
         job = self.queue.store.get(job_id)
@@ -256,9 +272,57 @@ class Scheduler:
             name = next(iter(self.engines))
         return self.engines[name]  # KeyError -> bad job
 
-    def _run_with_engine(
-        self, job: Job, token: str, engine: EngineAdapter, spec: RenderSpec, lease: GpuLease | None, cancel: CancelToken
-    ) -> RunOutcome:
+    def _retry_suggestion(
+        self, job: Job, spec: RenderSpec, failure_text: str
+    ) -> RetrySuggestion | None:
+        try:
+            payload = spec.option_payload()
+            extra = spec.extra or {}
+            context = RuleContext(
+                mode="video" if spec.frames != 1 else "image",
+                chain=bool(extra.get("chain") or job.payload.get("chain")),
+                params={
+                    "task_kind": str(
+                        extra.get("task_kind") or job.payload.get("type") or "render"
+                    )
+                },
+            )
+            return suggest_retry_without(failure_text, payload, context=context)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("retry downgrade suggestion failed for job %s: %s", job.id, exc)
+            return None
+
+    @staticmethod
+    def _downgrade_spec(spec: RenderSpec, drop_options: tuple[str, ...]) -> RenderSpec:
+        drop: set[str] = set()
+        for option in drop_options:
+            if option in ("step_cache", "liteca"):
+                drop.update(("step_cache", "liteca"))
+            else:
+                drop.add(str(option))
+        sampling = {
+            key: value
+            for key, value in dict(spec.sampling or {}).items()
+            if key not in drop
+        }
+        extra = {
+            key: value
+            for key, value in dict(spec.extra or {}).items()
+            if key not in drop
+        }
+        return replace(spec, sampling=sampling, extra=extra)
+
+    def _attempt_render(
+        self,
+        job: Job,
+        token: str,
+        engine: EngineAdapter,
+        spec: RenderSpec,
+        lease: GpuLease | None,
+        cancel: CancelToken,
+        *,
+        overall_started: float,
+    ) -> dict[str, Any]:
         box: dict[str, object] = {}
         done = threading.Event()
 
@@ -272,12 +336,11 @@ class Scheduler:
 
         cfg = self.config
         threading.Thread(target=target, name=f"render-{job.id}", daemon=True).start()
-        started = time.monotonic()
-        next_beat = started + cfg.heartbeat_interval
+        next_beat = time.monotonic() + cfg.heartbeat_interval
         timed_out = lost = False
         while not done.wait(cfg.poll_interval):
             now = time.monotonic()
-            if now - started > cfg.job_timeout:
+            if now - overall_started > cfg.job_timeout:
                 timed_out = True
                 cancel.cancel("timeout")
                 done.wait(cfg.cancel_grace)
@@ -294,27 +357,142 @@ class Scheduler:
                     cancel.cancel("user")
             except NotFound:
                 pass
+        return {
+            "result": box.get("result"),
+            "error": box.get("error"),
+            "timed_out": timed_out,
+            "lost": lost,
+        }
 
-        if lost:
+    def _run_with_engine(
+        self, job: Job, token: str, engine: EngineAdapter, spec: RenderSpec, lease: GpuLease | None, cancel: CancelToken
+    ) -> RunOutcome:
+        cfg = self.config
+        started = time.monotonic()
+        next_beat = started + cfg.heartbeat_interval
+        attempt = self._attempt_render(
+            job,
+            token,
+            engine,
+            spec,
+            lease,
+            cancel,
+            overall_started=started,
+        )
+        if attempt["lost"]:
             self._free(engine)
             return RunOutcome(self.queue.store.get(job.id), "lease_lost", detail=cancel.reason or "")
-        if timed_out:
+        if attempt["timed_out"]:
             self._free(engine)
             failed = self.queue.fail(job.id, token, f"timeout after {cfg.job_timeout}s")
             state = "cancelled" if failed.state is JobState.CANCELLED else "timeout"
             return RunOutcome(failed, state, detail=f"-> {failed.state.value}")
 
-        error = box.get("error")
-        result = box.get("result")
+        error = attempt["error"]
+        result = attempt["result"]
+        retry_info: dict[str, Any] | None = None
+        failure_text: str | None = None
+        if error is not None:
+            failure_text = str(error)
+        elif isinstance(result, RenderResult) and not result.success:
+            if not result.cancelled and not (cancel.cancelled and not result.success):
+                failure_text = result.error or "render failed"
+        if failure_text is not None and not cancel.cancelled:
+            suggestion = self._retry_suggestion(job, spec, failure_text)
+            if suggestion is not None:
+                retry_spec = self._downgrade_spec(spec, suggestion.drop_options)
+                retry_info = {
+                    **suggestion.to_dict(),
+                    "first_error": failure_text[:500],
+                    "retried": True,
+                    "retry_succeeded": False,
+                }
+                logger.info(
+                    "job %s failed (%s); retrying once without %s (rule=%s)",
+                    job.id,
+                    failure_text[:200],
+                    list(suggestion.drop_options),
+                    suggestion.rule,
+                )
+                retry_attempt = self._attempt_render(
+                    job,
+                    token,
+                    engine,
+                    retry_spec,
+                    lease,
+                    cancel,
+                    overall_started=started,
+                )
+                if retry_attempt["lost"]:
+                    self._free(engine)
+                    return RunOutcome(
+                        self.queue.store.get(job.id),
+                        "lease_lost",
+                        detail=cancel.reason or "",
+                        retry_downgrade=retry_info,
+                    )
+                if retry_attempt["timed_out"]:
+                    self._free(engine)
+                    failed = self.queue.fail(
+                        job.id, token, f"timeout after {cfg.job_timeout}s"
+                    )
+                    state = (
+                        "cancelled"
+                        if failed.state is JobState.CANCELLED
+                        else "timeout"
+                    )
+                    return RunOutcome(
+                        failed,
+                        state,
+                        detail=f"-> {failed.state.value}",
+                        retry_downgrade=retry_info,
+                    )
+                retry_error = retry_attempt["error"]
+                retry_result = retry_attempt["result"]
+                if retry_error is None and isinstance(retry_result, RenderResult) and retry_result.success:
+                    retry_info["retry_succeeded"] = True
+                    result = replace(
+                        retry_result,
+                        metadata={
+                            **dict(retry_result.metadata or {}),
+                            "retry_downgrade": retry_info,
+                        },
+                    )
+                    error = None
+                else:
+                    error = retry_error
+                    result = retry_result
+                    if isinstance(result, RenderResult) and not result.success:
+                        result = replace(
+                            result,
+                            metadata={
+                                **dict(result.metadata or {}),
+                                "retry_downgrade": retry_info,
+                            },
+                        )
         if error is not None:
             retryable = error.retryable if isinstance(error, EngineError) else True
-            return self._finish_failure(job, token, f"{type(error).__name__}: {error}", retryable, None)
+            return self._finish_failure(
+                job,
+                token,
+                f"{type(error).__name__}: {error}",
+                retryable,
+                result if isinstance(result, RenderResult) else None,
+                retry_info=retry_info,
+            )
         assert isinstance(result, RenderResult)
         if result.cancelled or (cancel.cancelled and not result.success):
             self._free(engine)
             return RunOutcome(self.queue.mark_cancelled(job.id, token), "cancelled", result)
         if not result.success:
-            return self._finish_failure(job, token, result.error or "render failed", result.retryable, result)
+            return self._finish_failure(
+                job,
+                token,
+                result.error or "render failed",
+                result.retryable,
+                result,
+                retry_info=retry_info,
+            )
         prepared: Any = None
         if self.before_complete is not None:
             box2: dict[str, object] = {}
@@ -448,12 +626,21 @@ class Scheduler:
             self._free(engine)
             return RunOutcome(done_job, "cancelled", result)
         self._last_group = job.group_key or spec.group_key
-        return RunOutcome(done_job, "succeeded", result)
+        return RunOutcome(done_job, "succeeded", result, retry_downgrade=retry_info)
 
-    def _finish_failure(self, job: Job, token: str, message: str, retryable: bool, result: RenderResult | None) -> RunOutcome:
+    def _finish_failure(
+        self,
+        job: Job,
+        token: str,
+        message: str,
+        retryable: bool,
+        result: RenderResult | None,
+        *,
+        retry_info: Mapping[str, Any] | None = None,
+    ) -> RunOutcome:
         failed = self.queue.fail(job.id, token, message, retryable=retryable)
         state = {JobState.QUEUED: "retrying", JobState.PARKED: "parked"}.get(failed.state, failed.state.value)
-        return RunOutcome(failed, state, result, message)
+        return RunOutcome(failed, state, result, message, retry_downgrade=retry_info)
 
     def _free(self, engine: EngineAdapter) -> None:
         if self.config.free_on_abort:

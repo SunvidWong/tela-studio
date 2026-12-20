@@ -266,3 +266,102 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
   artifact sha256 與檔案一致、frame count/duration 不變；fake runner 與 degraded
   placeholder 皆正確跳過並記狀態；`TELA_EMBED_METADATA=0` 可停用。
 - 本機未安裝 `mcp` SDK（12 個相關測試 skip）；CI 會安裝 `.[mcp,test]` 驗證。
+
+---
+
+## 8. 第二階段整合（本 PR）：真正引擎／generation 路徑接線
+
+第一階段只加 helper；第二階段（本節）把 P0-3／P1-1／P1-2／P1-3／P1-4 接進
+`engine/tela.py`、`engine/tela_serve.py`、`engine/tela_preflight.py`、
+`generation/**`、`jobs/scheduler.py`、`production/**`。所有接線都保持
+**mock 引擎與既有 API 契約不變**（合併 main（PR #70/#71/#73）後 1468+ 測試全綠）。
+
+### 8.1 新增／修改檔案
+
+| 類型 | 檔案 | 說明 |
+| --- | --- | --- |
+| 修改 | `backend/app/engine/tela_serve.py` | `ServePathPlan`、`prepare_serve_paths`、`build_serve_command`/`build_serve_env` 新增可注入 `platform`/`path_ops`/`alias_root`/`data_root`；Windows 啟動前 ASCII alias；manager status `path_aliasing`、launch log 路徑摘要；1113 診斷附掛在 error `detail.codepage_diagnostics` |
+| 修改 | `backend/app/engine/tela.py` | `PreparedVideoSubmission`、`build_video_frame_plan`、`prepare_video_submission`、`spec_from_video_payload`、`probe_binary_capability_hints`、`codepage_advice_for`；HTTP/CLI adapter 接 P1-1/P1-3/P1-4/路徑 alias/1113 診斷 |
+| 修改 | `backend/app/engine/tela_preflight.py` | `probe_binary_capabilities`（`tela_caps` 掃 binary、缺檔 structured）；`PreflightResult.capabilities`、`run_preflight_serve` 附掛探測摘要 |
+| 修改 | `backend/app/engine/base.py` | `CapabilityReport.merge_capability_hints` 的 `doctor.binary_probe` 加入 `evidence` 摘要（每特徵最多 8 筆、每筆截 200 字） |
+| 修改 | `backend/app/core/paths.py` | 新增公開 `is_codepage_error(text)`（包裝既有 `_detect_1113`） |
+| 修改 | `backend/app/jobs/scheduler.py` | `RunOutcome.retry_downgrade`；`_retry_suggestion`/`_downgrade_spec`/`_attempt_render`；依 `tela_rules.suggest_retry_without` 最多降級重試一次（spectral/liteca/nvenc/video_codec/video_preset/first_frame） |
+| 修改 | `backend/app/generation/schemas.py` | `_RenderBase` 新增可選 `windowed`/`window_frames`/`window_overlap_frames`/`vram_gb`（預設關閉，向後相容） |
+| 修改 | `backend/app/generation/service.py` | tela video 送件前 snap/驗證/規則/分窗；`_window_plan_for_other_engines`；job payload 與 sidecar 記 `frame_plan`/`windowing`/`option_validation`/`follow_up`/`path_aliasing`/`retry_downgrade`/`codepage_diagnostics`；成功後落地 `engine.option_correction`／`engine.option_retry_downgrade` 事件（僅有 diagnostics 時，否則事件序列不變） |
+| 修改 | `backend/app/production/models.py`、`service.py` | `ProduceRequest` 新增 `windowed`/`window_frames`/`window_overlap_frames`/`vram_gb`；`_ensure_prompt_tasks` 用 `window_service.plan_prompt_windows` 產生 `payload.windowing`＋validation＋stage item 摘要 |
+| 修改 | `backend/app/generation/engines.py`、`runtime.py` | `EngineManager(data_root=...)` 傳給 `TelaAdapter`（Windows alias root 落在 `<data_root>/cache/path-aliases`）；`TelaServeManager(data_root=settings.data_root)` 同理由 `Settings.data_root` 決定 alias root（不寫 C:/ProgramData） |
+| 新增測試 | `backend/tests/test_integration_learn2_engine.py` | serve/CLI 路徑 alias 與 fallback、1113 診斷、幀數/尺寸/分窗、選項規則、follow-up descriptor、adapter payload snap、scheduler 降級重試、caps probe/evidence |
+| 新增測試 | `backend/tests/test_integration_learn2_flow.py` | mock frames=24 不變、tela 288→294 snap＋規則事件、windowed payload/422、conflict 422、retry 降級事件＋sidecar、probe API hints/evidence、produce windowed prompt task |
+
+### 8.2 新環境變數（皆讀 `os.environ`，無新增 `Settings` 欄位）
+
+| 變數 | 預設 | 說明 |
+| --- | --- | --- |
+| `TELA_FRAME_SNAP` | on | tela 影片幀數自動向上 snap 到 `17k+5`；`0/false/no/off` 關閉（關閉時只記 warning，不阻擋；>14404 仍結構化錯誤） |
+| `TELA_AUTO_WINDOW` | off | 超過 `single_max_frames(vram_gb)` 且未指定 `window_frames` 時，自動加 `window_frames=上限`、`window_overlap=39`；預設只記 `needs_windowed` 警告與建議計畫 |
+| `TELA_VRAM_GB` | 未設 | 未在 spec/請求提供 `vram_gb` 時推導單次上限（≥30→651、≥22→481、≥14→362、≥10→243、其餘 141；未設時以 481 估） |
+| `TELA_CAPS_PROBE` | on | `TelaAdapter.probe()`／`TelaCliAdapter.probe()` 是否掃 binary 特徵；`0/false/no/off` 關閉 |
+| `TELA_CAPS_CACHE` | 未設 | binary 特徵快取檔路徑；未設且有 `TELA_DATA_ROOT` 時用 `<data_root>/cache/tela_caps_cache.json`；都沒有則不快取（不寫 C:） |
+| 既有 `TELA_SERVE_STRICT_*` 等 | — | 無新增；serve 別名 root 沿用 `TELA_PATH_ALIAS_ROOT`／`TELA_DATA_ROOT`／`<data_root>/cache/path-aliases` |
+
+### 8.3 P0-3 非 ASCII 路徑接線
+
+- `engine/tela_serve.py`
+  - `prepare_serve_paths(profile, executable, *, base_env, platform, path_ops, alias_root, data_root, anchor_root) -> ServePathPlan`：
+    將 `executable`、`models_dir`（dir）、`preset`/`checkpoint`/`text_encoder`（file）、`cache_dir`（dir, `create_missing=True`）、path-like `loras`、`extra_args` 已知路徑旗標（`--models/--preset/--checkpoint/--text-encoder/--lora/--api-key-file/--output-dir/--converted-dir/--cache`，支援 `--flag=value`、`--lora path:weight:mode` 後綴）與 env path 變數（`TEMP/TMP/TMPDIR/TELA_CACHE/TELA_MODELS/...`）全部走 `core.paths`；POSIX 為純 no-op。
+  - 別名失敗（`source_missing`、`junction_failed:*`、`alias_root_forbidden` 等）**不丟例外也不靜默**：保留原路徑，記 `plan.warnings`（`path_alias_fallback:<field>:<reason>`／`path_alias_not_ascii:<field>`），manager 啟動時寫入日誌 `[serve] path warning:`／`logger.warning`，`GET /engines/tela/serve` 的 `path_aliasing` 欄位含 `aliased`／`warnings`／`results[]`（不含 secrets；env 值不外洩）。
+  - `build_serve_command`／`build_serve_env` 新增可選 `platform`/`path_ops`/`alias_root`/`data_root`/`anchor_root`；macOS/Linux 預設 no-op，既有 Windows 路徑保留測試不變。`TelaServeManager` 新增 `path_ops`/`alias_root`/`data_root`/`anchor_root` 注入參數（預設用 `self._platform`）。
+  - 啟動命令日誌沿用 `redact_command`（`--api-key` 等值遮罩）；`plan.to_dict()` 不包含 env 值與 secrets。
+  - serve 啟動失敗（`_fail_start`、`start_failed`）文字或 logs_tail 命中 `1113`／`No mapping for the Unicode` 時，error `detail.codepage_diagnostics` 附 `core.paths.codepage_diagnostics(..., args=已脫敏的啟動 argv)`，中文訊息加入 `hints`（Windows 真機才會回 ACP/OEMCP/build；POSIX 回 noop 但 `error_1113_detected=true`）。
+- `engine/tela.py`
+  - HTTP adapter：doctor 執行檔與 runner env 在 Windows 走 alias（可注入 `path_ops/alias_root/data_root`）；video payload 的絕對非 ASCII `refs`/`lora`/`first_frame`/`last_frame`/`controlnet`/`mask`/`audio` 等走 `to_ascii_path_info`（保留 `:weight:mode` 後綴與絕對路徑規則；POSIX no-op），結果記 `path_aliasing` metadata。
+  - CLI adapter：新增 `platform/path_ops/alias_root/data_root`；`build_command` 在 Windows alias 執行檔與 `--ref/--lora/--preset/--first-frame/--last-frame/--mask/--controlnet/--upscaler/--text-encoder/--image-vae/--audio/-o`；`render` 使用 alias 後 env（`prepare_tela_paths`）並在 `-o` 目錄為非 ASCII 時建立 alias 目錄（回傳仍指向同一實體檔）；`default_cli_runner` 在 Windows 對合併後 env 套 alias。
+  - 1113 診斷：HTTP `_render_video`／`_render_image` 與 CLI `render` 失敗文字（含 job error／engine metadata）命中時附 `codepage_diagnostics` 並把第一條中文處置append到 error（不會假裝成功）。`--allow-local-paths` 與 refs/LoRA 絕對路徑規則未放寬；相對路徑只記 warning（`tela_rules`），嚴格模式仍 error。
+  - **驗證邊界**：Windows 模擬以注入 `PathOps(platform="win32")`（symlink 代替 junction）完成；真正 Win32 junction／硬連結／ACP 行為見 §8.8 真機待辦。
+
+### 8.4 P1-1 幀數／尺寸／顯存分窗接線
+
+- `build_video_frame_plan(...)`（純函式）：影片幀數非 `17k+5` 時向上 snap（`288→294`、`24→39`、`651` 合法不變），`trim_extra_frames=effective-requested`（288→6）；>14404 或非法給結構化 `errors`；靜態 `frames=1` 永不受影響；`fps != 24` 記 `fps_not_24` 警告不自動改；寬高／`size` snap 到 32 倍數（1280×720→1280×704、1248×704 不變）；超過 `single_max_frames(vram_gb)` 記 `needs_windowed`＋建議計畫（`TELA_AUTO_WINDOW=1` 才自動加 `window_frames`）。
+- `prepare_video_submission(spec, ...)`：先 snap 幀數（tela 預設開）再建 payload、snap 尺寸、跑 `tela_rules.validate_option_conflicts`（分窗 cfg=1/去 `prompt_neg`、cfg≤1 去 guidance/slg、Spectral/LiteCa 條件、nvenc fallback、ControlNet 衝突→errors）、`plan_chained_extras`（latent 二採保留、像素超分 deferred 成 `follow_up` descriptor）、計算窗計畫、Windows payload 路徑 alias。
+- `TelaAdapter.submit_video`／`_render_video`：改送 `prepared.payload`；`prepared.errors` 不送 HTTP，回 structured engine error（`error_code` 為規則代碼，如 `controlnet_windowed_conflict`／`invalid_window_plan`／`frames_exceed_max`）；成功時 `frames`/`duration` 用 effective frames；metadata 帶 `frame_plan`／`window_plan`／`option_validation`／`follow_up`／`path_aliasing`。
+- `generation/service.py`：tela `type=video` 在建立 job 前跑同一套 `prepare_video_submission`（走 `_prepare_tela_video_spec`），snap 後寫回 `gen_render.frames` 與 job spec；有錯誤回 422 結構化（`code`＝規則代碼，details 含 `errors`/`warnings`/`message`）；`frame_plan`/`windowing`/`option_validation`/`follow_up`/`path_aliasing` 存在 job payload，再寫進 sidecar 與 job result（`PreparedSidecar.extra_updates`）。mock／其他引擎完全不 snap（既有 frames=24/96 測試不變）；其他引擎若帶 window 參數只驗證並記錄 plan、不改 frames。
+- 新 sidecar／job result 欄位（有值才出現）：`frame_plan`（requested/effective/trim_extra_frames/window_plan…）、`dimension_plan`（有 snap 才寫）、`windowing`（多窗或請求分窗）、`option_validation`（errors/warnings/corrections/notes）、`option_corrections`（sidecar 便利別名）、`follow_up`、`path_aliasing`、`retry_downgrade`、`codepage_diagnostics`（+`diagnosis`）。
+
+### 8.5 P1-3 參數規則與自動降級重試
+
+- tela video 送件（HTTP adapter、CLI `render`、generation tela 路徑）都先跑 `validate_option_conflicts`；corrections 寫入 job result metadata／sidecar／`engine.option_correction` 事件（僅有 corrections 時追加，正常 job 事件序列維持 `job.queued→job.started→job.done`）。
+- `jobs/scheduler.py`：`_run_with_engine` 抽出單次嘗試 `_attempt_render`（保留 heartbeat／timeout／cancel／completion barrier 原有行為）；首次失敗（`RenderResult.error` 或 `EngineError`，非同一次內取消）以 `suggest_retry_without(error_text, spec.option_payload(), context=RuleContext(chain=...))` 取得降級建議，最多**重試一次**：
+  - 移除 payload 中實際存在的 `spectral`／`step_cache`（含 `liteca` alias）／`video_codec`＋`video_preset`／`first_frame`；重試 spec 寫回原 job 流程剩餘部分；成功時 `result.metadata.retry_downgrade`（含 `drop_options`/`rule`/`reason`/`matched_rules`/`first_error`/`retried`/`retry_succeeded`）並在 generation 記 `engine.option_retry_downgrade` 事件；失敗則以第二次結果走正常 retry/park 流程（不無限重試、其他錯誤文字不觸發）。
+  - chain／首幀錯誤（錯誤文字或 `context.chain`）移除 `first_frame` 重試一次；未命中規則或無可移除選項時行為與原本完全相同（既有 retry/park/state machine/barrier/race 測試全綠）。
+- `plan_chained_extras`：主趟保留 latent 二採、像素超分放 `follow_up` descriptor（job result／sidecar）；**scheduler 自動 enqueue follow_up 尚未實作**（列入 §8.8 待辦）。
+
+### 8.6 P1-4 能力探測接線
+
+- `probe_binary_capability_hints(executable, cache=, reader=)`（`tela.py`）：路徑由 `doctor_executable`／`TELA_SERVE_EXECUTABLE`／`TELA_DOCTOR_EXECUTABLE` 取得；檔案不存在回 `None`（不 crash、不呼叫 Win32、不污染既有 doctor 結果）；存在時呼叫 `tela_caps.probe_tela_capabilities`（可注入 reader／cache，預設快取 `TELA_CAPS_CACHE` 或 `<TELA_DATA_ROOT>/cache/tela_caps_cache.json`），例外轉結構化 hints。
+- `TelaAdapter.probe()`／`TelaCliAdapter.probe()` 以 `CapabilityReport.merge_capability_hints` 合併（doctor／HTTP 既有已知值優先、`unknown` 可被 binary 證據升級、`no` 不覆蓋已知 `yes`）；`doctor["binary_probe"]` 保留 source/binary_path/cuda_version/cached/error 並新增 `evidence`（特徵→命中字串摘要）。
+- `tela_preflight.probe_binary_capabilities(tela, ...)` 供 preflight 使用；`PreflightResult.capabilities` 在 `run_preflight_serve` 附掛（缺檔回 `available=false, reason=missing_binary`）。
+- `POST /api/v1/engines/tela/probe` 回傳的 `capability.features` 已含合併後 Tri 值與 `capability.doctor.binary_probe.evidence`；API key 由既有 scrub 處理（測試確認不外洩）。
+
+### 8.7 P1-2 分窗接線到 generation／production（可行範圍）
+
+- `POST /shots/{id}/render`、`POST /renders`、`POST /shots/{id}/retake` 新增可選 body 欄位（`extra="forbid"` 仍成立）：`windowed`（bool, 預設 false）、`window_frames`（1..14404）、`window_overlap_frames`（39）、`vram_gb`。指定時驗證 `17n+5` 與重疊/顯存上限（非法回 422 `invalid_window_plan`），`window_frames`/`window_overlap` 進 tela payload（`vram_gb` 不會送給引擎），計畫摘要存 job payload `windowing` 與 sidecar；tela 引擎的 `windowed=true` 未指定 `window_frames` 時以 `single_max_frames(vram_gb)` 或預設 481 計算。
+- `POST /episodes/{ep}/produce` 新增同一組可選欄位（`ProduceRequest`）；`_ensure_prompt_tasks` 以 `pipeline.window_service.plan_prompt_windows(..., schema="h3")` 產生多窗 prompt（`payload.windowing`＋`validation.windowing`），stage `prompt_tasks.items[].windowing` 帶摘要；單窗或未指定時 payload 與舊行為完全相同。
+
+### 8.8 尚未接線／待辦與 Windows 真機驗證清單
+
+1. **Windows 真機（macOS 無法覆蓋）**：
+   - `prepare_serve_paths` 在 `<tela-root>` 中文／空白路徑下建立真正 `_winapi.CreateJunction`／`mklink /J` 錨點、NTFS 硬連結與複製 fallback；`D:\.tela-path-aliases` 權限；`cleanup_aliases` 對 junction 的移除。
+   - 真 `tela.exe` 0.5.20 在 `<tela-root>\temp` 隔離工作目錄以 alias env 啟動 `tela serve`、`doctor --json`、`--controlnet`/`--window-frames`/Spectral/LiteCa 等選項真引擎行為、ACP=936 下 1113 診斷輸出格式。
+   - 真實 0.5.20 binary 的 `probe_tela_capabilities` 特徵表校正（與 `TELA-0.5.20-PROBE.md` 對照）與快取寫入 `<tela-root>\cache\tela_caps_cache.json`。
+   - CLI `-o` 輸出目錄 alias、payload 非 ASCII ref/LoRA 路徑在真 tela serve 的實際讀取。
+   - 部署驗證（不在此 worker 動 `<tela-root>\app`／模型／ACL）：交由 coordinator 排 Windows deploy（`until=prompt_tasks` windowed 可選測；不啟長期服務）。
+2. **follow_up 自動排程**：`plan_chained_extras.follow_up` 目前只寫入 job result/sidecar；scheduler 自動建立後續 pixel-upscale job（`depends_on="primary_output"`）未做（避免在無真引擎超分參數前自動送件）。
+3. **P1-7 PNG**：delivery 目前仍無 PNG 成片輸出點，故未新增呼叫點（`embed_png_metadata` 已備妥）；封面／縮圖流程出現時直接接 `embed_artifact_metadata`。
+4. **segments 多段影片合併**：windowed 生成目前把單一 tela job 的 `window_frames`/`window_overlap` 傳給引擎（tela 內部 MultiDiffusion 成片）；若未來改為多 job 分段提示詞，再以 `pipeline.windowing.merge_keeps_plan` 合併（第一階段外已備）。
+5. **`--vram-budget` 自動公式**：serve 仍接受 `auto` 旗標由 tela 決定；以顯卡總量計算 `auto_vram_budget_mb` 並改寫 argv 未接線（等真機顯存查詢來源）。
+
+### 8.9 第二階段驗證紀錄（本機 macOS，backend `.venv` 安裝 `.[test,mcp]`）
+
+- `.venv/bin/python -m ruff check .` → All checks passed
+- `.venv/bin/python -m compileall -q app tests` → OK
+- `.venv/bin/python -m pytest -q` 完整 backend 連跑 2 次 → **1469 passed, 3 skipped**（兩次相同；merge `origin/main` @ `9a0b2a3` 後，含 #70/#71/#73 新測試；本階段新增 23 個整合測試；`mcp` SDK 已安裝，3 skip 為平台/環境條件 skip）。

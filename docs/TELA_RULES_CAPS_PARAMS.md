@@ -374,6 +374,13 @@
 - `engine/base.py` 已新增 `RenderSpec.option_payload()` / `validate_options(context=None)`（套用 `tela_rules.validate_option_conflicts`，回傳純 dict、不修改 frozen spec）與 `CapabilityReport.merge_capability_hints(hints)`（合併 `tela_caps.to_capability_hints` 的 Tri 字串，既有已知值優先、`unknown` 不降級、probe 摘要放 `doctor["binary_probe"]`）。
 - 尚未接線：`generation/**`、`jobs/scheduler.py`、`engine/tela.py`/`tela_serve.py`/`tela_preflight.py`（保留檔，等 PR #62/#68 合併）：送件前 `validate_options`/`plan_chained_extras`/`suggest_retry_without`、job events 寫 corrections、`TelaAdapter.probe()` 合併 binary hints、serve 啟動參數與真實 `tela.exe` 特徵表校正（Windows 真機待驗）。清單見 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md) §6。
 
+### 6.2 第二階段接線狀態（本 PR）
+
+- **P1-3 選項規則**：`engine/tela.py` 的 `prepare_video_submission()`（HTTP/CLI tela video 送件前）與 `generation/service.py` 的 `_prepare_tela_video_spec()` 都會呼叫 `validate_option_conflicts`（分窗 cfg=1 去 `prompt_neg`／cfg≤1 去 `guidance`/`slg`／Spectral/LiteCa／nvenc fallback／ControlNet 衝突）與 `plan_chained_extras`；corrections 寫入 job result metadata、sidecar `option_validation`＋`option_corrections` 與 `engine.option_correction` 事件；衝突 errors 回結構化 422／engine error（不靜默丟失）。
+- **P1-3 失敗降級重試**：`jobs/scheduler.py` 以 `suggest_retry_without` 對首次失敗最多降級重試一次（`spectral`／`step_cache|liteca`／`video_codec`＋`video_preset`／`first_frame`），`retry_downgrade` 記於 `RunOutcome`／result metadata／sidecar 與 `engine.option_retry_downgrade` 事件；未命中規則或無可移除選項時行為不變（既有 retry/park/race/barrier 測試全綠）。`plan_chained_extras.follow_up` 目前只落 job result/sidecar descriptor，scheduler 自動 enqueue 仍列待辦。
+- **P1-4 能力探測**：`TelaAdapter.probe()`／`TelaCliAdapter.probe()` 以 `probe_binary_capability_hints`（`doctor_executable` 或 CLI executable，可注入 reader／cache）呼叫 `tela_caps.probe_tela_capabilities`，再 `merge_capability_hints` 合併（doctor 權威優先、`unknown` 可升級），`doctor.binary_probe` 新增 `evidence` 摘要；`tela_preflight.probe_binary_capabilities` 與 `PreflightResult.capabilities` 同理。`POST /engines/tela/probe` 回傳 `capability.features`＋`capability.doctor.binary_probe.evidence`（API key 不外洩）。環境變數：`TELA_CAPS_PROBE`（預設 on）、`TELA_CAPS_CACHE`（或 `<TELA_DATA_ROOT>/cache/tela_caps_cache.json`）。
+- **仍待 Windows 真機**：真實 0.5.20 binary 特徵表校正、真 `tela.exe` 選項語義（Spectral/LiteCa/nvenc/ControlNet/分窗）、實際 stderr 錯誤文字對 `ERROR_TEXT_RULES` 的命中校準。清單見 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md) §8.8。
+
 ### 6.1 已知限制與非目標
 
 - `tela_caps` 只讀檔名與位元組特徵，不解析 PE/ELF、不執行 `tela --version`／`doctor`；版本號與特徵表可能脫節（新版移除舊字串時需更新候選表與 `SCHEME_VERSION`）。

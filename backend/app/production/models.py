@@ -48,6 +48,11 @@ class ProduceRequest(BaseModel):
     strict: bool = False
     assemble_execute: bool = False
     subtitles_retime: bool = True
+    # P1-2 optional windowed prompt planning (default off = legacy behaviour).
+    windowed: bool = False
+    window_frames: int | None = Field(default=None, ge=1, le=14404)
+    window_overlap_frames: int = Field(default=39, ge=1, le=14404)
+    vram_gb: float | None = Field(default=None, gt=0, le=1024)
 
     @field_validator("until", "review")
     @classmethod

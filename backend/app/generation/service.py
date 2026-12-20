@@ -14,7 +14,7 @@ import os
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -211,8 +211,70 @@ class GenerationService:
         outcome = self.rt.scheduler.run_once()
         if outcome is not None:
             self.finalize(outcome)
+            self._record_engine_diagnostics(outcome)
             self._after_completed(outcome)
         return outcome
+
+    def _record_engine_diagnostics(self, outcome: RunOutcome) -> None:
+        """Persist P1-1/P1-3 engine corrections/retry downgrades as core events.
+
+        Only emitted when diagnostics exist, so normal jobs keep their exact
+        ``job.queued -> job.started -> job.done`` event sequence.
+        """
+        if outcome is None:
+            return
+        job = outcome.job
+        meta = dict(outcome.result.metadata or {}) if outcome.result is not None else {}
+        meta_validation = meta.get("option_validation")
+        payload_validation = job.payload.get("option_validation")
+        corrections: list[Any] = []
+        for source in (payload_validation, meta_validation):
+            if isinstance(source, Mapping) and source.get("corrections"):
+                for entry in source.get("corrections") or ():
+                    if entry not in corrections:
+                        corrections.append(entry)
+        retry = outcome.retry_downgrade or meta.get("retry_downgrade")
+        records: list[tuple[str, dict[str, Any]]] = []
+        if corrections:
+            records.append(
+                (
+                    "engine.option_correction",
+                    {
+                        "job_id": job.id,
+                        "render_id": job.payload.get("render_id"),
+                        "corrections": list(corrections),
+                    },
+                )
+            )
+        if retry:
+            records.append(
+                (
+                    "engine.option_retry_downgrade",
+                    {
+                        "job_id": job.id,
+                        "render_id": job.payload.get("render_id"),
+                        "retry_downgrade": dict(retry)
+                        if isinstance(retry, Mapping)
+                        else retry,
+                    },
+                )
+            )
+        if not records:
+            return
+        try:
+            with self.db.write() as db:
+                for event_type, payload in records:
+                    events.append(
+                        db,
+                        event_type,
+                        job.id,
+                        payload,
+                        job.payload.get("series_id"),
+                    )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                "failed to record engine diagnostics for job %s: %s", job.id, exc
+            )
 
     def _after_completed(self, outcome: RunOutcome) -> None:
         """Post-success review automation (Q1/Q1a/Q2/Q0 alignment).
@@ -352,7 +414,19 @@ class GenerationService:
             existed=existed,
             service=self,
             audio_mastering=mastering,
-            extra_updates={"attribution": attribution},
+            extra_updates={
+                "attribution": attribution,
+                **{
+                    key: job.payload[key]
+                    for key in (
+                        "frame_plan",
+                        "windowing",
+                        "option_validation",
+                        "follow_up",
+                    )
+                    if job.payload.get(key) is not None
+                },
+            },
         )
         if self._cancel_pending(job, cancel):
             # Cancellation landed while the sidecar was written: roll it back
@@ -687,6 +761,28 @@ class GenerationService:
         }
         if audio_mastering is not None:
             doc["audio_mastering"] = dict(audio_mastering)
+        for key in (
+            "frame_plan",
+            "windowing",
+            "option_validation",
+            "follow_up",
+            "path_aliasing",
+        ):
+            value = job.payload.get(key)
+            if value is not None:
+                doc[key] = value
+        if isinstance(meta.get("retry_downgrade"), Mapping):
+            doc["retry_downgrade"] = dict(meta["retry_downgrade"])
+        if isinstance(meta.get("codepage_diagnostics"), Mapping):
+            doc["codepage_diagnostics"] = dict(meta["codepage_diagnostics"])
+            diagnosis = meta.get("diagnosis")
+            if isinstance(diagnosis, Mapping):
+                doc["diagnosis"] = dict(diagnosis)
+        option_validation = job.payload.get("option_validation")
+        if isinstance(option_validation, Mapping):
+            corrections = option_validation.get("corrections")
+            if corrections:
+                doc["option_corrections"] = list(corrections)
         return doc
 
     @staticmethod
@@ -833,6 +929,10 @@ class GenerationService:
                 is_redo=False,
                 gpu=body.gpu,
                 job_key=job_key,
+                windowed=body.windowed,
+                window_frames=body.window_frames,
+                window_overlap_frames=body.window_overlap_frames,
+                vram_gb=body.vram_gb,
             )
 
         return self._submit(request, user, key, content, build)
@@ -875,6 +975,10 @@ class GenerationService:
                 is_redo=False,
                 gpu=body.gpu,
                 job_key=job_key,
+                windowed=body.windowed,
+                window_frames=body.window_frames,
+                window_overlap_frames=body.window_overlap_frames,
+                vram_gb=body.vram_gb,
             )
 
         return self._submit(request, user, key, content, build)
@@ -955,6 +1059,10 @@ class GenerationService:
                 gpu=body.gpu,
                 job_key=job_key,
                 retake_of=base["id"],
+                windowed=body.windowed,
+                window_frames=body.window_frames,
+                window_overlap_frames=body.window_overlap_frames,
+                vram_gb=body.vram_gb,
             )
 
         return self._submit(request, user, key, content, build)
@@ -986,6 +1094,114 @@ class GenerationService:
             raise Error("retake_no_base", 409, shot=shot_id)
         return render_dict(row)
 
+    def _prepare_tela_video_spec(
+        self,
+        spec: RenderSpec,
+        *,
+        windowed: bool,
+        window_frames: int | None,
+        window_overlap_frames: int,
+        vram_gb: float | None,
+    ) -> tuple[RenderSpec, dict[str, Any]]:
+        """Apply P1-1/P1-3/P1-2 validation to a tela video RenderSpec."""
+        from app.engine.tela import prepare_video_submission, spec_from_video_payload
+        from app.engine.tela_frames import DEFAULT_WINDOW_FRAMES, single_max_frames
+
+        extra = dict(spec.extra or {})
+        if vram_gb is not None:
+            extra["vram_gb"] = float(vram_gb)
+        if window_frames is not None:
+            extra["window_frames"] = int(window_frames)
+            extra["window_overlap"] = int(window_overlap_frames)
+        elif windowed:
+            resolved = (
+                single_max_frames(float(vram_gb))
+                if vram_gb is not None
+                else DEFAULT_WINDOW_FRAMES
+            )
+            extra["window_frames"] = int(resolved)
+            extra["window_overlap"] = int(window_overlap_frames)
+        provisional = replace(spec, extra=extra)
+        prepared = prepare_video_submission(
+            provisional,
+            env=os.environ,
+            data_root=self.rt.settings.data_root,
+        )
+        if not prepared.ok:
+            first = prepared.errors[0]
+            raise Error(
+                str(first.get("code") or "invalid_request"),
+                422,
+                message=str(first.get("message") or "invalid tela video options"),
+                errors=list(prepared.errors),
+                warnings=list(prepared.warnings),
+            )
+        final_spec = spec_from_video_payload(provisional, prepared.payload)
+        diagnostics: dict[str, Any] = {}
+        if prepared.frame_plan is not None:
+            diagnostics["frame_plan"] = prepared.frame_plan
+        window_plan = prepared.window_plan or {}
+        if (
+            windowed
+            or window_frames is not None
+            or window_plan.get("windowed")
+            or window_plan.get("needs_windowed")
+            or window_plan.get("auto_windowed")
+        ):
+            diagnostics["windowing"] = window_plan
+        if prepared.option_validation is not None:
+            diagnostics["option_validation"] = prepared.option_validation
+        if prepared.follow_up is not None:
+            diagnostics["follow_up"] = prepared.follow_up
+        if prepared.path_aliasing is not None:
+            diagnostics["path_aliasing"] = prepared.path_aliasing
+        return final_spec, diagnostics
+
+    def _window_plan_for_other_engines(
+        self,
+        spec: RenderSpec,
+        *,
+        render_type: str,
+        windowed: bool,
+        window_frames: int | None,
+        window_overlap_frames: int,
+        vram_gb: float | None,
+    ) -> tuple[RenderSpec, dict[str, Any]]:
+        """Validate opt-in windowing params without altering mock frame counts."""
+        from app.engine.tela import build_video_frame_plan
+        from app.engine.tela_frames import DEFAULT_WINDOW_FRAMES, single_max_frames
+
+        resolved = window_frames
+        if resolved is None and windowed:
+            resolved = (
+                single_max_frames(float(vram_gb))
+                if vram_gb is not None
+                else DEFAULT_WINDOW_FRAMES
+            )
+        plan = build_video_frame_plan(
+            frames=spec.frames,
+            fps=spec.fps,
+            static=render_type != "video",
+            vram_gb=vram_gb,
+            window_frames=resolved,
+            window_overlap=window_overlap_frames,
+            snap_frames=False,
+        )
+        if plan["errors"]:
+            first = plan["errors"][0]
+            raise Error(
+                str(first.get("code") or "invalid_window_plan"),
+                422,
+                message=str(first.get("message") or "invalid window plan"),
+                errors=list(plan["errors"]),
+            )
+        extra = dict(spec.extra or {})
+        if resolved is not None:
+            extra["window_frames"] = int(resolved)
+            extra["window_overlap"] = int(window_overlap_frames)
+        final_spec = replace(spec, extra=extra) if extra != dict(spec.extra or {}) else spec
+        return final_spec, {"windowing": plan.get("window_plan")}
+
     def _create_render(
         self,
         db,
@@ -1014,6 +1230,10 @@ class GenerationService:
         gpu: GpuSpec | None,
         job_key: str | None,
         retake_of: str | None = None,
+        windowed: bool = False,
+        window_frames: int | None = None,
+        window_overlap_frames: int = 39,
+        vram_gb: float | None = None,
     ) -> tuple[dict[str, Any], int]:
         if job_key:
             row = db.execute(
@@ -1091,6 +1311,38 @@ class GenerationService:
             output_name=render_id,
             extra={"render_id": render_id, "render_type": render_type},
         )
+        diagnostics: dict[str, Any] = {}
+        window_requested = bool(
+            windowed or window_frames is not None or vram_gb is not None
+        )
+        try:
+            if entry.type == "tela" and render_type == "video":
+                spec, diagnostics = self._prepare_tela_video_spec(
+                    spec,
+                    windowed=windowed,
+                    window_frames=window_frames,
+                    window_overlap_frames=window_overlap_frames,
+                    vram_gb=vram_gb,
+                )
+                frames = spec.frames
+            elif window_requested:
+                spec, diagnostics = self._window_plan_for_other_engines(
+                    spec,
+                    render_type=render_type,
+                    windowed=windowed,
+                    window_frames=window_frames,
+                    window_overlap_frames=window_overlap_frames,
+                    vram_gb=vram_gb,
+                )
+        except Error:
+            raise
+        except Exception as exc:  # pragma: no cover - defensive
+            raise Error(
+                "invalid_input",
+                422,
+                fields=["window_frames"],
+                reason=f"{type(exc).__name__}: {exc}",
+            ) from exc
         now = now_iso()
         sidecar_path = str(Path(self.rt.output_dir) / f"{render_id}.sidecar.json")
         superseded: list[str] = []
@@ -1179,6 +1431,9 @@ class GenerationService:
             "retake_of": retake_of,
             "spec": spec.to_dict(),
         }
+        for key, value in diagnostics.items():
+            if value is not None:
+                payload[key] = value
         created_at = time.time()
         job = Job(
             id=job_id,
