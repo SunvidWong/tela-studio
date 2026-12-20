@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ import pytest
 
 from app.core.auth import provision
 from app.core.errors import Error
-from app.providers.base import ProviderError, ReconciliationRequired
+from app.providers.base import ProviderError, ProviderTimeout, ReconciliationRequired
 from app.providers.fake import FakeProvider
 from app.providers.ledger import Price
 from app.providers.routing import SeriesPolicy, Target, TaskRoute
@@ -284,6 +285,68 @@ def test_parse_vlm_output_sanitizes_leaked_json_fragments():
     assert result.authoritative is False
 
 
+def test_parse_vlm_output_cleans_mixed_fragments_and_bounds_evidence():
+    text = json.dumps(
+        {
+            "checks": [
+                {
+                    "name": "character_count",
+                    "verdict": "pass",
+                    "reason": 'one Ollie"},{"name',
+                    "timecode": "00:00",
+                    "confidence": 0.9,
+                    "evidence": {"items": [f"value {i}" for i in range(40)]},
+                },
+                {
+                    "name": "action_happened",
+                    "verdict": "unsure",
+                    "reason": "ok ]}",
+                    "timecode": "00:01",
+                    "confidence": 0.5,
+                    "evidence": {"a": {"b": {"c": {"d": "too deep"}}}},
+                },
+                {
+                    "name": "scene_matches_first_frame",
+                    "verdict": "unsure",
+                    "reason": "plain",
+                    "timecode": "00:02",
+                    "confidence": 0.4,
+                    "evidence": "ok ]}",
+                },
+                {
+                    "name": "no_text_or_stitching_artifacts",
+                    "verdict": "pass",
+                    "reason": "clean",
+                    "timecode": "00:03",
+                    "confidence": 0.8,
+                    "evidence": {f"k{i}": "x" * 300 for i in range(10)},
+                },
+            ],
+            "summary": "All good }], no issues",
+        }
+    )
+    result = parse_vlm_output(
+        text,
+        provider="ollama",
+        model="qwen3-vl:8b",
+        request_id="req-mixed",
+        checklist=[
+            "character_count",
+            "action_happened",
+            "scene_matches_first_frame",
+            "no_text_or_stitching_artifacts",
+        ],
+    )
+    by_name = {check.name: check for check in result.checks}
+    assert by_name["character_count"].reason == "one Ollie name"
+    assert by_name["character_count"].evidence == {"truncated": True}
+    assert by_name["action_happened"].reason == "ok"
+    assert by_name["action_happened"].evidence == {"truncated": True}
+    assert by_name["scene_matches_first_frame"].evidence == {"value": "ok"}
+    assert by_name["no_text_or_stitching_artifacts"].evidence == {"truncated": True}
+    assert result.summary == "All good no issues"
+
+
 # ---------------------------------------------------------------------------
 # ProviderVlmRunner (ProviderRouter / allowlist / ledger / snapshots)
 # ---------------------------------------------------------------------------
@@ -342,6 +405,7 @@ def test_provider_runner_parses_vision_json_records_ledger_and_snapshot(client, 
     assert record["status"] == "ok"
     assert json.loads(record["data_types_sent"]) == ["frames", "text"]
     assert record["content_hash"]
+    assert json.loads(record["estimate"])["input_tokens"] == 1000 * 1 + 300
     # price: 2*10 + 1*20 + 1*5 = 45 microcredits
     assert record["actual_cost"] == 45
     assert result.cost_microcredits == 45
@@ -473,7 +537,7 @@ def test_provider_runner_timeout_reports_provider_timeout_and_call_id(client, tm
         client,
         provider_id="slow-vl",
         model="slow-model",
-        error=ReconciliationRequired("provider timeout"),
+        error=ProviderTimeout("provider timeout"),
     )
     frame = _frame_file(tmp_path / "f0.jpg")
     route = TaskRoute(
@@ -494,6 +558,38 @@ def test_provider_runner_timeout_reports_provider_timeout_and_call_id(client, tm
     record = client.app.state.generation.providers.ledger.records()[-1]
     assert record["status"] == "pending"
     assert record["call_id"] == excinfo.value.details["call_id"]
+
+
+def test_provider_runner_timeout_error_and_non_timeout_reconciliation(client, tmp_path):
+    frame = _frame_file(tmp_path / "f0.jpg")
+    route = TaskRoute(
+        targets=(Target("broken-vl", "broken-model"),), local_only=True, timeout=1
+    )
+    request = vlm_runner.VlmReviewRequest(checklist=["character_count"], frames=[frame])
+
+    _register_vision_provider(
+        client, provider_id="broken-vl", model="broken-model", error=TimeoutError("slow")
+    )
+    runner = ProviderVlmRunner(client.app.state.generation.providers, route=route)
+    with pytest.raises(Error) as excinfo:
+        runner.review("r1", request)
+    assert excinfo.value.details["reason"] == "provider_timeout"
+    assert excinfo.value.details["call_id"]
+
+    _register_vision_provider(
+        client,
+        provider_id="hold-vl",
+        model="hold-model",
+        error=ReconciliationRequired("missing usage"),
+    )
+    hold_route = TaskRoute(
+        targets=(Target("hold-vl", "hold-model"),), local_only=True, timeout=1
+    )
+    runner2 = ProviderVlmRunner(client.app.state.generation.providers, route=hold_route)
+    with pytest.raises(Error) as excinfo2:
+        runner2.review("r1", request)
+    assert excinfo2.value.details["reason"] == "reconciliation_required"
+    assert excinfo2.value.details["call_id"]
 
 
 def test_provider_runner_snapshot_mismatch_is_reported(client, tmp_path):
@@ -590,6 +686,19 @@ def test_lazy_runner_missing_provider_returns_503_provider_unavailable(client, m
     assert response.json()["code"] == "provider_unavailable"
     with client.app.state.db.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM review WHERE mode='vlm_shadow'").fetchone()[0] == 0
+
+
+def test_default_vlm_timeout_and_frame_count(client, monkeypatch):
+    monkeypatch.delenv("TELA_VLM_TIMEOUT", raising=False)
+    monkeypatch.delenv("TELA_VLM_MAX_FRAMES", raising=False)
+    monkeypatch.setenv("TELA_VLM_PROVIDER", "fake")
+    monkeypatch.setenv("TELA_VLM_MODEL", "fake-vl")
+    built = LazyVlmRunner(client.app.state)._build_runner(vlm_runner.VlmReviewRequest())
+    assert built.timeout == 600.0
+    assert built.max_frames == 2
+    bare = ProviderVlmRunner()
+    assert bare.timeout == 600.0
+    assert bare.max_frames == 2
 
 
 def test_lazy_runner_env_config_via_api_records_shadow_and_usage(client, tmp_path, monkeypatch):
@@ -707,3 +816,56 @@ def test_vlm_review_request_frames_missing_is_structured_503(client, tmp_path):
     assert response.status_code == 503
     assert response.json()["code"] == "vlm_unavailable"
     assert response.json()["details"]["reason"] == "frames_unavailable"
+
+
+def test_vlm_review_replays_legacy_idempotent_response_with_authoritative(client, monkeypatch):
+    _seed_render(client, "r_legacy")
+    _login(client)
+    legacy = {
+        "provider": "ollama",
+        "model": "qwen3-vl:8b",
+        "request_id": "legacy-1",
+        "checks": [
+            {
+                "name": "character_count",
+                "verdict": "pass",
+                "reason": "one",
+                "reason_code": None,
+                "timecode": None,
+                "evidence": {},
+                "confidence": 0.9,
+            }
+        ],
+        "confidence": 0.9,
+        "summary": "legacy",
+        "suggested_verdict": "pass",
+        "shadow": True,
+        "review_id": "rv_legacy",
+    }
+    req = vlm_runner.VlmReviewRequest()
+    content = ["POST", f"{BASE}/renders/r_legacy/vlm-review", req.model_dump(mode="json")]
+    digest = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+    with client.app.state.db.write() as db:
+        user_id = db.execute(
+            "SELECT id FROM api_key WHERE agent_name=?", ("vlm-reviewer",)
+        ).fetchone()["id"]
+        db.execute(
+            "INSERT INTO idempotency(scope,key,content_hash,response_json,status) VALUES(?,?,?,?,?)",
+            (user_id, "legacy-key", digest, json.dumps(legacy), 200),
+        )
+
+    class _NeverRunner:
+        def review(self, render_id, request):
+            raise AssertionError("runner must not be called on replay")
+
+    client.app.state.vlm_runner = _NeverRunner()
+    response = client.post(
+        f"{BASE}/renders/r_legacy/vlm-review",
+        json={},
+        headers={"Idempotency-Key": "legacy-key"},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["authoritative"] is False
+    assert data["shadow"] is True
+    assert data["review_id"] == "rv_legacy"

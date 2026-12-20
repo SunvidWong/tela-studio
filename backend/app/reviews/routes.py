@@ -202,7 +202,13 @@ def vlm_review(
             if row is not None:
                 if row["content_hash"] != digest:
                     raise Error("idempotency_conflict")
-                return JSONResponse(json.loads(row["response_json"]), row["status"])
+                stored = json.loads(row["response_json"])
+                if isinstance(stored, dict):
+                    # Responses stored before ``authoritative`` was added still
+                    # replay through the current response model contract.
+                    stored.setdefault("authoritative", False)
+                    stored.setdefault("shadow", True)
+                return JSONResponse(stored, row["status"])
     # Provider/runner errors (503 vlm_not_configured / provider_unavailable,
     # 502 vlm_failed / vlm_invalid_response) propagate before any shadow row
     # is written.

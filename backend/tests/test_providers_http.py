@@ -7,6 +7,7 @@ from app.providers.base import (
     ModelNotAllowed,
     ProviderError,
     ProviderNotConfigured,
+    ProviderTimeout,
     ReconciliationRequired,
     Usage,
 )
@@ -133,6 +134,8 @@ def test_errors(monkeypatch, caplog, kind):
             ReconciliationRequired if kind == "timeout" else ProviderError
         ) as exc:
             p.chat(MSG, "v")
+        if kind == "timeout":
+            assert isinstance(exc.value, ProviderTimeout)
         assert "dummy-secret" not in str(exc.value) + caplog.text
 
 

@@ -32,6 +32,10 @@ class ReconciliationRequired(ProviderError):
     """Unknown billable outcome. Do not retry until reconciled."""
 
 
+class ProviderTimeout(ReconciliationRequired):
+    """Upstream timed out; outcome is unknown until reconciled."""
+
+
 @dataclass(frozen=True)
 class Usage:
     input_tokens: int = 0

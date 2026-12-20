@@ -41,6 +41,7 @@ from ..providers.base import (
     ModelResponse,
     ProviderError,
     ProviderNotConfigured,
+    ProviderTimeout,
     ReconciliationRequired,
     SnapshotMismatch,
     Usage,
@@ -324,10 +325,16 @@ def _coerce_verdict(value: Any) -> CheckStatus:
     return CheckStatus.UNSURE
 
 
+_JSON_FRAGMENT_RE = re.compile(r'[{}[\]"]+(?:\s*,\s*[{}[\]"]+)*\s*,?')
+
+
 def _clean_text(value: Any, limit: int = 500) -> str | None:
     if value is None:
         return None
-    text = str(value).strip()
+    text = str(value)
+    if _JSON_FRAGMENT_RE.search(text):
+        text = _JSON_FRAGMENT_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip(' \t\r\n,;:{}[]"')
     if not text or not any(char.isalnum() for char in text):
         return None
     return text[:limit]
@@ -349,12 +356,61 @@ def _clean_timecode(value: Any) -> str | None:
     return text[:64]
 
 
-def _clean_evidence(value: Any) -> dict[str, Any]:
+_EVIDENCE_MAX_BYTES = 2048
+_EVIDENCE_MAX_DEPTH = 3
+_EVIDENCE_MAX_ITEMS = 32
+
+
+def _bounded_evidence(value: Any, depth: int) -> tuple[Any, bool]:
+    if depth >= _EVIDENCE_MAX_DEPTH:
+        return None, True
     if isinstance(value, dict):
-        return value
+        items = list(value.items())
+        truncated = len(items) > _EVIDENCE_MAX_ITEMS
+        out: dict[str, Any] = {}
+        for key, item in items[:_EVIDENCE_MAX_ITEMS]:
+            key_text = _clean_text(str(key), 64) or "key"
+            cleaned, cut = _bounded_evidence(item, depth + 1)
+            out[key_text] = cleaned
+            truncated = truncated or cut
+        return out, truncated
+    if isinstance(value, list):
+        truncated = len(value) > _EVIDENCE_MAX_ITEMS
+        cleaned_items = []
+        for item in value[:_EVIDENCE_MAX_ITEMS]:
+            cleaned, cut = _bounded_evidence(item, depth + 1)
+            cleaned_items.append(cleaned)
+            truncated = truncated or cut
+        return cleaned_items, truncated
+    if isinstance(value, str):
+        return _clean_text(value), False
+    if value is None or isinstance(value, bool):
+        return value, False
+    if isinstance(value, int):
+        return value, False
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return None, True
+        return value, False
+    return _clean_text(value), False
+
+
+def _clean_evidence(value: Any) -> dict[str, Any]:
     if value is None:
         return {}
-    return {"value": value}
+    if not isinstance(value, dict):
+        cleaned = _clean_text(value)
+        return {"value": cleaned} if cleaned else {}
+    cleaned, truncated = _bounded_evidence(value, 0)
+    if truncated or not isinstance(cleaned, dict):
+        return {"truncated": True}
+    try:
+        encoded = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return {"truncated": True}
+    if len(encoded.encode("utf8")) > _EVIDENCE_MAX_BYTES:
+        return {"truncated": True}
+    return cleaned
 
 
 def _normalize_check(raw: Any, fallback_name: str | None = None) -> VlmCheckResult | None:
@@ -614,8 +670,8 @@ class ProviderVlmRunner:
         snapshot: str | None = None,
         series_policy: SeriesPolicy | None = None,
         frame_extractor: FrameExtractor | None = None,
-        max_frames: int = 6,
-        timeout: float = 60.0,
+        max_frames: int = 2,
+        timeout: float = 600.0,
         data_root: str | os.PathLike[str] | None = None,
         shadow_only: bool = True,
         checklist: Sequence[str] | None = None,
@@ -752,7 +808,7 @@ class ProviderVlmRunner:
                 message="render has no video path; no frames to review",
             )
         extractor = self.frame_extractor or FfmpegFrameExtractor(
-            self.data_root, timeout_sec=self.timeout
+            self.data_root, timeout_sec=min(self.timeout, 120.0)
         )
         try:
             extract_kwargs: dict[str, Any] = {"count": self.max_frames}
@@ -857,7 +913,7 @@ class ProviderVlmRunner:
                 or render_id
             )
             estimate = Usage(
-                input_tokens=800 + 600 * len(frames),
+                input_tokens=1000 * len(frames) + 300,
                 output_tokens=400,
                 calls=1,
             )
@@ -896,8 +952,8 @@ class ProviderVlmRunner:
             except ReconciliationRequired as exc:
                 call_id = exc.args[0] if exc.args else None
                 cause = exc.__cause__
-                timeout_like = isinstance(cause, TimeoutError) or (
-                    "timeout" in str(cause).lower()
+                timeout_like = isinstance(exc, (TimeoutError, ProviderTimeout)) or (
+                    isinstance(cause, (TimeoutError, ProviderTimeout))
                 )
                 details: dict[str, Any] = {
                     "reason": "provider_timeout"
@@ -1132,7 +1188,7 @@ class LazyVlmRunner:
         snapshot = getattr(self.app_state, "vlm_model_snapshot", None) or os.getenv(
             "TELA_VLM_MODEL_SNAPSHOT"
         )
-        timeout = _env_float("TELA_VLM_TIMEOUT", 60.0)
+        timeout = _env_float("TELA_VLM_TIMEOUT", 600.0)
 
         if request.provider or request.model:
             if not base_route or not base_route.targets:
@@ -1221,7 +1277,7 @@ class LazyVlmRunner:
             snapshot=snapshot or None,
             series_policy=self._series_policy(),
             frame_extractor=extractor,
-            max_frames=_env_int("TELA_VLM_MAX_FRAMES", 6),
+            max_frames=_env_int("TELA_VLM_MAX_FRAMES", 2),
             timeout=timeout,
             data_root=data_root,
             shadow_only=True,
