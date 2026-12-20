@@ -23,10 +23,12 @@
 | `apply-owner-m0-decisions.ps1` | M0 後續收緊（owner 2026-12-19 item 5）：搬 `C:\Users\user\.tela\models` → `<tela-root>\models\h3`（robocopy + symlink 保留 + 全檔 SHA256 manifest，驗證通過才移除 C: 來源）；收緊 `<tela-root>\secrets` ACL（只留 user/SYSTEM/Administrators，block inheritance）；Ollama 切 P:（停止舊 C: process、停用 Startup shortcut、P: `start-tela-ollama.cmd` + 工作排程 `TelaOllama` AtStartup/SYSTEM，11434）；停用指向 C:\Users\user／舊 ComfyUI/tela 的 19 個舊工作排程（保留 XML 備份、不卸載）。可分段：`-SkipModelMove`／`-SkipAcl`／`-SkipOllama`／`-SkipServices`／`-SkipVerify`，可加 `-RunZeroCScan`。 |
 | `M0-DECISIONS-REPORT.md` | 上述執行的實際盤點、動作、驗證結果、C: 掃描觀察、待 owner 決策與回溯方式（不含敏感內容）。 |
 | `apply-owner-m0-final.ps1` | M0 最終補齊／清理（owner 2026-12-19 item 6）：補齊 H3 text encoder 與 checkpoint/LoRA（P: 自包含、symlink 轉實檔、SHA256 manifest、P: preset）；舊 C: Ollama/tela/ai-film-studio 等資料先備份到 `<archive-root>\c-drive-cleanup-<stamp>` 並驗證（大小＋大檔 SHA256）後才清理；收緊整個 `<tela-root>` ACL（只留 user/SYSTEM/Administrators，secrets 不放大）；停用 cua-driver-serve／NmemMcpGuard-Logon／Parsec Watch／agent-b_*／Redfinger/rf* 等非必要背景任務（備份 XML）；產生 `<tela-root>\config\c-write-allowlist.json`；最終驗證 `tela doctor`、ACL、Ollama 重啟、C: 磁碟。可分段：`-SkipModels`／`-SkipCBackup`／`-SkipCCleanup`／`-SkipAcl`／`-SkipServices`／`-SkipAllowlist`／`-SkipVerify`，可加 `-RunZeroCScan`。 |
-| `c-write-allowlist.json` | 上述 allowlist 的 repo 版本（執行時另寫入 `<tela-root>\config\c-write-allowlist.json`）；列出仍會寫 C: 的 OS／桌面程式與允許的 C: 路徑，以及本次停用的背景項目。不含密鑰。 |
+| `c-write-allowlist.json` | 上述 allowlist 的 repo 版本（執行時另寫入 `<tela-root>\config\c-write-allowlist.json`）；列出仍會寫 C: 的 OS／桌面程式與允許的 C: 路徑、已停用的背景項目，以及最終收尾（item 17）清理/PATH/背景驗證摘要與保留的 C: 目錄原因。不含密鑰。 |
 | `M0-FINAL-REPORT.md` | 上述執行的實際盤點、模型/備份/ACL/服務/allowlist 動作、驗證結果、C: 觀察、回溯與待決策（不含敏感內容）。 |
+| `apply-owner-m0-cleanup.ps1` | M0 最終收尾清理（item 17，2026-12-20）：盤點剩餘 C: 舊工具／代理／快取並先 robocopy 備份到 `<archive-root>\c-drive-cleanup-final-<stamp>`（檔數/bytes/≥100MB 大檔 SHA-256 驗證後才刪除 C: 來源）；備份原 Machine/User PATH 後把專案工具 PATH 改指 `<tela-root>\tools\...`（tela/ffmpeg/git/python/node/ollama）並清理舊 C: PATH 條目；確認先前停用的 36 個舊排程仍 Disabled、掃描新殘留服務/Startup/process；更新 allowlist（含 Agent A Agent C runtime）；驗證 where.exe/版本/`tela doctor`/Ollama 3 模型/TelaOllama 重啟/磁碟。可分段：`-SkipInventory`／`-SkipCBackup`／`-SkipCCleanup`／`-SkipPath`／`-SkipBackground`／`-SkipAllowlist`／`-SkipVerify`，可加 `-RunZeroCScan`。 |
+| `M0-CLEANUP-REPORT.md` | 上述收尾執行的盤點、備份路徑/manifest、清理清單、PATH 前後與新 session 解析結果、C: free 前後、allowlist/保留項目、回溯方式（不含敏感內容）。 |
 
-> 註：`apply-owner-m0-decisions.ps1`（item 5）與 `apply-owner-m0-final.ps1`（item 6）依 owner 2026-12-19 決策，是會移除 C: 舊資料（先備份驗證才刪除）與停用舊背景排程的例外（其餘 M0 腳本仍只唯讀 C:）；詳細結果與回溯見 `M0-DECISIONS-REPORT.md`、`M0-FINAL-REPORT.md`。
+> 註：`apply-owner-m0-decisions.ps1`（item 5）、`apply-owner-m0-final.ps1`（item 6）與 `apply-owner-m0-cleanup.ps1`（item 17 最終收尾）依 owner 授權，是會移除 C: 舊資料（先備份驗證才刪除）／停用舊背景排程／更新 Machine+User PATH 的例外（其餘 M0 腳本仍只唯讀 C:）；詳細結果與回溯見 `M0-DECISIONS-REPORT.md`、`M0-FINAL-REPORT.md`、`M0-CLEANUP-REPORT.md`。
 
 ---
 
