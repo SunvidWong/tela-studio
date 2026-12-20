@@ -14,12 +14,13 @@
 | 腳本 | 用途 |
 | --- | --- |
 | `setup-p-dirs.ps1` | 建立 `<tela-root>\{app,config,scripts,tools,models,secrets,cache,temp,logs,projects,library,training}` 及子目錄（`models\ollama`、`models\loras`、`models\h3`、`cache\pip`…、`training\{datasets,runs,evals,exports}`、`library\{music,voices,sfx}`）。只建目錄，不改 ACL。 |
-| `env.ps1` | 以 dot-source 套用行程內環境變數（TMP/TEMP、HF_HOME、TORCH_HOME、CUDA_CACHE_PATH、TRITON_CACHE_DIR、PYTHONPYCACHEPREFIX、PIP_CACHE_DIR、npm_config_cache、OLLAMA_MODELS、H3_MODELS、H3_CACHE、TELA_OUTPUT_DIR，及 M0 補上的 TELA_MODELS/TELA_CACHE/TELA_SPILL_DIR/COMFYUI_MODELS），全部指向 `<tela-root>\...`。**不改系統／使用者環境變數**。 |
+| `env.ps1` | 以 dot-source 套用 **19 個**行程內環境變數（`TELA_WORKBENCH_ROOT`、`TMP`/`TEMP`、`HF_HOME`、`TORCH_HOME`、`CUDA_CACHE_PATH`、`TRITON_CACHE_DIR`、`PYTHONPYCACHEPREFIX`、`PIP_CACHE_DIR`、`npm_config_cache`、`NODE_COMPILE_CACHE`、`OLLAMA_MODELS`、`H3_MODELS`、`H3_CACHE`、`TELA_OUTPUT_DIR`，及 M0 補上的 `TELA_MODELS`/`TELA_CACHE`/`TELA_SPILL_DIR`/`COMFYUI_MODELS=off`），除 `COMFYUI_MODELS=off` 外全部指向 `<tela-root>\...`。**不改系統／使用者環境變數**。 |
 | `migrate-tools.ps1` | 從 C: 以 robocopy **複製** tela、ffmpeg（WinGet Gyan.FFmpeg）、git、Python、Node、Ollama 到 `<tela-root>\tools\{tela,ffmpeg,git,python,node,ollama}`；不刪來源；來源不存在則 `SKIPPED_MISSING`。工具完成後預設呼叫 `migrate-ollama-models.ps1`；可加 `-SkipModels` 跳過。 |
 | `migrate-ollama-models.ps1` | 把 `C:\Users\user\.ollama\models` 複製到 `<tela-root>\models\ollama`（robocopy `/Z` 可續傳）；只複製 `models`，不複製 `.ollama\id_ed25519` 等金鑰；複製後解析 manifests 驗證每個 blob 存在且大小相符。`-VerifyOnly` 只驗證不複製。 |
 | `acl-probe.ps1` | 驗證目前使用者對 `secrets`、`temp`、`tools`、`logs` 的建立／讀回／刪除測試檔（tools 另測 tela/git 可執行）、列出 ACL 摘要、測試中文空格路徑與 >260 字元長路徑、檢查 `LongPathsEnabled`。**不讀 secrets 內容**、不改 ACL。 |
 | `zero-c-scan.ps1` | C: 零寫入守衛掃描：列出 `C:\Users\user`、`C:\Users\user`、`C:\Windows\Temp` 近 N 小時（`-Hours`，預設 24）新／修改檔案，明確排除 OS pagefile/hiberfil/swapfile/MEMORY.DMP/DumpStack.log 與 CrashDumps/Minidump/WER 等。第一次用 `-Baseline` 記錄 baseline，之後每次掃「上次掃描到現在」並更新 baseline。 |
-| `verify-tools.ps1` | 先 dot-source `env.ps1`，驗證 13+ 個環境變數都指向 P:、P: 工具版本（python/node/git/ffmpeg/ffprobe/tela/ollama）、子行程實際看到的 temp／cache 路徑，以及 Ollama：靜態解析 P: manifests，並啟動一個臨時隔離的 `ollama serve`（127.0.0.1:11499、`OLLAMA_MODELS` 指向 P:）跑 `ollama list`，完成後立即停止。報告存 `<tela-root>\logs\verify-tools.json`。預設不呼叫 11434 上的舊 C: Ollama 服務（避免它在 C: 寫 log）；要檢查可加 `-CheckLegacyService11434`。 |
+| `verify-tools.ps1` | 先 dot-source `env.ps1`，驗證 `env.ps1` 全部 **19 個 key**（除 `COMFYUI_MODELS=off` 外都指向 P:）、P: 工具版本（python/node/git/ffmpeg/ffprobe/tela/ollama）、子行程實際看到的 temp／cache 路徑，以及 Ollama：靜態解析 P: manifests，並啟動一個臨時隔離的 `ollama serve`（127.0.0.1:11499、`OLLAMA_MODELS` 指向 P:）跑 `ollama list`，完成後立即停止。報告存 `<tela-root>\logs\verify-tools.json`。預設不呼叫 11434 上的 Ollama 服務；要檢查可加 `-CheckLegacyService11434`，要跳過臨時 serve 可加 `-SkipOllamaServeCheck`。 |
+| `probe-tela.ps1` | tela 0.5.20 能力探測（唯讀 CLI/doctor＋臨時 `tela serve --listen 127.0.0.1:18765`＋binary 字串掃描＋C: 前後比對）；`-ServePort`、`-SkipServe`、`-SkipBinaryScan`、`-SkipRenderPost`、`-UserScan`、`-SkipCSnapshot`；輸出在 `<tela-root>\logs\tela-probe\<timestamp>\` 與 `latest-summary.json`（結果摘要見 `TELA-0.5.20-PROBE.md`）。 |
 | `apply-owner-m0-decisions.ps1` | M0 後續收緊（owner 2026-12-19 item 5）：搬 `C:\Users\user\.tela\models` → `<tela-root>\models\h3`（robocopy + symlink 保留 + 全檔 SHA256 manifest，驗證通過才移除 C: 來源）；收緊 `<tela-root>\secrets` ACL（只留 user/SYSTEM/Administrators，block inheritance）；Ollama 切 P:（停止舊 C: process、停用 Startup shortcut、P: `start-tela-ollama.cmd` + 工作排程 `TelaOllama` AtStartup/SYSTEM，11434）；停用指向 C:\Users\user／舊 ComfyUI/tela 的 19 個舊工作排程（保留 XML 備份、不卸載）。可分段：`-SkipModelMove`／`-SkipAcl`／`-SkipOllama`／`-SkipServices`／`-SkipVerify`，可加 `-RunZeroCScan`。 |
 | `M0-DECISIONS-REPORT.md` | 上述執行的實際盤點、動作、驗證結果、C: 掃描觀察、待 owner 決策與回溯方式（不含敏感內容）。 |
 | `apply-owner-m0-final.ps1` | M0 最終補齊／清理（owner 2026-12-19 item 6）：補齊 H3 text encoder 與 checkpoint/LoRA（P: 自包含、symlink 轉實檔、SHA256 manifest、P: preset）；舊 C: Ollama/tela/ai-film-studio 等資料先備份到 `<archive-root>\c-drive-cleanup-<stamp>` 並驗證（大小＋大檔 SHA256）後才清理；收緊整個 `<tela-root>` ACL（只留 user/SYSTEM/Administrators，secrets 不放大）；停用 cua-driver-serve／NmemMcpGuard-Logon／Parsec Watch／agent-b_*／Redfinger/rf* 等非必要背景任務（備份 XML）；產生 `<tela-root>\config\c-write-allowlist.json`；最終驗證 `tela doctor`、ACL、Ollama 重啟、C: 磁碟。可分段：`-SkipModels`／`-SkipCBackup`／`-SkipCCleanup`／`-SkipAcl`／`-SkipServices`／`-SkipAllowlist`／`-SkipVerify`，可加 `-RunZeroCScan`。 |
@@ -27,6 +28,11 @@
 | `M0-FINAL-REPORT.md` | 上述執行的實際盤點、模型/備份/ACL/服務/allowlist 動作、驗證結果、C: 觀察、回溯與待決策（不含敏感內容）。 |
 | `apply-owner-m0-cleanup.ps1` | M0 最終收尾清理（item 17，2026-12-20）：盤點剩餘 C: 舊工具／代理／快取並先 robocopy 備份到 `<archive-root>\c-drive-cleanup-final-<stamp>`（檔數/bytes/≥100MB 大檔 SHA-256 驗證後才刪除 C: 來源）；備份原 Machine/User PATH 後把專案工具 PATH 改指 `<tela-root>\tools\...`（tela/ffmpeg/git/python/node/ollama）並清理舊 C: PATH 條目；確認先前停用的 36 個舊排程仍 Disabled、掃描新殘留服務/Startup/process；更新 allowlist（含 Agent A Agent C runtime）；驗證 where.exe/版本/`tela doctor`/Ollama 3 模型/TelaOllama 重啟/磁碟。可分段：`-SkipInventory`／`-SkipCBackup`／`-SkipCCleanup`／`-SkipPath`／`-SkipBackground`／`-SkipAllowlist`／`-SkipVerify`，可加 `-RunZeroCScan`。 |
 | `M0-CLEANUP-REPORT.md` | 上述收尾執行的盤點、備份路徑/manifest、清理清單、PATH 前後與新 session 解析結果、C: free 前後、allowlist/保留項目、回溯方式（不含敏感內容）。 |
+| `deploy-app.ps1` | 把原始碼封存檔（zip／tar／tar.gz／tgz）或目錄安全部署到 `<tela-root>\app`：解壓到 `<tela-root>\temp\deploy-app-*`、驗證（`backend\pyproject.toml` marker、無路徑穿越）、保留 `.venv` 更新 `app`、寫 `app\deploy.json`；參數見 `README-deploy.md`（`-Source`、`-Target`、`-Root`、`-CommitSha`、`-Branch`、`-Preserve`、`-WhatIf` 等）。 |
+| `README-deploy.md` | `deploy-app.ps1` 的部署說明、封存檔格式與部署後驗證步驟。 |
+| `DEPLOY-VERIFY-W2.md`／`DEPLOY-VERIFY-FINAL.md` | 各次部署到 gpu-host 後的實際驗證紀錄（ruff／pytest／Job Object smoke／uvicorn smoke／前端 build／C: 掃描）；`DEPLOY-VERIFY-FINAL.md` 以最新節為準。 |
+| `REAL-SMOKE-REPORT.md` | W4 真機 smoke：真實 tela 首幀／短片、Ollama `qwen3-vl:8b` chat/vision、Whisper／cancel 修正與主機數字。 |
+| `TELA-0.5.20-PROBE.md` | tela 0.5.20 能力探測結果（CLI／doctor／serve 端點／環境變數／模型與 adapter 對齊結論）。 |
 
 > 註：`apply-owner-m0-decisions.ps1`（item 5）、`apply-owner-m0-final.ps1`（item 6）與 `apply-owner-m0-cleanup.ps1`（item 17 最終收尾）依 owner 授權，是會移除 C: 舊資料（先備份驗證才刪除）／停用舊背景排程／更新 Machine+User PATH 的例外（其餘 M0 腳本仍只唯讀 C:）；詳細結果與回溯見 `M0-DECISIONS-REPORT.md`、`M0-FINAL-REPORT.md`、`M0-CLEANUP-REPORT.md`。
 
@@ -64,6 +70,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\zero-c-scan.ps1 -Baseline
 powershell -NoProfile -ExecutionPolicy Bypass -File .\zero-c-scan.ps1            # 之後：掃「上次 baseline 到現在」
 #    指定視窗：.\zero-c-scan.ps1 -Hours 24
 #    只掃不改 baseline：.\zero-c-scan.ps1 -NoBaselineUpdate
+
+# 7.（選用）tela 0.5.20 能力探測（唯讀 CLI/doctor＋臨時 serve 18765，測完即停）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\probe-tela.ps1
+
+# 8.（選用）部署 App 封存檔到 <tela-root>\app（保留 .venv；詳見 README-deploy.md）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy-app.ps1 -Source <zip|tar|目錄> -CommitSha <sha> -Branch main
 ```
 
 > `zero-c-scan.ps1` 掃 `C:\Users\user`（約 127 萬檔）在 `gpu-host` 實測約 **70 秒**（用 `DirectoryInfo.GetFiles()` 一次列舉取得時間／大小；逐檔 `File.GetLastWriteTime` 的版本約 267 秒）。baseline 檔在 `<tela-root>\config\zero-c-scan-baseline.json`。
@@ -97,6 +109,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\zero-c-scan.ps1           
 | `PYTHONPYCACHEPREFIX` | `<tela-root>\cache\pycache` | Python bytecode 快取 |
 | `PIP_CACHE_DIR` | `<tela-root>\cache\pip` | pip 快取 |
 | `npm_config_cache` | `<tela-root>\cache\npm` | npm 快取 |
+| `NODE_COMPILE_CACHE` | `<tela-root>\cache\node-compile-cache` | Node.js module 編譯快取（實際在 `env.ps1` 的 19 個 key 內） |
 | `OLLAMA_MODELS` | `<tela-root>\models\ollama` | Ollama 模型（Ollama server 讀這個變數） |
 | `H3_MODELS` | `<tela-root>\models\h3` | 計劃書要求的 H3 模型根目錄 |
 | `H3_CACHE` | `<tela-root>\cache\h3` | 計劃書要求的 H3 快取 |
@@ -106,7 +119,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\zero-c-scan.ps1           
 | `TELA_SPILL_DIR` | `<tela-root>\cache\tela\spill` | **M0 實測補上**：tela spill 目錄 |
 | `COMFYUI_MODELS` | `off` | **M0 實測補上**：tela 預設會唯讀 `~/ComfyUI/models`（C:），設 `off` 停用 |
 
-`env.ps1` 只做 `Set-Item Env:...`，關掉 PowerShell 即失效；**不會**呼叫 `setx`、不寫 Machine/User 環境變數、不改登錄檔。要讓 Windows 服務／工作排程長期使用，需另外由 owner 決定（見下方注意事項）。
+`env.ps1` 共設定 19 個 key，只做 `Set-Item Env:...`，關掉 PowerShell 即失效；**不會**呼叫 `setx`、不寫 Machine/User 環境變數、不改登錄檔。要讓 Windows 服務／工作排程長期使用，需另外由 owner 決定（見下方注意事項）。
 
 ---
 
@@ -119,6 +132,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\zero-c-scan.ps1           
 
 ### 2. 環境變數只在中介層注入，不改全域
 * 目前機器上已有 Machine/User 層的舊變數（例如 `TMP/TEMP`、`HF_HOME`、`PIP_CACHE_DIR`、`npm_config_cache` 指向其他磁碟／使用者目錄）。本腳本 **不覆寫** 這些全域設定，只在執行 `env.ps1` 的 PowerShell 與其子行程中覆蓋。
+* 例外：`apply-owner-m0-cleanup.ps1` 已把 Machine/User PATH 改指 `<tela-root>\tools\...` 並移除舊 C: 工具條目（新 SSH／新 session `where.exe` 驗證，見 `M0-CLEANUP-REPORT.md`）；其餘全域 `TELA_*`／`TMP` 等仍未重導，專案指令仍須先 dot-source `env.ps1`。
 * 未來 Windows 服務（NSSM/WinSW）或工作排程啟動時，必須在服務／工作定義中注入同一組 P: 變數（或由工作台啟動子行程時統一注入，計劃第十節「子行程統一注入 P: 環境變數」）。
 * **待 owner 決定／M0 未驗證**：`USERPROFILE`／`LOCALAPPDATA` 是否對服務全面重導。`verify-tools.ps1` 只在啟動臨時 `ollama serve` 時對該子行程重導（避免它把 log/key 寫到 C:），未改動全域。若某些工具無視上述變數仍寫 `%LOCALAPPDATA%`／`%USERPROFILE%`，需再逐項處理。
 
@@ -126,23 +140,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\zero-c-scan.ps1           
 * `tela --help` 顯示它讀的是 `TELA_MODELS`（預設 `~/.tela/models`）、`TELA_CACHE`（預設 `~/.cache/tela`）、`TELA_SPILL_DIR`、`TELA_OUTPUT_DIR`（預設 `~/tela-output`）、`COMFYUI_MODELS`（預設 `~/ComfyUI/models`），**不是** `H3_MODELS`／`H3_CACHE`。
 * 因此 `env.ps1` 同時設定兩組：計劃書要求的 `H3_MODELS`／`H3_CACHE`，以及 tela 真正讀的 `TELA_MODELS`／`TELA_CACHE`／`TELA_SPILL_DIR`，並把 `COMFYUI_MODELS=off`。
 * `TELA_MODELS` 目錄內容（H3 checkpoint／VAE／text encoder 佈局）不屬於本 M0 腳本範圍，需由上層（引擎適配層／M0 能力探測）決定後放入 `models\h3`。
-* **M0 發現（待 owner 決定）**：`C:\Users\user\.tela\models` 仍留有 tela 舊模型（約 6.3 GB：`diffusion_models\minimax-h3-fl2va-int4.safetensors`、`diffusion_models\minimax_h3_fl2va_pruned_int8_convrot.safetensors`、`vae\minimax_h3_audio_vae_fp32.safetensors`、`vae\minimax_h3_video_vae_int8_convrot.safetensors`）。`TELA_MODELS` 改指 `<tela-root>\models\h3` 後，tela 預設不會再讀 C: 這批檔；是否把它們複製到 `<tela-root>\models\h3`（以及要用哪個 checkpoint/目錄佈局）需 owner／引擎組決定，本 M0 未搬移。
+* **M0 發現（已於 item 5／item 6 處理）**：`C:\Users\user\.tela\models` 的舊模型（約 6.3 GB）已由 `apply-owner-m0-decisions.ps1` 搬移，並以 symlink 轉實檔＋SHA256 manifest 驗證；`apply-owner-m0-final.ps1` 再補齊 text encoder／checkpoints／VAEs／LoRAs，`<tela-root>\models\h3` 已自包含（`tela doctor` `missing_components=[]`）。詳見 `M0-DECISIONS-REPORT.md`／`M0-FINAL-REPORT.md`。
 
-### 4. 服務帳號 ACL（未來要做，本 M0 只探測）
-* `acl-probe.ps1` 驗證目前 SSH 使用者 `user` 的實際權限並列出 ACL 摘要；**不改 ACL**。
-* `<tela-root>` 目前繼承 `D:\` 的寬鬆 ACL（`Everyone`、`Authenticated Users` 有 Modify，`Users` 有 ReadAndExecute）。上線前應收緊，尤其：
-  * `secrets\`：只允許服務帳號（讀）與 admin；不給一般使用者。
-  * `tools\`、`models\`：服務帳號唯讀執行。
-  * `temp\`、`logs\`、`projects\`、`cache\`：服務帳號可讀寫。
-* 因 `D:\` 上還有其他專案目錄，變更 ACL 前需 owner 確認不要影響其他使用者／專案。
+### 4. 服務帳號 ACL（M0 final 已收緊）
+* `acl-probe.ps1` 驗證目前 SSH 使用者 `user` 的實際權限並列出 ACL 摘要；**不改 ACL**（探測工具）。
+* 實際收緊由 owner 授權的 `apply-owner-m0-final.ps1` 執行：`<tela-root>` 已 block inheritance（Protected=True），只留 `gpu-host\user`、`SYSTEM`、`Administrators`；12 個頂層子目錄與 15 個代表嵌套路徑同樣只留這 3 個 principal；`secrets` 維持 Protected=True／3 ACE 未放大；`D:\` 上其他專案目錄 ACL 0 變動（修改前 ACL 與回溯見 `M0-FINAL-REPORT.md`）。
+* 上線前若要再調整（例如改由專用服務帳號執行），仍應先確認不影響 `D:\` 其他專案並備份 ACL。
 
-### 5. Ollama 服務目前仍指向 C:（待 owner 決定切換）
-* 目前執行中的 Ollama（`C:\Users\user\AppData\Local\Programs\Ollama\ollama.exe`，監聽 11434）用的是 `C:\Users\user\.ollama\models`。
-* 本 M0 只把模型 **複製** 到 `<tela-root>\models\ollama`，並用「臨時隔離的 `ollama serve`（127.0.0.1:11499）」驗證 P: 模型可讀；**沒有**停止或改設定現有服務。
-* 臨時 `ollama serve` 只把該子行程的 `USERPROFILE`／`LOCALAPPDATA` 暫時指向 `<tela-root>\config\ollama-home` 與 `<tela-root>\cache\ollama-appdata`（避免它在 C: 產生 log／host key），腳本結束會還原行程變數；第一次執行會在 `config\ollama-home\.ollama\` 產生該臨時 serve 的 host key（不是從 C: 複製的密鑰）。
-* 只要 11434 的舊 C: 服務還在跑，任何對它的請求（包括 `ollama list` 不指定 `OLLAMA_HOST`）都可能讓它在 `C:\Users\user\AppData\Local\Ollama\server.log` 寫 log；`verify-tools.ps1` 預設不呼叫 11434。
-* 切換步驟（待 owner 核准後執行）：停止舊 Ollama（GUI/服務）→ 以 `OLLAMA_MODELS=<tela-root>\models\ollama` 啟動 `<tela-root>\tools\ollama\ollama.exe`（建議用 NSSM/WinSW 或工作排程，並注入 `env.ps1` 全部變數）→ `verify-tools.ps1` 不再需要臨時 serve 即可看到同一份模型清單 → 觀察 C: 掃描不再有新檔 → 再決定舊 C: 模型去留（本 M0 不刪）。
-* 注意：Ollama 只複製 `models` 目錄，`.ollama\id_ed25519`（金鑰）等不搬；若新服務以不同使用者跑，Ollama 會自行產生新的 host key（不是專案密鑰）。
+### 5. Ollama 服務已切到 P:（item 5 切換、item 6／item 17 驗證）
+* `apply-owner-m0-decisions.ps1` 已停止舊 C: Ollama、停用舊 Startup shortcut，建立工作排程 `TelaOllama`（AtStartup／SYSTEM）執行 `<tela-root>\scripts\windows\start-tela-ollama.cmd`，以 `OLLAMA_MODELS=<tela-root>\models\ollama` 啟動 `<tela-root>\tools\ollama\ollama.exe` 並監聽 11434。
+* `apply-owner-m0-final.ps1` 與 `apply-owner-m0-cleanup.ps1` 驗證 `TelaOllama` stop→start 成功、`http://127.0.0.1:11434/api/tags` 回 3 個模型（`qwen3-vl:8b`、`qwen3.5:27b`、`qwen38-uncensored:27b`）、process 為 `<tela-root>\tools\ollama\ollama.exe`、systemprofile 0 新檔（見 `M0-FINAL-REPORT.md`／`M0-CLEANUP-REPORT.md`）。
+* **仍待驗證**：`TelaOllama` 的 AtStartup 觸發未經實機 reboot 驗證（已驗證工作排程 stop→start）。
+* `verify-tools.ps1` 仍會啟動一個臨時隔離的 `ollama serve`（127.0.0.1:11499）檢查 P: 模型；該子行程的 `USERPROFILE`／`LOCALAPPDATA` 指向 `<tela-root>\config\ollama-home` 與 `<tela-root>\cache\ollama-appdata`（腳本結束還原），第一次執行會在 `config\ollama-home\.ollama\` 產生該臨時 serve 的 host key（不是從 C: 複製的密鑰）。預設不呼叫 11434（`-CheckLegacyService11434` 才檢查），`-SkipOllamaServeCheck` 可跳過臨時 serve。
+* 注意：Ollama 只複製 `models` 目錄，`.ollama\id_ed25519`（金鑰）等不搬；新服務以 SYSTEM 執行時會自行產生自己的 host key（不是專案密鑰）。
 
 ### 6. 工具複製後的可能相依
 * Python（`C:\Python314` → `tools\python`）是目錄複製；`python.exe` 以自身位置決定 `sys.prefix`，本機 site-packages 只有 `pip` 等少量套件，M0 驗證會確認 `sys.prefix` 指向 P:（若未來用正式安裝器安裝的 Python 則不保證可攜，需改用 venv 或重裝到 P:）。
@@ -162,6 +172,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\zero-c-scan.ps1           
 ---
 
 ## 已知預設 baseline（首次掃描）
+
+> 註：以下為 M0 首次 baseline 觀察；後續 `apply-owner-m0-final.ps1`／`apply-owner-m0-cleanup.ps1` 已備份清理大部分 C: 舊資料並重設 baseline，最新 C: 掃描觀察見 `M0-FINAL-REPORT.md` 與 `M0-CLEANUP-REPORT.md`。
 
 * 首次 `zero-c-scan.ps1 -Baseline` 若在 `C:\Users\user` 找到大量近期檔案（例如 `C:\Users\user\.cache\codex-runtimes\...` 的既有工具快取），代表 C: 上「user 既有工具」本來就在活動，不是本專案寫入。
 * 是否要為這些既有路徑加 allowlist（`-ExcludePattern`）需 **owner 決定**；本 M0 預設只排除 OS 項目，不預設放寬，以免掩蓋真正的 C: 寫入。

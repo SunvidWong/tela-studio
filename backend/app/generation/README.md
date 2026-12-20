@@ -12,7 +12,7 @@ is hooked into the existing lifespan.
 
 | Method | Path | Scope | Notes |
 | --- | --- | --- | --- |
-| GET | `/engines` | read | `id/type/health/capability/probe_status/provisional`; default `mock` (enabled) + `tela` (disabled ⇒ provisional, all capabilities `unknown`, health never faked) |
+| GET | `/engines` | read | `id/type/health/capability/probe_status/provisional`; default `mock` (enabled) + `tela` (disabled ⇒ provisional: HTTP-surface features known from the M0 probe (`http_health`/`http_free`/`v1_videos`/`v1_images`/`metrics`), model-dependent capabilities `unknown`, health never faked) |
 | POST | `/engines/{id}/probe` | produce or admin | Calls `adapter.probe()` → `CapabilityReport`; emits `engine.down` when health/probe fails; disabled engine ⇒ 409 `engine_disabled` |
 | POST | `/engines/{id}/free` | produce or admin | Calls `adapter.free()` |
 | POST | `/shots/{id}/render` | produce | 202 job + render record (first frame / video); `Idempotency-Key` supported |
@@ -86,8 +86,17 @@ The scheduler runner is **off by default** (no infinite loop in tests).
 | --- | --- | --- |
 | `TELA_GENERATION_WORKER` | off | `1/true/yes/on` starts the background worker in the FastAPI lifespan (stopped on shutdown) |
 | `TELA_GENERATION_WORKER_INTERVAL` | `0.1` | Idle poll interval in seconds |
-| `TELA_ENGINE_URL` | `http://127.0.0.1:8080` | Base URL for the (lazy) `tela` adapter |
+| `TELA_ENGINE_URL` | `http://127.0.0.1:8765` | Base URL for the (lazy) `tela` adapter (tela 0.5.20 `serve` default port) |
 | `TELA_TELA_ENABLED` | off | Enable the `tela` HTTP adapter; it stays `provisional` until a real probe verifies it |
+| `TELA_API_KEY` | unset | Optional tela API key (always redacted from responses and logs) |
+| `TELA_API_KEY_HEADER` | `bearer` | How the tela API key is sent: `bearer`/`authorization`/`auth` → `Authorization: Bearer`, `x-api-key` → `X-API-Key` |
+| `TELA_DOCTOR_EXECUTABLE` / `TELA_ENGINE_DOCTOR` | `<tela-root>\tools\tela\bin\tela.exe` (Windows only; unset on non-Windows) | `tela doctor` binary used by probe; values under `C:` are ignored |
+| `TELA_ALLOW_LEGACY_RENDER` | off | Opt in to the deprecated tela `POST /render` fallback (`/v1/videos` and `/v1/images/*` are used by default) |
+| `TELA_CONFIG` | unset | Optional YAML read by the settings loader; tela keys (`tela_url`/`tela_engine_url`/`tela_enabled`/… and the `tela:` section) are used when the matching env vars are unset |
+
+Precedence for the `tela` adapter: explicit constructor argument → environment
+variable → `TELA_CONFIG` YAML / Settings → the defaults above
+(`http://127.0.0.1:8765`, no API key, `bearer` header, legacy `/render` off).
 
 Tests drive jobs manually: `client.app.state.generation.run_once()` /
 `.drain()`; engines, GPU leases and providers can be injected through
