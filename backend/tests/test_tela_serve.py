@@ -1663,3 +1663,101 @@ async def test_start_failed_detail_error_is_redacted():
     assert err.code == "start_failed"
     assert secret not in json.dumps(err.to_dict(), ensure_ascii=False)
     assert secret not in str(manager.status())
+
+
+async def test_start_requested_during_stop_reaches_ready():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=9570 + i, exit_delay=0.6 if i == 1 else 0.0)
+        procs.append(proc)
+        return proc
+
+    gate = asyncio.Event()
+    polls = {"n": 0}
+
+    async def gated_probe(base_url: str) -> HealthProbe:
+        polls["n"] += 1
+        if polls["n"] > 1:
+            # The new start requested during stop takes longer than the
+            # 2s drain timeout (like a real ~52s model load).
+            await gate.wait()
+        return HealthProbe(True, "ready")
+
+    manager, _calls, _clock = make_manager(factory, probe=gated_probe)
+    manager._terminate_grace = 2.0
+    profile = TelaServeProfile(preset="p.txt", ready_timeout=5)
+    await manager.start(profile)
+    stop_task = asyncio.create_task(manager.stop("stop"))
+    await _wait_until(lambda: procs[0].terminated, timeout=1.0)
+    snapshot = manager.request_start(profile)
+    assert snapshot["state"] == "starting" and snapshot["pending_starts"] >= 1
+    started_at = time.monotonic()
+    stopped = await asyncio.wait_for(stop_task, timeout=2.0)
+    elapsed = time.monotonic() - started_at
+    assert elapsed < 1.5, f"stop waited for the new start ({elapsed:.2f}s)"
+    assert stopped["action"] == "stopped"
+    gate.set()
+    deadline = time.monotonic() + 2.0
+    final = manager.status()
+    while time.monotonic() < deadline:
+        final = manager.status()
+        if final["pending_starts"] == 0 and final["state"] == "ready":
+            break
+        await asyncio.sleep(0.01)
+    assert final["state"] == "ready" and final["ready"] is True
+    assert final["last_action"] == "started" and final["pending_starts"] == 0
+    assert len(procs) == 2
+    assert procs[1].returncode is None and procs[1].terminated is False
+    await manager.stop("cleanup")
+
+
+async def test_stop_drains_inflight_background_start():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=9580 + i)
+        procs.append(proc)
+        return proc
+
+    gate = asyncio.Event()
+
+    async def blocked_probe(base_url: str) -> HealthProbe:
+        await gate.wait()
+        return HealthProbe(True, "ready")
+
+    manager, _calls, _clock = make_manager(factory, probe=blocked_probe)
+    manager._terminate_grace = 0.05
+    snapshot = manager.request_start(TelaServeProfile(preset="p.txt", ready_timeout=30))
+    assert snapshot["state"] == "starting" and snapshot["pending_starts"] == 1
+    await _wait_until(lambda: bool(procs))
+    await _wait_until(lambda: manager.status()["state"] == "starting")
+    started_at = time.monotonic()
+    stopped = await asyncio.wait_for(manager.stop("stop"), timeout=2.0)
+    assert time.monotonic() - started_at < 1.0
+    assert stopped["state"] == "stopped" and stopped["pending_starts"] == 0
+    assert procs[0].terminated is True
+    bg = [t for t in asyncio.all_tasks() if t.get_name() == "tela-serve-bg-start" and not t.done()]
+    assert bg == []
+    assert pending_serve_tasks() == []
+
+
+async def test_stop_drains_background_start_requested_just_before_stop():
+    procs: list[FakeProc] = []
+
+    def factory(i: int) -> FakeProc:
+        proc = FakeProc(pid=9590 + i)
+        procs.append(proc)
+        return proc
+
+    manager, _calls, _clock = make_manager(factory, probe=ready_after(0))
+    snapshot = manager.request_start(TelaServeProfile(preset="p.txt"))
+    assert snapshot["state"] == "starting" and snapshot["pending_starts"] == 1
+    stopped = await manager.stop("stop")
+    assert stopped["state"] == "stopped"
+    assert stopped["pending_starts"] == 0
+    bg = [t for t in asyncio.all_tasks() if t.get_name() == "tela-serve-bg-start" and not t.done()]
+    assert bg == []
+    assert pending_serve_tasks() == []
+    for proc in procs:
+        assert proc.returncode is not None

@@ -1843,8 +1843,14 @@ class TelaServeManager:
             if task is not None:
                 self._background_tasks.discard(task)
 
-    async def _drain_background_starts(self, timeout: float = 2.0) -> None:
-        tasks = [task for task in self._background_tasks if not task.done()]
+    async def _drain_background_starts(
+        self,
+        tasks: Iterable[asyncio.Task[Any]] | None = None,
+        *,
+        timeout: float = 2.0,
+    ) -> None:
+        source = self._background_tasks if tasks is None else tasks
+        tasks = [task for task in source if not task.done()]
         if not tasks:
             return
         _done, pending = await asyncio.wait(tasks, timeout=timeout)
@@ -1949,6 +1955,11 @@ class TelaServeManager:
     async def stop(self, reason: str = "api") -> dict[str, Any]:
         self._stop_generation += 1
         self._request_start_abort("stop")
+        # Snapshot only the background starts that existed when stop began:
+        # a new start requested while stop is still running (e.g. right after
+        # the user clicks stop then start) belongs to the new generation and
+        # must not be drained/cancelled by this stop call.
+        stale_starts = [task for task in self._background_tasks if not task.done()]
         async with self._get_lock():
             aborted = self._start_aborted_by_stop
             self._start_aborted_by_stop = False
@@ -1959,7 +1970,7 @@ class TelaServeManager:
                     result = await self._stop_locked(reason)
             else:
                 result = await self._stop_locked(reason)
-        await self._drain_background_starts()
+        await self._drain_background_starts(stale_starts)
         return self._status_locked(action=result.get("action"))
 
     shutdown = stop
