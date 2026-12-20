@@ -531,37 +531,48 @@ def _split_lora_spec(spec: str) -> tuple[str, str]:
 
 def _iter_path_specs(payload: Mapping[str, Any]):
     """Yield ``(option, entry_index, path, suffix, setter)`` for path options."""
+    def _inline(value: str) -> bool:
+        # Inline data URIs / persisted ref tokens are not filesystem paths.
+        stripped = value.lstrip()
+        return stripped.startswith("data:") or stripped.startswith("refstore://")
+
     # LoRA entries: list[str] ("path[:strength[:mode]]") or dicts/lists.
     lora = payload.get("lora")
     if isinstance(lora, str):
-        path, suffix = _split_lora_spec(lora)
-        yield "lora", None, path, suffix
+        if not _inline(lora):
+            path, suffix = _split_lora_spec(lora)
+            yield "lora", None, path, suffix
     elif isinstance(lora, (list, tuple)):
         for idx, entry in enumerate(lora):
             if isinstance(entry, str):
-                path, suffix = _split_lora_spec(entry)
-                yield "lora", idx, path, suffix
+                if not _inline(entry):
+                    path, suffix = _split_lora_spec(entry)
+                    yield "lora", idx, path, suffix
             elif isinstance(entry, Mapping):
                 for key in ("path", "file", "name"):
                     value = entry.get(key)
                     if isinstance(value, str):
-                        path, suffix = _split_lora_spec(value)
-                        yield f"lora[{idx}].{key}", idx, path, suffix
+                        if not _inline(value):
+                            path, suffix = _split_lora_spec(value)
+                            yield f"lora[{idx}].{key}", idx, path, suffix
                         break
             elif isinstance(entry, (list, tuple)) and entry and isinstance(entry[0], str):
-                path, suffix = _split_lora_spec(entry[0])
-                yield f"lora[{idx}][0]", idx, path, suffix
+                if not _inline(entry[0]):
+                    path, suffix = _split_lora_spec(entry[0])
+                    yield f"lora[{idx}][0]", idx, path, suffix
     # Reference media: refs/ref may be a string or list of "path[:size]" specs.
     for option in ("refs", "ref"):
         ref_value = payload.get(option)
         if isinstance(ref_value, str):
-            path, suffix = _split_on_non_drive_colon(ref_value)
-            yield option, None, path, suffix
+            if not _inline(ref_value):
+                path, suffix = _split_on_non_drive_colon(ref_value)
+                yield option, None, path, suffix
         elif isinstance(ref_value, (list, tuple)):
             for idx, entry in enumerate(ref_value):
                 if isinstance(entry, str):
-                    path, suffix = _split_on_non_drive_colon(entry)
-                    yield option, idx, path, suffix
+                    if not _inline(entry):
+                        path, suffix = _split_on_non_drive_colon(entry)
+                        yield option, idx, path, suffix
     # Scalar path options (may carry "path[:...]" suffixes).
     for option in (
         "first_frame",
@@ -575,6 +586,8 @@ def _iter_path_specs(payload: Mapping[str, Any]):
     ):
         value = payload.get(option)
         if not isinstance(value, str) or not value.strip():
+            continue
+        if _inline(value):
             continue
         if option == "audio" and value.strip().lower() in _MEDIA_MODE_VALUES:
             continue
@@ -1177,6 +1190,9 @@ def suggest_retry_without(
     Returns ``None`` when nothing in ``payload`` can be dropped, when the
     error text matches no rule, or when the retry downgrade was already used
     (``already_retried`` or ``context.params["retry_downgrade_used"]``).
+    Explicit error-text rules take precedence over dropping ``first_frame``:
+    when spectral/liteca/nvenc/video_codec/video_preset matched, only those
+    options are dropped (first_frame is kept) even for chain jobs.
     """
     if already_retried:
         return None
@@ -1205,15 +1221,21 @@ def suggest_retry_without(
                 if key not in drops:
                     drops.append(key)
 
-    if _CHAIN_FIRST_FRAME_RE.search(error_text) and KEY_FIRST_FRAME in data and KEY_FIRST_FRAME not in drops:
+    # Only fall back to dropping first_frame when no explicit non-first-frame
+    # rule matched.  With ``context.chain=True`` + first_frame, a spectral /
+    # liteca / nvenc error used to also drop first_frame (semantics-changing,
+    # and now rejected by the scheduler): prefer keeping the first frame and
+    # retrying the explicitly matched non-first-frame option alone.
+    explicit_first_frame = bool(_CHAIN_FIRST_FRAME_RE.search(error_text))
+    if not drops and explicit_first_frame and KEY_FIRST_FRAME in data:
         drops.append(KEY_FIRST_FRAME)
         codes.append("chain_first_frame")
         reasons.append("chain/first-frame failure: retry once without first_frame")
     elif (
-        context is not None
+        not drops
+        and context is not None
         and context.chain
         and KEY_FIRST_FRAME in data
-        and KEY_FIRST_FRAME not in drops
     ):
         drops.append(KEY_FIRST_FRAME)
         codes.append("chain_first_frame")

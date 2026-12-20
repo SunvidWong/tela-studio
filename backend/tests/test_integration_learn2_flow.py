@@ -4,6 +4,8 @@ probe API 的 binary hints/evidence，以及 production windowed prompt task 接
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 
 import httpx
@@ -15,6 +17,8 @@ from test_agent_e2e_support import (
 from test_generation_support import BASE, env  # noqa: F401 (fixture)
 
 from app.engine.tela import TelaAdapter
+from app.jobs.models import Job
+from app.jobs.scheduler import _spec_for
 
 HEALTH_READY = {"status": "ready", "ready": True, "ok": True, "version": "0.5.20", "abi_version": 5}
 DOCTOR_OK = {
@@ -247,6 +251,137 @@ def test_generation_tela_video_retry_downgrade_event_and_sidecar(env):
     ]
     assert len(retry_events) == 1
     assert retry_events[0]["payload"]["retry_downgrade"]["rule"] == "spectral"
+
+
+def test_generation_tela_data_uri_first_frame_reaches_http_as_data_uri(env):
+    posted: list[dict] = []
+
+    def handler(req):
+        if req.method == "POST" and req.url.path == "/v1/videos":
+            posted.append(json.loads(req.content))
+            return httpx.Response(200, json={"id": "v1", "status": "completed"})
+        if req.method == "GET" and req.url.path == "/v1/videos/v1/content":
+            return httpx.Response(200, content=b"MP4DATA")
+        return httpx.Response(404)
+
+    _mount_tela(env, handler, doctor_runner=lambda t: DOCTOR_OK)
+    first_bytes = b"\x89PNG\r\n\x1a\n" + b"F" * 2048
+    first_uri = (
+        "data:image/png;name=first.png;base64,"
+        + base64.b64encode(first_bytes).decode("ascii")
+    )
+    response = _submit(
+        env,
+        {
+            "type": "video",
+            "prompt": "I2VA data URI first frame",
+            "frames": 294,
+            "fps": 24,
+            "audio": "none",
+            "engine": "tela",
+            "sampling": {
+                "first_frame": first_uri,
+                "steps": 8,
+                "cfg": 1.0,
+                "sampler": "euler",
+            },
+        },
+        key="tela-data-uri-first-frame",
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+
+    job_row = env.db_rows(
+        "SELECT data_json FROM gen_job WHERE id=?", (body["job_id"],)
+    )[0]
+    assert "data:image" not in job_row["data_json"]
+    stored_spec = json.loads(job_row["data_json"])["payload"]["spec"]
+    assert stored_spec["sampling"]["first_frame"].startswith("refstore://")
+    assert "first_frame" not in (stored_spec.get("extra") or {})
+    stored_job = Job.from_dict(json.loads(job_row["data_json"]))
+    worker_spec = _spec_for(stored_job, env.runtime.output_dir)
+    assert worker_spec.sampling["first_frame"] == first_uri
+
+    outcome = env.run_job()
+    assert outcome is not None and outcome.state == "succeeded"
+    assert len(posted) == 1
+    assert posted[0]["first_frame"] == first_uri
+    assert "refstore://" not in json.dumps(posted[0])
+    sidecar = env.render_sidecar(body["render_id"])
+    assert "retry_downgrade" not in sidecar
+    assert (
+        sidecar["sampling"]["first_frame"]["sha256"]
+        == hashlib.sha256(first_bytes).hexdigest()
+    )
+
+
+def test_generation_tela_chain_first_frame_downgrade_is_not_succeeded(env):
+    posted: list[dict] = []
+    state = {"jobs": 0}
+
+    def handler(req):
+        if req.method == "POST" and req.url.path == "/v1/videos":
+            posted.append(json.loads(req.content))
+            state["jobs"] += 1
+            return httpx.Response(
+                200, json={"id": f"v{state['jobs']}", "status": "queued"}
+            )
+        if req.method == "GET" and req.url.path == "/v1/videos/v1":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "v1",
+                    "status": "failed",
+                    "error": "first frame conditioning failed to load",
+                },
+            )
+        if req.method == "GET" and req.url.path == "/v1/videos/v2":
+            return httpx.Response(200, json={"id": "v2", "status": "completed"})
+        if req.method == "GET" and req.url.path == "/v1/videos/v2/content":
+            return httpx.Response(200, content=b"MP4DATA")
+        return httpx.Response(404)
+
+    _mount_tela(env, handler, doctor_runner=lambda t: DOCTOR_OK)
+    response = _submit(
+        env,
+        {
+            "type": "video",
+            "prompt": "I2VA chain first frame failure",
+            "frames": 294,
+            "fps": 24,
+            "audio": "none",
+            "engine": "tela",
+            "sampling": {"first_frame": "/abs/frame.png", "steps": 8, "cfg": 1.0},
+        },
+        key="tela-chain-first-frame-downgrade",
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    outcome = env.run_job()
+    assert outcome is not None and outcome.state == "failed"
+    assert len(posted) == 2
+    assert posted[0]["first_frame"] == "/abs/frame.png"
+    assert "first_frame" not in posted[1]
+    sidecar_path = env.runtime.output_dir / f"{body['render_id']}.sidecar.json"
+    assert not sidecar_path.exists()
+    detail = env.get("reader", f"/jobs/{body['job_id']}").json()
+    assert detail["status"] == "failed"
+    assert "first_frame_dropped" in (detail["last_error"] or "")
+    assert detail["render_status"] == "failed"
+    kinds = [event["type"] for event in detail["events"]]
+    assert "job.done" not in kinds
+    assert "job.failed" in kinds
+    retry_events = [
+        event
+        for event in detail["events"]
+        if event["type"] == "engine.option_retry_downgrade"
+    ]
+    assert len(retry_events) == 1
+    retry = retry_events[0]["payload"]["retry_downgrade"]
+    assert retry["rule"] == "chain_first_frame"
+    assert retry["retry_succeeded"] is True
+    assert retry["accepted"] is False
+    assert retry["downgrade_rejected"] is True
 
 
 def test_tela_probe_api_returns_binary_hints_and_evidence_without_secrets(tmp_path, env):
