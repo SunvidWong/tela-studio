@@ -350,6 +350,7 @@ export class MockTelaApi {
   requests: RecordedRequest[] = [];
   unhandled: string[] = [];
   failures: Failure[] = [];
+  persistentFailures: Failure[] = [];
 
   engines: Json[] = [
     engine('mock'),
@@ -925,6 +926,22 @@ export class MockTelaApi {
     this.failures.push({ method: method.toUpperCase(), path, status, body, headers });
   }
 
+  /** Keep failing matching requests until `clearFailures()` (independent of React StrictMode fetch counts). */
+  failUntilCleared(
+    method: string,
+    path: string | RegExp,
+    status: number,
+    body?: unknown,
+    headers?: Record<string, string>,
+  ): void {
+    this.persistentFailures.push({ method: method.toUpperCase(), path, status, body, headers });
+  }
+
+  clearFailures(): void {
+    this.failures = [];
+    this.persistentFailures = [];
+  }
+
   install(page: Page): Promise<void> {
     return page.route('**/api/v1/**', async (route: Route, request: Request) => {
       await this.handle(route, request);
@@ -953,9 +970,18 @@ export class MockTelaApi {
       headers: request.headers(),
     });
 
-    const failureIndex = this.failures.findIndex(
-      (f) => f.method === method && (typeof f.path === 'string' ? f.path === path : f.path.test(path)),
-    );
+    const matches = (f: Failure) =>
+      f.method === method && (typeof f.path === 'string' ? f.path === path : f.path.test(path));
+    const persistent = this.persistentFailures.find(matches);
+    if (persistent) {
+      await this.fulfill(route, {
+        status: persistent.status,
+        body: persistent.body ?? { code: 'injected_error', message: 'injected failure' },
+        headers: persistent.headers,
+      });
+      return;
+    }
+    const failureIndex = this.failures.findIndex(matches);
     if (failureIndex >= 0) {
       const failure = this.failures.splice(failureIndex, 1)[0];
       await this.fulfill(route, {

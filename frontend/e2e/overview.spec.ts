@@ -51,9 +51,11 @@ test.describe('總覽（Live）', () => {
   });
 
   test('shows error state on failed overview fetch and recovers on retry', async ({ page, api }) => {
-    // React StrictMode issues the initial overview effect twice; fail both attempts.
-    api.failNext('GET', '/system/host', 500, { code: 'internal_error', message: 'host probe failed' });
-    api.failNext('GET', '/system/host', 500, { code: 'internal_error', message: 'host probe failed' });
+    // Fail every attempt until explicitly cleared so this does not depend on StrictMode fetch counts.
+    api.failUntilCleared('GET', '/system/host', 500, {
+      code: 'internal_error',
+      message: 'host probe failed',
+    });
 
     await gotoRoute(page, 'overview');
 
@@ -64,6 +66,7 @@ test.describe('總覽（Live）', () => {
     await expect(errorBlock).toContainText('internal_error');
     await expect(errorBlock).toContainText('host probe failed');
 
+    api.clearFailures();
     await errorBlock.getByRole('button', { name: '重新整理' }).click();
 
     await expect(statTile(page, '後端健康').locator('.stat-value')).toHaveText('ok');

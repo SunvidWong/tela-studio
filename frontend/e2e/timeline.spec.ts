@@ -140,7 +140,18 @@ test.describe('剪輯時間線（Live）', () => {
           { gate: 'cut_frozen', passed: false, detail: {} },
           { gate: 'audio_license', passed: false, detail: {} },
         ],
-        reasons: ['audio license unverified'],
+        reasons: [
+          {
+            gate: 'cut_frozen',
+            code: 'cut_not_frozen',
+            message: 'no frozen cut exists for this episode',
+          },
+          {
+            gate: 'audio_license',
+            code: 'license_unverified',
+            message: 'audio license unverified',
+          },
+        ],
       },
     });
 
@@ -151,9 +162,13 @@ test.describe('剪輯時間線（Live）', () => {
     await expect(errorBlock).toContainText('操作失敗');
     await expect(errorBlock).toContainText('HTTP 409');
     await expect(errorBlock).toContainText('delivery_gate_failed');
-    await expect(errorBlock).toContainText('交付 gate 未通過：cut_frozen');
-    await expect(errorBlock).toContainText('交付 gate 未通過：audio_license');
-    await expect(errorBlock).toContainText('audio license unverified');
+    await expect(errorBlock).toContainText(
+      '[cut_frozen] cut_not_frozen：no frozen cut exists for this episode',
+    );
+    await expect(errorBlock).toContainText(
+      '[audio_license] license_unverified：audio license unverified',
+    );
+    await expect(errorBlock).toContainText('交付 gate 未通過（見下方 gates／reasons');
     await expect(page.locator('.content')).toContainText(
       '交付 gate 未通過：請檢查上方 ErrorBlock 的 gates／reasons',
     );

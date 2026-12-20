@@ -1,6 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
-const PORT = 4173;
+// Avoid 4173 (vite preview default) so a local preview server cannot be reused by mistake.
+const PORT = 4319;
 
 export default defineConfig({
   testDir: './e2e',
@@ -31,7 +32,8 @@ export default defineConfig({
     command: `npm run dev -- --port ${PORT} --strictPort`,
     url: `http://127.0.0.1:${PORT}`,
     timeout: 60_000,
-    reuseExistingServer: !process.env.CI,
+    // Always start a fresh Vite dev server with the E2E fixtures modes/env.
+    reuseExistingServer: false,
     env: { VITE_API_MODE: 'live' },
   },
 });
