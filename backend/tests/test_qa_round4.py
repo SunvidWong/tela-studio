@@ -368,3 +368,69 @@ def test_asr_alignment_normalizes_once_and_prefilters_dissimilar_pairs(monkeypat
     assert calls["ratio"] < n * n // 10
     assert calls["quick"] <= calls["matcher"]
     assert all(row["status"] == "warn" for row in rows)
+
+
+# ---------------------------------------------------------------------------
+# R2-1: end-time offset must not shift the whole transcript
+# ---------------------------------------------------------------------------
+
+
+def test_asr_long_end_offsets_do_not_shift_monotonic_start_alignment():
+    lines = [
+        DialogueLine(id=str(i), start_sec=start, end_sec=start + 0.6, text=text)
+        for i, (start, text) in enumerate(
+            [
+                (10.0, "one two three four five six seven eight"),
+                (20.0, "one two three four five six seven nine"),
+                (30.0, "one two three four five six seven ten"),
+            ]
+        )
+    ]
+    # Extra leading segment at 2 s, missing final line, and every ASR segment
+    # ends 1 s late (start times are still correct for the in-tolerance pair).
+    segments = [
+        {"start_sec": 2.0, "end_sec": 3.6, "text": "one two three four five six seven eight"},
+        {"start_sec": 10.0, "end_sec": 11.6, "text": "one two three four five six seven nine"},
+        {"start_sec": 20.0, "end_sec": 21.6, "text": "one two three four five six seven ten"},
+    ]
+    rows = align_dialogue(lines, segments, Thresholds())
+    assert rows[0]["actual_start_sec"] == 10.0
+    assert rows[1]["actual_start_sec"] == 20.0
+    assert rows[0]["offset_sec"] == 0.0 and rows[1]["offset_sec"] == 0.0
+    # End offsets are reported as WARN, but the lines are aligned correctly.
+    assert rows[0]["status"] == "warn" and rows[1]["status"] == "warn"
+    assert "end offset" in rows[0]["message"] and "end offset" in rows[1]["message"]
+    assert rows[2]["status"] == "warn"
+
+
+# ---------------------------------------------------------------------------
+# R2-2: export timeline fps as a numeric string stays accepted
+# ---------------------------------------------------------------------------
+
+
+def test_export_timeline_accepts_numeric_string_fps(tmp_path):
+    # The string fps is the only fps source (no total_frames/duration fallback),
+    # so this fails with "missing a usable fps value" if strings are rejected.
+    payload = {
+        "timeline": {
+            "fps": "24",
+            "clips": [
+                {"name": "r1", "offset_frames": 0, "effective_frames": 48},
+                {"name": "r2", "offset_frames": 48, "effective_frames": 48},
+                {"name": "r3", "offset_frames": 96, "effective_frames": 48},
+            ],
+        }
+    }
+    loaded = load_spec(write_json(tmp_path / "string_fps.json", payload))
+    assert loaded.source_format == "tela_export"
+    assert loaded.spec.video.fps == 24.0
+    assert loaded.spec.video.frame_count is None
+    assert [(shot.id, shot.start_sec, shot.end_sec) for shot in loaded.spec.shots] == [
+        ("r1", 0.0, 2.0),
+        ("r2", 2.0, 4.0),
+        ("r3", 4.0, 6.0),
+    ]
+
+    payload["timeline"]["fps"] = "24.0"
+    loaded_decimal = load_spec(write_json(tmp_path / "decimal_string_fps.json", payload))
+    assert loaded_decimal.spec.video.fps == 24.0

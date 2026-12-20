@@ -314,6 +314,16 @@ def _from_export(data: dict[str, Any], timeline: dict[str, Any]) -> LoadedSpec:
     if isinstance(fps_raw, (int, float)) and not isinstance(fps_raw, bool):
         parsed_fps = _bounded_number(fps_raw, "fps", prefix=_TIMELINE_PREFIX)
         fps_value = float(parsed_fps) if parsed_fps is not None else 0.0
+    elif isinstance(fps_raw, str) and fps_raw.strip():
+        try:
+            parsed_text = float(fps_raw.strip())
+        except ValueError:
+            parsed_text = 0.0
+        except OverflowError:
+            raise QAError(f"{_TIMELINE_PREFIX}: fps is out of range") from None
+        if parsed_text > 0:
+            parsed_fps = _bounded_number(parsed_text, "fps", prefix=_TIMELINE_PREFIX)
+            fps_value = float(parsed_fps) if parsed_fps is not None else 0.0
     if (
         fps_value <= 0
         and total_frames is not None

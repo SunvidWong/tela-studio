@@ -257,14 +257,12 @@ def _match_rows(
             score_row[sj] = score
             if score >= threshold:
                 seg_start = float(segment["start_sec"])
-                seg_end = float(segment["end_sec"])
                 distance = abs(seg_start - line.start_sec)
-                within = (
-                    1
-                    if abs(seg_start - line.start_sec) <= offset_tolerance
-                    and abs(seg_end - line.end_sec) <= offset_tolerance
-                    else 0
-                )
+                # Tolerance eligibility is judged by the start time only; a
+                # systematically long ASR segment tail must not disqualify an
+                # otherwise aligned transcript (end offsets are reported per
+                # row as WARN as before).
+                within = 1 if distance <= offset_tolerance else 0
                 previous = prev[j - 1]
                 matched: _MatchScore = (
                     previous[0] + within,
