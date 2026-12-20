@@ -166,7 +166,7 @@
 | PATCH | `/model-routes` | admin | 更新既有路由（body 含 `task`、`expected_version` 必填） |
 | GET | `/usage` | read | 用量彙總（query `provider`／`task`／`episode`／`status`） |
 
-> generation 相關 env：`TELA_GENERATION_WORKER`（預設 off）、`TELA_GENERATION_WORKER_INTERVAL`（0.1s）、`TELA_ENGINE_URL`（預設 `http://127.0.0.1:8765`，tela 0.5.20 serve 預設 port）、`TELA_TELA_ENABLED`（預設 off）、`TELA_API_KEY`、`TELA_API_KEY_HEADER`、`TELA_DOCTOR_EXECUTABLE`／`TELA_ENGINE_DOCTOR`（預設 `<tela-root>\tools\tela\bin\tela.exe`）、`TELA_ALLOW_LEGACY_RENDER`（預設關；`/render` 已 deprecated）。詳見 `backend/app/generation/README.md`。
+> generation 相關 env：`TELA_GENERATION_WORKER`（預設 off）、`TELA_GENERATION_WORKER_INTERVAL`（0.1s）、`TELA_ENGINE_URL`（預設 `http://127.0.0.1:8765`，tela 0.5.20 serve 預設 port）、`TELA_TELA_ENABLED`（預設 off）、`TELA_API_KEY`、`TELA_API_KEY_HEADER`、`TELA_DOCTOR_EXECUTABLE`／`TELA_ENGINE_DOCTOR`（預設 `<tela-root>\tools\tela\bin\tela.exe`）、`TELA_ALLOW_LEGACY_RENDER`（預設關；`/render` 已 deprecated）、`TELA_AUDIO_MASTERING`（預設 on；render 匯出兩遍 loudnorm 至 -16 LUFS ±1／true peak ≤ -1 dBTP）與 `TELA_AUDIO_TARGET_LUFS`／`TELA_AUDIO_TRUE_PEAK_DB` 等（sidecar `audio_mastering` 記錄 before/after；見 [`AUDIO_LOUDNESS_MASTERING.md`](AUDIO_LOUDNESS_MASTERING.md)）。詳見 `backend/app/generation/README.md`。
 >
 > 真機補充（W4 real smoke，`main` @ `136fe55`）：`tela` 0.5.20 的 `/v1/videos`、`/v1/images/generations`、SSE、`DELETE /v1/videos/{id}`（queued／in_progress／completed 都成功）、`/free`（約 16.1s，無 `freed_mb`）與 `TelaAdapter.render` 端到端皆已實測；`POST /jobs/{id}/cancel` 的 cancel race 已修正（等待 bounded `cancel_grace` 並回最終狀態）。長片 12.25s／整集與預設 preset v1.3 仍未跑（改用 P: presets）。
 
@@ -370,6 +370,8 @@
 | `TELA_TELA_ENABLED` | off | 啟用 tela HTTP adapter（provisional，需真 probe 驗證） |
 | `TELA_API_KEY`／`TELA_API_KEY_HEADER`／`TELA_ALLOW_LEGACY_RENDER` | 無／無／off | tela adapter 的 API key、header 形式與 legacy `/render` 開關 |
 | `TELA_DOCTOR_EXECUTABLE`／`TELA_ENGINE_DOCTOR` | `<tela-root>\tools\tela\bin\tela.exe` | tela CLI doctor 路徑 |
+| `TELA_AUDIO_MASTERING`／`TELA_AUDIO_TARGET_LUFS`／`TELA_AUDIO_TRUE_PEAK_DB`／`TELA_AUDIO_LRA` | on／`-16`／`-1`／`11` | render 匯出音訊母帶（兩遍 loudnorm；影片 copy、驗證時長／幀數）；停用用 `TELA_AUDIO_MASTERING=off` |
+| `TELA_AUDIO_TOLERANCE_LU`／`TELA_AUDIO_TRUE_PEAK_MARGIN_DB`／`TELA_AUDIO_SILENCE_SKIP_LUFS`／`TELA_AUDIO_MIN_DURATION_SEC`／`TELA_AUDIO_MASTER_TIMEOUT_SEC` | `1`／`0.5`／`-60`／`0.5`／`120` | 響度容差、AAC true-peak headroom、近靜音／極短跳過門檻、逾時 |
 | `TELA_VLM_*` | 見 §4.5 | VLM 影子 runner 設定；`TELA_VLM_ALLOW_ONLINE` 預設 off、`TELA_VLM_ALLOWED_PROVIDERS` 預設空（拒絕外部） |
 | `TELA_WHISPER_CMD`／`TELA_WHISPER_TIMEOUT` | 無 | 外部 Whisper 相容 CLI；未設時字幕／台詞核對不偽造 transcript |
 | `TELA_FFMPEG`／`TELA_FFPROBE` | 無 | ffmpeg／ffprobe 路徑覆寫（搜尋順序：env → PATH → P: 工具目錄） |

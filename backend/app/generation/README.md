@@ -77,6 +77,19 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
 * **Audio policy** — video renders map the series policy to the engine audio
   mode (`native`/`native_music_off` → `generate`, `external_dub` requires
   `audio_path` → `path`); first frames always use `none`.
+* **Render audio loudness mastering** — before a successful video render's
+  sidecar is written and the job transitions to `succeeded`,
+  `GenerationService.prepare_sidecar()` calls
+  `app.audio.mastering.master_media_loudness()` to bring the exported MP4 audio
+  to the project target (**-16 LUFS ±1 LU integrated, true peak ≤ -1 dBTP**)
+  with a two-pass EBU R128 `loudnorm` (video stream copied, sample rate /
+  channels preserved, duration & frame count verified, atomic replace). The
+  result is recorded in the render sidecar and job result under
+  `audio_mastering` (status/reason/before/after/attempts). `audio=none`,
+  near-silence (≤ -60 LUFS), clips shorter than 0.5 s, video without audio and
+  already-compliant files are skipped without touching the file; tool/target
+  failures leave the original file untouched and never fail the render job.
+  See `docs/AUDIO_LOUDNESS_MASTERING.md`.
 
 ## Worker / environment variables
 
@@ -93,6 +106,12 @@ The scheduler runner is **off by default** (no infinite loop in tests).
 | `TELA_DOCTOR_EXECUTABLE` / `TELA_ENGINE_DOCTOR` | `<tela-root>\tools\tela\bin\tela.exe` (Windows only; unset on non-Windows) | `tela doctor` binary used by probe; values under `C:` are ignored |
 | `TELA_ALLOW_LEGACY_RENDER` | off | Opt in to the deprecated tela `POST /render` fallback (`/v1/videos` and `/v1/images/*` are used by default) |
 | `TELA_CONFIG` | unset | Optional YAML read by the settings loader; tela keys (`tela_url`/`tela_engine_url`/`tela_enabled`/… and the `tela:` section) are used when the matching env vars are unset |
+| `TELA_AUDIO_MASTERING` | on | Enable post-render audio loudness mastering (`off` disables it) |
+| `TELA_AUDIO_TARGET_LUFS` / `TELA_AUDIO_TRUE_PEAK_DB` | `-16` / `-1` | Integrated loudness target / true peak ceiling for exported render audio |
+| `TELA_AUDIO_LRA` / `TELA_AUDIO_TOLERANCE_LU` | `11` / `1` | loudnorm LRA parameter and accepted loudness tolerance (LU) |
+| `TELA_AUDIO_TRUE_PEAK_MARGIN_DB` | `0.5` | Encoder headroom subtracted from the true-peak target (internal loudnorm TP) |
+| `TELA_AUDIO_SILENCE_SKIP_LUFS` / `TELA_AUDIO_MIN_DURATION_SEC` | `-60` / `0.5` | Skip near-silent / too-short clips so noise floors are not boosted |
+| `TELA_AUDIO_MASTER_TIMEOUT_SEC` | `120` | Per-ffmpeg/ffprobe timeout for mastering |
 
 Precedence for the `tela` adapter: explicit constructor argument → environment
 variable → `TELA_CONFIG` YAML / Settings → the defaults above

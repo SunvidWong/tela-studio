@@ -1,0 +1,1180 @@
+"""Post-render audio loudness mastering for exported MP4 files.
+
+Tela's H3 engine emits native audio at a low level (the 127.0.0.1 10 s test
+measured ``-31.8 LUFS`` integrated / ``-13.2 dBTP`` true peak).  The workbench
+therefore masters every exported video render to the project acceptance
+target before the render job is marked succeeded:
+
+* integrated loudness **-16 LUFS ±1 LU**
+* true peak **≤ -1 dBTP** (a small encoder headroom margin is applied to the
+  loudnorm target so AAC re-encoding cannot overshoot the ceiling)
+* video stream is copied (``-c:v copy``), audio is re-encoded; duration and
+  frame count are verified to be unchanged before the file is atomically
+  replaced.
+
+Implementation notes
+--------------------
+* Two-pass EBU R128 ``loudnorm`` (pass 1 analysis with ``print_format=json``,
+  pass 2 apply with the measured values and ``linear=true``).
+* Near-silent inputs (≤ ``near_silence_lufs``, default -60 LUFS) and very short
+  clips (< ``min_duration_sec``, default 0.5 s) are left untouched so the
+  noise floor is never boosted.  ``audio=none`` renders never reach this
+  module.
+* Any tool failure / verification failure leaves the original file untouched.
+* All subprocess calls use argv lists (never ``shell=True``), a timeout, and
+  the core C:-guard environment when ``data_root`` is provided.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+__all__ = [
+    "AudioMasteringResult",
+    "AudioMasteringSettings",
+    "LoudnessMetrics",
+    "MediaProbe",
+    "build_ebur128_measure_command",
+    "build_loudnorm_apply_command",
+    "build_loudnorm_measure_command",
+    "master_media_loudness",
+    "parse_ebur128_summary",
+    "parse_loudnorm_json",
+    "probe_media",
+    "resolve_binary",
+]
+
+# Environment variables (documented in backend/app/generation/README.md).
+ENV_ENABLED = "TELA_AUDIO_MASTERING"
+ENV_TARGET_LUFS = "TELA_AUDIO_TARGET_LUFS"
+ENV_TRUE_PEAK_DB = "TELA_AUDIO_TRUE_PEAK_DB"
+ENV_LRA = "TELA_AUDIO_LRA"
+ENV_TOLERANCE_LU = "TELA_AUDIO_TOLERANCE_LU"
+ENV_TRUE_PEAK_MARGIN_DB = "TELA_AUDIO_TRUE_PEAK_MARGIN_DB"
+ENV_NEAR_SILENCE_LUFS = "TELA_AUDIO_SILENCE_SKIP_LUFS"
+ENV_MIN_DURATION_SEC = "TELA_AUDIO_MIN_DURATION_SEC"
+ENV_TIMEOUT_SEC = "TELA_AUDIO_MASTER_TIMEOUT_SEC"
+
+_NUM = r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|-?(?:inf|infinity)"
+_LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
+_EBU_I_RE = re.compile(rf"Integrated loudness:\s*\n\s*I:\s*({_NUM})\s+LUFS")
+_EBU_LRA_RE = re.compile(rf"Loudness range:\s*\n\s*LRA:\s*({_NUM})\s+LU")
+_EBU_TP_RE = re.compile(rf"True peak:\s*\n\s*Peak:\s*({_NUM})\s+dBFS")
+
+
+class MasteringError(ValueError):
+    """Invalid mastering configuration or command input."""
+
+
+def _fmt(value: float) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise MasteringError(f"expected a number, got {type(value).__name__}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise MasteringError(f"non-finite number {value!r} is not allowed")
+    if number == 0.0:
+        return "0"
+    text = f"{number:.6f}".rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        text = value.strip().strip('"').strip("'")
+        if not text:
+            return None
+        lowered = text.lower().lstrip("+")
+        if lowered in ("inf", "infinity", "-inf", "-infinity"):
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+    elif isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _finite_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError):
+        return None
+    return number
+
+
+def _fraction(value: Any) -> float | None:
+    if value is None:
+        return None
+    text = str(value)
+    try:
+        if "/" in text:
+            num, den = text.split("/", 1)
+            denominator = float(den)
+            if denominator == 0:
+                return None
+            number = float(num) / denominator
+        else:
+            number = float(text)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _env_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off", "disabled")
+
+
+def _env_float(
+    env: Mapping[str, str],
+    name: str,
+    default: float,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float:
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = _finite_float(raw)
+    if value is None:
+        return default
+    if minimum is not None and value < minimum:
+        return default
+    if maximum is not None and value > maximum:
+        return default
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Settings / results
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AudioMasteringSettings:
+    """Loudness mastering configuration (project default: -16 LUFS / -1 dBTP)."""
+
+    enabled: bool = True
+    target_lufs: float = -16.0
+    true_peak_db: float = -1.0
+    lra: float = 11.0
+    tolerance_lu: float = 1.0
+    true_peak_margin_db: float = 0.5
+    near_silence_lufs: float = -60.0
+    min_duration_sec: float = 0.5
+    duration_tolerance_sec: float = 0.1
+    timeout_sec: float = 120.0
+    max_attempts: int = 2
+    audio_codec: str = "aac"
+    audio_bitrate: str = "192k"
+    ffmpeg: str | None = None
+    ffprobe: str | None = None
+    data_root: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise MasteringError("enabled must be a bool")
+        target = _finite_float(self.target_lufs)
+        if target is None or not (-70.0 <= target <= -5.0):
+            raise MasteringError("target_lufs must be between -70 and -5 LUFS")
+        true_peak = _finite_float(self.true_peak_db)
+        if true_peak is None or not (-20.0 <= true_peak <= 0.0):
+            raise MasteringError("true_peak_db must be between -20 and 0 dBTP")
+        lra = _finite_float(self.lra)
+        if lra is None or not (0.0 <= lra <= 50.0):
+            raise MasteringError("lra must be between 0 and 50 LU")
+        tolerance = _finite_float(self.tolerance_lu)
+        if tolerance is None or tolerance < 0 or tolerance > 10:
+            raise MasteringError("tolerance_lu must be between 0 and 10 LU")
+        margin = _finite_float(self.true_peak_margin_db)
+        if margin is None or not (0.0 <= margin <= 10.0):
+            raise MasteringError("true_peak_margin_db must be between 0 and 10 dB")
+        silence = _finite_float(self.near_silence_lufs)
+        if silence is None or not (-120.0 <= silence <= -20.0):
+            raise MasteringError("near_silence_lufs must be between -120 and -20 LUFS")
+        if silence >= target:
+            raise MasteringError("near_silence_lufs must be below target_lufs")
+        minimum = _finite_float(self.min_duration_sec)
+        if minimum is None or minimum < 0:
+            raise MasteringError("min_duration_sec must be >= 0")
+        duration_tol = _finite_float(self.duration_tolerance_sec)
+        if duration_tol is None or duration_tol < 0:
+            raise MasteringError("duration_tolerance_sec must be >= 0")
+        timeout = _finite_float(self.timeout_sec)
+        if timeout is None or timeout <= 0:
+            raise MasteringError("timeout_sec must be > 0")
+        if isinstance(self.max_attempts, bool) or not isinstance(self.max_attempts, int):
+            raise MasteringError("max_attempts must be an integer")
+        if not (1 <= self.max_attempts <= 5):
+            raise MasteringError("max_attempts must be within [1, 5]")
+        if not isinstance(self.audio_codec, str) or not self.audio_codec.strip():
+            raise MasteringError("audio_codec must be a non-empty string")
+        if not isinstance(self.audio_bitrate, str) or not self.audio_bitrate.strip():
+            raise MasteringError("audio_bitrate must be a non-empty string")
+
+    @property
+    def effective_true_peak_db(self) -> float:
+        """loudnorm TP target including encoder headroom margin."""
+        return max(-20.0, float(self.true_peak_db) - float(self.true_peak_margin_db))
+
+    def loudnorm_filter(
+        self,
+        *,
+        measured: LoudnessMetrics | Mapping[str, Any] | None = None,
+        print_format: str | None = None,
+    ) -> str:
+        """Return a ``loudnorm=...`` filter string (no leading comma)."""
+        parts = [
+            f"loudnorm=I={_fmt(self.target_lufs)}",
+            f"TP={_fmt(self.effective_true_peak_db)}",
+            f"LRA={_fmt(self.lra)}",
+        ]
+        if measured is not None:
+            metrics = measured if isinstance(measured, LoudnessMetrics) else _metrics_from_mapping(measured)
+            values = _loudnorm_measured_values(metrics)
+            parts.extend(
+                [
+                    f"measured_I={_fmt(values['integrated_lufs'])}",
+                    f"measured_TP={_fmt(values['true_peak_db'])}",
+                    f"measured_LRA={_fmt(values['loudness_range_lu'])}",
+                    f"measured_thresh={_fmt(values['threshold_lufs'])}",
+                    f"offset={_fmt(values['target_offset_lu'])}",
+                    "linear=true",
+                ]
+            )
+        if print_format:
+            parts.append(f"print_format={print_format}")
+        return ":".join(parts)
+
+    @classmethod
+    def from_env(cls, *, data_root: str | os.PathLike[str] | None = None) -> AudioMasteringSettings:
+        """Build settings from ``TELA_AUDIO_*`` env vars (invalid values fall back)."""
+        env = os.environ
+        resolved_root = str(data_root) if data_root is not None else None
+        try:
+            return cls(
+                enabled=_env_bool(env, ENV_ENABLED, True),
+                target_lufs=_env_float(env, ENV_TARGET_LUFS, -16.0, minimum=-70.0, maximum=-5.0),
+                true_peak_db=_env_float(env, ENV_TRUE_PEAK_DB, -1.0, minimum=-20.0, maximum=0.0),
+                lra=_env_float(env, ENV_LRA, 11.0, minimum=0.0, maximum=50.0),
+                tolerance_lu=_env_float(env, ENV_TOLERANCE_LU, 1.0, minimum=0.0, maximum=10.0),
+                true_peak_margin_db=_env_float(
+                    env, ENV_TRUE_PEAK_MARGIN_DB, 0.5, minimum=0.0, maximum=10.0
+                ),
+                near_silence_lufs=_env_float(
+                    env, ENV_NEAR_SILENCE_LUFS, -60.0, minimum=-120.0, maximum=-20.0
+                ),
+                min_duration_sec=_env_float(
+                    env, ENV_MIN_DURATION_SEC, 0.5, minimum=0.0, maximum=3600.0
+                ),
+                timeout_sec=_env_float(env, ENV_TIMEOUT_SEC, 120.0, minimum=0.1, maximum=3600.0),
+                data_root=resolved_root,
+            )
+        except MasteringError:
+            # Conflicting individual values (e.g. target -19 with silence -20)
+            # must not break render completion: fall back to project defaults.
+            return cls(data_root=resolved_root)
+
+
+@dataclass(frozen=True)
+class LoudnessMetrics:
+    integrated_lufs: float | None = None
+    true_peak_db: float | None = None
+    loudness_range_lu: float | None = None
+    threshold_lufs: float | None = None
+    target_offset_lu: float | None = None
+    normalization_type: str | None = None
+    method: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "integrated_lufs": self.integrated_lufs,
+            "true_peak_db": self.true_peak_db,
+            "loudness_range_lu": self.loudness_range_lu,
+        }
+        if self.threshold_lufs is not None:
+            doc["threshold_lufs"] = self.threshold_lufs
+        if self.target_offset_lu is not None:
+            doc["target_offset_lu"] = self.target_offset_lu
+        if self.normalization_type is not None:
+            doc["normalization_type"] = self.normalization_type
+        if self.method is not None:
+            doc["method"] = self.method
+        return doc
+
+
+def _metrics_from_mapping(data: Mapping[str, Any]) -> LoudnessMetrics:
+    return LoudnessMetrics(
+        integrated_lufs=_finite_float(data.get("integrated_lufs")),
+        true_peak_db=_finite_float(data.get("true_peak_db")),
+        loudness_range_lu=_finite_float(data.get("loudness_range_lu")),
+        threshold_lufs=_finite_float(data.get("threshold_lufs")),
+        target_offset_lu=_finite_float(data.get("target_offset_lu")),
+        normalization_type=data.get("normalization_type") if isinstance(data.get("normalization_type"), str) else None,
+        method=data.get("method") if isinstance(data.get("method"), str) else None,
+    )
+
+
+def _loudnorm_measured_values(metrics: LoudnessMetrics) -> dict[str, float]:
+    values = {
+        "integrated_lufs": _finite_float(metrics.integrated_lufs),
+        "true_peak_db": _finite_float(metrics.true_peak_db),
+        "loudness_range_lu": _finite_float(metrics.loudness_range_lu),
+        "threshold_lufs": _finite_float(metrics.threshold_lufs),
+        "target_offset_lu": _finite_float(metrics.target_offset_lu),
+    }
+    missing = [key for key, value in values.items() if value is None]
+    if missing:
+        raise MasteringError(f"loudnorm measured values missing: {', '.join(missing)}")
+    return {key: float(value) for key, value in values.items() if value is not None}
+
+
+@dataclass(frozen=True)
+class MediaProbe:
+    ok: bool
+    path: str
+    error: str | None = None
+    duration_sec: float | None = None
+    has_video: bool = False
+    has_audio: bool = False
+    video_codec: str | None = None
+    width: int | None = None
+    height: int | None = None
+    fps: float | None = None
+    frame_count: int | None = None
+    audio_codec: str | None = None
+    sample_rate: int | None = None
+    channels: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "path": self.path,
+            "error": self.error,
+            "duration_sec": self.duration_sec,
+            "has_video": self.has_video,
+            "has_audio": self.has_audio,
+            "video_codec": self.video_codec,
+            "width": self.width,
+            "height": self.height,
+            "fps": self.fps,
+            "frame_count": self.frame_count,
+            "audio_codec": self.audio_codec,
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+        }
+
+
+@dataclass(frozen=True)
+class AudioMasteringResult:
+    status: str
+    path: str
+    reason: str | None = None
+    error: str | None = None
+    target_lufs: float = -16.0
+    true_peak_db: float = -1.0
+    effective_true_peak_db: float | None = None
+    tolerance_lu: float = 1.0
+    before: LoudnessMetrics | None = None
+    after: LoudnessMetrics | None = None
+    attempts: int = 0
+    method: str = "ebur128+loudnorm"
+    duration_before_sec: float | None = None
+    duration_after_sec: float | None = None
+    frames_before: int | None = None
+    frames_after: int | None = None
+    sample_rate: int | None = None
+    channels: int | None = None
+    commands: tuple[tuple[str, ...], ...] = ()
+
+    @property
+    def normalized(self) -> bool:
+        return self.status == "normalized"
+
+    def to_dict(self) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "status": self.status,
+            "method": self.method,
+            "path": self.path,
+            "target_lufs": self.target_lufs,
+            "true_peak_db": self.true_peak_db,
+            "effective_true_peak_db": self.effective_true_peak_db,
+            "tolerance_lu": self.tolerance_lu,
+            "attempts": self.attempts,
+            "duration_before_sec": self.duration_before_sec,
+            "duration_after_sec": self.duration_after_sec,
+            "frames_before": self.frames_before,
+            "frames_after": self.frames_after,
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+        }
+        if self.reason is not None:
+            doc["reason"] = self.reason
+        if self.error is not None:
+            doc["error"] = self.error
+        if self.before is not None:
+            doc["before"] = self.before.to_dict()
+        if self.after is not None:
+            doc["after"] = self.after.to_dict()
+        if self.commands:
+            doc["commands"] = [list(command) for command in self.commands]
+        return doc
+
+
+# ---------------------------------------------------------------------------
+# Parsing / command builders
+# ---------------------------------------------------------------------------
+
+
+def parse_loudnorm_json(output: str) -> LoudnessMetrics | None:
+    """Parse the last loudnorm JSON payload containing ``input_i``."""
+    payload: dict[str, Any] | None = None
+    for match in _LOUDNORM_JSON_RE.finditer(output or ""):
+        candidate = match.group(0)
+        if "input_i" not in candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and "input_i" in parsed:
+            payload = parsed
+    if payload is None:
+        return None
+    return LoudnessMetrics(
+        integrated_lufs=_finite_float(payload.get("input_i")),
+        true_peak_db=_finite_float(payload.get("input_tp")),
+        loudness_range_lu=_finite_float(payload.get("input_lra")),
+        threshold_lufs=_finite_float(payload.get("input_thresh")),
+        target_offset_lu=_finite_float(payload.get("target_offset")),
+        normalization_type=(
+            payload.get("normalization_type")
+            if isinstance(payload.get("normalization_type"), str)
+            else None
+        ),
+        method="loudnorm",
+    )
+
+
+def parse_ebur128_summary(output: str) -> LoudnessMetrics | None:
+    """Parse an ``ebur128=peak=true`` summary block."""
+    text = output or ""
+    summary = text.rsplit("Summary:", 1)[-1] if "Summary:" in text else text
+    i_match = _EBU_I_RE.search(summary)
+    lra_match = _EBU_LRA_RE.search(summary)
+    tp_match = _EBU_TP_RE.search(summary)
+    if not i_match and not tp_match:
+        return None
+    return LoudnessMetrics(
+        integrated_lufs=_finite_float(i_match.group(1)) if i_match else None,
+        true_peak_db=_finite_float(tp_match.group(1)) if tp_match else None,
+        loudness_range_lu=_finite_float(lra_match.group(1)) if lra_match else None,
+        method="ebur128",
+    )
+
+
+def build_loudnorm_measure_command(
+    path: str | os.PathLike[str],
+    settings: AudioMasteringSettings,
+    *,
+    ffmpeg: str = "ffmpeg",
+    audio_stream: str = "0:a:0",
+) -> list[str]:
+    """Build the pass-1 analysis command (prints loudnorm JSON to stderr)."""
+    filter_str = settings.loudnorm_filter(print_format="json")
+    return [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-i",
+        str(path),
+        "-map",
+        audio_stream,
+        "-vn",
+        "-af",
+        filter_str,
+        "-f",
+        "null",
+        "-",
+    ]
+
+
+def build_ebur128_measure_command(
+    path: str | os.PathLike[str],
+    *,
+    ffmpeg: str = "ffmpeg",
+    audio_stream: str = "0:a:0",
+) -> list[str]:
+    """Build the verification command using ``ebur128=peak=true``."""
+    return [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-i",
+        str(path),
+        "-map",
+        audio_stream,
+        "-vn",
+        "-af",
+        "ebur128=peak=true",
+        "-f",
+        "null",
+        "-",
+    ]
+
+
+def build_loudnorm_apply_command(
+    input_path: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
+    settings: AudioMasteringSettings,
+    measured: LoudnessMetrics,
+    *,
+    sample_rate: int | None = None,
+    duration_sec: float | None = None,
+    has_video: bool = True,
+    ffmpeg: str = "ffmpeg",
+    output_format: str = "mp4",
+) -> list[str]:
+    """Build the pass-2 apply command (video copy + loudnorm audio encode)."""
+    argv: list[str] = [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-i",
+        str(input_path),
+    ]
+    if has_video:
+        argv.extend(["-map", "0:v:0"])
+    argv.extend(["-map", "0:a:0"])
+    if has_video:
+        argv.extend(["-c:v", "copy"])
+    argv.extend(
+        [
+            "-af",
+            settings.loudnorm_filter(measured=measured, print_format="summary"),
+            "-c:a",
+            settings.audio_codec,
+            "-b:a",
+            settings.audio_bitrate,
+        ]
+    )
+    if sample_rate is not None and int(sample_rate) > 0:
+        argv.extend(["-ar", str(int(sample_rate))])
+    argv.extend(["-map_metadata", "0"])
+    if duration_sec is not None and math.isfinite(float(duration_sec)) and float(duration_sec) > 0:
+        argv.extend(["-t", f"{float(duration_sec):.6f}"])
+    if output_format:
+        argv.extend(["-f", str(output_format)])
+    if output_format in ("mp4", "mov"):
+        argv.extend(["-movflags", "+faststart"])
+    argv.append(str(output_path))
+    return argv
+
+
+# ---------------------------------------------------------------------------
+# Binary discovery / subprocess helpers
+# ---------------------------------------------------------------------------
+
+
+def resolve_binary(
+    name: str,
+    *,
+    explicit: str | None = None,
+    data_root: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve ffmpeg/ffprobe: explicit → TELA_* env → data_root tools → PATH."""
+    environ = os.environ if env is None else env
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(str(explicit))
+    env_name = "TELA_FFMPEG" if name == "ffmpeg" else "TELA_FFPROBE"
+    raw = environ.get(env_name)
+    if raw and raw.strip():
+        candidates.append(raw.strip().strip('"').strip("'"))
+    if data_root is not None:
+        tools = Path(data_root) / "tools" / "ffmpeg" / "bin"
+        suffixes = (".exe", "") if os.name == "nt" else ("", ".exe")
+        for suffix in suffixes:
+            candidates.append(str(tools / f"{name}{suffix}"))
+        if os.name == "nt":
+            legacy = Path(r"<tela-root>\tools\ffmpeg\bin")
+            for suffix in suffixes:
+                candidates.append(str(legacy / f"{name}{suffix}"))
+    candidates.append(name)
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = Path(candidate).expanduser()
+        try:
+            if path.is_file():
+                return str(path)
+        except OSError:
+            pass
+        which = shutil.which(candidate)
+        if which:
+            return which
+    return None
+
+
+@dataclass(frozen=True)
+class _ProcResult:
+    ok: bool
+    returncode: int | None
+    stdout: str
+    stderr: str
+    error: str | None = None
+
+
+def _child_env(data_root: str | os.PathLike[str] | None) -> dict[str, str]:
+    if data_root is not None:
+        try:
+            from ..core.guards import build_env
+
+            return build_env(data_root)
+        except Exception:
+            pass
+    return dict(os.environ)
+
+
+def _run(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    env: Mapping[str, str],
+    cwd: str | None = None,
+) -> _ProcResult:
+    command = [str(part) for part in argv]
+    try:
+        proc = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf8",
+            errors="replace",
+            timeout=float(timeout),
+            env=dict(env),
+            cwd=cwd,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        return _ProcResult(False, None, "", "", f"executable not found: {exc}")
+    except subprocess.TimeoutExpired as exc:
+        stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+        return _ProcResult(False, None, "", stderr, f"timed out after {timeout}s")
+    except OSError as exc:
+        return _ProcResult(False, None, "", "", f"failed to run: {exc}")
+    stderr = proc.stderr or ""
+    stdout = proc.stdout or ""
+    if proc.returncode != 0:
+        tail = (stderr or stdout).strip()[-600:]
+        return _ProcResult(False, proc.returncode, stdout, stderr, f"exited {proc.returncode}: {tail}")
+    return _ProcResult(True, proc.returncode, stdout, stderr, None)
+
+
+def _probe_media(
+    ffprobe: str,
+    path: Path,
+    *,
+    timeout: float,
+    env: Mapping[str, str],
+) -> MediaProbe:
+    argv = [
+        ffprobe,
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(path),
+    ]
+    result = _run(argv, timeout=timeout, env=env, cwd=str(path.parent))
+    if not result.ok:
+        return MediaProbe(ok=False, path=str(path), error=result.error or "ffprobe failed")
+    try:
+        data = json.loads(result.stdout or "{}")
+    except ValueError:
+        return MediaProbe(ok=False, path=str(path), error="ffprobe output is not JSON")
+    if not isinstance(data, dict):
+        return MediaProbe(ok=False, path=str(path), error="ffprobe output is not an object")
+    streams = data.get("streams") if isinstance(data.get("streams"), list) else []
+    fmt = data.get("format") if isinstance(data.get("format"), dict) else {}
+    video_stream = next(
+        (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"), None
+    )
+    audio_stream = next(
+        (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"), None
+    )
+    duration = _finite_float(fmt.get("duration"))
+    if duration is None:
+        for stream in (video_stream, audio_stream):
+            if isinstance(stream, dict):
+                candidate = _finite_float(stream.get("duration"))
+                if candidate is not None:
+                    duration = candidate
+                    break
+    fps = None
+    frame_count = None
+    width = height = None
+    video_codec = None
+    if isinstance(video_stream, dict):
+        video_codec = video_stream.get("codec_name") if isinstance(video_stream.get("codec_name"), str) else None
+        width = _finite_int(video_stream.get("width"))
+        height = _finite_int(video_stream.get("height"))
+        fps = _fraction(video_stream.get("avg_frame_rate")) or _fraction(video_stream.get("r_frame_rate"))
+        frame_count = _finite_int(video_stream.get("nb_frames"))
+    audio_codec = None
+    sample_rate = None
+    channels = None
+    if isinstance(audio_stream, dict):
+        audio_codec = audio_stream.get("codec_name") if isinstance(audio_stream.get("codec_name"), str) else None
+        sample_rate = _finite_int(audio_stream.get("sample_rate"))
+        channels = _finite_int(audio_stream.get("channels"))
+    return MediaProbe(
+        ok=True,
+        path=str(path),
+        duration_sec=duration,
+        has_video=isinstance(video_stream, dict),
+        has_audio=isinstance(audio_stream, dict),
+        video_codec=video_codec,
+        width=width,
+        height=height,
+        fps=round(fps, 6) if fps is not None else None,
+        frame_count=frame_count,
+        audio_codec=audio_codec,
+        sample_rate=sample_rate,
+        channels=channels,
+    )
+
+
+def probe_media(
+    path: str | os.PathLike[str],
+    *,
+    ffprobe: str | None = None,
+    data_root: str | os.PathLike[str] | None = None,
+    timeout_sec: float = 30.0,
+) -> MediaProbe:
+    """Probe a media file with ffprobe (returns ``ok=False`` on failure)."""
+    raw = str(path)
+    target = Path(raw)
+    if not target.is_file():
+        return MediaProbe(ok=False, path=raw, error="file not found")
+    if timeout_sec <= 0:
+        return MediaProbe(ok=False, path=raw, error="timeout_sec must be > 0")
+    binary = resolve_binary("ffprobe", explicit=ffprobe, data_root=data_root)
+    if binary is None:
+        return MediaProbe(ok=False, path=raw, error="ffprobe unavailable")
+    env = _child_env(data_root)
+    return _probe_media(binary, target, timeout=timeout_sec, env=env)
+
+
+# ---------------------------------------------------------------------------
+# Mastering pipeline
+# ---------------------------------------------------------------------------
+
+
+def _looks_like_iso_bmff(path: Path) -> bool:
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(64)
+    except OSError:
+        return False
+    if len(head) < 8:
+        return False
+    return any(token in head for token in (b"ftyp", b"moov", b"mdat", b"free", b"wide", b"skip"))
+
+
+def _is_allowed_path(path: Path, allowed_roots: Sequence[str | os.PathLike[str]] | None) -> bool:
+    if allowed_roots is None:
+        return True
+    try:
+        resolved = path.resolve()
+        roots = [Path(root).expanduser().resolve() for root in allowed_roots]
+    except OSError:
+        return False
+    return any(resolved == root or resolved.is_relative_to(root) for root in roots)
+
+
+def _compliant(metrics: LoudnessMetrics | None, settings: AudioMasteringSettings) -> bool:
+    if metrics is None:
+        return False
+    lufs = _finite_float(metrics.integrated_lufs)
+    peak = _finite_float(metrics.true_peak_db)
+    if lufs is None or peak is None:
+        return False
+    return (
+        abs(lufs - settings.target_lufs) <= settings.tolerance_lu + 1e-6
+        and peak <= settings.true_peak_db + 1e-6
+    )
+
+
+def _measure_ebur128(
+    ffmpeg: str,
+    path: Path,
+    *,
+    settings: AudioMasteringSettings,
+    env: Mapping[str, str],
+) -> tuple[LoudnessMetrics | None, str | None, list[str]]:
+    command = build_ebur128_measure_command(path, ffmpeg=ffmpeg)
+    result = _run(command, timeout=settings.timeout_sec, env=env, cwd=str(path.parent))
+    if not result.ok:
+        return None, result.error or "ebur128 measurement failed", command
+    metrics = parse_ebur128_summary(result.stderr)
+    if metrics is None or metrics.integrated_lufs is None:
+        return None, "ebur128 summary was not parseable", command
+    return metrics, None, command
+
+
+def _verify_output(
+    before: MediaProbe,
+    after: MediaProbe,
+    settings: AudioMasteringSettings,
+) -> str | None:
+    if not after.ok:
+        return f"output probe failed: {after.error or 'unknown error'}"
+    if not after.has_audio:
+        return "output has no audio stream"
+    if before.has_video and not after.has_video:
+        return "output video stream missing"
+    if before.duration_sec is not None and after.duration_sec is not None:
+        if abs(after.duration_sec - before.duration_sec) > settings.duration_tolerance_sec + 1e-6:
+            return (
+                f"duration changed from {before.duration_sec:.3f}s to "
+                f"{after.duration_sec:.3f}s"
+            )
+    if (
+        before.frame_count is not None
+        and after.frame_count is not None
+        and before.frame_count != after.frame_count
+    ):
+        return f"frame count changed from {before.frame_count} to {after.frame_count}"
+    if before.video_codec and after.video_codec and before.video_codec != after.video_codec:
+        return f"video codec changed from {before.video_codec} to {after.video_codec}"
+    return None
+
+
+def _base_result(settings: AudioMasteringSettings, path: str) -> AudioMasteringResult:
+    return AudioMasteringResult(
+        status="skipped",
+        path=path,
+        target_lufs=settings.target_lufs,
+        true_peak_db=settings.true_peak_db,
+        effective_true_peak_db=settings.effective_true_peak_db,
+        tolerance_lu=settings.tolerance_lu,
+    )
+
+
+def master_media_loudness(
+    path: str | os.PathLike[str],
+    *,
+    settings: AudioMasteringSettings | None = None,
+    allowed_roots: Sequence[str | os.PathLike[str]] | None = None,
+) -> AudioMasteringResult:
+    """Master the audio track of an exported MP4 to the project loudness target.
+
+    The file is only replaced when the processed output passes duration /
+    frame-count verification and hits the configured loudness / true-peak
+    targets.  Otherwise the original file is left byte-for-byte untouched and a
+    structured result explains why.
+    """
+    resolved_settings = settings or AudioMasteringSettings.from_env()
+    if not isinstance(resolved_settings, AudioMasteringSettings):
+        raise MasteringError("settings must be AudioMasteringSettings")
+    raw_path = str(path)
+    base = _base_result(resolved_settings, raw_path)
+    if not resolved_settings.enabled:
+        return replace(base, reason="disabled")
+    target = Path(raw_path)
+    if not target.is_file():
+        return replace(base, reason="file_not_found", error="file not found")
+    if allowed_roots is not None and not _is_allowed_path(target, allowed_roots):
+        return replace(base, reason="path_outside_allowed_roots", error="path is outside allowed roots")
+    if not _looks_like_iso_bmff(target):
+        return replace(base, reason="invalid_media", error="file is not a readable MP4/MOV")
+
+    data_root = resolved_settings.data_root
+    ffmpeg_bin = resolve_binary("ffmpeg", explicit=resolved_settings.ffmpeg, data_root=data_root)
+    ffprobe_bin = resolve_binary("ffprobe", explicit=resolved_settings.ffprobe, data_root=data_root)
+    if ffmpeg_bin is None or ffprobe_bin is None:
+        return replace(base, reason="ffmpeg_unavailable", error="ffmpeg/ffprobe not found")
+    env = _child_env(data_root)
+    before_probe = _probe_media(
+        ffprobe_bin, target, timeout=resolved_settings.timeout_sec, env=env
+    )
+    if not before_probe.ok:
+        return replace(
+            base,
+            reason="invalid_media",
+            error=before_probe.error or "probe failed",
+            duration_before_sec=before_probe.duration_sec,
+            frames_before=before_probe.frame_count,
+        )
+    base = replace(
+        base,
+        duration_before_sec=before_probe.duration_sec,
+        frames_before=before_probe.frame_count,
+        sample_rate=before_probe.sample_rate,
+        channels=before_probe.channels,
+    )
+    if not before_probe.has_audio:
+        return replace(base, reason="no_audio")
+    duration = before_probe.duration_sec
+    if duration is None or duration <= 0:
+        return replace(base, reason="unknown_duration")
+    if duration < resolved_settings.min_duration_sec:
+        return replace(
+            base,
+            reason="too_short",
+            error=(
+                f"duration {duration:.3f}s is below min_duration_sec "
+                f"{resolved_settings.min_duration_sec:.3f}s"
+            ),
+        )
+
+    # Pass 1: measure input loudness with the same loudnorm filter settings.
+    measure_command = build_loudnorm_measure_command(target, resolved_settings, ffmpeg=ffmpeg_bin)
+    measure_run = _run(
+        measure_command,
+        timeout=resolved_settings.timeout_sec,
+        env=env,
+        cwd=str(target.parent),
+    )
+    commands: list[tuple[str, ...]] = [tuple(measure_command)]
+    if not measure_run.ok:
+        return replace(
+            base,
+            reason="measure_failed",
+            error=measure_run.error or "loudnorm analysis failed",
+            commands=tuple(commands),
+        )
+    before_metrics = parse_loudnorm_json(measure_run.stderr)
+    if before_metrics is None:
+        return replace(
+            base,
+            reason="unmeasurable",
+            error="loudnorm analysis produced no integrated loudness",
+            commands=tuple(commands),
+        )
+    near_silent = (
+        before_metrics.integrated_lufs is None
+        and (
+            before_metrics.true_peak_db is None
+            or before_metrics.true_peak_db <= resolved_settings.near_silence_lufs
+        )
+    ) or (
+        before_metrics.integrated_lufs is not None
+        and before_metrics.integrated_lufs <= resolved_settings.near_silence_lufs
+    )
+    if near_silent:
+        measured_desc = (
+            f"{before_metrics.integrated_lufs:.1f} LUFS"
+            if before_metrics.integrated_lufs is not None
+            else "below the R128 absolute gate"
+        )
+        return replace(
+            base,
+            reason="near_silence",
+            before=before_metrics,
+            after=before_metrics,
+            commands=tuple(commands),
+            error=(
+                f"input loudness {measured_desc} is at/below "
+                f"near-silence threshold {resolved_settings.near_silence_lufs:.1f} LUFS"
+            ),
+        )
+    if before_metrics.integrated_lufs is None:
+        return replace(
+            base,
+            reason="unmeasurable",
+            error="loudnorm analysis produced no integrated loudness",
+            before=before_metrics,
+            commands=tuple(commands),
+        )
+    if before_metrics.true_peak_db is None or before_metrics.loudness_range_lu is None:
+        return replace(
+            base,
+            reason="unmeasurable",
+            error="loudnorm analysis missing true peak or LRA",
+            before=before_metrics,
+            commands=tuple(commands),
+        )
+    try:
+        _loudnorm_measured_values(before_metrics)
+    except MasteringError as exc:
+        return replace(
+            base,
+            reason="unmeasurable",
+            error=str(exc),
+            before=before_metrics,
+            commands=tuple(commands),
+        )
+    if _compliant(before_metrics, resolved_settings):
+        return replace(
+            base,
+            reason="already_compliant",
+            before=before_metrics,
+            after=before_metrics,
+            commands=tuple(commands),
+        )
+
+    attempt_settings = resolved_settings
+    last_after: LoudnessMetrics | None = None
+    last_after_probe: MediaProbe | None = None
+    attempts = 0
+    temp_path: Path | None = None
+    try:
+        for attempt in range(1, resolved_settings.max_attempts + 1):
+            attempts = attempt
+            suffix = target.suffix or ".mp4"
+            temp_path = target.with_name(
+                f".{target.stem}.master-{uuid.uuid4().hex[:10]}{suffix}"
+            )
+            if temp_path.exists():
+                temp_path.unlink()
+            apply_command = build_loudnorm_apply_command(
+                target,
+                temp_path,
+                attempt_settings,
+                before_metrics,
+                sample_rate=before_probe.sample_rate or 48000,
+                duration_sec=duration,
+                has_video=before_probe.has_video,
+                ffmpeg=ffmpeg_bin,
+                output_format="mp4",
+            )
+            commands.append(tuple(apply_command))
+            apply_run = _run(
+                apply_command,
+                timeout=attempt_settings.timeout_sec,
+                env=env,
+                cwd=str(target.parent),
+            )
+            if not apply_run.ok:
+                return replace(
+                    base,
+                    status="error",
+                    reason="ffmpeg_failed",
+                    error=apply_run.error or "loudnorm apply failed",
+                    before=before_metrics,
+                    attempts=attempts,
+                    commands=tuple(commands),
+                )
+            after_probe = _probe_media(
+                ffprobe_bin, temp_path, timeout=attempt_settings.timeout_sec, env=env
+            )
+            verify_error = _verify_output(before_probe, after_probe, resolved_settings)
+            if verify_error is not None:
+                return replace(
+                    base,
+                    status="error",
+                    reason="verification_failed",
+                    error=verify_error,
+                    before=before_metrics,
+                    attempts=attempts,
+                    commands=tuple(commands),
+                    duration_after_sec=after_probe.duration_sec,
+                    frames_after=after_probe.frame_count,
+                )
+            after_metrics, measure_error, verify_command = _measure_ebur128(
+                ffmpeg_bin, temp_path, settings=resolved_settings, env=env
+            )
+            commands.append(tuple(verify_command))
+            if after_metrics is None:
+                return replace(
+                    base,
+                    status="error",
+                    reason="verification_measure_failed",
+                    error=measure_error or "output loudness measurement failed",
+                    before=before_metrics,
+                    attempts=attempts,
+                    commands=tuple(commands),
+                )
+            last_after = after_metrics
+            last_after_probe = after_probe
+            if (
+                _compliant(after_metrics, resolved_settings)
+                and after_probe.duration_sec is not None
+                and abs(after_probe.duration_sec - duration) <= resolved_settings.duration_tolerance_sec + 1e-6
+            ):
+                os.replace(temp_path, target)
+                temp_path = None
+                return replace(
+                    base,
+                    status="normalized",
+                    before=before_metrics,
+                    after=after_metrics,
+                    attempts=attempts,
+                    duration_after_sec=after_probe.duration_sec,
+                    frames_after=after_probe.frame_count,
+                    sample_rate=after_probe.sample_rate or before_probe.sample_rate,
+                    channels=after_probe.channels or before_probe.channels,
+                    commands=tuple(commands),
+                )
+            if temp_path.exists():
+                temp_path.unlink()
+            temp_path = None
+            if attempt >= resolved_settings.max_attempts:
+                break
+            # One corrective retry: nudge the target and/or true-peak margin
+            # based on the measured output before giving up.
+            next_settings = attempt_settings
+            after_lufs = _finite_float(after_metrics.integrated_lufs)
+            if after_lufs is not None:
+                delta = resolved_settings.target_lufs - after_lufs
+                if abs(delta) > 0.05:
+                    new_target = max(-70.0, min(-5.0, attempt_settings.target_lufs + delta))
+                    if abs(new_target - attempt_settings.target_lufs) > 1e-6:
+                        next_settings = replace(next_settings, target_lufs=new_target)
+            after_peak = _finite_float(after_metrics.true_peak_db)
+            if after_peak is not None and after_peak > resolved_settings.true_peak_db + 1e-6:
+                excess = after_peak - resolved_settings.true_peak_db
+                new_margin = min(10.0, attempt_settings.true_peak_margin_db + excess + 0.2)
+                next_settings = replace(next_settings, true_peak_margin_db=new_margin)
+            if next_settings == attempt_settings:
+                break
+            attempt_settings = next_settings
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+    return replace(
+        base,
+        status="error",
+        reason="loudness_target_not_met",
+        error=(
+            "output did not satisfy "
+            f"{resolved_settings.target_lufs:.1f}±{resolved_settings.tolerance_lu:.1f} LUFS / "
+            f"≤ {resolved_settings.true_peak_db:.1f} dBTP after {attempts} attempt(s)"
+        ),
+        before=before_metrics,
+        after=last_after,
+        attempts=attempts,
+        duration_after_sec=last_after_probe.duration_sec if last_after_probe else None,
+        frames_after=last_after_probe.frame_count if last_after_probe else None,
+        commands=tuple(commands),
+    )

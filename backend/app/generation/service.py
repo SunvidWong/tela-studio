@@ -14,7 +14,7 @@ import os
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -83,13 +83,19 @@ class PreparedSidecar:
     previous: bytes | None
     existed: bool
     service: GenerationService
+    audio_mastering: Mapping[str, Any] | None = None
+    extra_updates: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def result_updates(self) -> dict[str, Any]:
-        return {
+        updates = {
             "render_sidecar_path": self.path,
             "render_sidecar_sha256": self.sha256,
         }
+        updates.update(dict(self.extra_updates))
+        if self.audio_mastering is not None:
+            updates["audio_mastering"] = dict(self.audio_mastering)
+        return updates
 
     def rollback(self) -> None:
         """Restore the pre-write sidecar when the DB completion fails."""
@@ -290,7 +296,8 @@ class GenerationService:
         except OSError:
             existed = False
             previous = None
-        doc = self._sidecar_doc(render, job, result)
+        mastering = self._master_render_audio(render, job, result)
+        doc = self._sidecar_doc(render, job, result, audio_mastering=mastering)
         artifact = self._write_sidecar(path, doc)
         if artifact is None:
             raise SidecarError(f"sidecar writer returned no artifact for {path}")
@@ -312,7 +319,67 @@ class GenerationService:
             previous=previous,
             existed=existed,
             service=self,
+            audio_mastering=mastering,
         )
+
+    def _master_render_audio(
+        self,
+        render: Mapping[str, Any],
+        job: Job,
+        result: RenderResult,
+    ) -> dict[str, Any] | None:
+        """Master exported video audio to the project loudness target.
+
+        Runs inside the completion barrier (after a successful engine render,
+        before the sidecar write and the succeeded transition) so the final
+        output file, sidecar and job result all describe the same mastered
+        media.  Failures are recorded and never turn a successful render into
+        a failed job.
+        """
+        if not result.success:
+            return None
+        render_type = str(render.get("type") or "").lower()
+        if render_type and render_type != "video":
+            return None
+        if str(render.get("audio_mode") or "").lower() == AudioMode.NONE.value:
+            return {"status": "skipped", "reason": "audio_disabled"}
+        output = result.output_path
+        if not output:
+            return {"status": "skipped", "reason": "missing_output_path"}
+        target = Path(str(output))
+        if target.suffix.lower() not in (".mp4", ".mov") or not target.is_file():
+            return {"status": "skipped", "reason": "output_not_media_file"}
+        try:
+            from app.audio.mastering import AudioMasteringSettings, master_media_loudness
+
+            settings = AudioMasteringSettings.from_env(data_root=self.rt.settings.data_root)
+            outcome = master_media_loudness(
+                target,
+                settings=settings,
+                allowed_roots=[str(self.rt.settings.data_root)],
+            )
+            payload = outcome.to_dict()
+            if outcome.status == "error":
+                logger.warning(
+                    "audio loudness mastering failed for render %s (%s): %s",
+                    render.get("id"),
+                    outcome.reason,
+                    outcome.error,
+                )
+            return payload
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                "audio loudness mastering crashed for render %s: %s",
+                render.get("id"),
+                exc,
+            )
+            return {
+                "status": "error",
+                "reason": "mastering_exception",
+                "error": f"{type(exc).__name__}: {exc}",
+                "target_lufs": -16.0,
+                "true_peak_db": -1.0,
+            }
 
     @staticmethod
     def _sidecar_ready(path: str | os.PathLike, render_id: str, job_id: str) -> bool:
@@ -332,11 +399,16 @@ class GenerationService:
         )
 
     def _sidecar_doc(
-        self, render: Mapping[str, Any], job: Job, result: RenderResult
+        self,
+        render: Mapping[str, Any],
+        job: Job,
+        result: RenderResult,
+        *,
+        audio_mastering: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         meta = dict(result.metadata or {})
         entry = self.rt.engines.entries.get(render.get("engine") or "")
-        return {
+        doc = {
             "schema": "tela.render.sidecar/1",
             "render_id": render["id"],
             "version": render["version"],
@@ -372,6 +444,9 @@ class GenerationService:
             "created_at": render.get("created_at"),
             "completed_at": now_iso(),
         }
+        if audio_mastering is not None:
+            doc["audio_mastering"] = dict(audio_mastering)
+        return doc
 
     @staticmethod
     def _write_sidecar(
