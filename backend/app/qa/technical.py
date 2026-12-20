@@ -326,11 +326,15 @@ def run_technical(
 
         # Frame timestamps (used by frame count + timing checks)
         times, timing_error = ffmpeg.frame_times(tooling, video_path)
+        timing_error_kind = ffmpeg.error_kind(timing_error) if timing_error else None
         if timing_error:
             measurements.errors["frame_times"] = timing_error
         measurements.frame_times = times
-        measured_frames = len(times) if times else video.nb_frames
+        measured_frames = None if timing_error else (len(times) if times else video.nb_frames)
         measurements.frame_count = measured_frames
+        frame_count_source = (
+            "decoded" if times else ("declared_nb_frames" if measured_frames is not None else None)
+        )
         if times and effective_fps > 0:
             measurements.timing_anomalies = _analyze_frame_timing(times, effective_fps, thresholds)
 
@@ -339,7 +343,59 @@ def run_technical(
         expected_duration = spec.resolved_duration_sec()
         if expected_frames is None and expected_duration is not None and effective_fps > 0:
             expected_frames = round(expected_duration * effective_fps)
-        if measured_frames is None:
+        if timing_error and timing_error_kind == "failed":
+            error_text = ffmpeg.error_message(timing_error)
+            checks.append(
+                make_check(
+                    "frame_count",
+                    layer,
+                    "Frame count",
+                    QAStatus.FAIL,
+                    expected={"frame_count": expected_frames},
+                    actual={
+                        "frame_count": None,
+                        "declared_nb_frames": video.nb_frames,
+                        "error": error_text,
+                        "error_kind": timing_error_kind,
+                    },
+                    message=(
+                        f"frame count measurement failed: {error_text}; "
+                        f"declared nb_frames {video.nb_frames} is diagnostic only, not accepted as measured"
+                    ),
+                    hard_fail=True,
+                    details={
+                        "declared_nb_frames": video.nb_frames,
+                        "error_kind": timing_error_kind,
+                    },
+                )
+            )
+        elif timing_error:
+            error_text = ffmpeg.error_message(timing_error)
+            checks.append(
+                make_check(
+                    "frame_count",
+                    layer,
+                    "Frame count",
+                    QAStatus.WARN,
+                    expected={"frame_count": expected_frames},
+                    actual={
+                        "frame_count": None,
+                        "declared_nb_frames": video.nb_frames,
+                        "error": error_text,
+                        "error_kind": timing_error_kind,
+                    },
+                    message=(
+                        f"frame count measurement unavailable: {error_text}; "
+                        f"declared nb_frames {video.nb_frames} not verified"
+                    ),
+                    details={
+                        "declared_nb_frames": video.nb_frames,
+                        "error_kind": timing_error_kind,
+                        "optional": True,
+                    },
+                )
+            )
+        elif measured_frames is None:
             checks.append(
                 make_check(
                     "frame_count",
@@ -362,9 +418,13 @@ def run_technical(
                     actual={
                         "frame_count": measured_frames,
                         "declared_nb_frames": video.nb_frames,
+                        "source": frame_count_source,
                     },
                     message=f"no expected frame count; actual {measured_frames}",
-                    details={"declared_nb_frames": video.nb_frames},
+                    details={
+                        "declared_nb_frames": video.nb_frames,
+                        "source": frame_count_source,
+                    },
                 )
             )
         else:
@@ -381,6 +441,7 @@ def run_technical(
                         "frame_count": measured_frames,
                         "declared_nb_frames": video.nb_frames,
                         "delta": delta,
+                        "source": frame_count_source,
                     },
                     tolerance=thresholds.frame_count_tolerance,
                     message=(
@@ -389,22 +450,36 @@ def run_technical(
                         else f"expected {expected_frames} frames, got {measured_frames} (delta {delta:+d})"
                     ),
                     hard_fail=not count_ok,
-                    details={"declared_nb_frames": video.nb_frames},
+                    details={
+                        "declared_nb_frames": video.nb_frames,
+                        "source": frame_count_source,
+                    },
                 )
             )
 
         # 6. frame timing ----------------------------------------------------
         if timing_error:
+            failed = timing_error_kind == "failed"
+            error_text = ffmpeg.error_message(timing_error)
             checks.append(
                 make_check(
                     "frame_timing",
                     layer,
                     "Frame timing",
-                    QAStatus.WARN,
+                    QAStatus.FAIL if failed else QAStatus.WARN,
                     expected={"max_anomalies": thresholds.max_frame_timing_anomalies},
-                    actual={"error": timing_error},
-                    message=f"frame timestamps unavailable: {timing_error}",
-                    details={"optional": True},
+                    actual={
+                        "error": error_text,
+                        "error_kind": timing_error_kind,
+                        "declared_nb_frames": video.nb_frames,
+                    },
+                    message=(
+                        f"frame timing measurement failed: {error_text}"
+                        if failed
+                        else f"frame timestamps unavailable: {error_text}"
+                    ),
+                    hard_fail=failed,
+                    details={"optional": not failed, "error_kind": timing_error_kind},
                 )
             )
         elif len(times) < 2:

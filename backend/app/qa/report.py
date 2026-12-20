@@ -670,6 +670,7 @@ def _render_baseline(baseline: dict[str, Any]) -> str:
         badge_status = {
             "ok": "pass",
             "invalid": "fail",
+            "self_reference": "fail",
             "missing": "warn",
             "unverified": "warn",
         }.get(str(integrity_status), "skip")

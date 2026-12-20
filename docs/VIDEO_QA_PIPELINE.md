@@ -196,6 +196,7 @@ VLM rubric（`config.VLM_RUBRIC`，1–5 分，每個項目）：
 - 黑場／凍結／靜音各自列出偵測到的區段（起止秒數與長度），`timecode` 取第一個區段。
 - 無音軌時相關檢查為 `FAIL`（若 spec 期望有音軌）或 `SKIP`；spec 可設 `video.has_audio: false` 反過來驗證「不應有音軌」。
 - 若 ffmpeg 缺少某些 filter（舊版），該項以 `WARN` 標示工具不可用，不中斷其他檢查；若濾鏡程序已啟動但逾時／非零退出（含只印出部分結果），則丟棄部分輸出並判 `FAIL` 硬失敗。
+- 逐幀時間戳查詢（ffprobe `frame=best_effort_timestamp_time`／`pts_time`）逾時或非零退出時，同樣丟棄部分輸出並判 `frame_count`、`frame_timing` 硬 `FAIL`；此時不會拿容器聲明的 `nb_frames` 當成實測幀數（只在 `actual.declared_nb_frames` 作診斷）。無音軌影片在基線比較時，響度／true peak 因無值而為 `SKIP`（不會崩潰）。
 
 ### L2 結構對帳（events 表）
 
@@ -225,7 +226,7 @@ python -m app.qa render_v2.mp4 --expected expected.json --baseline baseline.json
 python -m app.qa render_v2.mp4 --expected expected.json --baseline baseline.json --reference master.mp4
 ```
 
-比較項目：`baseline_reference`（參考完整性）、`baseline_duration`、`baseline_frame_count`、`baseline_cut_count`、`baseline_loudness`、`baseline_true_peak`、`baseline_segments`；退化項集中在 `baseline.regressions[]` 與報告問題清單。基線 JSON 包含：`schema_version`、`created_at`、`video`（路徑／sha256／大小）、`reference`（可選，含路徑／sha256／大小）、`metrics`（duration、frame_count、fps、cut_count、integrated_lufs、true_peak_db、score、status 等）、`segments`（每段起訖）與 `segment_metrics`（每段 VMAF／PSNR）。**參考影片完整性**：儲存基線時記錄影片與參考影片的 SHA-256；比較時（預設引用基線記錄的舊片或 `--reference` 指定的檔）先驗證檔案摘要，若 CI 原地重渲染覆蓋舊路徑或參考母帶內容改變，`baseline_reference` 會判 `FAIL`（`baseline.regressions` 記 `reference_integrity`），`baseline_segments` 改為 `SKIP`，不會把同一支新片當舊片自比而給 PASS；無法驗證摘要（缺 sha256）也標 `WARN`/`SKIP`。`libvmaf` 不可用時略過 VMAF 並在 `baseline.notes` 註明，只用 PSNR；兩者皆不可用或找不到參考影片時該檢查為 `SKIP`／`WARN`（不是 PASS）。**請保留不可變的參考片**（基線影片／`--reference` 母帶不要原地覆寫；新渲染請另存路徑）。
+比較項目：`baseline_reference`（參考完整性）、`baseline_duration`、`baseline_frame_count`、`baseline_cut_count`、`baseline_loudness`、`baseline_true_peak`、`baseline_segments`；退化項集中在 `baseline.regressions[]` 與報告問題清單。基線 JSON 包含：`schema_version`、`created_at`、`video`（路徑／sha256／大小）、`reference`（可選，含路徑／sha256／大小）、`metrics`（duration、frame_count、fps、cut_count、integrated_lufs、true_peak_db、score、status 等）、`segments`（每段起訖）與 `segment_metrics`（每段 VMAF／PSNR）。**參考影片完整性與自比防護**：儲存基線時記錄影片與參考影片的 SHA-256；比較時（預設引用基線記錄的舊片或 `--reference` 指定的檔）先驗證檔案摘要，若 CI 原地重渲染覆蓋舊路徑或參考母帶內容改變，`baseline_reference` 會判 `FAIL`（`baseline.regressions` 記 `reference_integrity`），`baseline_segments` 改為 `SKIP`，不會把同一支新片當舊片自比而給 PASS；若 `--reference` 指向與被測影片相同路徑或相同內容，且無法用基線保存的摘要證明它是原片，會以 `reference_integrity.status=self_reference` 拒絕比較（`baseline_reference` `FAIL`、`baseline_segments` `SKIP`），不給自比 PASS；無法驗證摘要（缺 sha256）也標 `WARN`/`SKIP`。基線檔若為空（`metrics` 沒有任何可比數值）或欄位型別錯誤，`load_baseline` 直接視為輸入錯誤（CLI 退出碼 `2`），不會靜默通過。`libvmaf` 不可用時略過 VMAF 並在 `baseline.notes` 註明，只用 PSNR；兩者皆不可用或找不到參考影片時該檢查為 `SKIP`／`WARN`（不是 PASS）。**請保留不可變的參考片**（基線影片／`--reference` 母帶不要原地覆寫；新渲染請另存路徑，也不要把被測影片本身傳給 `--reference`）。
 
 ## 6. 可選依賴與 VLM 鉤子
 
@@ -273,7 +274,7 @@ python -m pytest -q tests/test_qa_*.py
 python -m pytest -q
 ```
 
-- 測試檔案：`test_qa_support.py`（lavfi 合成影片輔助）、`test_qa_technical.py`、`test_qa_structure.py`、`test_qa_spec.py`、`test_qa_report_baseline.py`、`test_qa_cli.py`、`test_qa_robustness.py`（PR #51 複核 P1 迴歸：切點幀容差、強制字幕來源、基線參考摘要、部分輸出失敗）。
+- 測試檔案：`test_qa_support.py`（lavfi 合成影片輔助）、`test_qa_technical.py`、`test_qa_structure.py`、`test_qa_spec.py`、`test_qa_report_baseline.py`、`test_qa_cli.py`、`test_qa_robustness.py`（PR #51 複核 P1 迴歸：切點幀容差、強制字幕來源、基線參考摘要、部分輸出失敗）、`test_qa_round2.py`（第二輪 N1 無音軌基線／空基線、N2 顯式參考自比拒絕、N3 逐幀查詢失敗硬 FAIL）。
 - 全部媒體素材由 `ffmpeg -f lavfi`（`testsrc2`／`testsrc`／`mandelbrot`／`sine`／`anullsrc` 等）現場合成，**不依賴外部素材**；每段 2–6 秒、`ultrafast` 編碼，整套約 15–20 秒。
 - 沒有 ffmpeg／ffprobe 的環境，所有需要真實媒體的測試以 `@real_ffmpeg`（`pytest.mark.skipif`）跳過；純邏輯測試（schema 驗證、文字相似度／WER、SRT／ASS 解析、spec adapter、CLI 錯誤路徑）仍會執行。
 - 測試不需要 `scenedetect`、`faster-whisper`、VLM API key 或網路；VLM 以注入 fake reviewer 測試，ASR 以注入 fake transcriber 測試。
@@ -287,7 +288,7 @@ python -m pytest -q
 - **VLM 複核**：僅影子建議，永不作為硬門檻；外送需明確 `--vlm-review` 與 API key；沒有實作 provider 白名單／預算控制（與 backend `app/providers` 的正式路由分開，屬 CLI 審片輔助）。
 - **轉場**：自動偵測只驗證硬切；fade／dissolve／wipe 等柔轉場列 `WARN` 待人工。
 - **基線 VMAF／PSNR 與參考片**：需要參考影片與 ffmpeg `libvmaf`／`psnr` filter；VMAF 計算對長片較慢，每段最多 `max_metric_segments`（預設 8）段，超出時改等分取樣；解析度不同時參考影片會縮放到當前影片尺寸再比對。基線/參考影片請保存為不可變檔案（每次渲染用新路徑），否則內容一變就會被 SHA-256 檢查判為基線失效；`libvmaf`／`psnr` 已啟動但程序失敗（逾時／非零退出）時不接受部分分數，該段記為指標失敗而非 PASS。
-- **程序失敗與部分輸出**：ffmpeg 濾鏡程序一旦啟動但逾時／非零退出，即使 stderr 已印出部分切點、黑場、靜音或分數，也會丟棄部分結果並回報錯誤；可選濾鏡本身不存在才算 `unavailable`（可降級 WARN），已啟動的必檢任務在回退耗盡後為硬失敗（非 0 退出碼）。
+- **程序失敗與部分輸出**：ffmpeg 濾鏡或 ffprobe 逐幀查詢程序一旦啟動但逾時／非零退出，即使已印出部分切點、黑場、靜音、分數或時間戳，也會丟棄部分結果並回報錯誤；可選濾鏡本身不存在才算 `unavailable`（可降級 WARN），已啟動的必檢任務（含逐幀查詢的 `frame_count`／`frame_timing`）在回退耗盡後為硬失敗（非 0 退出碼）。
 - **時間碼**：報告統一使用 `HH:MM:SS.mmm`；切點幀數僅由偵測 fps 換算，不處理 drop-frame timecode 或 VFR 變動幀率剪輯（VFR 會被 `frame_timing` 判異常，需在 spec 調整或視為已知限制）。
 - **Windows 路徑**：與 repo 其他工具一致，Windows 執行時暫存與輸出請放 `<tela-root>`（例如 `--out-dir <tela-root>\qa\EP01`），不要輸出到 `C:`。
 - 本工具是**成片驗收**，不取代 Q0–Q3 人工審核關卡，也不改動 delivery gates / reviews 流程；報告與基線可作為交付前／CI 的自動化品質閘門與回歸證據。

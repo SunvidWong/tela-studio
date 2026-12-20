@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -186,6 +187,44 @@ def load_baseline(path: str | Path) -> dict[str, Any]:
     version = data.get("schema_version", config.BASELINE_SCHEMA_VERSION)
     if version != config.BASELINE_SCHEMA_VERSION:
         raise QAError(f"unsupported baseline schema_version {version!r} in {source}")
+    for key in ("video", "reference"):
+        if key in data and data[key] is not None and not isinstance(data[key], dict):
+            raise QAError(f"invalid baseline file {source}: {key} must be an object or null")
+    for key in ("segments", "segment_metrics"):
+        if key in data:
+            value = data[key]
+            if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+                raise QAError(f"invalid baseline file {source}: {key} must be a list of objects")
+    metrics = data["metrics"]
+    numeric_keys = ("duration_sec", "integrated_lufs", "true_peak_db", "fps", "score")
+    int_keys = ("frame_count", "cut_count", "hard_failures", "warnings")
+    for key in numeric_keys:
+        value = metrics.get(key)
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+        ):
+            raise QAError(f"invalid baseline file {source}: metric {key!r} must be a finite number")
+    for key in int_keys:
+        value = metrics.get(key)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            raise QAError(f"invalid baseline file {source}: metric {key!r} must be an integer")
+    status = metrics.get("status")
+    if status is not None and not isinstance(status, str):
+        raise QAError(f"invalid baseline file {source}: metric 'status' must be a string")
+    comparable = (
+        "duration_sec",
+        "frame_count",
+        "cut_count",
+        "integrated_lufs",
+        "true_peak_db",
+    )
+    if not any(metrics.get(key) is not None for key in comparable):
+        raise QAError(
+            f"invalid baseline file {source}: no comparable metrics "
+            f"(need at least one of {', '.join(comparable)})"
+        )
     return data
 
 
@@ -272,7 +311,11 @@ def _compare_scalar_metrics(
             message_pass=f"duration unchanged within ±{dur_tol:.3f}s (delta {dur_delta:+.4f}s)"
             if dur_delta is not None
             else "duration matches",
-            message_fail=f"duration regressed by {dur_delta:+.4f}s (tolerance ±{dur_tol:.3f}s)",
+            message_fail=(
+                f"duration regressed by {dur_delta:+.4f}s (tolerance ±{dur_tol:.3f}s)"
+                if dur_delta is not None
+                else "duration unavailable in baseline or current run"
+            ),
             thresholds=thresholds,
             regressions=regressions,
             metric_key="duration_sec",
@@ -292,7 +335,11 @@ def _compare_scalar_metrics(
             delta=frame_delta,
             is_regression=frame_delta is not None and abs(frame_delta) > frame_tol,
             message_pass=f"frame count unchanged (delta {frame_delta:+d})" if frame_delta is not None else "frame count matches",
-            message_fail=f"frame count regressed by {frame_delta:+d} (tolerance ±{frame_tol})",
+            message_fail=(
+                f"frame count regressed by {frame_delta:+d} (tolerance ±{frame_tol})"
+                if frame_delta is not None
+                else "frame count unavailable in baseline or current run"
+            ),
             thresholds=thresholds,
             regressions=regressions,
             metric_key="frame_count",
@@ -312,7 +359,11 @@ def _compare_scalar_metrics(
             delta=cut_delta,
             is_regression=cut_delta is not None and abs(cut_delta) > cut_tol,
             message_pass=f"cut count unchanged (delta {cut_delta:+d})" if cut_delta is not None else "cut count matches",
-            message_fail=f"cut count changed by {cut_delta:+d} (tolerance ±{cut_tol})",
+            message_fail=(
+                f"cut count changed by {cut_delta:+d} (tolerance ±{cut_tol})"
+                if cut_delta is not None
+                else "cut count unavailable in baseline or current run"
+            ),
             thresholds=thresholds,
             regressions=regressions,
             metric_key="cut_count",
@@ -334,7 +385,11 @@ def _compare_scalar_metrics(
             message_pass=f"loudness unchanged within ±{lufs_tol:.1f} LU (delta {lufs_delta:+.2f} LU)"
             if lufs_delta is not None
             else "loudness matches",
-            message_fail=f"loudness regressed by {lufs_delta:+.2f} LU (tolerance ±{lufs_tol:.1f} LU)",
+            message_fail=(
+                f"loudness regressed by {lufs_delta:+.2f} LU (tolerance ±{lufs_tol:.1f} LU)"
+                if lufs_delta is not None
+                else "loudness unavailable in baseline or current run"
+            ),
             thresholds=thresholds,
             regressions=regressions,
             metric_key="integrated_lufs",
@@ -356,7 +411,11 @@ def _compare_scalar_metrics(
             message_pass=f"true peak unchanged (delta {tp_delta:+.2f} dB)"
             if tp_delta is not None
             else "true peak matches",
-            message_fail=f"true peak increased by {tp_delta:+.2f} dB (tolerance +{tp_tol:.1f} dB)",
+            message_fail=(
+                f"true peak increased by {tp_delta:+.2f} dB (tolerance +{tp_tol:.1f} dB)"
+                if tp_delta is not None
+                else "true peak unavailable in baseline or current run"
+            ),
             thresholds=thresholds,
             regressions=regressions,
             metric_key="true_peak_db",
@@ -498,7 +557,29 @@ def _compare_segments(
     else:
         actual_reference_sha = file_sha256(chosen_reference)
         info["reference_integrity"]["actual_sha256"] = actual_reference_sha
-        if expected_reference_sha:
+        reference_resolved = Path(chosen_reference).resolve()
+        current_resolved = Path(current_video_path).resolve()
+        same_path = reference_resolved == current_resolved
+        current_video_sha = actual_reference_sha if same_path else file_sha256(current_video_path)
+        same_content = bool(
+            actual_reference_sha and current_video_sha and actual_reference_sha == current_video_sha
+        )
+        proof_sha = expected_reference_sha
+        if proof_sha is None and not (
+            isinstance(baseline_reference_path, str) and baseline_reference_path
+        ):
+            proof_sha = baseline_video_sha if isinstance(baseline_video_sha, str) else None
+        if (
+            reference_kind == "explicit_reference"
+            and (same_path or same_content)
+            and (not proof_sha or actual_reference_sha != proof_sha)
+        ):
+            integrity_status = "self_reference"
+            integrity_message = (
+                "refusing baseline comparison: --reference resolves to the same file/content as the "
+                "current video and baseline has no matching stored checksum to prove it is the original"
+            )
+        elif expected_reference_sha:
             if actual_reference_sha != expected_reference_sha:
                 integrity_status = "invalid"
                 integrity_message = (
@@ -512,18 +593,21 @@ def _compare_segments(
         elif integrity_required:
             integrity_status = "unverified"
             integrity_message = "baseline reference checksum unavailable; cannot verify reference integrity"
+        elif proof_sha and actual_reference_sha == proof_sha:
+            integrity_status = "ok"
+            integrity_message = "explicit reference matches stored baseline video checksum"
         else:
             integrity_status = "ok"
             integrity_message = "explicit reference supplied; baseline has no stored reference checksum to verify"
     info["reference_integrity"]["status"] = integrity_status
     info["reference_integrity"]["message"] = integrity_message
-    if integrity_status in ("missing", "invalid", "unverified"):
+    if integrity_status in ("missing", "invalid", "unverified", "self_reference"):
         notes.append(integrity_message)
 
     if integrity_status == "ok":
         integrity_status_for_check = QAStatus.PASS
         integrity_hard = False
-    elif integrity_status == "invalid":
+    elif integrity_status in ("invalid", "self_reference"):
         integrity_status_for_check = (
             QAStatus.FAIL if thresholds.baseline_fail_on_regression else QAStatus.WARN
         )
@@ -531,7 +615,7 @@ def _compare_segments(
     else:
         integrity_status_for_check = QAStatus.WARN
         integrity_hard = False
-    if integrity_status == "invalid":
+    if integrity_status in ("invalid", "self_reference"):
         regressions.append(
             {
                 "metric": "reference_integrity",

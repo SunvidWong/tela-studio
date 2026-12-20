@@ -385,7 +385,22 @@ def frame_times(tooling: Tooling, path: str, *, timeout: float | None = None) ->
     """Return decoded video frame timestamps (seconds) or a structured error."""
 
     if not tooling.ffprobe_available:
-        return [], "ffprobe not found"
+        return [], f"{_UNAVAILABLE_PREFIX}ffprobe not found"
+
+    def _parse_times(text: str) -> list[float]:
+        parsed: list[float] = []
+        for line in text.splitlines():
+            token = line.strip().strip(",")
+            if not token or token.upper() == "N/A":
+                continue
+            try:
+                value = float(token)
+            except ValueError:
+                continue
+            if math.isfinite(value):
+                parsed.append(value)
+        return parsed
+
     for field_name in ("best_effort_timestamp_time", "pts_time"):
         cmd = [
             str(tooling.ffprobe),
@@ -401,18 +416,9 @@ def frame_times(tooling: Tooling, path: str, *, timeout: float | None = None) ->
         ]
         result = tooling.run(cmd, timeout=timeout or 120.0)
         if not result.ok:
-            return [], result.tail() or result.error or "ffprobe frame query failed"
-        times: list[float] = []
-        for line in result.stdout.splitlines():
-            token = line.strip().strip(",")
-            if not token or token.upper() == "N/A":
-                continue
-            try:
-                value = float(token)
-            except ValueError:
-                continue
-            if math.isfinite(value):
-                times.append(value)
+            partial_count = len(_parse_times(result.stdout))
+            return [], process_failure(result, "ffprobe frame query", partial_count=partial_count)
+        times = _parse_times(result.stdout)
         if times:
             return times, None
     return [], None
