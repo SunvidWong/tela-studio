@@ -20,7 +20,7 @@ from .base import (
     RenderSpec,
     Tri,
 )
-from .refs import summarize_ref
+from .refs import summarize_ref, summarize_sampling
 
 # fail_on(spec, attempt_number) -> error message or None
 FailPolicy = Callable[[RenderSpec, int], "str | None"]
@@ -174,6 +174,7 @@ class MockEngine:
         os.replace(part, video)  # video appears atomically
         spec_doc = spec.to_dict()
         spec_doc["refs"] = [summarize_ref(ref) for ref in spec.refs]
+        spec_doc["sampling"] = summarize_sampling(spec_doc.get("sampling") or {})
         sidecar_doc = {
             **meta,
             "complete": True,

@@ -22,7 +22,7 @@ from app.core import events
 from app.core.auth import Principal
 from app.core.errors import Error
 from app.engine.base import AudioMode, CancelToken, RenderResult, RenderSpec
-from app.engine.refs import RefError, materialize_refs
+from app.engine.refs import RefError, materialize_refs, materialize_sampling
 from app.jobs.gpu import RENDER_TAG, LeaseRequest
 from app.jobs.models import (
     TERMINAL,
@@ -1043,6 +1043,17 @@ class GenerationService:
                 fields=["refs"],
                 reason=str(exc),
             ) from None
+        try:
+            sampling_tokens, stored_sampling = materialize_sampling(
+                sampling, root=self.rt.output_dir / "refs"
+            )
+        except RefError as exc:
+            raise Error(
+                "invalid_input",
+                422,
+                fields=["sampling"],
+                reason=str(exc),
+            ) from None
         if seed is None:
             seed = int(hashlib.sha256(render_id.encode()).hexdigest()[:8], 16)
         vram_mb, gpu_mode, preemptible = self._gpu_fields(render_type, gpu)
@@ -1071,7 +1082,7 @@ class GenerationService:
             audio=AudioMode(audio_mode),
             audio_path=audio_path if audio_mode == AudioMode.PATH.value else None,
             lora=tuple((item.name, item.weight) for item in lora),
-            sampling=dict(sampling or {}),
+            sampling=sampling_tokens,
             checkpoint=checkpoint,
             preset=preset,
             output_dir=str(self.rt.output_dir),
@@ -1136,7 +1147,7 @@ class GenerationService:
                 preset,
                 json.dumps(lora_doc),
                 int(bool(lora_specified)),
-                json.dumps(dict(sampling or {})),
+                json.dumps(stored_sampling),
                 json.dumps(stored_refs),
                 provider,
                 model,
