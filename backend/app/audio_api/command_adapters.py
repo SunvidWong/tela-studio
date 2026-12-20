@@ -433,6 +433,7 @@ class _CommandAudioBase:
                 "TELA_ADAPTER_CAPABILITY": self.capability,
                 "TELA_ADAPTER_PROVIDER": self.config.provider_id,
                 "TELA_ADAPTER_MODEL": self.config.model,
+                "TELA_ADAPTER_TIMEOUT": f"{float(self.config.timeout):g}",
                 "TELA_ADAPTER_OUT_PATH": str(out_path),
                 "TELA_ADAPTER_OUT_DIR": str(run_dir),
                 "TELA_ADAPTER_REQUEST_JSON": str(request_path),

@@ -38,8 +38,20 @@ Environment variables (all optional):
 ``TELA_COMFYUI_SFX_SIGMA_SHIFT``    MOSS flow shift (default 5.0)
 ``TELA_COMFYUI_TTS_MODEL_VARIANT``  Qwen3-TTS variant (default ``local:Qwen3-TTS-12Hz-1.7B-VoiceDesign``)
 ``TELA_COMFYUI_TTS_RUNTIME_MODE``   ``shared`` (default) / ``main`` / ``dedicated``
-``TELA_COMFYUI_TTS_VOICE_INSTRUCTION`` voice-design instruction for TTS/voice design
+``TELA_COMFYUI_TTS_VOICE_INSTRUCTION`` default voice-design instruction for TTS
+``TELA_COMFYUI_TTS_VOICE_MAP``      JSON file (or inline JSON) mapping ``voice_id`` / ``speaker``
+                                    to ``{"instruction": ..., "seed": ..., "language": ...}``
+                                    (``TELA_TTS_VOICE_MAP`` is accepted as an alias)
 ``TELA_COMFYUI_TTS_DESIGN_TEXT``    reference sentence used for ``voice_design``
+``TELA_COMFYUI_ALLOW_REMOTE``       set ``1`` to allow a non-loopback ``TELA_COMFYUI_URL``
+                                    (``TELA_AUDIO_ALLOW_ONLINE=1`` is accepted as an alias)
+``TELA_ADAPTER_TIMEOUT``            adapter command timeout (set by Tela); the wait budget is
+                                    clamped to ``timeout - 30s`` so a run can still cancel the
+                                    ComfyUI prompt before Tela kills the bridge
+``TELA_FFMPEG_TIMEOUT``             ffmpeg transcode timeout in seconds (default 300)
+
+Only loopback ComfyUI endpoints (``127.0.0.1`` / ``localhost`` / ``::1``) are accepted
+unless ``TELA_COMFYUI_ALLOW_REMOTE=1`` is set, mirroring Tela's egress gate.
 """
 
 from __future__ import annotations
@@ -49,7 +61,7 @@ import json
 import os
 import random
 import shutil
-import struct
+import signal
 import subprocess
 import sys
 import time
@@ -57,11 +69,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import wave
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any
 
 DEFAULT_SERVER = "http://127.0.0.1:8188"
 DEFAULT_TIMEOUT = 1500.0
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+ADAPTER_TIMEOUT_MARGIN = 30.0
+MIN_WAIT_TIMEOUT = 5.0
+FFMPEG_TIMEOUT_DEFAULT = 300.0
+CANCEL_TIMEOUT = 5.0
+DEFAULT_TTS_INSTRUCTION = (
+    "A clear, friendly, natural voice, close and front-centered to the microphone."
+)
 
 MUSIC_UNET = r"H3\minimax_music3_dit_fp16.safetensors"
 MUSIC_CLIP = "minimax_music3_text_encoder_pruned_int8_convrot.safetensors"
@@ -108,12 +129,44 @@ EXIT_OUTPUT_ERROR = 4
 
 
 class BridgeError(RuntimeError):
-    """Expected failure that is reported to the adapter stderr log."""
+    """Expected failure reported to the adapter stderr log (exit 2 by default)."""
+
+    exit_code = EXIT_REQUEST_ERROR
+
+    def __init__(self, message: str, *, exit_code: int | None = None):
+        super().__init__(message)
+        if exit_code is not None:
+            self.exit_code = exit_code
+
+
+class ComfyError(BridgeError):
+    """ComfyUI transport / queue / status failure (exit 3)."""
+
+    exit_code = EXIT_COMFY_ERROR
+
+
+class OutputError(BridgeError):
+    """Audio download / transcode / output validation failure (exit 4)."""
+
+    exit_code = EXIT_OUTPUT_ERROR
+
+
+class BridgeCancelled(ComfyError):
+    """Bridge interrupted by a signal; the ComfyUI prompt is cancelled."""
+
+
+class BridgeTimeout(ComfyError):
+    """Bridge wait budget expired; the ComfyUI prompt is cancelled."""
 
 
 # ---------------------------------------------------------------------------
 # request / option helpers
 # ---------------------------------------------------------------------------
+
+
+def _env_flag(name: str) -> bool:
+    raw = os.environ.get(name)
+    return raw is not None and raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _env_float(name: str, default: float) -> float:
@@ -136,7 +189,7 @@ def _env_int(name: str, default: int) -> int:
         raise BridgeError(f"{name} must be an integer, got {raw!r}") from exc
 
 
-def _env_str(name: str, default: str) -> str:
+def _env_str(name: str, default: str | None = None) -> str | None:
     raw = os.environ.get(name)
     return raw if raw is not None and raw.strip() else default
 
@@ -196,6 +249,193 @@ def load_request(path: str | None, *, use_stdin: bool) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise BridgeError("request JSON must be an object")
     return data
+
+
+def validate_server(raw: str | None) -> str:
+    """Validate the ComfyUI base URL; loopback only unless explicitly allowed."""
+
+    text = (raw or "").strip()
+    if not text:
+        raise BridgeError("ComfyUI server URL is empty")
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError as exc:
+        raise BridgeError(f"invalid ComfyUI server URL {text!r}: {exc}") from exc
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise BridgeError(
+            f"ComfyUI server URL must be http(s) with a host, got {text!r}"
+        )
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise BridgeError(
+            "ComfyUI server URL must not contain credentials, query or fragment"
+        )
+    host = parts.hostname.lower()
+    if host not in LOOPBACK_HOSTS and not (
+        _env_flag("TELA_COMFYUI_ALLOW_REMOTE") or _env_flag("TELA_AUDIO_ALLOW_ONLINE")
+    ):
+        raise BridgeError(
+            f"ComfyUI host {host!r} is not loopback; set TELA_COMFYUI_ALLOW_REMOTE=1 "
+            "(or TELA_AUDIO_ALLOW_ONLINE=1) to allow remote data egress"
+        )
+    return text.rstrip("/")
+
+
+def load_voice_map(raw: str | None) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Load a voice map: a JSON file path or inline JSON ``{voice_id: {...}}``."""
+
+    if raw is None or not raw.strip():
+        return {}, None
+    text = raw.strip()
+    source: str | None
+    if text.startswith("{"):
+        source = "inline"
+        payload = text
+    else:
+        path = Path(text)
+        source = str(path)
+        if not path.is_file():
+            raise BridgeError(f"voice map file not found: {text}")
+        try:
+            payload = path.read_text(encoding="utf8")
+        except OSError as exc:
+            raise BridgeError(f"voice map file is not readable: {exc}") from exc
+    try:
+        data = json.loads(payload)
+    except ValueError as exc:
+        raise BridgeError(f"voice map is not valid JSON: {exc}") from exc
+    if not isinstance(data, Mapping):
+        raise BridgeError("voice map must be a JSON object keyed by voice_id or speaker")
+    entries: dict[str, dict[str, Any]] = {}
+    for key, value in data.items():
+        if not isinstance(key, str) or not key.strip() or not isinstance(value, Mapping):
+            raise BridgeError("voice map entries must be objects keyed by non-empty strings")
+        entry: dict[str, Any] = {}
+        instruction = value.get("instruction")
+        if instruction is not None:
+            if not isinstance(instruction, str):
+                raise BridgeError(f"voice map {key!r} instruction must be a string")
+            if instruction.strip():
+                entry["instruction"] = instruction.strip()
+        seed = value.get("seed")
+        if seed is not None:
+            if isinstance(seed, bool):
+                raise BridgeError(f"voice map {key!r} seed must be an integer")
+            try:
+                entry["seed"] = int(seed)
+            except (TypeError, ValueError) as exc:
+                raise BridgeError(
+                    f"voice map {key!r} seed must be an integer"
+                ) from exc
+            if entry["seed"] <= 0:
+                raise BridgeError(f"voice map {key!r} seed must be positive")
+        language = value.get("language")
+        if language is not None:
+            if not isinstance(language, str):
+                raise BridgeError(f"voice map {key!r} language must be a string")
+            if language.strip():
+                entry["language"] = language.strip()
+        entries[key.strip()] = entry
+    return entries, source
+
+
+def resolve_tts_voice(
+    request: Mapping[str, Any],
+    *,
+    voice_map: Mapping[str, Mapping[str, Any]] | None = None,
+    voice_map_source: str | None = None,
+    voice_instruction: str | None = None,
+    default_seed: int | None = None,
+) -> dict[str, Any]:
+    """Resolve the per-request voice from ``voice_id`` / ``speaker`` + voice map.
+
+    Falls back to the configured default instruction/seed and records a warning
+    when a ``voice_id``/``speaker`` is present but missing from the map.
+    """
+
+    voice_id = str(request.get("voice_id") or "").strip() or None
+    speaker = str(request.get("speaker") or "").strip() or None
+    entries = voice_map or {}
+    entry: Mapping[str, Any] | None = None
+    resolved_by = "default"
+    if voice_id and voice_id in entries:
+        entry = entries[voice_id]
+        resolved_by = "voice_id"
+    elif speaker and speaker in entries:
+        entry = entries[speaker]
+        resolved_by = "speaker"
+    warning: str | None = None
+    if entry is None and (voice_id or speaker) and entries:
+        warning = (
+            f"voice {voice_id or speaker!r} not found in voice map; "
+            "using the default instruction/seed"
+        )
+    elif entry is None and (voice_id or speaker) and voice_map_source is None:
+        warning = (
+            f"no voice map configured for voice {voice_id or speaker!r}; "
+            "all characters share the default instruction/seed"
+        )
+    instruction = ""
+    if entry is not None:
+        instruction = str(entry.get("instruction") or "").strip()
+    if not instruction:
+        instruction = (
+            (voice_instruction or "").strip()
+            or _env_str("TELA_COMFYUI_TTS_VOICE_INSTRUCTION")
+            or _env_str("TELA_TTS_VOICE_INSTRUCTION")
+            or DEFAULT_TTS_INSTRUCTION
+        )
+    seed: int | None = None
+    if entry is not None and entry.get("seed") is not None:
+        seed = int(entry["seed"])
+    if seed is None:
+        if default_seed is not None and default_seed > 0:
+            seed = int(default_seed)
+        else:
+            raw_seed = _env_str("TELA_COMFYUI_SEED")
+            seed = _env_int("TELA_COMFYUI_SEED", 0) if raw_seed else 12345
+            if seed <= 0:
+                seed = 12345
+    language = entry.get("language") if entry is not None else None
+    return {
+        "voice_id": voice_id,
+        "speaker": speaker,
+        "resolved_by": resolved_by,
+        "instruction": instruction[:1000],
+        "seed": int(seed),
+        "language": language,
+        "warning": warning,
+        "voice_map_source": voice_map_source,
+    }
+
+
+def compute_wait_timeout(requested: float | None) -> float:
+    """Effective wait budget for one ComfyUI prompt.
+
+    ``TELA_ADAPTER_TIMEOUT`` (set by Tela's command adapter) is respected with a
+    30s margin so the bridge times out and cancels the ComfyUI prompt *before*
+    Tela terminates the bridge process tree.  Never smaller than 5s; an explicit
+    ``--timeout`` only ever lowers the budget, never exceeds the adapter timeout.
+    """
+
+    base: float
+    if requested is not None:
+        base = float(requested)
+    else:
+        base = _env_float("TELA_COMFYUI_TIMEOUT", DEFAULT_TIMEOUT)
+    adapter_raw = os.environ.get("TELA_ADAPTER_TIMEOUT")
+    if adapter_raw is not None and adapter_raw.strip():
+        try:
+            adapter_timeout = float(adapter_raw)
+        except ValueError as exc:
+            raise BridgeError(
+                f"TELA_ADAPTER_TIMEOUT must be a number, got {adapter_raw!r}"
+            ) from exc
+        if adapter_timeout > 0:
+            allowed = max(MIN_WAIT_TIMEOUT, adapter_timeout - ADAPTER_TIMEOUT_MARGIN)
+            base = min(base, allowed)
+    if base <= 0:
+        raise BridgeError("wait timeout must be positive")
+    return max(1.0, base)
 
 
 def build_music_workflow(
@@ -396,17 +636,29 @@ def build_tts_workflow(
     voice_instruction: str | None = None,
     design_text: str | None = None,
     prefix: str = "audio/tela-tts",
+    voice_map: Mapping[str, Mapping[str, Any]] | None = None,
+    voice_map_source: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build the Qwen3-TTS VoiceDesign API workflow.
 
-    ``tts`` speaks ``request["text"]`` with a designed voice (the design
-    instruction comes from ``TELA_COMFYUI_TTS_VOICE_INSTRUCTION`` or the
-    request ``description``).  ``voice_design`` speaks a fixed reference
-    sentence described by ``request["description"]``.
+    ``tts`` resolves the voice from ``request["voice_id"]`` / ``request["speaker"]``
+    against ``voice_map`` (falling back to the configured default instruction and
+    recording a warning); ``voice_design`` speaks a fixed reference sentence
+    described by ``request["description"]``.
     """
 
+    voice_meta: dict[str, Any] = {
+        "voice_id": None,
+        "speaker": None,
+        "voice_resolved_by": "descriptor",
+        "voice_warning": None,
+        "voice_map_source": voice_map_source,
+    }
     if capability == "voice_design":
         instruction = str(request.get("description") or "").strip()
+        extra = [str(request.get(key) or "").strip() for key in ("role", "style")]
+        if extra:
+            instruction = ", ".join(part for part in [instruction, *extra] if part)
         text = (
             str(design_text or "").strip()
             or _env_str("TELA_COMFYUI_TTS_DESIGN_TEXT", TTS_DESIGN_TEXT)
@@ -414,20 +666,28 @@ def build_tts_workflow(
         if not instruction:
             raise BridgeError("voice_design request requires a description")
         raw_language = request.get("language")
+        effective_seed = int(seed)
     else:
         text = str(request.get("text") or "").strip()
         if not text:
             raise BridgeError("tts request requires text")
-        instruction = (
-            voice_instruction
-            or _env_str(
-                "TELA_COMFYUI_TTS_VOICE_INSTRUCTION",
-                "",
-            )
-            or str(request.get("description") or "").strip()
-            or "A clear, friendly, natural voice, close and front-centered to the microphone."
+        voice = resolve_tts_voice(
+            request,
+            voice_map=voice_map,
+            voice_map_source=voice_map_source,
+            voice_instruction=voice_instruction,
+            default_seed=seed,
         )
-        raw_language = request.get("language")
+        instruction = voice["instruction"]
+        effective_seed = int(voice["seed"])
+        raw_language = voice["language"] or request.get("language")
+        voice_meta = {
+            "voice_id": voice["voice_id"],
+            "speaker": voice["speaker"],
+            "voice_resolved_by": voice["resolved_by"],
+            "voice_warning": voice["warning"],
+            "voice_map_source": voice_map_source,
+        }
     language = _language_label(raw_language)
     variant = model_variant or _env_str(
         "TELA_COMFYUI_TTS_MODEL_VARIANT", TTS_MODEL_VARIANT
@@ -467,7 +727,7 @@ def build_tts_workflow(
             "inputs": {
                 "TTS_engine": ["1", 0],
                 "reference_text": text,
-                "seed": int(seed),
+                "seed": int(effective_seed),
                 "voice_instruction": instruction[:1000],
             },
         },
@@ -483,11 +743,12 @@ def build_tts_workflow(
     meta = {
         "workflow": "qwen3_tts_voicedesign",
         "capability": capability,
-        "seed": int(seed),
+        "seed": int(effective_seed),
         "language": language,
         "voice_instruction": instruction[:1000],
         "model_files": {"qwen3_tts": variant},
         "runtime_mode": runtime_label,
+        **voice_meta,
     }
     return workflow, meta
 
@@ -503,7 +764,8 @@ def http_post_json(url: str, payload: Mapping[str, Any], timeout: float = 60.0) 
         url, data=data, headers={"Content-Type": "application/json"}, method="POST"
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf8"))
+        body = response.read().decode("utf8").strip()
+    return json.loads(body) if body else None
 
 
 def http_get_json(url: str, timeout: float = 60.0) -> Any:
@@ -530,19 +792,19 @@ def submit_prompt(
         )
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf8", "replace")[:2000]
-        raise BridgeError(f"ComfyUI rejected the prompt (HTTP {exc.code}): {detail}") from exc
+        raise ComfyError(f"ComfyUI rejected the prompt (HTTP {exc.code}): {detail}") from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise BridgeError(f"ComfyUI request failed: {exc}") from exc
+        raise ComfyError(f"ComfyUI request failed: {exc}") from exc
     if not isinstance(response, dict):
-        raise BridgeError("ComfyUI /prompt returned a non-object response")
+        raise ComfyError("ComfyUI /prompt returned a non-object response")
     if response.get("node_errors"):
-        raise BridgeError(
+        raise ComfyError(
             "ComfyUI node errors: "
             + json.dumps(response["node_errors"], ensure_ascii=True)[:1500]
         )
     prompt_id = response.get("prompt_id")
     if not isinstance(prompt_id, str) or not prompt_id:
-        raise BridgeError("ComfyUI /prompt did not return a prompt_id")
+        raise ComfyError("ComfyUI /prompt did not return a prompt_id")
     return prompt_id
 
 
@@ -560,7 +822,7 @@ def wait_for_history(
     last_error: str | None = None
     while True:
         if monotonic() >= deadline:
-            raise BridgeError(
+            raise BridgeTimeout(
                 f"timed out after {timeout:.0f}s waiting for ComfyUI prompt {prompt_id}"
                 + (f" ({last_error})" if last_error else "")
             )
@@ -573,14 +835,14 @@ def wait_for_history(
         if isinstance(history, dict) and prompt_id in history:
             entry = history[prompt_id]
             if not isinstance(entry, dict):
-                raise BridgeError("ComfyUI history entry is not an object")
+                raise ComfyError("ComfyUI history entry is not an object")
             status = entry.get("status")
             status_str = ""
             if isinstance(status, dict):
                 status_str = str(status.get("status_str") or "")
                 if status_str == "error":
                     message = json.dumps(status.get("messages", []), ensure_ascii=True)[:1500]
-                    raise BridgeError(f"ComfyUI prompt failed: {message}")
+                    raise ComfyError(f"ComfyUI prompt failed: {message}")
                 if status.get("completed") is False or (
                     status_str and status_str != "success"
                 ):
@@ -596,7 +858,7 @@ def wait_for_history(
 def find_audio_output(entry: Mapping[str, Any]) -> dict[str, str]:
     outputs = entry.get("outputs")
     if not isinstance(outputs, Mapping):
-        raise BridgeError("ComfyUI history entry has no outputs")
+        raise ComfyError("ComfyUI history entry has no outputs")
     for node_id in sorted(outputs, key=str):
         node = outputs[node_id]
         if not isinstance(node, Mapping):
@@ -611,7 +873,7 @@ def find_audio_output(entry: Mapping[str, Any]) -> dict[str, str]:
                     "type": str(item.get("type") or "output"),
                     "node_id": str(node_id),
                 }
-    raise BridgeError("ComfyUI finished without an audio output entry")
+    raise ComfyError("ComfyUI finished without an audio output entry")
 
 
 def download_output(server: str, output: Mapping[str, str]) -> bytes:
@@ -622,15 +884,65 @@ def download_output(server: str, output: Mapping[str, str]) -> bytes:
             "type": output.get("type", "output"),
         }
     )
+    base = validate_server(server)
     try:
-        data = http_get_bytes(server.rstrip("/") + "/view?" + query)
+        data = http_get_bytes(base + "/view?" + query)
     except urllib.error.HTTPError as exc:
-        raise BridgeError(f"ComfyUI /view failed (HTTP {exc.code})") from exc
+        raise ComfyError(f"ComfyUI /view failed (HTTP {exc.code})") from exc
     except (urllib.error.URLError, OSError) as exc:
-        raise BridgeError(f"ComfyUI /view failed: {exc}") from exc
+        raise ComfyError(f"ComfyUI /view failed: {exc}") from exc
     if not data:
-        raise BridgeError("ComfyUI returned an empty audio file")
+        raise ComfyError("ComfyUI returned an empty audio file")
     return data
+
+
+def cancel_prompt(
+    server: str, prompt_id: str, *, timeout: float = CANCEL_TIMEOUT
+) -> dict[str, Any]:
+    """Best-effort cancel of one ComfyUI prompt (queued or running).
+
+    Uses ComfyUI's state-agnostic ``POST /api/jobs/{prompt_id}/cancel`` first
+    (atomically dequeues or interrupts only that prompt), then falls back to
+    ``POST /queue {"delete": [prompt_id]}`` plus a targeted
+    ``POST /interrupt {"prompt_id": prompt_id}`` on older servers.  Never
+    raises: cancellation is cleanup on timeout / error / signal paths.
+    """
+
+    base = server.rstrip("/")
+    attempts: list[dict[str, Any]] = []
+    quoted = urllib.parse.quote(prompt_id, safe="")
+    try:
+        response = http_post_json(f"{base}/api/jobs/{quoted}/cancel", {}, timeout=timeout)
+        attempts.append({"endpoint": "api/jobs/cancel", "ok": True, "response": response})
+        return {"prompt_id": prompt_id, "cancelled": True, "attempts": attempts}
+    except Exception as exc:
+        attempts.append(
+            {
+                "endpoint": "api/jobs/cancel",
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        )
+    for endpoint, payload in (
+        ("queue", {"delete": [prompt_id]}),
+        ("interrupt", {"prompt_id": prompt_id}),
+    ):
+        try:
+            http_post_json(f"{base}/{endpoint}", payload, timeout=timeout)
+            attempts.append({"endpoint": endpoint, "ok": True})
+        except Exception as exc:
+            attempts.append(
+                {
+                    "endpoint": endpoint,
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+    return {
+        "prompt_id": prompt_id,
+        "cancelled": any(item["ok"] for item in attempts),
+        "attempts": attempts,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -647,8 +959,6 @@ def sniff_format(data: bytes) -> str:
         return "mp3"
     if data[:4] == b"OggS":
         return "ogg"
-    if data[:4] == b"fLaC":
-        return "flac"
     return "bin"
 
 
@@ -681,7 +991,13 @@ def wav_duration_seconds(path: Path) -> float | None:
         return None
 
 
-def _convert_with_ffmpeg(source: Path, target: Path, ffmpeg: str) -> None:
+def ffmpeg_timeout() -> float:
+    return max(1.0, _env_float("TELA_FFMPEG_TIMEOUT", FFMPEG_TIMEOUT_DEFAULT))
+
+
+def _convert_with_ffmpeg(
+    source: Path, target: Path, ffmpeg: str, *, timeout: float | None = None
+) -> None:
     argv = [
         ffmpeg,
         "-y",
@@ -693,9 +1009,17 @@ def _convert_with_ffmpeg(source: Path, target: Path, ffmpeg: str) -> None:
         "pcm_s16le",
         str(target),
     ]
-    result = subprocess.run(argv, capture_output=True, text=True, check=False)
+    limit = float(timeout) if timeout is not None else ffmpeg_timeout()
+    try:
+        result = subprocess.run(
+            argv, capture_output=True, text=True, check=False, timeout=limit
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OutputError(
+            f"ffmpeg timed out after {limit:.0f}s converting {source.name}"
+        ) from exc
     if result.returncode != 0 or not target.is_file() or target.stat().st_size <= 0:
-        raise BridgeError(
+        raise OutputError(
             f"ffmpeg failed to convert {source.name} to WAV: "
             + (result.stderr.strip()[-300:] or f"rc={result.returncode}")
         )
@@ -709,7 +1033,7 @@ def write_audio_output(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     source_format = sniff_format(data)
     if source_format == "bin":
-        raise BridgeError("ComfyUI output is not a recognized audio file")
+        raise OutputError("ComfyUI output is not a recognized audio file")
     target_suffix = out_path.suffix.lower() or ".wav"
     convert = not (
         (target_suffix == ".wav" and source_format == "wav")
@@ -722,7 +1046,7 @@ def write_audio_output(
     else:
         binary = find_ffmpeg(ffmpeg)
         if binary is None:
-            raise BridgeError(
+            raise OutputError(
                 f"need ffmpeg to convert ComfyUI {source_format} output to {target_suffix}"
             )
         temp_source = out_path.with_name(f"_comfy_source_{out_path.stem}.{source_format}")
@@ -736,10 +1060,10 @@ def write_audio_output(
                 pass
     size = out_path.stat().st_size
     if size <= 0:
-        raise BridgeError("written audio file is empty")
+        raise OutputError("written audio file is empty")
     duration = wav_duration_seconds(out_path) if out_path.suffix.lower() == ".wav" else None
     if duration is None and out_path.suffix.lower() == ".wav":
-        raise BridgeError("converted WAV has no readable duration")
+        raise OutputError("converted WAV has no readable duration")
     return {
         "source_format": source_format,
         "bytes": size,
@@ -758,6 +1082,9 @@ def _workflow_for(
     *,
     seed: int,
     prefix: str,
+    voice_instruction: str | None = None,
+    voice_map: Mapping[str, Mapping[str, Any]] | None = None,
+    voice_map_source: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if capability == "music":
         return build_music_workflow(request, seed=seed, prefix=prefix)
@@ -765,7 +1092,13 @@ def _workflow_for(
         return build_sfx_workflow(request, seed=seed, prefix=prefix)
     if capability in ("tts", "voice_design"):
         return build_tts_workflow(
-            request, seed=seed, capability=capability, prefix=prefix
+            request,
+            seed=seed,
+            capability=capability,
+            prefix=prefix,
+            voice_instruction=voice_instruction,
+            voice_map=voice_map,
+            voice_map_source=voice_map_source,
         )
     raise BridgeError(f"unsupported capability {capability!r} for the ComfyUI bridge")
 
@@ -783,35 +1116,136 @@ def _seed_for(capability: str, request: Mapping[str, Any]) -> int:
     return _resolve_seed(request.get("seed"), base=base, vary=False)
 
 
+def _write_prompt_marker(path: Path, payload: Mapping[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf8"
+        )
+    except OSError:
+        pass
+
+
+def _install_signal_handlers():
+    """Translate SIGTERM/SIGINT/SIGBREAK into BridgeCancelled so we can clean up."""
+
+    previous: dict[int, Any] = {}
+
+    def _raise_cancel(signum, _frame):
+        raise BridgeCancelled(f"cancelled by signal {signum}")
+
+    for name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, _raise_cancel)
+        except (ValueError, OSError):
+            continue
+    return previous
+
+
+def _restore_signal_handlers(previous: Mapping[int, Any]) -> None:
+    for sig, handler in previous.items():
+        try:
+            signal.signal(sig, handler)
+        except (ValueError, OSError, TypeError):
+            continue
+
+
 def run_bridge(
     *,
     capability: str,
     out_path: Path,
     request: Mapping[str, Any],
     server: str,
-    timeout: float,
+    timeout: float | None = None,
     ffmpeg: str | None = None,
     poll_interval: float = 2.0,
+    voice_instruction: str | None = None,
+    voice_map: Mapping[str, Mapping[str, Any]] | None = None,
+    voice_map_source: str | None = None,
+    cancel_timeout: float = CANCEL_TIMEOUT,
 ) -> dict[str, Any]:
+    server = validate_server(server)
+    wait_timeout = compute_wait_timeout(timeout)
     started = time.monotonic()
     seed = _seed_for(capability, request)
     prefix = f"audio/tela-{capability}-{out_path.stem}"[:120]
-    workflow, meta = _workflow_for(capability, request, seed=seed, prefix=prefix)
+    workflow, meta = _workflow_for(
+        capability,
+        request,
+        seed=seed,
+        prefix=prefix,
+        voice_instruction=voice_instruction,
+        voice_map=voice_map,
+        voice_map_source=voice_map_source,
+    )
+    seed = int(meta.get("seed", seed))
+    warning = meta.get("voice_warning")
+    if warning:
+        print(f"comfyui_audio warning: {warning}", file=sys.stderr)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     prompt_id = submit_prompt(server, workflow, meta=meta)
-    entry = wait_for_history(server, prompt_id, timeout=timeout, poll_interval=poll_interval)
-    output = find_audio_output(entry)
-    data = download_output(server, output)
-    written = write_audio_output(data, out_path, ffmpeg=ffmpeg)
+    marker_path = out_path.parent / "comfyui_prompt.json"
+    marker: dict[str, Any] = {
+        "server": server,
+        "prompt_id": prompt_id,
+        "capability": capability,
+        "workflow": meta["workflow"],
+        "seed": seed,
+        "status": "running",
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    _write_prompt_marker(marker_path, marker)
+    cancellation: dict[str, Any] | None = None
+    try:
+        entry = wait_for_history(
+            server, prompt_id, timeout=wait_timeout, poll_interval=poll_interval
+        )
+        output = find_audio_output(entry)
+        data = download_output(server, output)
+        written = write_audio_output(data, out_path, ffmpeg=ffmpeg)
+    except BaseException as exc:
+        cancellation = cancel_prompt(server, prompt_id, timeout=cancel_timeout)
+        marker.update(
+            {
+                "status": "cancelled"
+                if isinstance(exc, (BridgeTimeout, BridgeCancelled, KeyboardInterrupt))
+                else "failed",
+                "error": f"{type(exc).__name__}: {exc}"[:500],
+                "cancellation": cancellation,
+                "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+        )
+        _write_prompt_marker(marker_path, marker)
+        if cancellation.get("cancelled"):
+            print(
+                f"comfyui_audio: requested ComfyUI cancel for prompt {prompt_id} "
+                f"({[a['endpoint'] for a in cancellation['attempts'] if a['ok']]})",
+                file=sys.stderr,
+            )
+        raise
     elapsed = round(time.monotonic() - started, 3)
     duration = written["duration_sec"]
     if duration is None:
         duration = _number(request.get("duration_sec"), 0.0) or None
+    marker.update(
+        {
+            "status": "succeeded",
+            "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "output": output,
+            "elapsed_sec": elapsed,
+        }
+    )
+    _write_prompt_marker(marker_path, marker)
     sidecar: dict[str, Any] = {
         "duration_sec": duration,
         "request_id": prompt_id,
         "model_snapshot": f"{meta['workflow']}@comfyui",
         "usage": {
-            "seconds": max(1, int(round(duration))) if duration else 0,
+            "seconds": max(1, round(duration)) if duration else 0,
             "calls": 1,
         },
         "metadata": {
@@ -820,6 +1254,7 @@ def run_bridge(
                 "prompt_id": prompt_id,
                 "output": output,
                 "elapsed_sec": elapsed,
+                "wait_timeout_sec": round(wait_timeout, 3),
                 "audio_format": written["source_format"],
                 "source_bytes": written["bytes"],
                 "out_bytes": out_path.stat().st_size,
@@ -828,6 +1263,8 @@ def run_bridge(
             "source_format": written["source_format"],
         },
     }
+    if warning:
+        sidecar["metadata"]["voice_warning"] = warning
     sidecar_path = Path(str(out_path) + ".json")
     sidecar_path.write_text(
         json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n", encoding="utf8"
@@ -842,8 +1279,12 @@ def run_bridge(
         "workflow": meta["workflow"],
         "seed": seed,
         "elapsed_sec": elapsed,
+        "wait_timeout_sec": round(wait_timeout, 3),
         "source_format": written["source_format"],
         "bytes": out_path.stat().st_size,
+        "voice_id": meta.get("voice_id"),
+        "voice_resolved_by": meta.get("voice_resolved_by"),
+        "voice_warning": warning,
     }
 
 
@@ -864,13 +1305,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--server",
         default=os.environ.get("TELA_COMFYUI_URL", DEFAULT_SERVER),
-        help="ComfyUI base URL (default: TELA_COMFYUI_URL or http://127.0.0.1:8188)",
+        help=(
+            "ComfyUI base URL (default: TELA_COMFYUI_URL or http://127.0.0.1:8188); "
+            "loopback only unless TELA_COMFYUI_ALLOW_REMOTE=1"
+        ),
     )
     parser.add_argument(
         "--timeout",
         type=float,
         default=None,
-        help="Seconds to wait for one prompt (default: TELA_COMFYUI_TIMEOUT or 1500)",
+        help=(
+            "Seconds to wait for one prompt (default: TELA_COMFYUI_TIMEOUT or 1500, "
+            "clamped to TELA_ADAPTER_TIMEOUT - 30s when the adapter sets it)"
+        ),
     )
     parser.add_argument("--poll-interval", type=float, default=2.0)
     parser.add_argument(
@@ -883,7 +1330,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--voice-instruction",
         default=None,
-        help="Override the TTS voice-design instruction",
+        help="Default TTS voice-design instruction (per-voice map wins when matched)",
+    )
+    parser.add_argument(
+        "--voice-map",
+        default=None,
+        help=(
+            "Voice map JSON file or inline JSON keyed by voice_id/speaker "
+            "(default: TELA_COMFYUI_TTS_VOICE_MAP or TELA_TTS_VOICE_MAP)"
+        ),
     )
     return parser
 
@@ -891,6 +1346,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    previous_handlers: dict[int, Any] = {}
     try:
         if not args.out_path:
             raise BridgeError("--out-path (or TELA_ADAPTER_OUT_PATH) is required")
@@ -898,45 +1354,62 @@ def main(argv: list[str] | None = None) -> int:
         if out_path.suffix.lower() == "":
             out_path = out_path.with_suffix(".wav")
         request = load_request(args.request_json, use_stdin=args.stdin)
-        if args.voice_instruction:
-            os.environ["TELA_COMFYUI_TTS_VOICE_INSTRUCTION"] = args.voice_instruction
-        timeout = (
-            float(args.timeout)
-            if args.timeout is not None
-            else _env_float("TELA_COMFYUI_TIMEOUT", DEFAULT_TIMEOUT)
+        voice_map, voice_map_source = load_voice_map(
+            args.voice_map
+            or _env_str("TELA_COMFYUI_TTS_VOICE_MAP")
+            or _env_str("TELA_TTS_VOICE_MAP")
         )
+        previous_handlers = _install_signal_handlers()
         summary = run_bridge(
             capability=args.capability,
             out_path=out_path,
             request=request,
             server=args.server,
-            timeout=timeout,
+            timeout=args.timeout,
             ffmpeg=args.ffmpeg,
             poll_interval=max(0.05, float(args.poll_interval)),
+            voice_instruction=args.voice_instruction,
+            voice_map=voice_map,
+            voice_map_source=voice_map_source,
         )
     except BridgeError as exc:
         print(f"comfyui_audio bridge error: {exc}", file=sys.stderr)
-        return EXIT_REQUEST_ERROR
+        return exc.exit_code
+    except KeyboardInterrupt:
+        print("comfyui_audio bridge cancelled", file=sys.stderr)
+        return EXIT_COMFY_ERROR
     except Exception as exc:  # pragma: no cover - defensive top-level handler
         print(f"comfyui_audio bridge failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_COMFY_ERROR
+    finally:
+        _restore_signal_handlers(previous_handlers)
     print(json.dumps(summary, ensure_ascii=True, sort_keys=True))
     return EXIT_OK
 
 
 __all__ = [
+    "BridgeCancelled",
     "BridgeError",
+    "BridgeTimeout",
+    "ComfyError",
+    "OutputError",
     "build_music_workflow",
     "build_sfx_workflow",
     "build_tts_workflow",
+    "cancel_prompt",
+    "compute_wait_timeout",
     "download_output",
+    "ffmpeg_timeout",
     "find_audio_output",
     "find_ffmpeg",
     "load_request",
+    "load_voice_map",
     "main",
+    "resolve_tts_voice",
     "run_bridge",
     "sniff_format",
     "submit_prompt",
+    "validate_server",
     "wait_for_history",
     "wav_duration_seconds",
     "write_audio_output",

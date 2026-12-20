@@ -1,18 +1,26 @@
 """Tests for scripts/adapters/comfyui_audio.py (ComfyUI command-adapter bridge).
 
-The bridge talks to ComfyUI over HTTP.  Tests never open a socket: the module's
-``http_post_json`` / ``http_get_json`` / ``http_get_bytes`` helpers are
-monkeypatched, and the real ``CommandMusicProvider`` / ``CommandSFXProvider``
-code path is exercised through an injected runner that calls the bridge's
-``main`` in-process.
+The bridge talks to ComfyUI over HTTP.  Most tests monkeypatch the module's
+``http_post_json`` / ``http_get_json`` / ``http_get_bytes`` helpers and drive
+the real ``CommandMusicProvider`` / ``CommandVoiceDesigner`` code path through
+an injected runner that calls the bridge's ``main`` in-process.  One smoke test
+spawns the real CLI subprocess through ``run_process`` against a loopback
+``http.server`` double, so argv/env propagation and exit codes are covered too.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
+import os
 import shutil
+import signal
 import subprocess
+import sys
+import threading
+import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -47,30 +55,42 @@ def wav_bytes(duration: float = 2.0, *, sample_rate: int = 24000) -> bytes:
     return encode_wav_header(sample_rate=sample_rate, data_size=data_size) + b"\x00" * data_size
 
 
-def _patch_comfy(monkeypatch, audio: bytes, *, outputs=None, status=None):
+def _patch_comfy(
+    monkeypatch,
+    audio: bytes,
+    *,
+    outputs=None,
+    status=None,
+    history=None,
+    prompt_id: str = "pid-1",
+):
     calls: dict = {}
-    history = {
-        "pid-1": {
-            "status": status or {"status_str": "success", "completed": True},
-            "outputs": outputs
-            if outputs is not None
-            else {
-                "9": {
-                    "audio": [
-                        {
-                            "filename": "tela-music_00001.flac",
-                            "subfolder": "audio",
-                            "type": "output",
-                        }
-                    ]
-                }
-            },
+    if history is None:
+        history = {
+            prompt_id: {
+                "status": status or {"status_str": "success", "completed": True},
+                "outputs": outputs
+                if outputs is not None
+                else {
+                    "9": {
+                        "audio": [
+                            {
+                                "filename": "tela-music_00001.flac",
+                                "subfolder": "audio",
+                                "type": "output",
+                            }
+                        ]
+                    }
+                },
+            }
         }
-    }
 
     def fake_post(url, payload, timeout=60.0):
-        calls["post"] = {"url": url, "payload": payload}
-        return {"prompt_id": "pid-1", "number": 1, "node_errors": {}}
+        calls.setdefault("posts", []).append({"url": url, "payload": payload})
+        if url.endswith("/prompt"):
+            calls["post"] = {"url": url, "payload": payload}
+            return {"prompt_id": prompt_id, "number": 1, "node_errors": {}}
+        return {"ok": True}
 
     def fake_get(url, timeout=60.0):
         calls.setdefault("gets", []).append(url)
@@ -229,7 +249,10 @@ def test_build_tts_workflow_tts_and_voice_design(monkeypatch):
         runtime_mode="main",
     )
     assert design_workflow["2"]["inputs"]["reference_text"] == "Preview line."
-    assert design_workflow["2"]["inputs"]["voice_instruction"] == "A bright child voice."
+    assert (
+        design_workflow["2"]["inputs"]["voice_instruction"]
+        == "A bright child voice., ollie"
+    )
     assert design_workflow["1"]["inputs"]["language"] == "Chinese"
     assert design_workflow["1"]["inputs"]["runtime_mode"] == "Main Environment"
     assert design_meta["capability"] == "voice_design"
@@ -624,4 +647,683 @@ def test_command_voice_designer_with_comfyui_bridge(tmp_path, monkeypatch):
     assert result.metadata["adapter_mode"] == "command"
     prompt = calls["post"]["payload"]["prompt"]
     assert prompt["1"]["class_type"] == "Qwen3TTSEngineNode"
-    assert prompt["2"]["inputs"]["voice_instruction"] == "A bright child voice, front-centered."
+    assert (
+        prompt["2"]["inputs"]["voice_instruction"]
+        == "A bright child voice, front-centered., ollie, cheerful"
+    )
+
+
+# ---------------------------------------------------------------------------
+# P1-1: voice map resolution (voice_id / speaker)
+# ---------------------------------------------------------------------------
+
+
+def test_voice_map_file_and_inline_loading(tmp_path):
+    entries, source = bridge.load_voice_map(None)
+    assert entries == {} and source is None
+    map_file = tmp_path / "voices.json"
+    map_file.write_text(
+        json.dumps(
+            {
+                "voice_ollie": {
+                    "instruction": "A bright child voice.",
+                    "seed": 11,
+                    "language": "en",
+                },
+                "narrator": {"instruction": "A warm adult narrator.", "seed": 22},
+            }
+        ),
+        encoding="utf8",
+    )
+    entries, source = bridge.load_voice_map(str(map_file))
+    assert source == str(map_file)
+    assert entries["voice_ollie"] == {
+        "instruction": "A bright child voice.",
+        "seed": 11,
+        "language": "en",
+    }
+    assert entries["narrator"]["seed"] == 22
+    inline, inline_source = bridge.load_voice_map('{"v1": {"instruction": "Inline."}}')
+    assert inline == {"v1": {"instruction": "Inline."}} and inline_source == "inline"
+
+    with pytest.raises(bridge.BridgeError):
+        bridge.load_voice_map(str(tmp_path / "missing.json"))
+    for bad in (
+        "not json",
+        "[]",
+        '{"v1": "text"}',
+        '{"v1": {"instruction": 5}}',
+        '{"v1": {"seed": "abc"}}',
+        '{"v1": {"seed": 0}}',
+        '{"v1": {"language": 3}}',
+    ):
+        with pytest.raises(bridge.BridgeError):
+            bridge.load_voice_map(bad)
+
+
+def test_resolve_tts_voice_voice_id_speaker_and_warnings(monkeypatch):
+    for name in (
+        "TELA_COMFYUI_TTS_VOICE_INSTRUCTION",
+        "TELA_TTS_VOICE_INSTRUCTION",
+        "TELA_COMFYUI_SEED",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    voice_map = {
+        "voice_ollie": {"instruction": "Child voice.", "seed": 7, "language": "en"},
+        "ollie": {"instruction": "Speaker-keyed child voice.", "seed": 9},
+    }
+    by_id = bridge.resolve_tts_voice(
+        {"voice_id": "voice_ollie", "speaker": "ollie"},
+        voice_map=voice_map,
+        voice_map_source="map.json",
+        default_seed=12345,
+    )
+    assert by_id["resolved_by"] == "voice_id"
+    assert by_id["instruction"] == "Child voice." and by_id["seed"] == 7
+    assert by_id["language"] == "en" and by_id["warning"] is None
+    assert by_id["voice_id"] == "voice_ollie" and by_id["speaker"] == "ollie"
+
+    by_speaker = bridge.resolve_tts_voice(
+        {"voice_id": "unknown", "speaker": "ollie"},
+        voice_map=voice_map,
+        voice_map_source="map.json",
+        default_seed=12345,
+    )
+    assert by_speaker["resolved_by"] == "speaker"
+    assert by_speaker["seed"] == 9
+    assert "speaker-keyed" in by_speaker["instruction"].lower()
+
+    missing = bridge.resolve_tts_voice(
+        {"voice_id": "voice_ghost"},
+        voice_map=voice_map,
+        voice_map_source="map.json",
+        voice_instruction="Fallback global voice.",
+        default_seed=99,
+    )
+    assert missing["resolved_by"] == "default" and missing["seed"] == 99
+    assert missing["instruction"] == "Fallback global voice."
+    assert "not found in voice map" in missing["warning"]
+
+    no_map = bridge.resolve_tts_voice(
+        {"voice_id": "voice_ollie"},
+        voice_map=None,
+        voice_map_source=None,
+        default_seed=12345,
+    )
+    assert no_map["resolved_by"] == "default"
+    assert "no voice map configured" in no_map["warning"]
+    assert "front-centered" in no_map["instruction"]
+
+    monkeypatch.setenv("TELA_COMFYUI_TTS_VOICE_INSTRUCTION", "Env global voice.")
+    env_default = bridge.resolve_tts_voice({}, default_seed=12345)
+    assert env_default["instruction"] == "Env global voice."
+    assert env_default["resolved_by"] == "default"
+
+
+def test_build_tts_workflow_applies_voice_map_and_records_meta():
+    workflow, meta = bridge.build_tts_workflow(
+        {"text": "Hello.", "voice_id": "voice_ollie", "speaker": "ollie", "language": "en"},
+        seed=12345,
+        capability="tts",
+        voice_map={
+            "voice_ollie": {"instruction": "Child voice.", "seed": 555, "language": "zh"}
+        },
+        voice_map_source="voices.json",
+    )
+    designer = workflow["2"]["inputs"]
+    assert designer["voice_instruction"] == "Child voice."
+    assert designer["seed"] == 555
+    assert workflow["1"]["inputs"]["language"] == "Chinese"
+    assert meta["seed"] == 555
+    assert meta["voice_resolved_by"] == "voice_id"
+    assert meta["voice_id"] == "voice_ollie" and meta["speaker"] == "ollie"
+    assert meta["voice_warning"] is None
+    assert meta["voice_map_source"] == "voices.json"
+
+
+# ---------------------------------------------------------------------------
+# P1-3: loopback-only ComfyUI URL
+# ---------------------------------------------------------------------------
+
+
+def test_validate_server_loopback_only_and_remote_optin(monkeypatch):
+    monkeypatch.delenv("TELA_COMFYUI_ALLOW_REMOTE", raising=False)
+    monkeypatch.delenv("TELA_AUDIO_ALLOW_ONLINE", raising=False)
+    assert bridge.validate_server("http://127.0.0.1:18788/") == "http://127.0.0.1:18788"
+    assert bridge.validate_server("http://localhost:8188") == "http://localhost:8188"
+    assert bridge.validate_server("http://[::1]:8188") == "http://[::1]:8188"
+    for bad in (
+        "http://127.0.0.1:8188",
+        "https://comfy.example.com",
+        "http://192.168.1.5:8188",
+        "ftp://127.0.0.1:21",
+        "http://user:pass@127.0.0.1:8188",
+        "http://127.0.0.1:8188?x=1",
+        "http://127.0.0.1:8188#frag",
+        "",
+    ):
+        with pytest.raises(bridge.BridgeError):
+            bridge.validate_server(bad)
+    monkeypatch.setenv("TELA_COMFYUI_ALLOW_REMOTE", "1")
+    assert (
+        bridge.validate_server("http://127.0.0.1:8188")
+        == "http://127.0.0.1:8188"
+    )
+    monkeypatch.delenv("TELA_COMFYUI_ALLOW_REMOTE")
+    monkeypatch.setenv("TELA_AUDIO_ALLOW_ONLINE", "true")
+    assert bridge.validate_server("http://127.0.0.1:8188") == "http://127.0.0.1:8188"
+
+
+def test_run_bridge_rejects_remote_server_before_any_request(tmp_path, monkeypatch):
+    calls = _patch_comfy(monkeypatch, wav_bytes(1.0))
+    with pytest.raises(bridge.BridgeError):
+        bridge.run_bridge(
+            capability="music",
+            out_path=tmp_path / "out.wav",
+            request={"prompt": "x", "duration_sec": 1},
+            server="http://127.0.0.1:8188",
+            timeout=5,
+        )
+    assert "posts" not in calls
+
+
+# ---------------------------------------------------------------------------
+# P1-2: cancel ComfyUI prompt on timeout / interrupt / error
+# ---------------------------------------------------------------------------
+
+
+def test_compute_wait_timeout_clamps_to_adapter_timeout(monkeypatch):
+    monkeypatch.delenv("TELA_ADAPTER_TIMEOUT", raising=False)
+    monkeypatch.delenv("TELA_COMFYUI_TIMEOUT", raising=False)
+    assert bridge.compute_wait_timeout(None) == 1500.0
+    assert bridge.compute_wait_timeout(42.0) == 42.0
+    monkeypatch.setenv("TELA_COMFYUI_TIMEOUT", "900")
+    assert bridge.compute_wait_timeout(None) == 900.0
+    monkeypatch.setenv("TELA_ADAPTER_TIMEOUT", "600")
+    assert bridge.compute_wait_timeout(None) == 570.0
+    assert bridge.compute_wait_timeout(100.0) == 100.0
+    monkeypatch.setenv("TELA_ADAPTER_TIMEOUT", "10")
+    assert bridge.compute_wait_timeout(None) == 5.0
+    monkeypatch.setenv("TELA_ADAPTER_TIMEOUT", "abc")
+    with pytest.raises(bridge.BridgeError):
+        bridge.compute_wait_timeout(None)
+
+
+def test_run_bridge_timeout_cancels_comfyui_prompt(tmp_path, monkeypatch):
+    calls = _patch_comfy(monkeypatch, wav_bytes(1.0), history={})
+    out_path = tmp_path / "out.wav"
+    with pytest.raises(bridge.BridgeTimeout) as excinfo:
+        bridge.run_bridge(
+            capability="music",
+            out_path=out_path,
+            request={"prompt": "slow music", "duration_sec": 1},
+            server="http://127.0.0.1:18788",
+            timeout=0.05,
+            poll_interval=0.01,
+        )
+    assert excinfo.value.exit_code == bridge.EXIT_COMFY_ERROR == 3
+    post_urls = [item["url"] for item in calls["posts"]]
+    assert post_urls[0].endswith("/prompt")
+    assert any(url.endswith("/api/jobs/pid-1/cancel") for url in post_urls)
+    marker = json.loads((tmp_path / "comfyui_prompt.json").read_text(encoding="utf8"))
+    assert marker["status"] == "cancelled"
+    assert marker["prompt_id"] == "pid-1"
+    assert marker["cancellation"]["cancelled"] is True
+    assert not out_path.exists()
+
+
+def test_cancel_prompt_falls_back_to_queue_and_interrupt_and_never_raises(monkeypatch):
+    seen: list[dict] = []
+
+    class _FakeResponse:
+        pass
+
+    def fake_post(url, payload, timeout=60.0):
+        seen.append({"url": url, "payload": payload})
+        if "api/jobs" in url:
+            raise urllib.error.HTTPError(
+                url, 404, "Not Found", hdrs=None, fp=io.BytesIO(b"nope")
+            )
+        if url.endswith("/interrupt"):
+            raise OSError("connection reset")
+        return None
+
+    monkeypatch.setattr(bridge, "http_post_json", fake_post)
+    result = bridge.cancel_prompt("http://127.0.0.1:18788", "pid-9")
+    assert [item["url"].rsplit("/", 1)[-1] for item in seen] == [
+        "cancel",
+        "queue",
+        "interrupt",
+    ]
+    assert seen[1]["payload"] == {"delete": ["pid-9"]}
+    assert seen[2]["payload"] == {"prompt_id": "pid-9"}
+    assert result["cancelled"] is True
+    attempts = {item["endpoint"]: item for item in result["attempts"]}
+    assert attempts["api/jobs/cancel"]["ok"] is False
+    assert attempts["queue"]["ok"] is True
+    assert attempts["interrupt"]["ok"] is False
+
+
+def test_cancel_prompt_all_endpoints_failing_reports_not_cancelled(monkeypatch):
+    def failing(url, payload, timeout=60.0):
+        raise OSError("down")
+
+    monkeypatch.setattr(bridge, "http_post_json", failing)
+    result = bridge.cancel_prompt("http://127.0.0.1:18788", "pid-1")
+    assert result["cancelled"] is False
+    assert len(result["attempts"]) == 3
+    assert all(item["ok"] is False for item in result["attempts"])
+
+
+def test_run_bridge_keyboard_interrupt_cancels_prompt(tmp_path, monkeypatch):
+    calls = _patch_comfy(monkeypatch, wav_bytes(1.0))
+
+    def interrupted(*_args, **_kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(bridge, "wait_for_history", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        bridge.run_bridge(
+            capability="sfx",
+            out_path=tmp_path / "out.wav",
+            request={"prompt": "knock", "duration_sec": 1},
+            server="http://127.0.0.1:18788",
+            timeout=5,
+            poll_interval=0.01,
+        )
+    urls = [item["url"] for item in calls["posts"]]
+    assert any(url.endswith("/api/jobs/pid-1/cancel") for url in urls)
+    marker = json.loads((tmp_path / "comfyui_prompt.json").read_text(encoding="utf8"))
+    assert marker["status"] == "cancelled"
+
+
+def test_run_bridge_success_does_not_call_cancel(tmp_path, monkeypatch):
+    calls = _patch_comfy(monkeypatch, wav_bytes(1.0))
+    bridge.run_bridge(
+        capability="music",
+        out_path=tmp_path / "out.wav",
+        request={"prompt": "x", "duration_sec": 1},
+        server="http://127.0.0.1:18788",
+        timeout=5,
+        poll_interval=0.01,
+    )
+    urls = [item["url"] for item in calls["posts"]]
+    assert urls == ["http://127.0.0.1:18788/prompt"]
+    marker = json.loads((tmp_path / "comfyui_prompt.json").read_text(encoding="utf8"))
+    assert marker["status"] == "succeeded"
+
+
+def test_provider_env_includes_adapter_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "TELA_MUSIC_CMD",
+        json.dumps(["bridge-python", str(BRIDGE_PATH), "--out-path", "{out_path}"]),
+    )
+    seen_env: dict = {}
+
+    def runner(argv, *, stdin_data=None, env=None, cwd=None, timeout=None, cancel=None):
+        seen_env.update(env or {})
+        return ProcessResult(
+            args=tuple(argv), returncode=1, stdout="", stderr="stop", duration=0.01
+        )
+
+    config = load_command_config(Settings(data_root=tmp_path), "music")
+    assert config.timeout == 120.0
+    provider = CommandMusicProvider(config, runner=runner)
+    with pytest.raises(Exception):
+        provider.generate(MusicRequest(kind="music", prompt="x"))
+    assert seen_env["TELA_ADAPTER_TIMEOUT"] == "120"
+
+
+# ---------------------------------------------------------------------------
+# P2-4 / P2-5 / P2-6 / P2-10: error paths, ffmpeg timeout, exit codes, CLI
+# ---------------------------------------------------------------------------
+
+
+def test_submit_prompt_unreachable_and_http_400_raise_comfy_error(monkeypatch):
+    def unreachable(url, payload, timeout=60.0):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(bridge, "http_post_json", unreachable)
+    with pytest.raises(bridge.ComfyError) as excinfo:
+        bridge.submit_prompt("http://127.0.0.1:18788", {"1": {}})
+    assert excinfo.value.exit_code == 3
+
+    def bad_request(url, payload, timeout=60.0):
+        raise urllib.error.HTTPError(
+            url,
+            400,
+            "Bad Request",
+            hdrs=None,
+            fp=io.BytesIO(b'{"error": "invalid prompt"}'),
+        )
+
+    monkeypatch.setattr(bridge, "http_post_json", bad_request)
+    with pytest.raises(bridge.ComfyError) as excinfo:
+        bridge.submit_prompt("http://127.0.0.1:18788", {"1": {}})
+    assert "HTTP 400" in str(excinfo.value)
+    assert "invalid prompt" in str(excinfo.value)
+
+
+def test_download_output_http_failure_raises_comfy_error(monkeypatch):
+    def failing(url, timeout=120.0):
+        raise urllib.error.HTTPError(
+            url, 500, "Server Error", hdrs=None, fp=io.BytesIO(b"boom")
+        )
+
+    monkeypatch.setattr(bridge, "http_get_bytes", failing)
+    with pytest.raises(bridge.ComfyError) as excinfo:
+        bridge.download_output(
+            "http://127.0.0.1:18788",
+            {"filename": "a.flac", "subfolder": "audio", "type": "output"},
+        )
+    assert "HTTP 500" in str(excinfo.value)
+    assert excinfo.value.exit_code == 3
+
+
+def test_wait_for_history_retries_network_errors_then_succeeds(monkeypatch):
+    attempts: list[str] = []
+
+    def flaky(url, timeout=60.0):
+        attempts.append(url)
+        if len(attempts) == 1:
+            raise urllib.error.URLError("temporary")
+        return {
+            "pid-1": {
+                "status": {"status_str": "success", "completed": True},
+                "outputs": {"9": {"audio": [{"filename": "a.flac"}]}},
+            }
+        }
+
+    monkeypatch.setattr(bridge, "http_get_json", flaky)
+    entry = bridge.wait_for_history(
+        "http://127.0.0.1:18788",
+        "pid-1",
+        timeout=5,
+        poll_interval=0.01,
+        sleep=lambda _: None,
+    )
+    assert len(attempts) == 2
+    assert entry["outputs"]["9"]["audio"][0]["filename"] == "a.flac"
+
+
+def test_ffmpeg_timeout_becomes_output_error(tmp_path, monkeypatch):
+    def hanging(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=kwargs.get("timeout"))
+
+    monkeypatch.setattr(bridge.subprocess, "run", hanging)
+    with pytest.raises(bridge.OutputError) as excinfo:
+        bridge._convert_with_ffmpeg(
+            tmp_path / "src.flac", tmp_path / "out.wav", "ffmpeg", timeout=1
+        )
+    assert "timed out" in str(excinfo.value)
+    assert excinfo.value.exit_code == 4
+
+
+def test_main_exit_codes_request_config_comfy_output(tmp_path, monkeypatch, capsys):
+    # Exit 2: request/config error (missing prompt).
+    request_path = tmp_path / "request.json"
+    request_path.write_text(json.dumps({"prompt": ""}), encoding="utf8")
+    code = bridge.main(
+        [
+            "--out-path",
+            str(tmp_path / "out.wav"),
+            "--capability",
+            "music",
+            "--request-json",
+            str(request_path),
+            "--server",
+            "http://127.0.0.1:18788",
+        ]
+    )
+    assert code == 2
+    assert "prompt" in capsys.readouterr().err
+
+    # Exit 2: non-loopback server rejected.
+    request_ok = tmp_path / "ok.json"
+    request_ok.write_text(
+        json.dumps({"prompt": "calm music", "duration_sec": 1}), encoding="utf8"
+    )
+    code = bridge.main(
+        [
+            "--out-path",
+            str(tmp_path / "out.wav"),
+            "--capability",
+            "music",
+            "--request-json",
+            str(request_ok),
+            "--server",
+            "http://127.0.0.1:8188",
+        ]
+    )
+    assert code == 2
+    assert "loopback" in capsys.readouterr().err
+
+    # Exit 3: ComfyUI wait timeout (history never completes).
+    _patch_comfy(monkeypatch, wav_bytes(1.0), history={})
+    code = bridge.main(
+        [
+            "--out-path",
+            str(tmp_path / "out.wav"),
+            "--capability",
+            "music",
+            "--request-json",
+            str(request_ok),
+            "--server",
+            "http://127.0.0.1:18788",
+            "--timeout",
+            "0.05",
+            "--poll-interval",
+            "0.01",
+        ]
+    )
+    assert code == 3
+    assert "timed out" in capsys.readouterr().err
+
+    # Exit 4: unreadable audio output.
+    _patch_comfy(monkeypatch, b"not-audio-at-all")
+    code = bridge.main(
+        [
+            "--out-path",
+            str(tmp_path / "out2.wav"),
+            "--capability",
+            "music",
+            "--request-json",
+            str(request_ok),
+            "--server",
+            "http://127.0.0.1:18788",
+            "--timeout",
+            "5",
+            "--poll-interval",
+            "0.01",
+        ]
+    )
+    assert code == 4
+    assert "not a recognized audio file" in capsys.readouterr().err
+
+
+def test_main_voice_instruction_arg_is_not_stored_in_environ(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.delenv("TELA_COMFYUI_TTS_VOICE_INSTRUCTION", raising=False)
+    monkeypatch.delenv("TELA_COMFYUI_TTS_VOICE_MAP", raising=False)
+    monkeypatch.delenv("TELA_TTS_VOICE_MAP", raising=False)
+    audio = wav_bytes(1.0)
+    calls = _patch_comfy(monkeypatch, audio)
+    request_path = tmp_path / "request.json"
+    request_path.write_text(
+        json.dumps({"text": "Hello Ollie.", "voice_id": "voice_ollie"}),
+        encoding="utf8",
+    )
+    code = bridge.main(
+        [
+            "--out-path",
+            str(tmp_path / "tts.wav"),
+            "--capability",
+            "tts",
+            "--request-json",
+            str(request_path),
+            "--server",
+            "http://127.0.0.1:18788",
+            "--timeout",
+            "5",
+            "--poll-interval",
+            "0.01",
+            "--voice-instruction",
+            "CLI child voice.",
+        ]
+    )
+    assert code == 0
+    capsys.readouterr()
+    assert "TELA_COMFYUI_TTS_VOICE_INSTRUCTION" not in os.environ
+    designer = calls["post"]["payload"]["prompt"]["2"]["inputs"]
+    assert designer["voice_instruction"] == "CLI child voice."
+    sidecar = json.loads(
+        (tmp_path / "tts.wav.json").read_text(encoding="utf8")
+    )
+    assert sidecar["metadata"]["voice_warning"].startswith("no voice map configured")
+    assert sidecar["metadata"]["comfyui"]["voice_resolved_by"] == "default"
+
+
+def test_cli_main_restores_signal_handlers(tmp_path, monkeypatch, capsys):
+    if not hasattr(signal, "SIGINT"):
+        pytest.skip("SIGINT required")
+    _patch_comfy(monkeypatch, wav_bytes(1.0))
+    request_path = tmp_path / "request.json"
+    request_path.write_text(
+        json.dumps({"prompt": "calm", "duration_sec": 1}), encoding="utf8"
+    )
+    before = signal.getsignal(signal.SIGINT)
+    code = bridge.main(
+        [
+            "--out-path",
+            str(tmp_path / "out.wav"),
+            "--capability",
+            "music",
+            "--request-json",
+            str(request_path),
+            "--server",
+            "http://127.0.0.1:18788",
+            "--timeout",
+            "5",
+            "--poll-interval",
+            "0.01",
+        ]
+    )
+    assert code == 0
+    capsys.readouterr()
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+def _serve_fake_comfy(wav: bytes):
+    """Tiny loopback ComfyUI double for the real-subprocess smoke test."""
+
+    state: dict = {"requests": [], "prompt_payload": None}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):  # pragma: no cover - silence test output
+            return
+
+        def _send(self, status: int, body: bytes, content_type: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            state["requests"].append(("POST", self.path))
+            if self.path == "/prompt":
+                state["prompt_payload"] = json.loads(raw.decode("utf8"))
+                payload = {"prompt_id": "real-pid-1", "number": 1, "node_errors": {}}
+                self._send(200, json.dumps(payload).encode("utf8"), "application/json")
+                return
+            self._send(200, b"{}", "application/json")
+
+        def do_GET(self):
+            state["requests"].append(("GET", self.path))
+            if self.path.startswith("/history/real-pid-1"):
+                payload = {
+                    "real-pid-1": {
+                        "status": {"status_str": "success", "completed": True},
+                        "outputs": {
+                            "9": {
+                                "audio": [
+                                    {
+                                        "filename": "tela-music-out.flac",
+                                        "subfolder": "audio",
+                                        "type": "output",
+                                    }
+                                ]
+                            }
+                        },
+                    }
+                }
+                self._send(200, json.dumps(payload).encode("utf8"), "application/json")
+                return
+            if self.path.startswith("/view"):
+                self._send(200, wav, "audio/wav")
+                return
+            self._send(404, b"{}", "application/json")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, state
+
+
+def test_real_subprocess_with_local_comfyui_http_server(tmp_path, monkeypatch):
+    """Spawn the real bridge CLI through the real command runner (no mocks)."""
+
+    wav = wav_bytes(1.5)
+    server, thread, state = _serve_fake_comfy(wav)
+    try:
+        port = server.server_address[1]
+        monkeypatch.setenv(
+            "TELA_MUSIC_CMD",
+            json.dumps(
+                [
+                    sys.executable,
+                    str(BRIDGE_PATH),
+                    "--out-path",
+                    "{out_path}",
+                    "--capability",
+                    "music",
+                    "--server",
+                    f"http://127.0.0.1:{port}",
+                ]
+            ),
+        )
+        monkeypatch.setenv("TELA_MUSIC_CMD_TIMEOUT", "60")
+        monkeypatch.setenv("TELA_COMFYUI_TIMEOUT", "30")
+        config = load_command_config(Settings(data_root=tmp_path), "music")
+        provider = CommandMusicProvider(config)
+        result = provider.generate(
+            MusicRequest(
+                kind="music",
+                prompt="real subprocess smoke",
+                duration_sec=1.5,
+                instrumental=True,
+            )
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert result.audio == wav
+    assert result.duration_sec == 1.5
+    assert result.metadata["adapter_mode"] == "command"
+    assert result.metadata["placeholder"] is False
+    assert result.metadata["comfyui"]["prompt_id"] == "real-pid-1"
+    assert result.metadata["comfyui"]["server"] == f"http://127.0.0.1:{port}"
+    run_dir = (tmp_path / result.metadata["run_dir"]).resolve()
+    marker = json.loads((run_dir / "comfyui_prompt.json").read_text(encoding="utf8"))
+    assert marker["status"] == "succeeded"
+    paths = [path for _method, path in state["requests"]]
+    assert "/prompt" in paths
+    assert any(path.startswith("/history/real-pid-1") for path in paths)
+    assert any(path.startswith("/view?") for path in paths)
+    assert state["prompt_payload"]["prompt"]["9"]["class_type"] == "SaveAudioAdvanced"
+    assert (run_dir / "stdout.log").read_text(encoding="utf8").strip()
