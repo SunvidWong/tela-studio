@@ -59,7 +59,7 @@ jobs:
         run: python -m pytest -q
 
   frontend:
-    name: Frontend (Node 22 + Vite build)
+    name: Frontend (Node 22 + Vite build + Playwright E2E)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -81,6 +81,12 @@ jobs:
 
       - name: Type-check and build frontend
         run: npm run build
+
+      - name: Install Playwright Chromium (headless)
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E (route-mocked /api/v1 fixtures, headless)
+        run: npm run test:e2e
 
   detect-windows-scripts:
     name: Detect Windows scripts

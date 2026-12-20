@@ -43,7 +43,7 @@
 | 審核自動化／預設 VLM runner（PR #33） | **部分** | Q1／Q1a／pending Q2 自動建立（`TELA_REVIEWS_AUTOMATION` 預設 on）；VLM 影子 runner 預設 lazy 解析（`review.vlm` route 或 `TELA_VLM_PROVIDER`/`TELA_VLM_MODEL`），未配置回 503；外部 VLM 預設拒絕。測試 `test_reviews_automation.py`、`test_reviews_vlm_runner.py`。 |
 | 真實交付（ffmpeg assemble、subtitle burn-in 條件式、stems、audit）（PR #34） | **部分** | CI 安裝 ffmpeg 後可跑真實媒體測試；無 libass 時不燒錄（明確 reason）；`resolve_bridge.status=planned`。測試 `test_delivery_real_pipeline.py`、`test_delivery_deliver.py`、`test_delivery_subtitles.py`。 |
 | Library／Operations 唯讀（PR #35） | **部分** | 角色卡／場景卡／模型註冊／上傳與資產／license／`system/disk`、`system/c-scan`、`system/backups`、`gpu/leases`；Operations 皆唯讀。測試 `test_library_*`。 |
-| 前端 W4 live wiring（PR #37） | **部分** | 15 頁皆有 live 分支或明確 mock 標示；角色卡／場景卡／模型註冊／Library 上傳與資產／聲音卡 PATCH／同意 metadata／Skill PATCH／Operations 唯讀已接；`frontend/README.md` 列有仍缺端點清單；`npm run smoke` 只做 SSR／mock 形狀／fake fetch，不發真 HTTP；**尚無真實瀏覽器 E2E／Playwright 測試**。 |
+| 前端 W4 live wiring（PR #37）＋瀏覽器 E2E（`tela-e2e` 分支） | **部分（瀏覽器 E2E 已建立，覆蓋 8／15 頁）** | 15 頁皆有 live 分支或明確 mock 標示；角色卡／場景卡／模型註冊／Library 上傳與資產／聲音卡 PATCH／同意 metadata／Skill PATCH／Operations 唯讀已接；`frontend/README.md` 列有仍缺端點清單；`npm run smoke` 只做 SSR／mock 形狀／fake fetch，不發真 HTTP；**本分支新增 Playwright（`@playwright/test` 1.61.1，Chromium headless）真實瀏覽器 E2E：`npm run test:e2e` 8 個核心 live 頁／31 tests，route fixtures 模擬 `/api/v1`、不依賴真後端，CI frontend job 安裝 Chromium 後執行**。 |
 | W4 一致性（PR #41） | **已完成** | MCP 預設 base URL 對齊 8000、工具數文件 7＋83＝90、`api_key.last_used_at` ISO 8601、`guards.build_env` 對齊 `env.ps1`、Windows Job Object 接 runner、`events.cleanup()` lifespan 排程、`POST /audio/dialogue-strategy` 維持唯讀 `read`。 |
 | W4 real smoke（PR #42） | **已完成（真機驗證）** | 部署 main @ `136fe55`；tela 首幀／短影片／SSE／DELETE／`/free`／probe 修正、`WhisperCliProvider` Windows 路徑修正、cancel race 修正；Ollama `qwen3-vl:8b` chat/vision 成功；詳細數字見 [`../scripts/windows/REAL-SMOKE-REPORT.md`](../scripts/windows/REAL-SMOKE-REPORT.md)。 |
 | deploy verify（PR #43，歷史紀錄） | **已完成（文件）** | 前次部署 `main` @ `8244e66`（348 檔／6,094,746 bytes；748 passed, 2 skipped；Job Object 真機 smoke 27/27 PASS；uvicorn/smoke 133 paths、401；前端 build；C: 0 專案寫入）；保留於 `DEPLOY-VERIFY-FINAL.md` 附錄 B，已由 PR #48 的 `e682e0e` 驗證取代。 |
@@ -73,7 +73,7 @@
 - **Whisper**：需 `TELA_WHISPER_CMD` 或注入 provider；repo 未附模型、未下載；Windows 路徑切詞修正（`_split_command`）已在 real smoke 驗證（732 passed overlay）。
 - **真實音訊 adapter（ACE-Step 1.5／Qwen3-TTS／VoxCPM2／線上音樂/TTS）與 command trainer／evaluator／`tela quantize --lora`**：**未安裝模型、未在 gpu-host 真跑**；W5 僅完成可配置 adapter 層與 fake HTTP／注入 runner 測試（見 `OPERATIONS-P-WORKBENCH.md` §3.3）。
 - **W5 程式碼部署**：已於 2026-12-20 完成——`main` @ `e682e0e`（PR #44＋#45）部署至 `<tela-root>\app`（360 檔／6,535,744 bytes；`deploy.json` commit 相符）並完成 Windows 完整 pytest **783 passed, 2 skipped in 212.48s**（驗收獨立重跑 214.54s；見 `DEPLOY-VERIFY-FINAL.md` §W5）；其後 main（PR #46–#49）僅 docs 變更，無產品碼差異。
-- **前端瀏覽器 E2E 尚未建立**：前端目前僅 `npm run typecheck`、`npm run build`、`npm run smoke`（Vite SSR＋mock 形狀＋fake fetch，0 次真 HTTP）；**沒有 Playwright／Cypress 依賴或 CI job，尚無真實瀏覽器 E2E 測試**。
+- **前端瀏覽器 E2E（本分支新增，仍需擴充）**：已引入 `@playwright/test`（1.61.1，Chromium headless），`npm run test:e2e` 用 Vite dev server（`VITE_API_MODE=live`）＋`e2e/mock-api.ts` 的 `page.route` fixtures 覆蓋 8 個核心 live 頁（總覽、系列、劇本與分鏡、生成任務、審核中心、剪輯時間線、Agent 與 API、設定）共 31 tests；CI `frontend` job 會安裝 Chromium 並執行；**剩餘 7 個 live 頁（提示詞工坊、集數詳情、音樂與音效、配音與聲音、資產庫、模型與路由、訓練 Skill 工坊）、mock UI、SSE、真實後端整合、視覺回歸與跨瀏覽器尚未覆蓋**。
 - **Ops 尚未完成**：每日備份／還原驗證、`TelaOllama` reboot 驗證、全域環境變數重導、C: 剩餘保留目錄清理（Agent A Agent C runtime 10.67 GB、`.agent-b`、Programs\Agent B、C:\Python314、Program Files\nodejs、pnpm store、Roaming\npm、`.cua-driver`、`C:\Users\user\tools` Blender、桌面 App 資料如 `.crosspaste` 33.9 GB 等）。
 
 ### 2.3 明確的 P1／上線版／未做
@@ -93,12 +93,12 @@
 | Job | Runner | 內容 |
 | --- | --- | --- |
 | `backend` | ubuntu-latest、Python 3.12 | `pip install -e ".[mcp,test]"` → `python -m ruff check .`（gating lint，`ruff==0.17.8`）→ 安裝 ffmpeg（含 `fonts-dejavu-core`，供真實 delivery 媒體測試）→ `python -m compileall -q app tests` → `python -m pytest -q`（全部 mock／fake，不用 GPU、tela、Ollama 或網路） |
-| `frontend` | ubuntu-latest、Node 22 | `npm ci` → `npm run build`（`tsc --noEmit -p tsconfig.json && vite build`） |
+| `frontend` | ubuntu-latest、Node 22 | `npm ci` → `npm run build`（`tsc --noEmit -p tsconfig.json && vite build`）→ `npx playwright install --with-deps chromium` → `npm run test:e2e`（Chromium headless、route fixtures、8 頁／31 tests） |
 | `detect-windows-scripts` | ubuntu-latest | 檢查 `scripts/windows` 是否有追蹤的 `.ps1`／`.psm1`，輸出 `has_scripts` |
 | `windows-scripts` | windows-latest（`has_scripts=true` 時） | 以 PowerShell Parser 解析 `scripts/windows/**/*.ps1|psm1` 語法，並以 `scripts/ci/validate_yaml.py` 檢查 YAML |
 
 - 觸發：`pull_request` 與 `push`（`main`、`SunvidWong/**`、`feature/**`、`w*`）；僅 `contents: read` 權限，不用 secrets；concurrency 取消重複 PR runs。
-- Ruff gating lint 已於 PR #39 加入（`cd backend && ruff check .` 必須 0 issues；設定在 `backend/pyproject.toml`）；**沒有** coverage 上傳或 artifact、**沒有** Windows 上的 backend／frontend 測試（只有 PowerShell 語法＋YAML）、**沒有瀏覽器 E2E job**（無 Playwright／Cypress 依賴）。前端 `npm run smoke` 不在 CI job 內（本機指令）。
+- Ruff gating lint 已於 PR #39 加入（`cd backend && ruff check .` 必須 0 issues；設定在 `backend/pyproject.toml`）；**沒有** coverage 上傳或 artifact、**沒有** Windows 上的 backend／frontend 測試（只有 PowerShell 語法＋YAML）；**本分支起 `frontend` job 內有 Playwright 瀏覽器 E2E**（`npx playwright install --with-deps chromium` → `npm run test:e2e`，headless、route fixtures 不依賴後端）。前端 `npm run smoke` 仍不在 CI job 內（本機指令）。
 - 本機重現：`scripts/ci/run_backend_tests.sh`、`scripts/ci/run_frontend_build.sh`、`.venv/bin/python scripts/ci/validate_yaml.py`。
 - 最近 CI（`gh run list`，2026-12-20）：PR #44（W5 adapters）、PR #45（M0 cleanup）與 merge 後 `main` @ `e682e0e` 的 CI run 皆 `success`；驗收紀錄亦確認 `main` @ `829dde6` 4/4 jobs success（見 `ACCEPTANCE_REPORT.md`）；以 GitHub Actions 實際 run 為準。
 
@@ -109,8 +109,8 @@
 - **Windows 真機最新完整紀錄（`DEPLOY-VERIFY-FINAL.md` §W5，`main` @ `e682e0e`）**：`ruff check .` 0、**783 passed, 2 skipped in 212.48s（exit 0）**（2 skipped 為平台守衛：non-Windows guard 與 POSIX process-group）；驗收（2026-12-20）獨立重跑 **783 passed, 2 skipped in 214.54s**；`compileall` exit 0（原 `logs\w5final\compileall.log` 缺失，2026-12-20 15:05 唯讀重跑補證，app 前後不變）；events cleanup 4 測試與 lifespan 啟動通過；uvicorn smoke `/api/v1/health` 200、`/openapi.json` 200（133 paths）、未帶 Bearer 401；前端 npm ci/build 成功（76 modules、JS 1,008,543 B、CSS 47,773 B）；`tela doctor` ok/missing=[]；Ollama 3 模型；C: 操作視窗 0 專案寫入。Job Object 真機 smoke 27/27 為前次 `8244e66` 紀錄（W5 未另重跑）。
 - 歷史 Windows 紀錄：`main` @ `4d6fe84` 630 passed（DEPLOY-VERIFY-FINAL 附錄 A）；`main` @ `136fe55` 4 failed／722 passed（main 原樣），Windows 修正 overlay 後 732 passed（REAL-SMOKE-REPORT）；`main` @ `8244e66` 748 passed, 2 skipped in 226.57s（附錄 B）。
 - MCP README 紀錄：`tests/test_mcp_*.py` **97 passed**（`mcp 2.4.0`、Python 3.12 venv，W4 紀錄；W5 未改 MCP 路徑，工具計數 7＋83＝90 由 `test_documented_tool_catalog_matches_registered_tools` 驗證）。
-- 前端本機（W4 UI worktree，Node v24.10.0）：`npm run typecheck` 0 錯誤、`npm run build` 成功、`npm run smoke` 成功（15 頁 mock＋14 頁 live loading＋fake fetch，0 次真 HTTP）；Windows 主機（Node v24.19.0／npm 11.17.0）build 亦成功（見上）；驗收（2026-12-20）Mac `npm run build`／`npm run smoke` 同樣 success。
-- **前端只有 TypeScript／build／SSR smoke（假 fetch），尚無真實瀏覽器 E2E（Playwright／Cypress）測試**；後端 API 行為由 pytest 覆蓋，前端 live 整合僅以型別檢查與 fake fetch 形狀檢查間接驗證，未在真實瀏覽器對後端跑端到端流程。
+- 前端本機（W4 UI worktree，Node v24.10.0）：`npm run typecheck` 0 錯誤、`npm run build` 成功、`npm run smoke` 成功（15 頁 mock＋14 頁 live loading＋fake fetch，0 次真 HTTP）；本分支 `tela-e2e`（Node v24.10.0／Playwright 1.61.1／Chromium headless）：`npm run typecheck`、`npm run build`、`npm run test:e2e`（**31 passed**，8 頁 live wiring，0 次真 HTTP）全過；Windows 主機（Node v24.19.0／npm 11.17.0）build 亦成功（見上）；驗收（2026-12-20）Mac `npm run build`／`npm run smoke` 同樣 success。
+- **前端 live 驗證現有 3 層**：TypeScript／build、SSR smoke（假 fetch）、Playwright 真實瀏覽器 E2E（route fixtures，8／15 頁）；後端 API 行為仍由 pytest 覆蓋，尚無「真瀏覽器＋真後端」整合測試，其餘 7 個 live 頁與 SSE 等仍未覆蓋。
 - **已重新驗證**：PR #44／#45（`e682e0e`）合併後已於 Windows 主機重跑完整 backend pytest（783 passed, 2 skipped in 212.48s；驗收獨立重跑 214.54s）且 `main` @ `e682e0e` CI run `success`；其後 main 僅 docs 變更。之後請以 `DEPLOY-VERIFY-FINAL.md` §W5 與 GitHub Actions 為準。
 
 ## 4. 下一步建議（依風險與解鎖順序）

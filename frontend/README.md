@@ -5,7 +5,7 @@ Tela Studio 本地影片生產工作台的 React + Vite + TypeScript 前端，�
 - **15 頁導航完整保留**（總覽、系列、劇本與分鏡、集數詳情、提示詞工坊、生成任務、審核中心、剪輯時間線、音樂與音效、配音與聲音、資產庫、模型與路由、Agent 與 API、訓練 Skill 工坊、設定），深淺主題與 responsive 樣式沿用原有 CSS 設計系統。
 - **預設 mock 模式**：`VITE_API_MODE=mock`（預設）時所有頁面仍用 `src/lib/mock.ts`，**不發任何網路請求**。
 - **live 模式**：`VITE_API_MODE=live` 時全部 15 頁都有 live 分支（W2：總覽／系列／劇本／集數詳情／提示詞工坊／生成任務／審核中心／模型與路由；W3：剪輯時間線、音樂與音效、配音與聲音、訓練 Skill 工坊、資產庫、Agent 與 API、admin 摘要；**W4 本次新增：資產庫角色卡／場景卡 CRUD、模型註冊（checkpoint／LoRA）、Library 上傳與資產庫（base64 上傳、blob 預覽、license 驗證、軟刪除／admin purge）、聲音卡 PATCH／同意 metadata 更新、Skill metadata PATCH、Operations 唯讀（磁碟／C: 掃描 baseline／備份／GPU 租約）**）。沒有後端端點的區塊維持 mock 或明確標示「後端待接／unknown／尚未執行」。
-- **相依極簡**：只有 `react`、`react-dom`、`vite`、`@vitejs/plugin-react`、`typescript` 與 React 型別；沒有 UI／router／圖表 library，無外部字型或 CDN。
+- **相依極簡**：只有 `react`、`react-dom`、`vite`、`@vitejs/plugin-react`、`typescript` 與 React 型別；沒有 UI／router／圖表 library，無外部字型或 CDN。`@playwright/test` 僅為 devDependency，用於真實瀏覽器 E2E。
 - 介面文字全為繁體中文。
 
 ## 環境需求與指令
@@ -20,10 +20,39 @@ npm run dev                          # Vite dev server：http://127.0.0.1:5173�
 npm run build                        # tsc --noEmit + vite production build → dist/
 npm run typecheck                    # 只跑 tsc --noEmit（0 錯誤）
 npm run smoke                        # Vite SSR 冒煙：15 頁 mock + Shell + ApiConnectionPanel + 14 頁 live（loading）＋ W4 library/voice/skill/ops/blob URL/client 檢查，不發真 HTTP
+npx playwright install chromium      # 首次跑 E2E 前安裝 Chromium（下載到使用者快取，不進 repo；CI 亦走這步）
+npm run test:e2e                     # Playwright 真實瀏覽器 E2E（Chromium headless；Vite dev + /api/v1 route fixtures，不需要後端）
 npm run preview                      # 預覽 dist/
 ```
 
 > 若安裝時 npm 快取目錄權限有問題：`NPM_CONFIG_CACHE=/tmp/tela-npm-cache npm ci`。
+
+## 真實瀏覽器 E2E（Playwright）
+
+`npm run test:e2e` 會用 `playwright.config.ts` 的 `webServer` 以 `VITE_API_MODE=live` 啟動 Vite dev server（`http://127.0.0.1:4173`），再用 Chromium headless 開真實頁面；所有 `/api/v1/**` 請求由 `e2e/mock-api.ts` 的 `page.route` fixtures 直接回應（含可變狀態的寫入端點與錯誤注入），**不啟動後端、不發真 HTTP**。`e2e/test.ts` 的共用 fixture 會在載入前寫入 `localStorage` 的 token 與目前系列／集數（`ollie`／`EP07`），並在測試結束時斷言沒有未 fixture 的 `/api/v1` 請求。
+
+### 覆蓋頁面（8 個核心 live 頁，31 tests）
+
+| 頁面 | 測試檔 | 覆蓋重點 |
+| --- | --- | --- |
+| 總覽 `overview` | `e2e/overview.spec.ts` | /health、/system/host、/engines、/jobs、/reviews/queue、/approvals、/model-routes、/usage、/api-keys、/agents/connections、/audit/events、/assets 與 Operations 資料載入；引擎能力探測 POST；頁內導航到生成任務；500 錯誤態＋重試恢復 |
+| 系列 `series` | `e2e/series.spec.ts` | 系列清單／分頁切換、集數清單、`PUT /series/{id}/audio-policy`（expected_version、Idempotency-Key、狀態更新）、409 `stale_version` 錯誤態、表單新增集數 POST |
+| 劇本與分鏡 `script` | `e2e/script.spec.ts` | 分鏡表（段 × 拍、角色、英文台詞、繁中釋義）、`script:validate` 問題列表、JSON 編輯器 PUT 儲存（expected_version、新版本 v5）、版本列表與 `script/diff` 查詢 |
+| 生成任務 `jobs` | `e2e/jobs.spec.ts` | 任務列表與狀態統計、分頁篩選、任務詳情與事件、PATCH 優先級、POST cancel、自由生成表單驗證與 202 提交 |
+| 審核中心 `review` | `e2e/review.spec.ts` | 待審佇列／明細、gate 篩選、VLM 影子預審、送出判定（body／expected_version／Idempotency-Key）、409 衝突錯誤態、集數審計報告 |
+| 剪輯時間線 `timeline` | `e2e/timeline.spec.ts` | cuts／tracks／artifacts／audit-report 載入、artifact 文字內容預覽、新增 cut、clip trim PATCH、approve 凍結→assemble 狀態切換、tracks PATCH、`delivery_gate_failed` 409 錯誤態 |
+| Agent 與 API `agent-api` | `e2e/agent-api.spec.ts` | API keys／connections／audit／approvals 統計、建立 API key 一次性明文（不進 localStorage、關閉後消失）、二次確認撤銷、audit type 前綴查詢與 payload、批准審批 |
+| 設定 `settings` | `e2e/settings.spec.ts` | API 連線面板、token 遮罩／儲存／清除（localStorage）、健康檢查與連線測試、Operations 磁碟／C: 掃描 unknown／備份 none／GPU 租約、音訊政策切換與授權分頁 |
+
+### 尚未覆蓋
+
+- 其餘 7 個 live 頁：提示詞工坊、集數詳情、音樂與音效、配音與聲音、資產庫、模型與路由、訓練 Skill 工坊（`npm run smoke` 仍覆蓋其 SSR loading／mock 形狀／fake fetch client 形狀）。
+- mock 模式頁面的視覺與互動、SSE 串流（`GET /events`）、真實後端網路整合（CORS／真 token scope／真裝置渲染）、視覺回歸截圖、mobile／responsive、Chromium 以外的瀏覽器。
+- 目前只跑 Chromium headless；fixtures 的資料形狀以 `src/lib/backendTypes.ts` 為準，若後端 schema 變更需同步更新 `e2e/mock-api.ts`。
+
+### CI 執行方式
+
+GitHub Actions `frontend` job（Node 22）依序執行：`npm ci` → `npm run build`（typecheck + Vite build）→ `npx playwright install --with-deps chromium` → `npm run test:e2e`。測試為 headless、`playwright.config.ts` 在 CI 設 `retries: 1`、`workers: 2`，`playwright-report/` 與 `test-results/` 已列入 `.gitignore`。本機可選 `npm run test:e2e:ui` 開 Playwright UI。
 
 ## Mock / Live 模式切換與環境變數
 
@@ -225,13 +254,14 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 | `npm --prefix frontend run typecheck`（`tsc --noEmit`） | 成功，**0 錯誤** |
 | `npm --prefix frontend run build` | 成功（`tsc --noEmit` **0 錯誤**）：`dist/index.html` 0.59 kB、CSS 47.77 kB、JS 1,008.54 kB（gzip 270.90 kB）；Vite 提示 JS chunk > 500 kB 非錯誤 |
 | `npm --prefix frontend run smoke`（Vite SSR renderToString，不發 HTTP） | 成功：15 頁 mock + Shell + ApiConnectionPanel（共 17）、**14 頁 live**（loading 狀態）、`MockTelaApi` 全部新舊端點形狀（W4 新增：角色卡／場景卡 CRUD 與 409 stale／name_conflict、模型註冊 kind 篩選／availability=false／invalid_path 422／model_conflict 409、uploads 413/reused、library assets 分頁／kind 篩選／thumb+content blob、license verified 同步與 stale 409、voice PATCH／consent metadata（含 revoked 409／validation 422／無文件內容外洩）、skill PATCH／trigger_word_conflict、system disk／c-scan unknown／backups none／gpu leases 篩選）、角色卡／場景卡／模型／uploads／license／voice PATCH／consent／skill PATCH／ops 的 `HttpTelaApi` fake fetch（URL／method／Idempotency-Key／query／base64 body／Authorization header 無 token in URL）、`LibraryAssetPreview` 與 `LiveOperationsPanel` SSR、`BlobUrlRegistry` 生命週期、`AssetPreview` SSR、既有 api-keys／agents／audit／assets 檢查、`describeApiError`（含 413／name_conflict／model_conflict／voice_consent_revoked／invalid_path）全部通過；mock 與 fake fetch 呼叫皆確認 **0 次真 HTTP** |
+| `npm --prefix frontend run test:e2e`（Playwright 1.61.1、Chromium headless 1228、route fixtures） | 成功：**31 passed in 12.1s**（8 個核心 live 頁：總覽／系列／劇本與分鏡／生成任務／審核中心／剪輯時間線／Agent 與 API／設定；0 次真 HTTP，無未 fixture 的 `/api/v1` 請求） |
 
 另以 `loadConfigFromFile` 驗證 Vite proxy target：預設 `http://127.0.0.1:8000`、`VITE_BACKEND_TARGET` 覆寫為 7860、`TELA_PORT=8123` 覆寫為 `http://127.0.0.1:8123`。本次驗證沒有啟動後端、沒有發送任何真實 HTTP 請求；live API 行為以 integration branch 的實際 router schema／tests 對照與 TypeScript 型別檢查驗證。
 
 ## 已知限制
 
-- 沒有真實後端整合測試（依指示不發真 HTTP、不引入重測試框架）；`npm run smoke` 只驗 SSR／import／mock 形狀、fake fetch 的 Http client 路徑／header／body 與純函式；未啟動後端、未實際驗證 live 回應內容。
-- **無瀏覽器 E2E**：目前前端驗證僅 `npm run typecheck`、`npm run build`、`npm run smoke`（Vite SSR＋mock 形狀＋fake fetch，0 次真 HTTP）；未引入 Playwright／Cypress，也沒有真實瀏覽器 E2E 測試或 CI job。
+- 沒有真實後端整合測試（依指示不發真 HTTP）：`npm run smoke` 只驗 SSR／import／mock 形狀、fake fetch 的 Http client 路徑／header／body 與純函式；`npm run test:e2e` 用 Playwright route fixtures 跑真實瀏覽器與 live wiring，但同樣不啟動後端、不驗證真實後端回應。
+- **瀏覽器 E2E 覆蓋範圍有限**：目前只覆蓋 8 個核心 live 頁（31 tests，Chromium headless）；其餘 7 個 live 頁（提示詞工坊、集數詳情、音樂與音效、配音與聲音、資產庫、模型與路由、訓練 Skill 工坊）、mock UI、SSE、視覺回歸與跨瀏覽器尚未覆蓋（詳見上節「真實瀏覽器 E2E」）。
 - 瀏覽器跨來源打後端需後端 CORS 允許（`TELA_CORS_ORIGINS`，預設只允許 localhost:5173／127.0.0.1:5173）；建議使用同源 `/api/v1`（Vite dev proxy 或後端直接提供 dist）。跨來源時 `GET /assets` 的分頁 headers 未 expose（見上節）。
 - `EventSource` 不能帶 `Authorization` header，因此 live SSE 以 fetch stream 實作；若後端需要在反向代理層終止 SSE，請確認 proxy 不緩衝 `text/event-stream`。
 - artifact 內容下載需要 `Authorization`；`<a href>` 直連不會帶 token，剪輯 artifacts 只提供路徑提示與 fetch 文字預覽；`/assets` 與 W4 `/library/assets` 的縮圖／內容皆為 fetch + Authorization → blob URL 預覽（含影片／音檔／圖片／文字／二進位下載），blob URL 生命週期由 `BlobUrlRegistry` 管理；token 永不放 URL。
