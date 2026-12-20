@@ -308,6 +308,7 @@ def _ensure_prompt_tasks(
     ctx: Mapping[str, Any],
     user,
     production_id: str,
+    request_payload: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     script: Storyboard = ctx["script"]
     ruleset = ctx["ruleset"]
@@ -324,6 +325,15 @@ def _ensure_prompt_tasks(
         "audio_policy": series.get("audio_policy") or "native",
     }
     episode_dict = {"id": episode["id"]}
+    request = dict(request_payload or {})
+    window_requested = bool(
+        request.get("windowed")
+        or request.get("window_frames") is not None
+        or request.get("vram_gb") is not None
+    )
+    window_frames = request.get("window_frames")
+    window_overlap = request.get("window_overlap_frames") or 39
+    window_vram = request.get("vram_gb")
 
     items: list[dict[str, Any]] = []
     created = 0
@@ -366,6 +376,38 @@ def _ensure_prompt_tasks(
             ruleset=ruleset,
             prompt_type=PROMPT_TYPE,
         )
+        window_summary: dict[str, Any] | None = None
+        if window_requested and work_order.get("task_type") == PROMPT_TYPE:
+            from app.pipeline.window_service import (
+                plan_prompt_windows,
+                windowing_summary,
+            )
+
+            window_plan = plan_prompt_windows(
+                int(work_order["frame_count"]),
+                beats=segment.beats,
+                window_frames=window_frames,
+                overlap_frames=int(window_overlap),
+                vram_gb=window_vram,
+                fps=float(work_order["fps"]),
+                schema="h3",
+            )
+            if window_plan.get("windowed"):
+                window_block = windowing_summary(window_plan)
+                work_order["windowing"] = window_block
+                validation_spec["windowing"] = {
+                    "windowed": True,
+                    "window_count": window_block["window_count"],
+                    "window_frames": window_block["window_frames"],
+                }
+                window_summary = {
+                    "windowed": True,
+                    "window_count": window_block["window_count"],
+                    "window_frames": window_block["window_frames"],
+                    "overlap_frames": window_block["overlap_frames"],
+                    "segment_count": len(window_block.get("segments") or []),
+                    "contract_ok": (window_block.get("contract") or {}).get("ok"),
+                }
         task_id = pipeline_repo.new_id("pt")
         row = insert_prompt_task(
             db,
@@ -392,16 +434,17 @@ def _ensure_prompt_tasks(
             series["id"],
         )
         created += 1
-        items.append(
-            {
-                "shot_id": shot_id,
-                "task_id": task_id,
-                "status": row["status"],
-                "created": True,
-                "reason": "created",
-                "script_version": current,
-            }
-        )
+        item = {
+            "shot_id": shot_id,
+            "task_id": task_id,
+            "status": row["status"],
+            "created": True,
+            "reason": "created",
+            "script_version": current,
+        }
+        if window_summary is not None:
+            item["windowing"] = window_summary
+        items.append(item)
     return {
         "type": PROMPT_TYPE,
         "script_version": current,
@@ -2136,7 +2179,9 @@ def produce(
         if target == "validate":
             prompt_summary = _empty_prompt_summary()
         else:
-            prompt_summary = _ensure_prompt_tasks(db, ctx, user, production_id)
+            prompt_summary = _ensure_prompt_tasks(
+                db, ctx, user, production_id, payload
+            )
         _insert_job(db, ctx, payload, user, production_id, prompt_summary)
         validate_details = {
             **ctx["validation"],

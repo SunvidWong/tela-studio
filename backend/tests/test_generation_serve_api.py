@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -310,6 +311,76 @@ def test_serve_start_failure_returns_structured_503(admin_env):
         json={"preset": "p.txt", "port": 0},
     )
     assert invalid.status_code == 422
+
+
+def _write_fake_checkpoint(path: Path, block_count: int) -> Path:
+    header: dict[str, dict[str, object]] = {
+        "adaln_t_table": {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]}
+    }
+    for index in range(block_count):
+        header[f"blocks.{index}.attn.qkv_proj.weight_scale"] = {
+            "dtype": "F16",
+            "shape": [1],
+            "data_offsets": [0, 2],
+        }
+    raw = json.dumps(header).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(struct.pack("<Q", len(raw)))
+        handle.write(raw)
+        handle.write(b"\x00\x00")
+    return path
+
+
+def test_serve_start_rejects_trim_checkpoint_before_spawn(admin_env, tmp_path):
+    _manager, procs = install_fake_manager(admin_env.runtime)
+    models = tmp_path / "models" / "h3"
+    checkpoint = _write_fake_checkpoint(
+        models
+        / "diffusion_models"
+        / "fastvideo_fasth3_trim_8step_int8_convrot.safetensors",
+        42,
+    )
+    preset = tmp_path / "fasth3-trim.txt"
+    preset.write_text(
+        f"checkpoint={checkpoint.name}\nlora=3dsrx_3d_animation_style_h3.safetensors:1\nspark=on\n",
+        encoding="utf-8",
+    )
+    headers = admin_env.headers("admin_reader")
+    response = admin_env.client.post(
+        BASE + "/engines/tela/serve/start",
+        headers=headers,
+        json={
+            "preset": str(preset),
+            "models_dir": str(models),
+            "ready_timeout": 5,
+        },
+    )
+    assert response.status_code == 202, response.text
+    status = wait_serve_status(
+        admin_env.client,
+        headers,
+        lambda s: s["pending_starts"] == 0 and s["state"] == "failed",
+    )
+    assert status["last_action"] == "failed"
+    assert status["pid"] is None and status["ready"] is False
+    assert procs == []
+    last_error = status["last_error"]
+    assert last_error["code"] == "trim_checkpoint_unsupported"
+    assert last_error["explanation"]["code"] == "trim_checkpoint_unsupported"
+    assert last_error["explanation"]["category"] == "model"
+    assert "trim checkpoint" in last_error["message"]
+    assert "blocks.42" in last_error["message"]
+    assert "50-block" in last_error["message"]
+    assert any(
+        "minimax_h3_fl2va_pruned_int8_convrot.safetensors" in hint
+        for hint in last_error["hints"]
+    )
+    assert last_error["preflight"]["block_count"] == 42
+    logs = admin_env.client.get(
+        BASE + "/engines/tela/serve/logs", headers=headers
+    ).json()["lines"]
+    assert any("preflight failed" in line and "blocks.42" in line for line in logs)
 
 
 def test_serve_cancel_endpoint_uses_delete_then_optional_restart(admin_env):
@@ -864,4 +935,3 @@ def test_real_uvicorn_sigterm_during_pending_start_exits_promptly(tmp_path):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5.0)
-

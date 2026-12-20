@@ -48,6 +48,11 @@ class _RenderBase(BaseModel):
     model: str | None = Field(default=None, max_length=256)
     priority: int = Field(default=0, ge=-100, le=1000)
     gpu: GpuSpec | None = None
+    # P1-2 windowing controls (opt-in; default keeps single-window behaviour).
+    windowed: bool = False
+    window_frames: int | None = Field(default=None, ge=1, le=14404)
+    window_overlap_frames: int = Field(default=39, ge=1, le=14404)
+    vram_gb: float | None = Field(default=None, gt=0, le=1024)
 
     @field_validator("prompt")
     @classmethod

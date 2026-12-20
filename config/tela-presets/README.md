@@ -19,3 +19,29 @@ python -m app.engine.tela_preflight --preset config/tela-presets/m0-ref2va-prune
 # or gate `tela serve` directly:
 python -m app.engine.tela_preflight --serve --preset <preset.txt> --listen 127.0.0.1:8765
 ```
+
+`fastvideo_fasth3_trim_8step_int8_convrot.safetensors` (FastH3 8-step trim,
+18.9 GB) is a **42-block trim** checkpoint (`blocks.0..41`); tela 0.5.20
+loads H3 as **50 blocks** (`blocks.0..49`) and fails with
+`no tensor blocks.42`, sometimes hanging in loading. It is not supported by
+tela 0.5.20 (no trim/block-count flag); the preflight now detects it from the
+safetensors header and fails fast with `trim_checkpoint_unsupported` before
+serve is spawned. The real file on gpu-host was header-checked on 2026-12-21
+(header 97,720 bytes, 930 tensors, 42 main blocks `0..41`, `adaln_t_table`
+present) and maps to `trim_checkpoint_unsupported` with `block_count=42`,
+`missing_block=42`. Serve preflight is fail-open for unreadable/corrupt/`.gguf`
+headers, missing files, invalid presets and unknown model families (the
+engine reports those); set `TELA_SERVE_PREFLIGHT=0` to disable the gate as an
+escape hatch. Use a 50-block checkpoint such as
+`minimax_h3_fl2va_pruned_int8_convrot.safetensors` or
+`minimax_h3_ref2va_pruned_int8_convrot.safetensors` instead. For the
+production 3dsrx LoRA, a tela-compatible preset can be:
+
+```ini
+checkpoint=minimax_h3_fl2va_pruned_int8_convrot.safetensors
+lora=3dsrx_3d_animation_style_h3.safetensors:1
+spark=on
+```
+
+See `docs/TELA_FASTH3_PRESET_RECIPE.md` for the preset-field / ComfyUI
+SigmaShift + beta + euler + 8-step mapping and the data-URI constraints.
