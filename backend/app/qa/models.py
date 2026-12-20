@@ -106,7 +106,7 @@ class VideoExpectation(BaseModel):
     width: int | None = Field(default=None, ge=1)
     height: int | None = Field(default=None, ge=1)
     fps: float | None = Field(default=None, gt=0)
-    frame_count: int | None = Field(default=None, ge=1)
+    frame_count: int | None = Field(default=None, ge=1, le=config.MAX_SANE_FRAME_COUNT)
     has_audio: bool = True
     audio_codec: str | None = None
     audio_sample_rate: int | None = Field(default=None, ge=1)

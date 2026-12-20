@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
+import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1204,3 +1207,174 @@ def test_generation_render_gain_limit_logs_warning_and_keeps_audio(
     )
     output = Path(sidecar["output"])
     assert _qa_loudness(output)["integrated_lufs"] < -50.0
+
+
+# ---------------------------------------------------------------------------
+# Follow-up N1/N3 (issue #55): abort paths roll back sidecar / kill ffmpeg
+# ---------------------------------------------------------------------------
+
+
+@real_ffmpeg
+def test_cancel_terminates_running_ffmpeg_child_promptly(tmp_path, monkeypatch):
+    clip = _make_clip(tmp_path / "quiet.mp4", duration=2.0)
+    before = clip.read_bytes()
+    cancelled = threading.Event()
+
+    def long_measure_command(path, *, ffmpeg="ffmpeg", audio_stream="0:a:0"):
+        # A real, long-running ffmpeg child (realtime 10 s lavfi input).
+        return [
+            FFMPEG_BIN,
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=10",
+            "-f",
+            "null",
+            "-",
+        ]
+
+    monkeypatch.setattr(mastering, "build_ebur128_measure_command", long_measure_command)
+
+    def trigger_cancel():
+        time.sleep(0.2)
+        cancelled.set()
+
+    threading.Thread(target=trigger_cancel, daemon=True).start()
+    started = time.monotonic()
+    result = master_media_loudness(
+        clip,
+        settings=AudioMasteringSettings(
+            data_root=str(tmp_path),
+            timeout_sec=30.0,
+            total_timeout_sec=60.0,
+        ),
+        allowed_roots=[tmp_path],
+        cancel_requested=cancelled.is_set,
+    )
+    elapsed = time.monotonic() - started
+    assert result.status == "skipped"
+    assert result.reason == "cancelled"
+    assert result.error == "cancelled during input analysis"
+    # Old behaviour waited for the whole ffmpeg step (10 s here, up to 120 s
+    # by default); the child must now be terminated within the poll window.
+    assert elapsed < 3.0, elapsed
+    assert clip.read_bytes() == before
+    assert not list(tmp_path.glob(".*master*"))
+
+
+def test_scheduler_timeout_during_mastering_leaves_no_succeeded_sidecar(
+    generation_env, monkeypatch
+):
+    env = generation_env
+    env.fast_scheduler()
+    env.runtime.scheduler.config = replace(
+        env.runtime.scheduler.config,
+        job_timeout=0.05,
+        heartbeat_interval=0.02,
+        poll_interval=0.005,
+        cancel_grace=1.0,
+    )
+    entered = threading.Event()
+
+    def slow_mastering(render, job, result, *, cancel_token=None):
+        entered.set()
+        # Simulate mastering still running when the scheduler job timeout hits;
+        # the child would be cancelled by N3 and returns a non-applied result.
+        time.sleep(0.2)
+        return {"status": "skipped", "reason": "cancelled", "error": "cancelled during mastering"}
+
+    monkeypatch.setattr(env.service, "_master_render_audio", slow_mastering)
+    submitted = env.post(
+        "writer",
+        "/renders",
+        key="master-timeout-sidecar",
+        json={
+            "type": "video",
+            "prompt": "mastering timeout sidecar test",
+            "seed": 3,
+            "frames": 24,
+            "fps": 24,
+            "audio": "generate",
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    render_id = submitted.json()["render_id"]
+    job_id = submitted.json()["job_id"]
+    outcome = env.run_job()
+    assert entered.is_set()
+    assert outcome is not None and outcome.state == "timeout"
+    sidecar_path = env.runtime.output_dir / f"{render_id}.sidecar.json"
+    assert not sidecar_path.exists()
+    assert env.db_rows("SELECT status FROM gen_render WHERE id=?", (render_id,))[0][
+        "status"
+    ] != "succeeded"
+    assert env.db_rows("SELECT status FROM job WHERE id=?", (job_id,))[0]["status"] != "succeeded"
+
+
+def test_late_barrier_after_cancel_grace_does_not_write_succeeded_sidecar(
+    generation_env, monkeypatch
+):
+    """P2-3: barrier still running past cancel_grace must see the run token."""
+    env = generation_env
+    env.fast_scheduler()
+    env.runtime.scheduler.config = replace(
+        env.runtime.scheduler.config,
+        job_timeout=0.05,
+        heartbeat_interval=0.02,
+        poll_interval=0.005,
+        cancel_grace=0.05,
+    )
+    entered = threading.Event()
+    cancel_checked = threading.Event()
+
+    def slow_mastering(render, job, result, *, cancel_token=None):
+        entered.set()
+        time.sleep(0.3)
+        return {"status": "skipped", "reason": "cancelled"}
+
+    monkeypatch.setattr(env.service, "_master_render_audio", slow_mastering)
+    original_write = env.service._write_sidecar
+    writes = {"n": 0}
+
+    def spy_write(path, doc):
+        writes["n"] += 1
+        return original_write(path, doc)
+
+    monkeypatch.setattr(env.service, "_write_sidecar", spy_write)
+    original_cancel_pending = env.service._cancel_pending
+
+    def spy_cancel_pending(job, cancel=None):
+        cancel_checked.set()
+        return original_cancel_pending(job, cancel)
+
+    monkeypatch.setattr(env.service, "_cancel_pending", spy_cancel_pending)
+    submitted = env.post(
+        "writer",
+        "/renders",
+        key="late-barrier-sidecar",
+        json={
+            "type": "video",
+            "prompt": "late barrier sidecar test",
+            "seed": 4,
+            "frames": 24,
+            "fps": 24,
+            "audio": "generate",
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    render_id = submitted.json()["render_id"]
+    job_id = submitted.json()["job_id"]
+    outcome = env.run_job()
+    assert entered.is_set()
+    assert outcome is not None and outcome.state == "timeout"
+    assert cancel_checked.wait(2)
+    time.sleep(0.05)
+    assert writes["n"] == 0
+    sidecar_path = env.runtime.output_dir / f"{render_id}.sidecar.json"
+    assert not sidecar_path.exists()
+    assert env.db_rows("SELECT status FROM job WHERE id=?", (job_id,))[0]["status"] == "failed"

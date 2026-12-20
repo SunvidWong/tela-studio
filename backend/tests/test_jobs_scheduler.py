@@ -233,6 +233,151 @@ def test_completion_barrier_cancel_rolls_back_and_marks_cancelled(tmp_path):
     assert q.store.get(job.id).state is JobState.CANCELLED
 
 
+def test_completion_barrier_timeout_rolls_back_sidecar(tmp_path):
+    """N1: job timeout during the mastering barrier must roll back the sidecar."""
+    cfg = SchedulerConfig(
+        poll_interval=0.005,
+        heartbeat_interval=0.02,
+        job_timeout=0.05,
+        cancel_grace=1.0,
+    )
+    q, sched, *_ = build(tmp_path, MockEngine(render_seconds=0.0), cfg=cfg)
+    sidecar = tmp_path / "out" / "render.sidecar.json"
+    rolled = {"n": 0}
+    started = threading.Event()
+
+    class Prepared:
+        def rollback(self):
+            rolled["n"] += 1
+            if sidecar.exists():
+                sidecar.unlink()
+
+    def barrier(job, result):
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text('{"status":"succeeded","audio_mastering":{"status":"normalized"}}', encoding="utf8")
+        started.set()
+        time.sleep(0.15)
+        return Prepared()
+
+    sched.before_complete = barrier
+    _job, _ = q.submit(payload())
+    out = sched.run_once()
+    assert started.is_set()
+    assert out.state == "timeout"
+    assert rolled["n"] == 1
+    assert not sidecar.exists()
+
+
+def test_completion_barrier_gpu_lease_loss_rolls_back_sidecar(tmp_path):
+    """N1: losing the GPU lease while mastering must roll back the sidecar."""
+
+    class LosingGpuLeaseClient(FakeGpuLeaseClient):
+        def heartbeat(self, lease_id, *, ttl=60.0):
+            return False
+
+    gpu = LosingGpuLeaseClient()
+    cfg = SchedulerConfig(poll_interval=0.005, heartbeat_interval=0.01, cancel_grace=0.5)
+    q, sched, eng, _ = build(tmp_path, MockEngine(render_seconds=0.0), gpu=gpu, cfg=cfg)
+    sidecar = tmp_path / "out" / "render.sidecar.json"
+    rolled = {"n": 0}
+    started = threading.Event()
+
+    class Prepared:
+        def rollback(self):
+            rolled["n"] += 1
+            if sidecar.exists():
+                sidecar.unlink()
+
+    def barrier(job, result):
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text('{"status":"succeeded","audio_mastering":{"status":"normalized"}}', encoding="utf8")
+        started.set()
+        time.sleep(0.08)
+        return Prepared()
+
+    sched.before_complete = barrier
+    _job, _ = q.submit(payload(), vram_mb=1024)
+    out = sched.run_once()
+    assert started.is_set()
+    assert out.state == "lease_lost"
+    assert rolled["n"] == 1
+    assert not sidecar.exists()
+    assert eng.free_calls == 1
+
+
+def test_complete_cancel_race_settles_cancelled_and_rolls_back(tmp_path):
+    """N2: a cancel landing while complete() writes must not strand the job."""
+    cfg = SchedulerConfig(poll_interval=0.005, heartbeat_interval=0.02)
+    q, sched, eng, _ = build(tmp_path, MockEngine(render_seconds=0.0), cfg=cfg)
+    rolled = {"n": 0}
+
+    class Prepared:
+        def rollback(self):
+            rolled["n"] += 1
+
+    sched.before_complete = lambda job, result: Prepared()
+    job, _ = q.submit(payload())
+    store = q.store
+    original = store.compare_and_set
+    injected = {"n": 0}
+
+    def racy_complete(target_job, expected_version):
+        if target_job.state is JobState.SUCCEEDED and injected["n"] == 0:
+            injected["n"] += 1
+            current = store.get(target_job.id)
+            original(current.evolve(cancel_requested=True), current.version)
+        return original(target_job, expected_version)
+
+    store.compare_and_set = racy_complete
+    out = sched.run_once()
+    assert injected["n"] == 1
+    assert out.state == "cancelled"
+    assert rolled["n"] == 1
+    assert eng.free_calls == 1
+    stored = q.store.get(job.id)
+    assert stored.state is JobState.CANCELLED
+    assert stored.lease_token is None
+    assert "cancelled" in (stored.last_error or "")
+
+
+def test_rollback_failure_logs_warning_with_job_and_path(tmp_path, caplog):
+    """P2-7: a failing rollback must not be swallowed silently."""
+    cfg = SchedulerConfig(
+        poll_interval=0.005,
+        heartbeat_interval=0.02,
+        job_timeout=0.05,
+        cancel_grace=1.0,
+    )
+    q, sched, *_ = build(tmp_path, MockEngine(render_seconds=0.0), cfg=cfg)
+    started = threading.Event()
+
+    class Prepared:
+        path = "/tmp/render.sidecar.json"
+
+        def rollback(self):
+            raise OSError("simulated rollback disk failure")
+
+    def barrier(job, result):
+        started.set()
+        time.sleep(0.15)
+        return Prepared()
+
+    sched.before_complete = barrier
+    job, _ = q.submit(payload())
+    with caplog.at_level("WARNING", logger="app.jobs.scheduler"):
+        out = sched.run_once()
+    assert started.is_set()
+    assert out.state == "timeout"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "rollback" in message
+        and job.id in message
+        and "/tmp/render.sidecar.json" in message
+        and "simulated rollback disk failure" in message
+        for message in messages
+    )
+
+
 def test_gpu_gate_defers_and_releases(tmp_path):
     gpu = FakeGpuLeaseClient()
     q, sched, eng, clock = build(tmp_path, gpu=gpu)

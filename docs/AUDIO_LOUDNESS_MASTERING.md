@@ -142,8 +142,16 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
     保留原檔，記錄 `status=error` 與原因（service 會記 warning log），不把已成功的渲染 job
     改成失敗。
   - 母帶期間 scheduler 的 completion barrier 會續心跳（job 與 GPU lease），支援取消
-    （mastering 在步驟間檢查 `cancel_requested`、不替換原檔）與 `total_timeout_sec` 總時限；
-    若 barrier 期間收到取消，sidecar rollback 並把 job 標 cancelled。
+    （mastering 在步驟間與 ffmpeg 子程序輪詢期間檢查 `cancel_requested`，取消時立即
+    terminate／kill 目前的 ffmpeg 子程序並清理暫存、不替換原檔）與 `total_timeout_sec` 總時限；
+    若 barrier 期間收到取消，sidecar rollback 並把 job 標 cancelled；若 barrier 期間 job 逾時
+    或失去 GPU lease，同樣 rollback／不寫入 succeeded sidecar，且不留下標記為已套用的母帶結果。
+  - 若 cancel 恰好落在完成結算的 compare-and-set 期間，`complete()`／`fail()`／`mark_cancelled()`
+    都會重讀最新文件重試，並在 `cancel_requested` 為真時結算為 cancelled（scheduler 同時
+    rollback 已準備的 sidecar），不會讓 job 卡在 running。
+  - completion barrier 直接持有本次執行的 `CancelToken`（不再只按 job id 查 token map），
+    即使 barrier 超過 `cancel_grace` 才結束也看得到取消而不會遲到寫出 succeeded sidecar；
+    rollback 失敗會記錄含 job id 與 sidecar path 的 warning，不再靜默吞掉。
   - `allowed_roots` 限制只處理 data_root 內檔案；子程序用 argv list、逾時、以及
     `core.guards.build_env` 的 C: 零寫入環境。
   - `-c:v copy` 保留原視訊位元流；輸出音訊保留原 sample rate / channels；驗證時長與幀數。
@@ -194,7 +202,11 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
   音訊/影片不等長（2 s vs 3 s 兩種）在母帶後維持原聲道/取樣率/各自時長。
 - 生成 API 整合：注入會產生低電平 mp4 的測試引擎，經 `/api/v1/renders` 跑到 succeeded，
   驗證 sidecar `audio_mastering.status=normalized`、job result 記錄、輸出檔經 QA 量測達標、
-  原引擎素材未被改動；`audio=none` 驗證跳過；底噪素材驗證 warning log 與 sidecar reason。
+  原引擎素材未被改動；`audio=none` 驗證跳過；底噪素材驗證 warning log 與 sidecar reason；
+  另含 N1 逾時／失去 GPU lease 時 sidecar rollback 且不寫 succeeded sidecar、N2 cancel 與
+  `complete()` 競態的確定性測試、N3 取消時立即終止真實 ffmpeg 子程序的測試；PR #56 複核
+  P2-3 超過寬限期才結束的 barrier、P2-4 `fail()`／`mark_cancelled()` 同類競態、P2-7 rollback
+  失敗 warning log 也有測試。
 
 指令：
 

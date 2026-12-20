@@ -692,6 +692,7 @@ class _ProcResult:
     stdout: str
     stderr: str
     error: str | None = None
+    cancelled: bool = False
 
 
 def _child_env(data_root: str | os.PathLike[str] | None) -> dict[str, str]:
@@ -705,35 +706,119 @@ def _child_env(data_root: str | os.PathLike[str] | None) -> dict[str, str]:
     return dict(os.environ)
 
 
+_CANCEL_POLL_INTERVAL = 0.05
+
+
+def _terminate_process(proc: subprocess.Popen[str]) -> None:
+    """Stop a child promptly: SIGTERM/terminate, then kill after a short grace."""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=0.5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except OSError:
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
 def _run(
     argv: Sequence[str],
     *,
     timeout: float,
     env: Mapping[str, str],
     cwd: str | None = None,
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> _ProcResult:
     command = [str(part) for part in argv]
+    started = time.monotonic()
+    deadline = started + float(timeout)
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             command,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf8",
             errors="replace",
-            timeout=float(timeout),
             env=dict(env),
             cwd=cwd,
-            check=False,
         )
     except FileNotFoundError as exc:
         return _ProcResult(False, None, "", "", f"executable not found: {exc}")
-    except subprocess.TimeoutExpired as exc:
-        stderr = exc.stderr if isinstance(exc.stderr, str) else ""
-        return _ProcResult(False, None, "", stderr, f"timed out after {timeout}s")
     except OSError as exc:
         return _ProcResult(False, None, "", "", f"failed to run: {exc}")
-    stderr = proc.stderr or ""
-    stdout = proc.stdout or ""
+    stdout = ""
+    stderr = ""
+    timed_out = False
+    cancelled = False
+    try:
+        while True:
+            if cancel_requested is not None:
+                try:
+                    if cancel_requested():
+                        cancelled = True
+                        _terminate_process(proc)
+                        break
+                except Exception:
+                    pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                _terminate_process(proc)
+                break
+            try:
+                stdout, stderr = proc.communicate(timeout=min(_CANCEL_POLL_INTERVAL, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if cancelled or timed_out:
+            try:
+                stdout, stderr = proc.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    stdout, stderr = proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    stdout, stderr = "", ""
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+    stdout = stdout or ""
+    stderr = stderr or ""
+    if cancelled:
+        return _ProcResult(
+            False,
+            proc.returncode,
+            stdout,
+            stderr,
+            "cancelled while running command",
+            cancelled=True,
+        )
+    if timed_out:
+        return _ProcResult(False, None, stdout, stderr, f"timed out after {timeout}s")
     if proc.returncode != 0:
         tail = (stderr or stdout).strip()[-600:]
         return _ProcResult(False, proc.returncode, stdout, stderr, f"exited {proc.returncode}: {tail}")
@@ -746,6 +831,7 @@ def _probe_media(
     *,
     timeout: float,
     env: Mapping[str, str],
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> MediaProbe:
     argv = [
         ffprobe,
@@ -757,7 +843,16 @@ def _probe_media(
         "-show_streams",
         str(path),
     ]
-    result = _run(argv, timeout=timeout, env=env, cwd=str(path.parent))
+    if cancel_requested is None:
+        result = _run(argv, timeout=timeout, env=env, cwd=str(path.parent))
+    else:
+        result = _run(
+            argv,
+            timeout=timeout,
+            env=env,
+            cwd=str(path.parent),
+            cancel_requested=cancel_requested,
+        )
     if not result.ok:
         return MediaProbe(ok=False, path=str(path), error=result.error or "ffprobe failed")
     try:
@@ -884,10 +979,20 @@ def _measure_ebur128(
     settings: AudioMasteringSettings,
     env: Mapping[str, str],
     timeout_sec: float | None = None,
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> tuple[LoudnessMetrics | None, str | None, list[str]]:
     command = build_ebur128_measure_command(path, ffmpeg=ffmpeg)
     timeout = settings.timeout_sec if timeout_sec is None else max(0.001, float(timeout_sec))
-    result = _run(command, timeout=timeout, env=env, cwd=str(path.parent))
+    if cancel_requested is None:
+        result = _run(command, timeout=timeout, env=env, cwd=str(path.parent))
+    else:
+        result = _run(
+            command,
+            timeout=timeout,
+            env=env,
+            cwd=str(path.parent),
+            cancel_requested=cancel_requested,
+        )
     if not result.ok:
         return None, result.error or "ebur128 measurement failed", command
     metrics = parse_ebur128_summary(result.stderr)
@@ -993,6 +1098,60 @@ def master_media_loudness(
             return None
         return min(float(resolved_settings.timeout_sec), remaining)
 
+    commands: list[tuple[str, ...]] = []
+    run_cancel = is_cancelled if cancel_requested is not None else None
+
+    def run_command(
+        argv: Sequence[str], *, timeout: float, cwd: str | None
+    ) -> _ProcResult:
+        if run_cancel is None:
+            return _run(argv, timeout=timeout, env=env, cwd=cwd)
+        return _run(
+            argv, timeout=timeout, env=env, cwd=cwd, cancel_requested=run_cancel
+        )
+
+    def probe_child(path: Path, *, timeout: float) -> MediaProbe:
+        if run_cancel is None:
+            return _probe_media(ffprobe_bin, path, timeout=timeout, env=env)
+        return _probe_media(
+            ffprobe_bin, path, timeout=timeout, env=env, cancel_requested=run_cancel
+        )
+
+    def measure_ebur(
+        path: Path, *, timeout: float
+    ) -> tuple[LoudnessMetrics | None, str | None, list[str]]:
+        if run_cancel is None:
+            return _measure_ebur128(
+                ffmpeg_bin,
+                path,
+                settings=resolved_settings,
+                env=env,
+                timeout_sec=timeout,
+            )
+        return _measure_ebur128(
+            ffmpeg_bin,
+            path,
+            settings=resolved_settings,
+            env=env,
+            timeout_sec=timeout,
+            cancel_requested=run_cancel,
+        )
+
+    def cancelled_result(
+        *,
+        after: LoudnessMetrics | None = None,
+        attempts: int = 0,
+        message: str = "cancelled during mastering",
+    ) -> AudioMasteringResult:
+        return replace(
+            base,
+            reason="cancelled",
+            after=after,
+            attempts=attempts,
+            commands=tuple(commands),
+            error=message,
+        )
+
     total_timeout_error = (
         f"mastering exceeded total_timeout_sec {resolved_settings.total_timeout_sec:.1f}s"
     )
@@ -1004,9 +1163,9 @@ def master_media_loudness(
             reason="mastering_timeout",
             error=total_timeout_error,
         )
-    before_probe = _probe_media(
-        ffprobe_bin, target, timeout=timeout, env=env
-    )
+    before_probe = probe_child(target, timeout=timeout)
+    if is_cancelled():
+        return cancelled_result(message="cancelled during pre-master probe")
     if not before_probe.ok:
         return replace(
             base,
@@ -1041,7 +1200,6 @@ def master_media_loudness(
     # Measure the original with ebur128 first: this is the exact measurement
     # method used by QA L1 and by our own post-master verification, so the
     # "already compliant" and "near silence" decisions use the same dialect.
-    commands: list[tuple[str, ...]] = []
     if is_cancelled():
         return replace(base, reason="cancelled", error="cancelled before analysis")
     timeout = bounded_timeout()
@@ -1052,15 +1210,11 @@ def master_media_loudness(
             reason="mastering_timeout",
             error=total_timeout_error,
         )
-    before_metrics, ebur_error, ebur_command = _measure_ebur128(
-        ffmpeg_bin,
-        target,
-        settings=resolved_settings,
-        env=env,
-        timeout_sec=timeout,
-    )
+    before_metrics, ebur_error, ebur_command = measure_ebur(target, timeout=timeout)
     commands.append(tuple(ebur_command))
     if before_metrics is None:
+        if is_cancelled():
+            return cancelled_result(message="cancelled during input analysis")
         return replace(
             base,
             status="error",
@@ -1143,14 +1297,11 @@ def master_media_loudness(
             commands=tuple(commands),
         )
     measure_command = build_loudnorm_measure_command(target, resolved_settings, ffmpeg=ffmpeg_bin)
-    measure_run = _run(
-        measure_command,
-        timeout=timeout,
-        env=env,
-        cwd=str(target.parent),
-    )
+    measure_run = run_command(measure_command, timeout=timeout, cwd=str(target.parent))
     commands.append(tuple(measure_command))
     if not measure_run.ok:
+        if measure_run.cancelled or is_cancelled():
+            return cancelled_result(message="cancelled during loudnorm analysis")
         return replace(
             base,
             status="error",
@@ -1243,13 +1394,13 @@ def master_media_loudness(
                 output_format="mp4",
             )
             commands.append(tuple(apply_command))
-            apply_run = _run(
-                apply_command,
-                timeout=timeout,
-                env=env,
-                cwd=str(target.parent),
-            )
+            apply_run = run_command(apply_command, timeout=timeout, cwd=str(target.parent))
             if not apply_run.ok:
+                if apply_run.cancelled or is_cancelled():
+                    return cancelled_result(
+                        after=last_after or before_metrics,
+                        attempts=attempts,
+                    )
                 return replace(
                     base,
                     status="error",
@@ -1279,9 +1430,12 @@ def master_media_loudness(
                     attempts=attempts,
                     commands=tuple(commands),
                 )
-            after_probe = _probe_media(
-                ffprobe_bin, temp_path, timeout=timeout, env=env
-            )
+            after_probe = probe_child(temp_path, timeout=timeout)
+            if is_cancelled():
+                return cancelled_result(
+                    after=last_after or before_metrics,
+                    attempts=attempts,
+                )
             verify_error = _verify_output(before_probe, after_probe, resolved_settings)
             if verify_error is not None:
                 return replace(
@@ -1305,15 +1459,16 @@ def master_media_loudness(
                     attempts=attempts,
                     commands=tuple(commands),
                 )
-            after_metrics, measure_error, verify_command = _measure_ebur128(
-                ffmpeg_bin,
-                temp_path,
-                settings=resolved_settings,
-                env=env,
-                timeout_sec=timeout,
+            after_metrics, measure_error, verify_command = measure_ebur(
+                temp_path, timeout=timeout
             )
             commands.append(tuple(verify_command))
             if after_metrics is None:
+                if is_cancelled():
+                    return cancelled_result(
+                        after=last_after or before_metrics,
+                        attempts=attempts,
+                    )
                 return replace(
                     base,
                     status="error",
