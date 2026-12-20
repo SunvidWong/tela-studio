@@ -74,18 +74,24 @@ def make_video(
     return path
 
 
-def make_cut_sequence(tmp_path: Path) -> Path:
+def make_cut_sequence(
+    tmp_path: Path,
+    *,
+    sources: tuple[str, str, str] = ("testsrc2", "mandelbrot", "testsrc"),
+    frequencies: tuple[float, float, float] = (440.0, 660.0, 880.0),
+    name: str = "cut_sequence.mp4",
+) -> Path:
     """Three 2 s animated clips concatenated with hard cuts at ~2 s and ~4 s."""
 
     tmp_path.mkdir(parents=True, exist_ok=True)
     clips = [
-        make_video(tmp_path / "clip1.mp4", source="testsrc2", duration=2.0, freq=440),
-        make_video(tmp_path / "clip2.mp4", source="mandelbrot", duration=2.0, freq=660),
-        make_video(tmp_path / "clip3.mp4", source="testsrc", duration=2.0, freq=880),
+        make_video(tmp_path / f"{name}_clip1.mp4", source=sources[0], duration=2.0, freq=frequencies[0]),
+        make_video(tmp_path / f"{name}_clip2.mp4", source=sources[1], duration=2.0, freq=frequencies[1]),
+        make_video(tmp_path / f"{name}_clip3.mp4", source=sources[2], duration=2.0, freq=frequencies[2]),
     ]
-    concat_list = tmp_path / "concat.txt"
+    concat_list = tmp_path / f"{name}.concat.txt"
     concat_list.write_text("".join(f"file '{clip.as_posix()}'\n" for clip in clips), encoding="utf8")
-    output = tmp_path / "cut_sequence.mp4"
+    output = tmp_path / name
     run_ffmpeg(
         [
             "-hide_banner",

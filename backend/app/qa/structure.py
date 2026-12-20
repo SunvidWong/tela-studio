@@ -18,8 +18,6 @@ from .models import (
 from .subtitles import reconcile_subtitles
 from .technical import TechnicalMeasurements
 
-_EPS = 1e-6
-
 
 def _overlap(start_a: float, end_a: float, start_b: float, end_b: float) -> float:
     return max(0.0, min(end_a, end_b) - max(start_a, start_b))
@@ -39,6 +37,31 @@ def _activity_from_silence(
     if cursor < duration - 0.01:
         activity.append((cursor, duration))
     return activity
+
+
+def _cut_frame(cut: dict[str, Any], fps: float) -> int | None:
+    frame = cut.get("frame")
+    if isinstance(frame, bool):
+        frame = None
+    if isinstance(frame, (int, float)):
+        return round(float(frame))
+    if fps > 0:
+        return round(float(cut["time_sec"]) * fps)
+    return None
+
+
+def _cut_tolerance(cut_spec: Any, thresholds: Thresholds, fps: float) -> dict[str, Any]:
+    """Return the effective cut tolerance: explicit seconds or frame coordinates."""
+
+    if cut_spec is not None and getattr(cut_spec, "tolerance_sec", None) is not None:
+        seconds = float(cut_spec.tolerance_sec)
+        return {"mode": "seconds", "seconds": seconds, "tolerance_sec": seconds}
+    if thresholds.cut_tolerance_sec is not None:
+        seconds = float(thresholds.cut_tolerance_sec)
+        return {"mode": "seconds", "seconds": seconds, "tolerance_sec": seconds}
+    frames = float(thresholds.cut_tolerance_frames)
+    seconds = frames / fps if fps > 0 else 0.0
+    return {"mode": "frames", "frames": frames, "seconds": seconds, "tolerance_sec": seconds}
 
 
 def _reconcile_cuts(
@@ -72,29 +95,42 @@ def _reconcile_cuts(
         )
         return checks, events, []
     fps = media.video.fps or spec.video.fps or 24.0
-    tolerance = (
-        thresholds.cut_tolerance_sec
-        if thresholds.cut_tolerance_sec is not None
-        else thresholds.cut_tolerance_frames / fps
-    )
+    default_tolerance = _cut_tolerance(None, thresholds, fps)
+    tolerance = float(default_tolerance["seconds"])
+    events["tolerance"] = default_tolerance
     events["tolerance_sec"] = round(tolerance, 6)
     detection = detect_cuts(tooling, video_path, fps, thresholds, mode=cut_detector_mode)
     events["detector"] = detection.detector
     events["attempts"] = detection.attempts
     events["detected"] = detection.cuts
     if detection.error:
-        events["error"] = detection.error
+        error_kind = detection.error_kind or ffmpeg.error_kind(detection.error) or "failed"
+        error_message = ffmpeg.error_message(detection.error)
+        events["error"] = error_message
+        events["error_kind"] = error_kind
+        expectation_known = bool(spec.cuts is not None or spec.shots)
+        required_failure = error_kind == "failed" and expectation_known
         checks.append(
             make_check(
                 "scene_cuts",
                 config.LAYER_STRUCTURE,
                 "Scene cut reconciliation",
-                QAStatus.WARN,
+                QAStatus.FAIL if required_failure else QAStatus.WARN,
                 expected={"hard_cuts": len(spec.expected_cut_specs())},
                 actual={"detected_cuts": 0, "detector": detection.detector},
-                tolerance={"cut_tolerance_sec": round(tolerance, 6)},
-                message=f"cut detection unavailable: {detection.error}",
-                details={"attempts": detection.attempts, "optional": True},
+                tolerance={"cut_tolerance": default_tolerance},
+                message=(
+                    f"cut detection failed: {error_message}"
+                    if error_kind == "failed"
+                    else f"cut detection unavailable: {error_message}"
+                ),
+                hard_fail=required_failure,
+                details={
+                    "attempts": detection.attempts,
+                    "error_kind": error_kind,
+                    "required": expectation_known,
+                    "optional": not required_failure,
+                },
             )
         )
         return checks, events, []
@@ -118,81 +154,127 @@ def _reconcile_cuts(
     used_detected: set[int] = set()
     rows: list[dict[str, Any]] = []
 
-    def _match(expected_sec: float, tolerance_here: float) -> tuple[int | None, dict[str, Any] | None]:
+    def _match(
+        cut_spec: Any,
+    ) -> tuple[int | None, dict[str, Any] | None, dict[str, Any], int | None]:
+        tolerance_here = _cut_tolerance(cut_spec, thresholds, fps)
+        expected_frame = round(float(cut_spec.time_sec) * fps) if fps > 0 else None
         best_index: int | None = None
-        best_distance = tolerance_here + 1e-9
+        best_key: tuple[float, float] | None = None
         for index, cut in enumerate(detected):
             if index in used_detected:
                 continue
-            distance = abs(float(cut["time_sec"]) - expected_sec)
-            if distance <= best_distance:
-                best_distance = distance
+            time_distance = abs(float(cut["time_sec"]) - float(cut_spec.time_sec))
+            if tolerance_here["mode"] == "frames":
+                detected_frame = _cut_frame(cut, fps)
+                if expected_frame is None or detected_frame is None:
+                    continue
+                distance = float(abs(detected_frame - expected_frame))
+                limit = float(tolerance_here["frames"]) + 1e-9
+                candidate_key = (distance, time_distance)
+            else:
+                distance = time_distance
+                limit = float(tolerance_here["seconds"]) + 1e-9
+                candidate_key = (distance, 0.0)
+            if distance <= limit and (best_key is None or candidate_key < best_key):
+                best_key = candidate_key
                 best_index = index
         if best_index is None:
-            return None, None
-        return best_index, detected[best_index]
+            return None, None, tolerance_here, expected_frame
+        return best_index, detected[best_index], tolerance_here, expected_frame
+
+    def _row(
+        label: str,
+        cut_spec: Any,
+        match: dict[str, Any] | None,
+        tolerance_here: dict[str, Any],
+        expected_frame: int | None,
+        *,
+        status: str,
+        message: str,
+    ) -> dict[str, Any]:
+        match_frame = _cut_frame(match, fps) if match else None
+        offset = float(match["time_sec"]) - float(cut_spec.time_sec) if match else None
+        if offset is None:
+            offset_frames = None
+        elif tolerance_here["mode"] == "frames" and expected_frame is not None and match_frame is not None:
+            offset_frames = match_frame - expected_frame
+        elif fps > 0:
+            offset_frames = round(offset * fps, 2)
+        else:
+            offset_frames = None
+        return {
+            "id": label,
+            "expected_sec": cut_spec.time_sec,
+            "expected_timecode": format_timecode(cut_spec.time_sec),
+            "expected_frame": expected_frame,
+            "transition": cut_spec.transition,
+            "tolerance_mode": tolerance_here["mode"],
+            "tolerance_frames": tolerance_here.get("frames"),
+            "tolerance_sec": round(float(tolerance_here["seconds"]), 6),
+            "detected_sec": round(float(match["time_sec"]), 6) if match else None,
+            "detected_timecode": format_timecode(float(match["time_sec"])) if match else None,
+            "detected_frame": match_frame,
+            "detected_score": match.get("score") if match else None,
+            "offset_sec": round(offset, 6) if offset is not None else None,
+            "offset_frames": offset_frames,
+            "status": status,
+            "message": message,
+        }
 
     for index, cut_spec in enumerate(hard_expected):
-        tolerance_here = cut_spec.tolerance_sec if cut_spec.tolerance_sec is not None else tolerance
         label = cut_spec.id or f"cut_{index + 1}"
-        detected_index, match = _match(cut_spec.time_sec, tolerance_here)
+        detected_index, match, tolerance_here, expected_frame = _match(cut_spec)
         if match is not None and detected_index is not None:
             used_detected.add(detected_index)
-            offset = float(match["time_sec"]) - cut_spec.time_sec
+            if tolerance_here["mode"] == "frames":
+                matched_message = (
+                    f"cut matched at frame {_cut_frame(match, fps)} "
+                    f"(expected frame {expected_frame}, tolerance ±{float(tolerance_here['frames']):g} frame(s))"
+                )
+            else:
+                matched_message = f"cut matched within ±{float(tolerance_here['seconds']) * 1000:.1f} ms"
             rows.append(
-                {
-                    "id": label,
-                    "expected_sec": cut_spec.time_sec,
-                    "expected_timecode": format_timecode(cut_spec.time_sec),
-                    "transition": cut_spec.transition,
-                    "tolerance_sec": round(tolerance_here, 6),
-                    "detected_sec": round(float(match["time_sec"]), 6),
-                    "detected_timecode": format_timecode(float(match["time_sec"])),
-                    "detected_score": match.get("score"),
-                    "offset_sec": round(offset, 6),
-                    "offset_frames": round(offset * fps, 2),
-                    "status": QAStatus.PASS.value,
-                    "message": f"cut matched within ±{tolerance_here * 1000:.1f} ms",
-                }
+                _row(
+                    label,
+                    cut_spec,
+                    match,
+                    tolerance_here,
+                    expected_frame,
+                    status=QAStatus.PASS.value,
+                    message=matched_message,
+                )
             )
         else:
             rows.append(
-                {
-                    "id": label,
-                    "expected_sec": cut_spec.time_sec,
-                    "expected_timecode": format_timecode(cut_spec.time_sec),
-                    "transition": cut_spec.transition,
-                    "tolerance_sec": round(tolerance_here, 6),
-                    "detected_sec": None,
-                    "detected_timecode": None,
-                    "detected_score": None,
-                    "offset_sec": None,
-                    "offset_frames": None,
-                    "status": QAStatus.FAIL.value,
-                    "message": "expected cut not found within tolerance",
-                }
+                _row(
+                    label,
+                    cut_spec,
+                    None,
+                    tolerance_here,
+                    expected_frame,
+                    status=QAStatus.FAIL.value,
+                    message="expected cut not found within tolerance",
+                )
             )
     for index, cut_spec in enumerate(soft_expected):
-        tolerance_here = cut_spec.tolerance_sec if cut_spec.tolerance_sec is not None else tolerance
         label = cut_spec.id or f"{cut_spec.transition}_{index + 1}"
-        detected_index, match = _match(cut_spec.time_sec, tolerance_here)
+        detected_index, match, tolerance_here, expected_frame = _match(cut_spec)
         if match is not None and detected_index is not None:
             used_detected.add(detected_index)
         rows.append(
-            {
-                "id": label,
-                "expected_sec": cut_spec.time_sec,
-                "expected_timecode": format_timecode(cut_spec.time_sec),
-                "transition": cut_spec.transition,
-                "tolerance_sec": round(tolerance_here, 6),
-                "detected_sec": round(float(match["time_sec"]), 6) if match else None,
-                "detected_timecode": format_timecode(float(match["time_sec"])) if match else None,
-                "detected_score": match.get("score") if match else None,
-                "offset_sec": round(float(match["time_sec"]) - cut_spec.time_sec, 6) if match else None,
-                "offset_frames": round((float(match["time_sec"]) - cut_spec.time_sec) * fps, 2) if match else None,
-                "status": QAStatus.WARN.value,
-                "message": f"soft transition '{cut_spec.transition}' requires manual review (not verified automatically)",
-            }
+            _row(
+                label,
+                cut_spec,
+                match,
+                tolerance_here,
+                expected_frame,
+                status=QAStatus.WARN.value,
+                message=(
+                    f"soft transition '{cut_spec.transition}' requires manual review "
+                    "(not verified automatically)"
+                ),
+            )
         )
     extra_detected = [cut for index, cut in enumerate(detected) if index not in used_detected]
     if expectation_known:
@@ -202,10 +284,14 @@ def _reconcile_cuts(
                     "id": f"extra_cut_{index + 1}",
                     "expected_sec": None,
                     "expected_timecode": None,
+                    "expected_frame": None,
                     "transition": None,
+                    "tolerance_mode": default_tolerance["mode"],
+                    "tolerance_frames": default_tolerance.get("frames"),
                     "tolerance_sec": round(tolerance, 6),
                     "detected_sec": round(float(cut["time_sec"]), 6),
                     "detected_timecode": format_timecode(float(cut["time_sec"])),
+                    "detected_frame": _cut_frame(cut, fps),
                     "detected_score": cut.get("score"),
                     "offset_sec": None,
                     "offset_frames": None,
@@ -224,7 +310,7 @@ def _reconcile_cuts(
                 QAStatus.SKIP,
                 expected={"hard_cuts": None},
                 actual={"detected_cuts": len(detected), "detector": detection.detector},
-                tolerance={"cut_tolerance_sec": round(tolerance, 6)},
+                tolerance={"cut_tolerance": default_tolerance},
                 message=f"no expected shots/cuts in spec; detected {len(detected)} cut(s) for information",
                 details={"detected": detected[:50], "attempts": detection.attempts},
             )
@@ -256,16 +342,26 @@ def _reconcile_cuts(
             f"(detected {len(detected)}, expected {len(hard_expected)})"
         )
     else:
-        message = f"all {len(hard_expected)} hard cut(s) matched within ±{tolerance * 1000:.1f} ms"
+        if default_tolerance["mode"] == "frames":
+            message = (
+                f"all {len(hard_expected)} hard cut(s) matched within "
+                f"±{float(default_tolerance['frames']):g} frame(s) ({tolerance * 1000:.1f} ms)"
+            )
+        else:
+            message = f"all {len(hard_expected)} hard cut(s) matched within ±{tolerance * 1000:.1f} ms"
     checks.append(
         make_check(
             "scene_cuts",
             config.LAYER_STRUCTURE,
             "Scene cut reconciliation",
             QAStatus.FAIL if failures else QAStatus.PASS,
-            expected={"hard_cuts": len(hard_expected), "soft_transitions": len(soft_expected)},
+            expected={
+                "hard_cuts": len(hard_expected),
+                "soft_transitions": len(soft_expected),
+                "tolerance_mode": default_tolerance["mode"],
+            },
             actual={"detected_cuts": len(detected), "matched": matched, "detector": detection.detector},
-            tolerance={"cut_tolerance_sec": round(tolerance, 6)},
+            tolerance={"cut_tolerance": default_tolerance},
             message=message,
             start_sec=first_failure.get("expected_sec") or first_failure.get("detected_sec") if first_failure else None,
             end_sec=first_failure.get("expected_sec") or first_failure.get("detected_sec") if first_failure else None,
@@ -364,16 +460,23 @@ def _reconcile_audio_events(
         duration_sec=duration,
     )
     if error:
+        error_kind = ffmpeg.error_kind(error)
+        required_failure = error_kind == "failed" and thresholds.hard_fail_audio_events
         checks.append(
             make_check(
                 "audio_events",
                 config.LAYER_STRUCTURE,
                 "Audio event presence & bounds",
-                QAStatus.WARN,
+                QAStatus.FAIL if required_failure else QAStatus.WARN,
                 expected={"events": len(audio_events)},
-                actual={"error": error},
-                message=f"audio activity detection unavailable: {error}",
-                details={"optional": True},
+                actual={"error": ffmpeg.error_message(error), "error_kind": error_kind},
+                message=(
+                    f"audio activity detection failed: {ffmpeg.error_message(error)}"
+                    if error_kind == "failed"
+                    else f"audio activity detection unavailable: {ffmpeg.error_message(error)}"
+                ),
+                hard_fail=required_failure,
+                details={"optional": not required_failure, "error_kind": error_kind},
             )
         )
         return checks, events
@@ -602,7 +705,12 @@ def _reconcile_audio_sync(
             duration_sec=duration,
         )
         if error:
-            row["message"] = f"onset detection unavailable: {error}"
+            error_kind = ffmpeg.error_kind(error)
+            if error_kind == "failed":
+                row["status"] = QAStatus.FAIL.value
+                row["message"] = f"onset detection failed: {ffmpeg.error_message(error)}"
+            else:
+                row["message"] = f"onset detection unavailable: {ffmpeg.error_message(error)}"
             rows.append(row)
             continue
         local_activity: list[tuple[float, float]] = []

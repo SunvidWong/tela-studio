@@ -124,27 +124,38 @@ def _subtitle_specs_from_cues(cues: list[dict[str, Any]]) -> list[dict[str, Any]
     ]
 
 
-def _source_notice(
-    spec: ExpectedSpec,
-    *,
-    mode: str,
-    actual_source: str,
-    actual_error: str | None,
-    configured_path: str | None,
-) -> str | None:
-    if actual_source in ("sidecar", "embedded"):
-        return actual_error
-    if mode == "none":
-        return "subtitles_mode is 'none'"
-    if mode == "burnt_in" or mode == "burned_in":
-        return "burned-in subtitles cannot be verified automatically (OCR not available); manual review required"
-    if mode in ("sidecar", "embedded") and actual_error:
-        return actual_error
-    if configured_path and actual_error:
-        return actual_error
-    if actual_error:
-        return f"{actual_error}; if subtitles are burned in, verify manually"
-    return "no subtitle stream or sidecar file found; if subtitles are burned in, manual review required (OCR not available)"
+def _load_subtitle_cues(path_value: str, role: str) -> tuple[list[dict[str, Any]], str | None]:
+    path = Path(path_value)
+    if not path.is_file():
+        return [], f"{role} subtitle file not found: {path}"
+    try:
+        return parse_subtitle_file(path), None
+    except (OSError, ValueError) as exc:
+        return [], f"could not parse {role} subtitle file {path}: {exc}"
+
+
+def _extract_embedded_cues(
+    tooling: ffmpeg.Tooling, video_path: str, media: ffmpeg.MediaInfo
+) -> tuple[list[dict[str, Any]], str | None, int | None]:
+    if not media.subtitle_streams:
+        return [], None, None
+    stream = media.subtitle_streams[0]
+    text, error = ffmpeg.extract_subtitle_stream(tooling, video_path, stream.index)
+    if text is None:
+        return [], f"could not extract embedded subtitle stream: {ffmpeg.error_message(error) or error}", stream.index
+    try:
+        return parse_subtitle_text(text), None, stream.index
+    except ValueError as exc:
+        return [], f"could not parse embedded subtitles: {exc}", stream.index
+
+
+def _same_path(left: str | None, right: str | None) -> bool:
+    if not left or not right:
+        return False
+    try:
+        return Path(left).expanduser().resolve() == Path(right).expanduser().resolve()
+    except OSError:
+        return Path(left) == Path(right)
 
 
 def reconcile_subtitles(
@@ -158,77 +169,160 @@ def reconcile_subtitles(
     subtitle_mode: str | None = None,
 ) -> tuple[list[CheckResult], dict[str, Any]]:
     mode = (subtitle_mode or spec.subtitles_mode or "auto").lower()
-    configured_path = subtitle_path or spec.subtitles_file
-    expected = sorted(spec.subtitles, key=lambda cue: (cue.start_sec, cue.end_sec))
+    observed_path = subtitle_path or spec.observed_subtitles_file
+    expected_error: str | None = None
+    expected: list[SubtitleSpec] = []
+    expected_source = "none"
+    expected_file: str | None = None
+    if spec.subtitles:
+        expected = sorted(spec.subtitles, key=lambda cue: (cue.start_sec, cue.end_sec))
+        expected_source = "inline"
+    elif spec.subtitles_file:
+        expected_file = spec.subtitles_file
+        cues, error = _load_subtitle_cues(spec.subtitles_file, "expected")
+        expected_source = "file"
+        if error:
+            expected_error = error
+        else:
+            expected = [
+                SubtitleSpec(
+                    id=f"sub_{index + 1}",
+                    start_sec=cue["start_sec"],
+                    end_sec=cue["end_sec"],
+                    text=cue["text"],
+                )
+                for index, cue in enumerate(cues)
+            ]
     events: dict[str, Any] = {
         "mode": mode,
         "source": "none",
-        "path": configured_path,
+        "path": None,
+        "expected_source": expected_source,
+        "expected_file": expected_file,
+        "observed_file": observed_path,
         "expected": [cue.model_dump() for cue in expected],
         "actual": [],
         "rows": [],
         "notes": [],
+        "comparison_performed": False,
+        "presence_only": False,
     }
-    if not expected and mode == "none":
-        return [], events
-    if not expected:
-        events["notes"].append("no expected subtitles in spec")
+    tolerance = thresholds.subtitle_tolerance_sec
+    similarity_threshold = thresholds.subtitle_similarity_threshold
+
+    if mode == "none":
+        message = "subtitles_mode is 'none'; subtitle check skipped"
+        events["notes"].append(message)
         return [
             make_check(
                 "subtitle_timing",
                 config.LAYER_STRUCTURE,
                 "Subtitle timing reconciliation",
                 QAStatus.SKIP,
-                message="no expected subtitles in spec",
+                expected={"cues": len(expected), "source_mode": mode},
+                message=message,
+            )
+        ], events
+
+    if mode == "burned_in":
+        message = "burned-in subtitles cannot be verified automatically (OCR not available); manual review required"
+        if expected_error:
+            message = f"{message}; {expected_error}"
+        events["notes"].append(message)
+        return [
+            make_check(
+                "subtitle_timing",
+                config.LAYER_STRUCTURE,
+                "Subtitle timing reconciliation",
+                QAStatus.WARN,
+                expected={"cues": len(expected), "source_mode": mode, "expected_source": expected_source},
+                actual={"cues": 0, "source": "none"},
+                tolerance={"time_sec": tolerance, "similarity": similarity_threshold},
+                message=message,
+                details={"notes": events["notes"]},
+            )
+        ], events
+
+    if expected_error:
+        events["notes"].append(expected_error)
+        return [
+            make_check(
+                "subtitle_timing",
+                config.LAYER_STRUCTURE,
+                "Subtitle timing reconciliation",
+                QAStatus.FAIL,
+                expected={"cues": 0, "source_mode": mode, "expected_source": expected_source},
+                actual={"cues": 0, "source": "none", "error": expected_error},
+                tolerance={"time_sec": tolerance, "similarity": similarity_threshold},
+                message=f"expected subtitle source unavailable: {expected_error}",
+                hard_fail=True,
+                details={"notes": events["notes"]},
             )
         ], events
 
     actual_cues: list[dict[str, Any]] = []
     actual_source = "none"
     actual_error: str | None = None
-    if mode != "none" and mode != "burned_in":
-        if configured_path:
-            path = Path(configured_path)
-            if path.is_file():
-                try:
-                    actual_cues = parse_subtitle_file(path)
-                    actual_source = "sidecar"
-                except (OSError, ValueError) as exc:
-                    actual_error = f"could not parse subtitle file {path}: {exc}"
-            else:
-                actual_error = f"subtitle file not found: {path}"
+    actual_path: str | None = None
+    configured_sidecar = bool(observed_path)
+    if mode == "sidecar":
+        if not observed_path:
+            actual_error = (
+                "subtitles_mode is 'sidecar' but no observed sidecar subtitle file was provided "
+                "(use --subtitles or observed_subtitles_file)"
+            )
+        else:
+            actual_cues, actual_error = _load_subtitle_cues(observed_path, "observed sidecar")
+            if actual_error is None:
+                actual_source = "sidecar"
+                actual_path = observed_path
+    elif mode == "embedded":
+        if observed_path:
+            events["notes"].append("observed sidecar subtitle file ignored because subtitles_mode is 'embedded'")
+        if not media.subtitle_streams:
+            actual_error = "subtitles_mode is 'embedded' but the video has no embedded subtitle stream"
+        else:
+            actual_cues, actual_error, stream_index = _extract_embedded_cues(tooling, video_path, media)
+            if actual_error is None:
+                actual_source = "embedded"
+                actual_path = f"embedded:{stream_index}"
+    else:  # auto
+        if observed_path:
+            actual_cues, actual_error = _load_subtitle_cues(observed_path, "observed sidecar")
+            if actual_error is None:
+                actual_source = "sidecar"
+                actual_path = observed_path
         elif media.subtitle_streams:
-            stream = media.subtitle_streams[0]
-            text, error = ffmpeg.extract_subtitle_stream(tooling, video_path, stream.index)
-            if text is not None:
-                try:
-                    actual_cues = parse_subtitle_text(text)
-                    actual_source = "embedded"
-                except ValueError as exc:
-                    actual_error = f"could not parse embedded subtitles: {exc}"
-            else:
-                actual_error = f"could not extract embedded subtitle stream: {error}"
+            actual_cues, actual_error, stream_index = _extract_embedded_cues(tooling, video_path, media)
+            if actual_error is None:
+                actual_source = "embedded"
+                actual_path = f"embedded:{stream_index}"
+
     events["source"] = actual_source
+    events["path"] = actual_path
     events["actual"] = _subtitle_specs_from_cues(actual_cues)
 
-    tolerance = thresholds.subtitle_tolerance_sec
-    similarity_threshold = thresholds.subtitle_similarity_threshold
     if actual_source == "none":
-        notice = _source_notice(
-            spec,
-            mode=mode,
-            actual_source=actual_source,
-            actual_error=actual_error,
-            configured_path=configured_path,
-        )
-        if mode in ("sidecar", "embedded") or (configured_path and mode != "burned_in"):
+        forced = mode in ("sidecar", "embedded") or (configured_sidecar and mode == "auto")
+        if forced:
             status = QAStatus.FAIL
             hard_fail = True
-            message = notice or "expected subtitle source is unavailable"
-        else:
+            message = actual_error or "required subtitle source is unavailable"
+        elif actual_error:
             status = QAStatus.WARN
             hard_fail = False
-            message = notice or "no subtitle source available; manual review required"
+            message = f"{actual_error}; if subtitles are burned in, manual review required (OCR not available)"
+        elif expected:
+            status = QAStatus.WARN
+            hard_fail = False
+            message = (
+                "no subtitle stream or sidecar file found; if subtitles are burned in, "
+                "manual review required (OCR not available)"
+            )
+        else:
+            status = QAStatus.SKIP
+            hard_fail = False
+            message = "no expected subtitles and no subtitle source available"
         events["notes"].append(message)
         return [
             make_check(
@@ -236,12 +330,65 @@ def reconcile_subtitles(
                 config.LAYER_STRUCTURE,
                 "Subtitle timing reconciliation",
                 status,
-                expected={"cues": len(expected), "source_mode": mode},
-                actual={"cues": 0, "source": "none"},
+                expected={
+                    "cues": len(expected),
+                    "source_mode": mode,
+                    "expected_source": expected_source,
+                },
+                actual={"cues": 0, "source": "none", "error": actual_error},
                 tolerance={"time_sec": tolerance, "similarity": similarity_threshold},
                 message=message,
                 hard_fail=hard_fail,
-                details={"notes": events["notes"]},
+                details={"notes": events["notes"], "source_mode": mode},
+            )
+        ], events
+
+    same_source = expected_source == "file" and actual_source == "sidecar" and _same_path(
+        expected_file, actual_path
+    )
+    if same_source:
+        message = (
+            "expected and observed subtitle files resolve to the same path; "
+            "timing reconciliation skipped (independent expectation required)"
+        )
+        events["notes"].append(message)
+        events["presence_only"] = True
+        return [
+            make_check(
+                "subtitle_timing",
+                config.LAYER_STRUCTURE,
+                "Subtitle timing reconciliation",
+                QAStatus.WARN,
+                expected={"cues": len(expected), "source_mode": mode, "expected_source": expected_source},
+                actual={"cues": len(actual_cues), "source": actual_source, "path": actual_path},
+                tolerance={"time_sec": tolerance, "similarity": similarity_threshold},
+                message=message,
+                details={"notes": events["notes"], "same_source": True},
+            )
+        ], events
+
+    if not expected:
+        events["presence_only"] = True
+        events["notes"].append(
+            f"{actual_source} subtitle source present and parsed ({len(actual_cues)} cue(s)); "
+            "no expected subtitles to reconcile"
+        )
+        status = QAStatus.PASS if actual_cues else QAStatus.WARN
+        message = (
+            f"{actual_source} subtitle source present ({len(actual_cues)} cue(s)); "
+            + ("no expected subtitles to reconcile" if actual_cues else "parsed 0 cues")
+        )
+        return [
+            make_check(
+                "subtitle_timing",
+                config.LAYER_STRUCTURE,
+                "Subtitle timing reconciliation",
+                status,
+                expected={"cues": 0, "source_mode": mode, "expected_source": "none"},
+                actual={"cues": len(actual_cues), "source": actual_source, "path": actual_path},
+                tolerance={"time_sec": tolerance, "similarity": similarity_threshold},
+                message=message,
+                details={"notes": events["notes"], "presence_only": True},
             )
         ], events
 
@@ -330,6 +477,7 @@ def reconcile_subtitles(
             }
         )
     events["rows"] = rows
+    events["comparison_performed"] = True
     failures = [row for row in rows if row["status"] == QAStatus.FAIL.value]
     matched = sum(1 for row in rows if row["expected_start_sec"] is not None and row["status"] == QAStatus.PASS.value)
     summary_start = failures[0].get("expected_start_sec") or failures[0].get("actual_start_sec") if failures else None
@@ -343,14 +491,22 @@ def reconcile_subtitles(
         config.LAYER_STRUCTURE,
         "Subtitle timing reconciliation",
         QAStatus.FAIL if failures else QAStatus.PASS,
-        expected={"cues": len(expected), "source_mode": mode},
-        actual={"cues": len(actual_cues), "source": actual_source, "matched": matched},
+        expected={
+            "cues": len(expected),
+            "source_mode": mode,
+            "expected_source": expected_source,
+        },
+        actual={"cues": len(actual_cues), "source": actual_source, "path": actual_path, "matched": matched},
         tolerance={"time_sec": tolerance, "similarity": similarity_threshold},
         message=message,
         start_sec=summary_start,
         end_sec=summary_end,
         hard_fail=bool(failures),
-        details={"failures": len(failures), "extra": sum(1 for row in rows if row["id"].startswith("extra_"))},
+        details={
+            "failures": len(failures),
+            "extra": sum(1 for row in rows if row["id"].startswith("extra_")),
+            "source": actual_source,
+        },
     )
     return [check], events
 

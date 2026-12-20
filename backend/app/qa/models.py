@@ -215,7 +215,12 @@ class ExpectedSpec(BaseModel):
     subtitles: list[SubtitleSpec] = Field(default_factory=list)
     audio_events: list[AudioEventSpec] = Field(default_factory=list)
     dialogue: list[DialogueLine] = Field(default_factory=list)
+    # Expected subtitle cues may be inline (``subtitles``) or read from this
+    # planned/script subtitle file when inline cues are absent.
     subtitles_file: str | None = None
+    # Observed sidecar subtitle file from the delivered package (actual source);
+    # never mixed with the expected file above.
+    observed_subtitles_file: str | None = None
     subtitles_mode: Literal["auto", "embedded", "sidecar", "burned_in", "none"] = "auto"
     allowed_black_ranges: list[TimeRange] = Field(default_factory=list)
     allowed_silence_ranges: list[TimeRange] = Field(default_factory=list)

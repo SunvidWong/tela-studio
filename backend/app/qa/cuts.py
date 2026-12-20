@@ -15,12 +15,14 @@ class CutDetectionResult:
     cuts: list[dict[str, Any]] = field(default_factory=list)
     detector: str = "none"
     error: str | None = None
+    error_kind: str | None = None
     attempts: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "detector": self.detector,
             "error": self.error,
+            "error_kind": self.error_kind,
             "attempts": list(self.attempts),
             "cuts": list(self.cuts),
         }
@@ -65,6 +67,11 @@ class PySceneDetectDetector:
             return [], f"scenedetect failed: {type(exc).__name__}: {exc}"
         cuts: list[dict[str, Any]] = []
         for start, _end in scene_list[1:]:
+            frame: int | None = None
+            try:
+                frame = int(start.get_frames())
+            except Exception:
+                frame = None
             try:
                 seconds = float(start.get_seconds())
             except Exception:
@@ -75,7 +82,7 @@ class PySceneDetectDetector:
                 {
                     "time_sec": seconds,
                     "score": None,
-                    "frame": round(seconds * fps) if fps > 0 else None,
+                    "frame": frame if frame is not None else (round(seconds * fps) if fps > 0 else None),
                     "source": "pyscenedetect",
                 }
             )
@@ -130,9 +137,12 @@ class FrameDiffDetector:
             "-",
         ]
         result = tooling.run(cmd, timeout=120.0)
-        if not result.ok or not result.stdout_bytes:
-            return [], result.tail() or result.error or "frame diff extraction failed"
         frame_size = self.width * self.height
+        if not result.ok:
+            partial_frames = len(result.stdout_bytes) // frame_size if result.stdout_bytes else 0
+            return [], ffmpeg.process_failure(result, "framediff", partial_count=partial_frames)
+        if not result.stdout_bytes:
+            return [], "failed: framediff returned no frame data"
         raw = result.stdout_bytes
         frame_count = len(raw) // frame_size
         if frame_count < 2:
@@ -184,11 +194,13 @@ def detect_cuts(
             return CutDetectionResult(
                 detector=mode,
                 error=f"unknown cut detector {mode!r}; choose auto, scenedetect, scdet or framediff",
+                error_kind="failed",
                 attempts=attempts,
             )
         names = (mode,)
     else:
         names = _AUTO_ORDER
+    attempted_failure = False
     for name in names:
         detector = _DETECTORS[name]
         available, reason = detector.available(tooling)
@@ -196,11 +208,31 @@ def detect_cuts(
         if not available:
             continue
         cuts, error = detector.detect(tooling, path, fps, thresholds)
-        if error and mode == "auto":
-            attempts.append(f"{name}: error ({error})")
-            continue
         if error:
-            return CutDetectionResult(detector=name, error=error, attempts=attempts)
+            kind = ffmpeg.error_kind(error) or "failed"
+            attempts.append(f"{name}: {kind} ({ffmpeg.error_message(error)})")
+            if kind == "failed":
+                attempted_failure = True
+            if mode == "auto":
+                continue
+            return CutDetectionResult(
+                detector=name,
+                error=error,
+                error_kind=kind,
+                attempts=attempts,
+            )
         return CutDetectionResult(cuts=cuts, detector=name, attempts=attempts)
     reason = "; ".join(attempts) or "no cut detector available"
-    return CutDetectionResult(detector="none", error=f"no cut detector available: {reason}", attempts=attempts)
+    if attempted_failure:
+        return CutDetectionResult(
+            detector="none",
+            error=f"cut detection failed: {reason}",
+            error_kind="failed",
+            attempts=attempts,
+        )
+    return CutDetectionResult(
+        detector="none",
+        error=f"no cut detector available: {reason}",
+        error_kind="unavailable",
+        attempts=attempts,
+    )

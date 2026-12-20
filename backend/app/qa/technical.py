@@ -462,16 +462,23 @@ def run_technical(
             )
         if black_error:
             measurements.errors["blackdetect"] = black_error
+            error_kind = ffmpeg.error_kind(black_error)
+            required_failure = error_kind == "failed"
             checks.append(
                 make_check(
                     "black_frames",
                     layer,
                     "Black frames",
-                    QAStatus.WARN,
+                    QAStatus.FAIL if required_failure else QAStatus.WARN,
                     expected={"max_segments": 0},
-                    actual={"error": black_error},
-                    message=f"blackdetect unavailable: {black_error}",
-                    details={"optional": True},
+                    actual={"error": ffmpeg.error_message(black_error), "error_kind": error_kind},
+                    message=(
+                        f"blackdetect failed: {ffmpeg.error_message(black_error)}"
+                        if required_failure
+                        else f"blackdetect unavailable: {ffmpeg.error_message(black_error)}"
+                    ),
+                    hard_fail=required_failure,
+                    details={"optional": not required_failure, "error_kind": error_kind},
                 )
             )
         else:
@@ -526,16 +533,23 @@ def run_technical(
         )
         if freeze_error:
             measurements.errors["freezedetect"] = freeze_error
+            error_kind = ffmpeg.error_kind(freeze_error)
+            required_failure = error_kind == "failed"
             checks.append(
                 make_check(
                     "freeze_frames",
                     layer,
                     "Frozen frames",
-                    QAStatus.WARN,
+                    QAStatus.FAIL if required_failure else QAStatus.WARN,
                     expected={"max_segments": 0},
-                    actual={"error": freeze_error},
-                    message=f"freezedetect unavailable: {freeze_error}",
-                    details={"optional": True},
+                    actual={"error": ffmpeg.error_message(freeze_error), "error_kind": error_kind},
+                    message=(
+                        f"freezedetect failed: {ffmpeg.error_message(freeze_error)}"
+                        if required_failure
+                        else f"freezedetect unavailable: {ffmpeg.error_message(freeze_error)}"
+                    ),
+                    hard_fail=required_failure,
+                    details={"optional": not required_failure, "error_kind": error_kind},
                 )
             )
         else:
@@ -702,16 +716,23 @@ def run_technical(
         )
         if silence_error:
             measurements.errors["silencedetect"] = silence_error
+            error_kind = ffmpeg.error_kind(silence_error)
+            required_failure = error_kind == "failed"
             checks.append(
                 make_check(
                     "silence",
                     layer,
                     "Silent segments",
-                    QAStatus.WARN,
+                    QAStatus.FAIL if required_failure else QAStatus.WARN,
                     expected={"max_segments": 0},
-                    actual={"error": silence_error},
-                    message=f"silencedetect unavailable: {silence_error}",
-                    details={"optional": True},
+                    actual={"error": ffmpeg.error_message(silence_error), "error_kind": error_kind},
+                    message=(
+                        f"silencedetect failed: {ffmpeg.error_message(silence_error)}"
+                        if required_failure
+                        else f"silencedetect unavailable: {ffmpeg.error_message(silence_error)}"
+                    ),
+                    hard_fail=required_failure,
+                    details={"optional": not required_failure, "error_kind": error_kind},
                 )
             )
         else:
@@ -765,16 +786,27 @@ def run_technical(
         if loudness_error:
             measurements.errors["loudness"] = loudness_error
         if loudness is None or loudness.get("integrated_lufs") is None:
+            error_kind = ffmpeg.error_kind(loudness_error)
+            required_failure = error_kind == "failed"
             checks.append(
                 make_check(
                     "loudness_lufs",
                     layer,
                     "Integrated loudness (LUFS)",
-                    QAStatus.WARN,
+                    QAStatus.FAIL if required_failure else QAStatus.WARN,
                     expected={"target_lufs": thresholds.loudness_target_lufs},
-                    actual={"integrated_lufs": None, "error": loudness_error},
-                    message=f"loudness unavailable: {loudness_error or 'no measurement'}",
-                    details={"optional": True},
+                    actual={
+                        "integrated_lufs": None,
+                        "error": ffmpeg.error_message(loudness_error) or "no measurement",
+                        "error_kind": error_kind,
+                    },
+                    message=(
+                        f"loudness failed: {ffmpeg.error_message(loudness_error) or 'no measurement'}"
+                        if required_failure
+                        else f"loudness unavailable: {ffmpeg.error_message(loudness_error) or 'no measurement'}"
+                    ),
+                    hard_fail=required_failure,
+                    details={"optional": not required_failure, "error_kind": error_kind},
                 )
             )
         else:
@@ -803,16 +835,27 @@ def run_technical(
                 )
             )
         if loudness is None or loudness.get("true_peak_db") is None:
+            error_kind = ffmpeg.error_kind(loudness_error)
+            required_failure = error_kind == "failed"
             checks.append(
                 make_check(
                     "true_peak",
                     layer,
                     "True peak (dBTP)",
-                    QAStatus.WARN,
+                    QAStatus.FAIL if required_failure else QAStatus.WARN,
                     expected={"max_true_peak_db": thresholds.true_peak_max_db},
-                    actual={"true_peak_db": None, "error": loudness_error},
-                    message=f"true peak unavailable: {loudness_error or 'no measurement'}",
-                    details={"optional": True},
+                    actual={
+                        "true_peak_db": None,
+                        "error": ffmpeg.error_message(loudness_error) or "no measurement",
+                        "error_kind": error_kind,
+                    },
+                    message=(
+                        f"true peak failed: {ffmpeg.error_message(loudness_error) or 'no measurement'}"
+                        if required_failure
+                        else f"true peak unavailable: {ffmpeg.error_message(loudness_error) or 'no measurement'}"
+                    ),
+                    hard_fail=required_failure,
+                    details={"optional": not required_failure, "error_kind": error_kind},
                 )
             )
         else:

@@ -125,6 +125,14 @@ def run_qa(
         if not reference.is_file():
             raise QAError(f"reference video not found: {reference}")
         reference_path = str(reference.resolve())
+    reference_sha256: str | None = None
+    reference_size_bytes: int | None = None
+    if reference_path:
+        reference_sha256 = baseline_mod.file_sha256(reference_path)
+        try:
+            reference_size_bytes = Path(reference_path).stat().st_size
+        except OSError:
+            reference_size_bytes = None
     media = ffmpeg.probe_media(resolved_tooling, resolved_video)
     if not media.ok:
         raise QAError(f"cannot probe video {resolved_video}: {media.error}")
@@ -269,6 +277,8 @@ def run_qa(
             segments=segments,
             segment_metrics=segment_metrics,
             reference_path=reference_path,
+            reference_sha256=reference_sha256,
+            reference_size_bytes=reference_size_bytes,
         )
         saved_path = baseline_mod.write_baseline(save_baseline_path, payload)
         run.baseline = {**run.baseline, "saved": str(saved_path.resolve())}

@@ -154,9 +154,12 @@ def _from_delivery_manifest(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
                 )
                 for index, cue in enumerate(cues)
             ]
+            notes.append(
+                f"sidecar SRT {srt_path} parsed as expected subtitles only; it is not reused as the observed "
+                "subtitle source (provide --subtitles or observed_subtitles_file to compare against a delivered sidecar)"
+            )
         except (OSError, ValueError) as exc:
             notes.append(f"could not parse sidecar subtitles {srt_path}: {exc}")
-        payload["subtitles_file"] = srt_path
     payload["subtitles_mode"] = "burned_in" if video_info.get("burned_in") else "auto"
     if subtitles:
         payload["subtitles"] = [item.model_dump() for item in subtitles]
@@ -166,8 +169,12 @@ def _from_delivery_manifest(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
         "Tela delivery manifest adapted: shot offsets are not stored in the manifest, so pass a "
         "Resolve export/timeline spec for cut-position reconciliation."
     )
+    try:
+        spec = ExpectedSpec.model_validate(payload)
+    except ValidationError as exc:
+        raise _validation_error(exc) from exc
     loaded = LoadedSpec(
-        spec=ExpectedSpec.model_validate(payload),
+        spec=spec,
         source_path=None,
         source_format="tela_delivery_manifest",
         suggested_video_path=str(suggested_video) if suggested_video else None,
@@ -245,10 +252,11 @@ def _from_generic(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
     if "spec" in data and isinstance(data.get("spec"), dict) and "schema_version" not in data:
         data = data["spec"]
     payload = dict(data)
-    if isinstance(payload.get("subtitles_file"), str):
-        resolved = _resolve_path(payload["subtitles_file"], base_dir)
-        if resolved:
-            payload["subtitles_file"] = resolved
+    for field_name in ("subtitles_file", "observed_subtitles_file"):
+        if isinstance(payload.get(field_name), str):
+            resolved = _resolve_path(payload[field_name], base_dir)
+            if resolved:
+                payload[field_name] = resolved
     try:
         spec = ExpectedSpec.model_validate(payload)
     except ValidationError as exc:
@@ -256,6 +264,8 @@ def _from_generic(data: dict[str, Any], base_dir: Path) -> LoadedSpec:
     notes: list[str] = []
     if spec.subtitles_file and not Path(spec.subtitles_file).is_file():
         notes.append(f"subtitles_file does not exist: {spec.subtitles_file}")
+    if spec.observed_subtitles_file and not Path(spec.observed_subtitles_file).is_file():
+        notes.append(f"observed_subtitles_file does not exist: {spec.observed_subtitles_file}")
     return LoadedSpec(spec=spec, source_format="generic", notes=notes)
 
 

@@ -292,6 +292,7 @@ def build_report_dict(run: Any, *, artifacts: dict[str, str] | None = None) -> d
             "audio_events": len(spec.audio_events),
             "dialogue": len(spec.dialogue),
             "subtitles_file": spec.subtitles_file,
+            "observed_subtitles_file": spec.observed_subtitles_file,
             "subtitles_mode": spec.subtitles_mode,
         },
         "thresholds": run.thresholds.model_dump(mode="json"),
@@ -663,6 +664,19 @@ def _render_baseline(baseline: dict[str, Any]) -> str:
         f' · reference: <code>{_esc(baseline.get("reference_path") or "—")}</code>'
         f' · kind: <code>{_esc(baseline.get("reference_kind") or "—")}</code></p>'
     )
+    integrity = baseline.get("reference_integrity")
+    if isinstance(integrity, dict):
+        integrity_status = integrity.get("status")
+        badge_status = {
+            "ok": "pass",
+            "invalid": "fail",
+            "missing": "warn",
+            "unverified": "warn",
+        }.get(str(integrity_status), "skip")
+        parts.append(
+            f'<p>Reference integrity: {_badge(badge_status)} '
+            f'status: <code>{_esc(integrity_status)}</code> · {_esc(integrity.get("message"))}</p>'
+        )
     parts.append(
         '<div class="table-wrap"><table class="events"><thead><tr><th>Metric</th><th>Baseline</th>'
         "<th>Current</th><th>Delta</th></tr></thead><tbody>"

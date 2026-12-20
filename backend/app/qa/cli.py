@@ -41,7 +41,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=config.DEFAULT_THUMBNAIL_COUNT,
         help=f"number of timeline thumbnails embedded in HTML (default {config.DEFAULT_THUMBNAIL_COUNT}; 0 disables)",
     )
-    parser.add_argument("--subtitles", help="sidecar subtitle file (SRT/ASS) used as actual subtitles")
+    parser.add_argument(
+        "--subtitles",
+        help="observed sidecar subtitle file (SRT/ASS) used as actual subtitles (never the expected file)",
+    )
     parser.add_argument(
         "--subtitles-mode",
         choices=["auto", "embedded", "sidecar", "burned_in", "none"],

@@ -33,6 +33,67 @@ _LUFS_RE = re.compile(rf"Integrated loudness:\s*\n\s*I:\s*({_NUM})\s+LUFS")
 _LRA_RE = re.compile(rf"Loudness range:\s*\n\s*LRA:\s*({_NUM})\s+LU")
 _TP_RE = re.compile(rf"True peak:\s*\n\s*Peak:\s*({_NUM})\s+dBFS")
 
+_UNAVAILABLE_PREFIX = "unavailable: "
+_FAILED_PREFIX = "failed: "
+
+
+def error_kind(error: str | None) -> str | None:
+    """Classify a tool error as ``unavailable`` (missing filter/tool) or ``failed``."""
+
+    if not error:
+        return None
+    if error.startswith(_UNAVAILABLE_PREFIX):
+        return "unavailable"
+    return "failed"
+
+
+def error_message(error: str | None) -> str:
+    """Strip the internal kind prefix for display."""
+
+    if not error:
+        return ""
+    for prefix in (_UNAVAILABLE_PREFIX, _FAILED_PREFIX):
+        if error.startswith(prefix):
+            return error[len(prefix) :]
+    return error
+
+
+def _missing_filter_error(result: ToolResult) -> bool:
+    text = (result.stderr or result.stdout or "").lower()
+    return any(
+        marker in text
+        for marker in (
+            "no such filter",
+            "unknown filter",
+            "filter not found",
+            "option not found",
+        )
+    )
+
+
+def process_failure(result: ToolResult, label: str, *, partial_count: int = 0) -> str:
+    if _missing_filter_error(result):
+        detail = result.tail() or result.error or f"{label} unavailable"
+        return f"{_UNAVAILABLE_PREFIX}{label} filter unavailable: {detail}"
+    if result.timed_out:
+        reason = result.error or "timed out"
+    elif result.returncode is not None:
+        reason = f"exit code {result.returncode}"
+    else:
+        reason = result.error or "could not start"
+    partial = f" (discarded {partial_count} partial result(s))" if partial_count else ""
+    detail = result.tail(500)
+    return f"{_FAILED_PREFIX}{label} failed: {reason}{partial}" + (f": {detail}" if detail else "")
+
+
+def _merge_errors(errors: list[str]) -> str | None:
+    if not errors:
+        return None
+    failed = [item for item in errors if error_kind(item) == "failed"]
+    ordered = failed + [item for item in errors if error_kind(item) != "failed"]
+    prefix = _FAILED_PREFIX if failed else _UNAVAILABLE_PREFIX
+    return prefix + "; ".join(error_message(item) for item in ordered)
+
 
 def _resolve_binary(value: str | None, default_name: str) -> str | None:
     if value:
@@ -376,7 +437,9 @@ def detect_black(
     timeout: float | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     if not tooling.ffmpeg_available:
-        return [], "ffmpeg not found"
+        return [], f"{_UNAVAILABLE_PREFIX}ffmpeg not found"
+    if not supports_filter(tooling, "blackdetect"):
+        return [], f"{_UNAVAILABLE_PREFIX}ffmpeg blackdetect filter unavailable"
     vf = f"blackdetect=d={min_duration_sec:.3f}:pix_th={pixel_threshold:.3f}"
     cmd = [*_ffmpeg_base(tooling), "-i", path, "-vf", vf, "-an", "-f", "null", "-"]
     result = tooling.run(cmd, timeout=timeout or 120.0)
@@ -386,8 +449,8 @@ def detect_black(
         end = float(match.group(2))
         duration = float(match.group(3))
         segments.append({"start_sec": start, "end_sec": end, "duration_sec": duration})
-    if not result.ok and not segments:
-        return [], result.tail() or result.error or "blackdetect failed"
+    if not result.ok:
+        return [], process_failure(result, "blackdetect", partial_count=len(segments))
     return sorted(segments, key=lambda item: item["start_sec"]), None
 
 
@@ -401,13 +464,15 @@ def detect_freeze(
     timeout: float | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     if not tooling.ffmpeg_available:
-        return [], "ffmpeg not found"
+        return [], f"{_UNAVAILABLE_PREFIX}ffmpeg not found"
+    if not supports_filter(tooling, "freezedetect"):
+        return [], f"{_UNAVAILABLE_PREFIX}ffmpeg freezedetect filter unavailable"
     vf = f"freezedetect=n={noise:.4f}:d={min_duration_sec:.3f}"
     cmd = [*_ffmpeg_base(tooling), "-i", path, "-vf", vf, "-an", "-f", "null", "-"]
     result = tooling.run(cmd, timeout=timeout or 120.0)
     segments, _ = _parse_freeze(result.stderr, duration_sec)
-    if not result.ok and not segments:
-        return [], result.tail() or result.error or "freezedetect failed"
+    if not result.ok:
+        return [], process_failure(result, "freezedetect", partial_count=len(segments))
     return segments, None
 
 
@@ -448,7 +513,9 @@ def detect_cuts_scdet(
     timeout: float | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     if not tooling.ffmpeg_available:
-        return [], "ffmpeg not found"
+        return [], f"{_UNAVAILABLE_PREFIX}ffmpeg not found"
+    if not supports_filter(tooling, "scdet"):
+        return [], f"{_UNAVAILABLE_PREFIX}ffmpeg scdet filter unavailable"
     vf = f"scdet=threshold={threshold:.3f}"
     cmd = [*_ffmpeg_base(tooling), "-i", path, "-vf", vf, "-an", "-f", "null", "-"]
     result = tooling.run(cmd, timeout=timeout or 120.0)
@@ -461,8 +528,8 @@ def detect_cuts_scdet(
                 "source": "ffmpeg_scdet",
             }
         )
-    if not result.ok and not cuts:
-        return [], result.tail() or result.error or "scdet failed"
+    if not result.ok:
+        return [], process_failure(result, "scdet", partial_count=len(cuts))
     return sorted(cuts, key=lambda item: item["time_sec"]), None
 
 
@@ -512,7 +579,9 @@ def detect_silence(
     timeout: float | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     if not tooling.ffmpeg_available:
-        return [], "ffmpeg not found"
+        return [], f"{_UNAVAILABLE_PREFIX}ffmpeg not found"
+    if not supports_filter(tooling, "silencedetect"):
+        return [], f"{_UNAVAILABLE_PREFIX}ffmpeg silencedetect filter unavailable"
     offset = max(0.0, float(start_sec)) if start_sec is not None else 0.0
     if start_sec is None:
         local_duration = duration_sec
@@ -536,8 +605,8 @@ def detect_silence(
         for segment in segments:
             segment["start_sec"] = segment["start_sec"] + offset
             segment["end_sec"] = segment["end_sec"] + offset
-    if not result.ok and not segments:
-        return [], result.tail() or result.error or "silencedetect failed"
+    if not result.ok:
+        return [], process_failure(result, "silencedetect", partial_count=len(segments))
     return segments, None
 
 
@@ -547,67 +616,95 @@ def measure_loudness(
     """Measure integrated LUFS, LRA and true peak (EBU R128)."""
 
     if not tooling.ffmpeg_available:
-        return None, "ffmpeg not found"
-    cmd = [
-        *_ffmpeg_base(tooling),
-        "-i",
-        path,
-        "-vn",
-        "-af",
-        "ebur128=peak=true",
-        "-f",
-        "null",
-        "-",
-    ]
-    result = tooling.run(cmd, timeout=timeout or 120.0)
-    text = result.stderr
-    summary = text.rsplit("Summary:", 1)[-1] if "Summary:" in text else text
-    i_match = _LUFS_RE.search(summary)
-    lra_match = _LRA_RE.search(summary)
-    tp_match = _TP_RE.search(summary)
+        return None, f"{_UNAVAILABLE_PREFIX}ffmpeg not found"
+    errors: list[str] = []
     data: dict[str, Any] = {
-        "integrated_lufs": float(i_match.group(1)) if i_match else None,
-        "loudness_range_lu": float(lra_match.group(1)) if lra_match else None,
-        "true_peak_db": float(tp_match.group(1)) if tp_match else None,
-        "method": "ebur128",
+        "integrated_lufs": None,
+        "loudness_range_lu": None,
+        "true_peak_db": None,
+        "method": None,
     }
+    if supports_filter(tooling, "ebur128"):
+        cmd = [
+            *_ffmpeg_base(tooling),
+            "-i",
+            path,
+            "-vn",
+            "-af",
+            "ebur128=peak=true",
+            "-f",
+            "null",
+            "-",
+        ]
+        result = tooling.run(cmd, timeout=timeout or 120.0)
+        if result.ok:
+            text = result.stderr
+            summary = text.rsplit("Summary:", 1)[-1] if "Summary:" in text else text
+            i_match = _LUFS_RE.search(summary)
+            lra_match = _LRA_RE.search(summary)
+            tp_match = _TP_RE.search(summary)
+            data.update(
+                {
+                    "integrated_lufs": float(i_match.group(1)) if i_match else None,
+                    "loudness_range_lu": float(lra_match.group(1)) if lra_match else None,
+                    "true_peak_db": float(tp_match.group(1)) if tp_match else None,
+                    "method": "ebur128",
+                }
+            )
+        else:
+            partial = 1 if ("Summary:" in result.stderr or _LUFS_RE.search(result.stderr)) else 0
+            errors.append(process_failure(result, "ebur128", partial_count=partial))
+    else:
+        errors.append(f"{_UNAVAILABLE_PREFIX}ffmpeg ebur128 filter unavailable")
+    # Fallback: loudnorm JSON (older builds / slightly different ebur128 output).
+    if supports_filter(tooling, "loudnorm"):
+        fallback_cmd = [
+            *_ffmpeg_base(tooling),
+            "-i",
+            path,
+            "-vn",
+            "-af",
+            "loudnorm=print_format=json",
+            "-f",
+            "null",
+            "-",
+        ]
+        fb = tooling.run(fallback_cmd, timeout=timeout or 120.0)
+        payload: dict[str, Any] | None = None
+        if fb.ok:
+            for match in _LOUDNORM_JSON_RE.finditer(fb.stderr):
+                candidate = match.group(0)
+                if "input_i" not in candidate:
+                    continue
+                try:
+                    parsed = json.loads(candidate)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and "input_i" in parsed:
+                    payload = parsed
+            if payload is None:
+                errors.append(f"{_FAILED_PREFIX}loudnorm did not emit JSON metrics")
+        else:
+            partial = 1 if '"input_i"' in fb.stderr else 0
+            errors.append(process_failure(fb, "loudnorm", partial_count=partial))
+        if payload is not None:
+            if data["integrated_lufs"] is None:
+                data["integrated_lufs"] = _to_float(payload.get("input_i"))
+            if data["true_peak_db"] is None:
+                data["true_peak_db"] = _to_float(payload.get("input_tp"))
+            if data["loudness_range_lu"] is None:
+                data["loudness_range_lu"] = _to_float(payload.get("input_lra"))
+            data["method"] = "ebur128+loudnorm" if data["method"] == "ebur128" else "loudnorm"
+    else:
+        errors.append(f"{_UNAVAILABLE_PREFIX}ffmpeg loudnorm filter unavailable")
     if data["integrated_lufs"] is not None and data["true_peak_db"] is not None:
         return data, None
-    # Fallback: loudnorm JSON (older builds / slightly different ebur128 output).
-    fallback_cmd = [
-        *_ffmpeg_base(tooling),
-        "-i",
-        path,
-        "-vn",
-        "-af",
-        "loudnorm=print_format=json",
-        "-f",
-        "null",
-        "-",
-    ]
-    fb = tooling.run(fallback_cmd, timeout=timeout or 120.0)
-    payload: dict[str, Any] | None = None
-    for match in _LOUDNORM_JSON_RE.finditer(fb.stderr):
-        candidate = match.group(0)
-        if "input_i" not in candidate:
-            continue
-        try:
-            parsed = json.loads(candidate)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict) and "input_i" in parsed:
-            payload = parsed
-    if payload is not None:
-        if data["integrated_lufs"] is None:
-            data["integrated_lufs"] = _to_float(payload.get("input_i"))
-        if data["true_peak_db"] is None:
-            data["true_peak_db"] = _to_float(payload.get("input_tp"))
-        if data["loudness_range_lu"] is None:
-            data["loudness_range_lu"] = _to_float(payload.get("input_lra"))
-        data["method"] = "ebur128+loudnorm" if i_match else "loudnorm"
     if data["integrated_lufs"] is None and data["true_peak_db"] is None:
-        return None, result.tail() or fb.tail() or "loudness measurement failed"
-    return data, None
+        combined = _merge_errors(errors) or f"{_FAILED_PREFIX}loudness measurement failed"
+        return None, combined
+    # A partial metric is still returned with an explicit error so callers can
+    # mark the missing side as failed instead of silently accepting it.
+    return data, (_merge_errors(errors) if errors else None)
 
 
 # ---------------------------------------------------------------------------
@@ -725,7 +822,7 @@ def segment_similarity_metrics(
             continue
         for metric, available in (("vmaf", vmaf_ok), ("psnr", psnr_ok)):
             if not available:
-                entry[f"{metric}_error"] = f"ffmpeg filter {metric} unavailable"
+                entry[f"{metric}_error"] = f"{_UNAVAILABLE_PREFIX}ffmpeg filter {metric} unavailable"
                 continue
             scale = f",scale={int(width)}:{int(height)},setsar=1" if width and height else ""
             graph = (
@@ -749,12 +846,16 @@ def segment_similarity_metrics(
                 "-",
             ]
             result = tooling.run(cmd, timeout=timeout or 180.0)
+            if not result.ok:
+                partial = 1 if (_VMAF_RE.search(result.stderr) if metric == "vmaf" else _PSNR_RE.search(result.stderr)) else 0
+                entry[f"{metric}_error"] = process_failure(result, metric, partial_count=partial)
+                continue
             if metric == "vmaf":
                 match = _VMAF_RE.search(result.stderr)
                 if match:
                     entry["vmaf"] = float(match.group(1))
                 else:
-                    entry["vmaf_error"] = result.tail(240) or "libvmaf did not report a score"
+                    entry["vmaf_error"] = f"{_FAILED_PREFIX}libvmaf did not report a score"
             else:
                 match = _PSNR_RE.search(result.stderr)
                 if match:
@@ -764,6 +865,6 @@ def segment_similarity_metrics(
                     else:
                         entry["psnr_db"] = float(raw)
                 else:
-                    entry["psnr_error"] = result.tail(240) or "psnr did not report a score"
+                    entry["psnr_error"] = f"{_FAILED_PREFIX}psnr did not report a score"
         results.append(entry)
     return results

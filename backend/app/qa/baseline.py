@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,38 @@ from .models import (
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def file_sha256(path: str | Path) -> str | None:
+    """Return the SHA-256 hex digest of a file, or ``None`` if unreadable."""
+
+    source = Path(path)
+    try:
+        digest = hashlib.sha256()
+        with source.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _reference_record(
+    reference_path: str | None,
+    reference_sha256: str | None,
+    reference_size_bytes: int | None,
+) -> dict[str, Any] | None:
+    if not reference_path:
+        return None
+    resolved = Path(reference_path).resolve()
+    sha = reference_sha256 if reference_sha256 else file_sha256(resolved)
+    size = reference_size_bytes
+    if size is None:
+        try:
+            size = resolved.stat().st_size
+        except OSError:
+            size = None
+    return {"path": str(resolved), "sha256": sha, "size_bytes": size}
 
 
 def collect_metrics(
@@ -113,6 +146,8 @@ def save_baseline_file(
     segments: list[dict[str, Any]],
     segment_metrics: list[dict[str, Any]] | None = None,
     reference_path: str | None = None,
+    reference_sha256: str | None = None,
+    reference_size_bytes: int | None = None,
 ) -> dict[str, Any]:
     target = Path(path)
     resolved_video = str(Path(video_path).resolve())
@@ -125,7 +160,7 @@ def save_baseline_file(
             "sha256": video_sha256,
             "size_bytes": size_bytes,
         },
-        "reference": {"path": str(Path(reference_path).resolve())} if reference_path else None,
+        "reference": _reference_record(reference_path, reference_sha256, reference_size_bytes),
         "metrics": dict(metrics),
         "segments": list(segments),
         "segment_metrics": list(segment_metrics or []),
@@ -364,7 +399,7 @@ def _compare_segments(
     height: int | None,
     reference_path: str | None,
     regressions: list[dict[str, Any]],
-) -> tuple[CheckResult, dict[str, Any]]:
+) -> tuple[list[CheckResult], dict[str, Any]]:
     notes: list[str] = []
     segments_raw = baseline.get("segments")
     segments: list[dict[str, Any]] = []
@@ -389,18 +424,52 @@ def _compare_segments(
     baseline_reference_path = (
         baseline_reference.get("path") if isinstance(baseline_reference, dict) else None
     )
-    baseline_video = (baseline.get("video") or {}).get("path") if isinstance(baseline.get("video"), dict) else None
+    baseline_reference_sha = (
+        baseline_reference.get("sha256") if isinstance(baseline_reference, dict) else None
+    )
+    baseline_video_info = baseline.get("video") if isinstance(baseline.get("video"), dict) else {}
+    baseline_video = baseline_video_info.get("path")
+    baseline_video_sha = baseline_video_info.get("sha256")
     chosen_reference: str | None = None
     reference_kind: str | None = None
+    expected_reference_sha: str | None = None
+    integrity_required = False
     if reference_path:
         chosen_reference = reference_path
         reference_kind = "explicit_reference"
+        if isinstance(baseline_reference_path, str) and baseline_reference_path:
+            integrity_required = True
+            expected_reference_sha = (
+                baseline_reference_sha
+                if isinstance(baseline_reference_sha, str) and baseline_reference_sha
+                else None
+            )
+            if expected_reference_sha is None:
+                notes.append("baseline has no stored reference checksum; cannot verify explicit reference integrity")
+        else:
+            notes.append("baseline has no stored reference record; explicit reference is used for floor comparison")
     elif isinstance(baseline_reference_path, str) and baseline_reference_path:
         chosen_reference = baseline_reference_path
         reference_kind = "baseline_reference"
+        integrity_required = True
+        expected_reference_sha = (
+            baseline_reference_sha
+            if isinstance(baseline_reference_sha, str) and baseline_reference_sha
+            else None
+        )
+        if expected_reference_sha is None:
+            notes.append("baseline reference record has no sha256; cannot verify reference integrity")
     elif isinstance(baseline_video, str) and baseline_video:
         chosen_reference = baseline_video
         reference_kind = "baseline_video"
+        integrity_required = True
+        expected_reference_sha = (
+            baseline_video_sha
+            if isinstance(baseline_video_sha, str) and baseline_video_sha
+            else None
+        )
+        if expected_reference_sha is None:
+            notes.append("baseline video record has no sha256; cannot verify reference integrity")
 
     info: dict[str, Any] = {
         "segments": segments,
@@ -409,9 +478,94 @@ def _compare_segments(
         "reference_kind": reference_kind,
         "baseline_path": baseline_path,
         "notes": notes,
+        "reference_integrity": {
+            "status": "missing",
+            "reference_path": chosen_reference,
+            "reference_kind": reference_kind,
+            "expected_sha256": expected_reference_sha,
+            "actual_sha256": None,
+            "message": "",
+        },
     }
+    integrity_status = "missing"
+    integrity_message = ""
+    actual_reference_sha: str | None = None
+    if not chosen_reference:
+        integrity_message = "no reference video recorded in baseline or supplied"
+    elif not Path(chosen_reference).is_file():
+        integrity_status = "missing"
+        integrity_message = f"reference video not found: {chosen_reference}"
+    else:
+        actual_reference_sha = file_sha256(chosen_reference)
+        info["reference_integrity"]["actual_sha256"] = actual_reference_sha
+        if expected_reference_sha:
+            if actual_reference_sha != expected_reference_sha:
+                integrity_status = "invalid"
+                integrity_message = (
+                    "baseline invalid: reference video content changed "
+                    f"(expected sha256 {expected_reference_sha[:12]}..., "
+                    f"actual {str(actual_reference_sha)[:12]}...)"
+                )
+            else:
+                integrity_status = "ok"
+                integrity_message = "reference video matches stored checksum"
+        elif integrity_required:
+            integrity_status = "unverified"
+            integrity_message = "baseline reference checksum unavailable; cannot verify reference integrity"
+        else:
+            integrity_status = "ok"
+            integrity_message = "explicit reference supplied; baseline has no stored reference checksum to verify"
+    info["reference_integrity"]["status"] = integrity_status
+    info["reference_integrity"]["message"] = integrity_message
+    if integrity_status in ("missing", "invalid", "unverified"):
+        notes.append(integrity_message)
+
+    if integrity_status == "ok":
+        integrity_status_for_check = QAStatus.PASS
+        integrity_hard = False
+    elif integrity_status == "invalid":
+        integrity_status_for_check = (
+            QAStatus.FAIL if thresholds.baseline_fail_on_regression else QAStatus.WARN
+        )
+        integrity_hard = integrity_status_for_check is QAStatus.FAIL
+    else:
+        integrity_status_for_check = QAStatus.WARN
+        integrity_hard = False
+    if integrity_status == "invalid":
+        regressions.append(
+            {
+                "metric": "reference_integrity",
+                "check_id": "baseline_reference",
+                "status": integrity_status_for_check.value,
+                "reference_kind": reference_kind,
+                "reference_path": chosen_reference,
+                "expected_sha256": expected_reference_sha,
+                "actual_sha256": actual_reference_sha,
+                "message": integrity_message,
+            }
+        )
+    integrity_check = make_check(
+        "baseline_reference",
+        config.LAYER_BASELINE,
+        "Baseline reference integrity",
+        integrity_status_for_check,
+        expected={
+            "reference_kind": reference_kind,
+            "reference_path": chosen_reference,
+            "sha256": expected_reference_sha,
+        },
+        actual={"reference_path": chosen_reference, "sha256": actual_reference_sha},
+        message=integrity_message,
+        hard_fail=integrity_hard,
+        details={
+            "status": integrity_status,
+            "reference_kind": reference_kind,
+            "integrity_required": integrity_required,
+        },
+    )
     if not segments:
-        return (
+        return [
+            integrity_check,
             make_check(
                 "baseline_segments",
                 config.LAYER_BASELINE,
@@ -420,37 +574,20 @@ def _compare_segments(
                 message="no segments available for per-segment metrics",
                 details={"notes": notes},
             ),
-            info,
-        )
-    if not chosen_reference:
-        notes.append("no reference video available for per-segment metrics")
-        return (
+        ], info
+    if integrity_status != "ok":
+        return [
+            integrity_check,
             make_check(
                 "baseline_segments",
                 config.LAYER_BASELINE,
                 "Baseline per-segment VMAF/PSNR",
                 QAStatus.SKIP,
-                actual={"segments": len(segments)},
-                message="no reference video available for per-segment VMAF/PSNR",
-                details={"notes": notes},
+                actual={"segments": len(segments), "reference_status": integrity_status},
+                message=f"per-segment metrics skipped: {integrity_message}",
+                details={"notes": notes, "reference_integrity": info["reference_integrity"]},
             ),
-            info,
-        )
-    if not Path(chosen_reference).is_file():
-        notes.append(f"reference video not found: {chosen_reference}")
-        return (
-            make_check(
-                "baseline_segments",
-                config.LAYER_BASELINE,
-                "Baseline per-segment VMAF/PSNR",
-                QAStatus.SKIP,
-                expected={"reference_path": chosen_reference},
-                actual={"reference_exists": False},
-                message=f"reference video not found: {chosen_reference}",
-                details={"notes": notes},
-            ),
-            info,
-        )
+        ], info
 
     computed = ffmpeg.segment_similarity_metrics(
         tooling,
@@ -491,6 +628,7 @@ def _compare_segments(
         }
         problems: list[str] = []
         warnings: list[str] = []
+        failed_metrics: list[str] = []
         current_vmaf = entry.get("vmaf")
         baseline_vmaf = row["baseline_vmaf"]
         if current_vmaf is not None:
@@ -507,10 +645,11 @@ def _compare_segments(
                 )
         else:
             error = entry.get("vmaf_error")
-            if vmaf_unavailable:
+            kind = ffmpeg.error_kind(error) if error else None
+            if vmaf_unavailable or kind == "unavailable":
                 pass
             elif error:
-                warnings.append(f"VMAF failed: {error[:160]}")
+                failed_metrics.append(f"VMAF failed: {ffmpeg.error_message(error)[:200]}")
         current_psnr = entry.get("psnr_db")
         current_psnr_inf = row["current_psnr_infinite"]
         baseline_psnr = row["baseline_psnr_db"]
@@ -537,18 +676,19 @@ def _compare_segments(
                 )
         else:
             error = entry.get("psnr_error")
-            if psnr_unavailable:
+            kind = ffmpeg.error_kind(error) if error else None
+            if psnr_unavailable or kind == "unavailable":
                 pass
             elif error:
-                warnings.append(f"PSNR failed: {error[:160]}")
+                failed_metrics.append(f"PSNR failed: {ffmpeg.error_message(error)[:200]}")
         computed_any = (
             current_vmaf is not None
             or current_psnr_inf
             or (current_psnr is not None and not psnr_unavailable)
         )
-        if problems:
+        if problems or failed_metrics:
             row["status"] = QAStatus.FAIL.value
-            row["message"] = "; ".join(problems)
+            row["message"] = "; ".join(problems + failed_metrics)
             regressions.append(
                 {
                     "metric": "segment_metrics",
@@ -588,7 +728,7 @@ def _compare_segments(
     if fails:
         status = QAStatus.FAIL if thresholds.baseline_fail_on_regression else QAStatus.WARN
         hard_fail = thresholds.baseline_fail_on_regression
-        message = f"{len(fails)} of {len(rows)} segment(s) show VMAF/PSNR degradation"
+        message = f"{len(fails)} of {len(rows)} segment(s) show VMAF/PSNR degradation or metric failure"
     elif warns:
         status = QAStatus.WARN
         hard_fail = False
@@ -630,7 +770,7 @@ def _compare_segments(
             "notes": notes,
         },
     )
-    return check, info
+    return [integrity_check, check], info
 
 
 def compare_baseline(
@@ -651,7 +791,7 @@ def compare_baseline(
     baseline_metrics = baseline.get("metrics") or {}
     regressions: list[dict[str, Any]] = []
     checks = _compare_scalar_metrics(baseline_metrics, current_metrics, thresholds, regressions)
-    segment_check, segment_info = _compare_segments(
+    segment_checks, segment_info = _compare_segments(
         baseline=baseline,
         baseline_path=str(Path(baseline_path).resolve()),
         thresholds=thresholds,
@@ -666,7 +806,7 @@ def compare_baseline(
         reference_path=reference_path,
         regressions=regressions,
     )
-    checks.append(segment_check)
+    checks.extend(segment_checks)
     deltas: dict[str, Any] = {}
     for key in ("duration_sec", "frame_count", "cut_count", "integrated_lufs", "true_peak_db"):
         left = baseline_metrics.get(key)
@@ -703,6 +843,8 @@ def build_baseline_save_payload(
     segments: list[dict[str, Any]],
     segment_metrics: list[dict[str, Any]] | None = None,
     reference_path: str | None = None,
+    reference_sha256: str | None = None,
+    reference_size_bytes: int | None = None,
 ) -> dict[str, Any]:
     return {
         "schema_version": config.BASELINE_SCHEMA_VERSION,
@@ -713,7 +855,7 @@ def build_baseline_save_payload(
             "sha256": video_sha256,
             "size_bytes": size_bytes,
         },
-        "reference": {"path": str(Path(reference_path).resolve())} if reference_path else None,
+        "reference": _reference_record(reference_path, reference_sha256, reference_size_bytes),
         "metrics": dict(metrics),
         "segments": list(segments),
         "segment_metrics": list(segment_metrics or []),
