@@ -51,6 +51,7 @@
 | M0 final（PR #40） | **已完成（真機）** | 模型補齊／P: 自包含、C: 9 目錄備份清理（58.82 GiB）、全 P: ACL 收緊、停 17 背景排程、allowlist 27→（cleanup 後 28）。見 [`../scripts/windows/M0-FINAL-REPORT.md`](../scripts/windows/M0-FINAL-REPORT.md)。 |
 | W5 real adapters（PR #44） | **部分（預設 mock；可配置）** | 音訊／TTS／music／voice／training 的 HTTP／command adapter 層、SecretRef、外送封鎖、command stdin/argv、env.lock、artifact sha；4 個新測試檔（35 個 test 函式）；本機 **785 passed**；實際模型/服務未安裝未真跑。 |
 | M0 cleanup final（PR #45） | **已完成（真機）** | 51 項殘留 C: 備份清理（468,989 檔／53,385,884,451 bytes；C free 261.53 GB）、PATH 指向 P: 工具、36 停用排程確認、allowlist 28 entries（新增 `agent-a-agent-c-runtime`）；zero-c-scan 觀察 7m26s 113 檔全為 allowlist/OS、0 專案檔。見 [`../scripts/windows/M0-CLEANUP-REPORT.md`](../scripts/windows/M0-CLEANUP-REPORT.md)。 |
+| 驗收整改 P1-3（R: 備份 ACL／舊憑據處置；2026-12-20） | **已完成（待獨立複核）** | `<archive-root>` 收緊為 `gpu-host\user`／`NT AUTHORITY\SYSTEM`／`BUILTIN\Administrators` 3 principal（root Protected=True，移除 Everyone／Authenticated Users／Users；全量 60,382 目錄 ACL 掃描 0 違規）；備份內舊憑據與含明文憑據的舊 state／log／blob 共 36 檔／27,686,834 bytes 自備份刪除，處置後 credential-like 資料檔 0 殘留；仍有效外部憑據（Agent C／agent-b DeepSeek、GLM、Telegram、Nowledge Mem、HF、Civitai、Agent C dashboard）列為需主人輪換（未硬輪換）；部署 app／服務未動。見 [`OPERATIONS-P-WORKBENCH.md`](OPERATIONS-P-WORKBENCH.md) §13、[`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md) §10。 |
 
 ## 2. 仍 mock／placeholder／未驗證清單（集中版）
 
