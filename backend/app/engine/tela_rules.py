@@ -1190,6 +1190,9 @@ def suggest_retry_without(
     Returns ``None`` when nothing in ``payload`` can be dropped, when the
     error text matches no rule, or when the retry downgrade was already used
     (``already_retried`` or ``context.params["retry_downgrade_used"]``).
+    Explicit error-text rules take precedence over dropping ``first_frame``:
+    when spectral/liteca/nvenc/video_codec/video_preset matched, only those
+    options are dropped (first_frame is kept) even for chain jobs.
     """
     if already_retried:
         return None
@@ -1218,15 +1221,21 @@ def suggest_retry_without(
                 if key not in drops:
                     drops.append(key)
 
-    if _CHAIN_FIRST_FRAME_RE.search(error_text) and KEY_FIRST_FRAME in data and KEY_FIRST_FRAME not in drops:
+    # Only fall back to dropping first_frame when no explicit non-first-frame
+    # rule matched.  With ``context.chain=True`` + first_frame, a spectral /
+    # liteca / nvenc error used to also drop first_frame (semantics-changing,
+    # and now rejected by the scheduler): prefer keeping the first frame and
+    # retrying the explicitly matched non-first-frame option alone.
+    explicit_first_frame = bool(_CHAIN_FIRST_FRAME_RE.search(error_text))
+    if not drops and explicit_first_frame and KEY_FIRST_FRAME in data:
         drops.append(KEY_FIRST_FRAME)
         codes.append("chain_first_frame")
         reasons.append("chain/first-frame failure: retry once without first_frame")
     elif (
-        context is not None
+        not drops
+        and context is not None
         and context.chain
         and KEY_FIRST_FRAME in data
-        and KEY_FIRST_FRAME not in drops
     ):
         drops.append(KEY_FIRST_FRAME)
         codes.append("chain_first_frame")

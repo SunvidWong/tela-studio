@@ -475,6 +475,43 @@ def test_suggest_retry_without_context_chain_drops_first_frame():
     assert suggest_retry_without("render failed", payload) is None
 
 
+def test_suggest_retry_without_chain_context_prefers_explicit_non_first_frame_rule():
+    payload = {"first_frame": "/abs/frame.png", "spectral": "on", "prompt": "fox"}
+    ctx = RuleContext(chain=True)
+    suggestion = suggest_retry_without(
+        "spectral is incompatible with cfg>1", payload, context=ctx
+    )
+    assert suggestion is not None
+    assert suggestion.drop_options == ("spectral",)
+    assert suggestion.rule == "spectral"
+    assert suggestion.matched_rules == ("spectral",)
+    assert "first_frame" not in suggestion.drop_options
+
+    nvenc = suggest_retry_without(
+        "nvenc encoder init failed",
+        {"first_frame": "/abs/frame.png", "video_codec": "nvenc"},
+        context=ctx,
+    )
+    assert nvenc is not None
+    assert nvenc.drop_options == ("video_codec",)
+    assert nvenc.rule == "nvenc"
+
+
+def test_suggest_retry_without_explicit_text_rule_beats_first_frame_mention():
+    payload = {
+        "first_frame": "/abs/frame.png",
+        "spectral": "on",
+        "prompt": "fox",
+    }
+    suggestion = suggest_retry_without(
+        "spectral failed on the first frame path", payload
+    )
+    assert suggestion is not None
+    assert suggestion.drop_options == ("spectral",)
+    assert suggestion.rule == "spectral"
+    assert "first_frame" not in suggestion.drop_options
+
+
 def test_suggest_retry_without_none_when_matched_option_absent():
     assert suggest_retry_without("spectral failed", {"prompt": "fox"}) is None
 

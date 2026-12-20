@@ -3279,8 +3279,10 @@ class TelaCliAdapter:
             if key in sampling and sampling[key] is not None:
                 cmd += [flag, _format_number(sampling[key])]
                 emitted_flags.add(flag)
-        # Quant is repeatable: --quant part=type
-        quant = extra.get("quant")
+        # Quant is repeatable: --quant part=type.  ``extra`` wins over
+        # ``sampling`` (the latter can hold option keys preserved by
+        # spec_from_video_payload) so duplicate declarations emit once.
+        quant = extra["quant"] if extra.get("quant") is not None else sampling.get("quant")
         if isinstance(quant, Mapping):
             for part, kind in quant.items():
                 cmd += ["--quant", f"{part}={kind}"]
@@ -3301,12 +3303,16 @@ class TelaCliAdapter:
                 cmd += [flag, _format_number(value)]
                 emitted_flags.add(flag)
         cli_notes: list[str] = []
+        handled_sampling_keys = (
+            set(_CLI_SAMPLING_FLAGS)
+            | set(_CLI_EXTRA_FLAGS)
+            | set(_CLI_BOOL_FLAGS)
+            | {"quant"}
+        )
         unknown_keys = {
             key
             for key in (spec.sampling or {})
-            if key not in _CLI_SAMPLING_FLAGS
-            and key not in _CLI_EXTRA_FLAGS
-            and key not in _CLI_BOOL_FLAGS
+            if key not in handled_sampling_keys
         }
         unknown_keys.update(
             key for key in extra if key not in _CLI_HANDLED_EXTRA_KEYS
@@ -3317,7 +3323,10 @@ class TelaCliAdapter:
             )
         self._last_cli_option_notes = cli_notes
         for key, flag in _CLI_BOOL_FLAGS.items():
-            if extra.get(key) is True:
+            # Preserve an explicit False in ``extra`` (do not fall back to a
+            # sampling True); otherwise read from sampling as well.
+            value = extra[key] if extra.get(key) is not None else sampling.get(key)
+            if value is True:
                 cmd += [flag]
         raw_args = extra.get("cli_args")
         if isinstance(raw_args, (list, tuple)):

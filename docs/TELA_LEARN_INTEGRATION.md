@@ -408,8 +408,13 @@ QA 100，但成片不是 I2VA 結果（首帧 SSIM 0.314 vs 應 ~0.83）。
 1. **根因**：`spec_from_video_payload` 保留採樣／參考類鍵在 `RenderSpec.sampling`：
    固定集合 `_SAMPLING_PAYLOAD_KEYS`（`sampler/steps/cfg/shift/knots/denoise/size/width/height/first_frame/last_frame/mask/image/input/input_reference/refs/ref/controlnet/upscaler/text_encoder/image_vae`）
    與原 `spec.sampling` 已存在的鍵都留在 `sampling`；只有 `extra` 來源的一般選項
-   （如 `spectral`）留在 `extra`。CLI `build_command` 同步支援從 `sampling` 取
-   `--first-frame` 等媒體旗標。
+   （如 `spectral`）留在 `extra`。**例外**：請求頂層的 `refs` 仍以結構欄位
+   `spec.refs` 為準（不會因為在 payload 出現就重複塞進 `sampling`）；只有原
+   `spec.sampling` 本身含 `refs`/`ref` 時才保留在 `sampling`。CLI `build_command`
+   同步支援從 `sampling` 取 `--first-frame` 等媒體旗標、布林旗標
+   （`facefix`/`capture_hessians`/`spark_reblock_reuse`，保留顯式 `false`）與
+   `quant`（`extra` 優先、未提供時取 `sampling`，重複宣告只發一次，且不再列
+   `cli_option_ignored:quant`）。
 2. **提交階段驗證用 data URI**：`generation/service._prepare_tela_video_spec` 在呼叫
    `prepare_video_submission` 前先用 `resolve_sampling`/`resolve_refs` 還原
    data URI（`tela_rules` 路徑檢查也跳過 `data:` 與 `refstore://`，不再產生
@@ -460,3 +465,24 @@ QA 100，但成片不是 I2VA 結果（首帧 SSIM 0.314 vs 應 ~0.83）。
      runner 側，另案修復，本 PR 未動。
    - #11（sidecar 的 LoRA/preset 歸因 unknown：runner 起後端未設 `TELA_SERVE_PRESET`／
      引擎未回報 preset）**屬後續歸因項**，本 PR 僅記錄，未改動歸因邏輯。
+8. **PR #79 複核修復（P1 + 建議）**：
+   - CLI 漏傳：`sampling` 重建保留所有原鍵後，`build_command` 的布林項與 `quant`
+     原本只讀 `extra`，導致 `sampling={facefix:True}` 等 3 個旗標與
+     `quant={"dit":"int8"}` 靜默漏傳（量化還會誤報 `cli_option_ignored:quant`）。
+     現在三者與普通旗標一致「`extra` 優先、未提供時取 `sampling`」，保留顯式
+     `False`（`extra: false` 不被 `sampling: true` 蓋過），`quant` 只發一次；
+     參數化回歸測試走完整
+     `RenderSpec(sampling={單項}) → prepare_video_submission(transport="cli") →
+     spec_from_video_payload → TelaCliAdapter.build_command` 鏈。
+   - 混合規則：`suggest_retry_without` 在 `context.chain=true` 且有首帧時，原本即使
+     錯誤文字只命中 `spectral`/`liteca`/`nvenc`/`video_codec`/`video_preset` 也會
+     同時建議刪 `first_frame`（現在會被 scheduler 拒收，白跑一次渲染）。改為
+     「明確命中的非首帧規則優先」：只要有非首帧規則命中，就只移除那些選項、
+     保留 `first_frame`；只有沒有任何明確規則、或錯誤文字本身明確命中
+     `first[\s_-]?frame|chain` 時才建議 `chain_first_frame`。補了 chain+spectral、
+     chain+nvenc、混合錯誤文字組合測試。
+   - 複核後驗證：`ruff check .` All checks passed；相關專項（
+     `test_engine_tela.py`、`test_engine_tela_rules.py`、
+     `test_integration_learn2_engine.py`、`test_integration_learn2_flow.py`、
+     `test_generation_jobs.py`）→ **250 passed**；全量 `python -m pytest -q` →
+     **1560 passed, 3 skipped**（157 s）。

@@ -859,6 +859,98 @@ def test_cli_command_emits_first_frame_preserved_in_sampling(tmp_path):
     assert cmd[cmd.index("--first-frame") + 1] == "/abs/first.png"
 
 
+@pytest.mark.parametrize(
+    ("key", "flag"),
+    [
+        ("facefix", "--facefix"),
+        ("capture_hessians", "--capture-hessians"),
+        ("spark_reblock_reuse", "--spark-reblock-reuse"),
+    ],
+)
+def test_cli_sampling_boolean_flags_survive_prepare_roundtrip(key, flag):
+    spec = RenderSpec(
+        prompt="x",
+        frames=294,
+        audio=AudioMode.NONE,
+        sampling={key: True},
+    )
+    prepared = prepare_video_submission(spec, transport="cli", env={})
+    assert prepared.ok is True
+    rebuilt = spec_from_video_payload(prepared.spec, prepared.payload)
+    assert rebuilt.sampling[key] is True
+    assert key not in rebuilt.extra
+    cli = TelaCliAdapter()
+    cmd = cli.build_command(rebuilt)
+    assert cmd.count(flag) == 1
+    assert cli._last_cli_option_notes == []
+
+
+@pytest.mark.parametrize(
+    ("sampling_quant", "extra_quant", "expected"),
+    [
+        ({"dit": "int8"}, None, ["--quant", "dit=int8"]),
+        ({"dit": "int8"}, {"dit": "fp16"}, ["--quant", "dit=fp16"]),
+        ("dit=int8", None, ["--quant", "dit=int8"]),
+    ],
+)
+def test_cli_sampling_quant_survives_prepare_roundtrip(
+    sampling_quant, extra_quant, expected
+):
+    extra = {"quant": extra_quant} if extra_quant is not None else {}
+    spec = RenderSpec(
+        prompt="x",
+        frames=294,
+        audio=AudioMode.NONE,
+        sampling={"quant": sampling_quant},
+        extra=extra,
+    )
+    prepared = prepare_video_submission(spec, transport="cli", env={})
+    assert prepared.ok is True
+    rebuilt = spec_from_video_payload(prepared.spec, prepared.payload)
+    cli = TelaCliAdapter()
+    cmd = cli.build_command(rebuilt)
+    assert cmd.count("--quant") == 1
+    start = cmd.index("--quant")
+    assert cmd[start : start + 2] == expected
+    assert cli._last_cli_option_notes == []
+
+
+def test_cli_sampling_bool_explicit_false_and_extra_override():
+    override = RenderSpec(
+        prompt="x",
+        frames=294,
+        audio=AudioMode.NONE,
+        sampling={"facefix": True},
+        extra={"facefix": False},
+    )
+    prepared = prepare_video_submission(override, transport="cli", env={})
+    assert prepared.ok is True
+    rebuilt = spec_from_video_payload(prepared.spec, prepared.payload)
+    assert rebuilt.sampling["facefix"] is False
+    cli = TelaCliAdapter()
+    cmd = cli.build_command(rebuilt)
+    assert "--facefix" not in cmd
+    assert cli._last_cli_option_notes == []
+
+    explicit_false = RenderSpec(
+        prompt="x",
+        frames=294,
+        audio=AudioMode.NONE,
+        sampling={"capture_hessians": False},
+    )
+    prepared_false = prepare_video_submission(
+        explicit_false, transport="cli", env={}
+    )
+    assert prepared_false.ok is True
+    rebuilt_false = spec_from_video_payload(
+        prepared_false.spec, prepared_false.payload
+    )
+    assert rebuilt_false.sampling["capture_hessians"] is False
+    cli_false = TelaCliAdapter()
+    assert "--capture-hessians" not in cli_false.build_command(rebuilt_false)
+    assert cli_false._last_cli_option_notes == []
+
+
 def test_windows_doctor_keeps_original_executable_path(ascii_tmp):
     exe_path = ascii_tmp / "工作台" / "tools" / "tela" / "bin" / "tela.exe"
     exe_path.parent.mkdir(parents=True)

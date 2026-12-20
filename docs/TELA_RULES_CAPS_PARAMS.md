@@ -149,7 +149,7 @@
 #### `suggest_retry_without(error_text, payload, *, context=None, already_retried=False) -> RetrySuggestion | None`
 
 - 依 `error_text_rules` 找匹配規則，只回傳**payload 實際存在**的鍵（`step_cache` 會展開 alias `liteca`）。
-- 錯誤文字匹配 `first[\s_-]?frame|chain`，或 `context.chain=True`（chain job）且 payload 有 `first_frame` → 建議移除 `first_frame`（規則 `chain_first_frame`）。scheduler 收到含 `first_frame` 的 `drop_options` 時會標 `semantics_changing=true`；重試成功也只記 `retry_succeeded=true, accepted=false, downgrade_rejected=true` 並讓 job `failed`，不寫 succeeded sidecar。
+- 錯誤文字匹配 `first[\s_-]?frame|chain`，或 `context.chain=True`（chain job）且 payload 有 `first_frame` → 建議移除 `first_frame`（規則 `chain_first_frame`）。**優先序**：只要錯誤文字已明確命中非首幀規則（`spectral`/`liteca`/`nvenc`/`video_codec`/`video_preset`），就只移除那些選項、保留 `first_frame`（即使 `context.chain=True` 或文字同時提到 first frame）；只有沒有任何明確規則命中、或文字本身明確命中 `first[\s_-]?frame|chain` 且無其他規則時，才回 `chain_first_frame`。scheduler 收到含 `first_frame` 的 `drop_options` 時會標 `semantics_changing=true`；重試成功也只記 `retry_succeeded=true, accepted=false, downgrade_rejected=true` 並讓 job `failed`，不寫 succeeded sidecar。
 - 多條規則同時命中時合併 `drop_options`、`matched_rules`，`rule` 以 `+` 連接。
 - 沒有任何可移除選項、無匹配、`already_retried=True`、或 `context.params["retry_downgrade_used"]` 為真 → 回 `None`。
 - **不執行重試**；scheduler 需要自行用回傳的 `drop_options` 建立重試 payload（並標記已用過降級）。
