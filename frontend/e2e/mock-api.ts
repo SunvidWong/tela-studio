@@ -1575,6 +1575,7 @@ export class MockTelaApi {
             summary: `VLM shadow result for ${renderId}`,
             suggested_verdict: 'unsure',
             shadow: true,
+            authoritative: false,
             review_id: 'rv_shadow_e2e',
           });
         }

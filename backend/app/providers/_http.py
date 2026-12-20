@@ -7,7 +7,7 @@ from .base import (
     AllowedModels,
     ModelResponse,
     ProviderError,
-    ReconciliationRequired,
+    ProviderTimeout,
     normalize,
     read_frames,
 )
@@ -56,7 +56,7 @@ class HttpProvider(AllowedModels):
                     json=payload,
                 )
             if payload and res.status_code in (408, 504):
-                raise ReconciliationRequired("upstream timeout")
+                raise ProviderTimeout("upstream timeout")
             if not res.is_success:
                 raise ProviderError(f"HTTP {res.status_code}")
             data = res.json()
@@ -64,7 +64,7 @@ class HttpProvider(AllowedModels):
                 raise ProviderError("provider error")
             return data, res.headers.get("x-request-id")
         except (httpx.TimeoutException, TimeoutError):
-            raise ReconciliationRequired("provider timeout") from None
+            raise ProviderTimeout("provider timeout") from None
         except (httpx.HTTPError, ValueError):
             raise ProviderError("provider request failed") from None
 

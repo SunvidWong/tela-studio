@@ -209,13 +209,13 @@
 | POST | `/reviews` | review | 開立 `pending` 人審（`subject_type` `prompt`\|`render`\|`cut`、`subject_id`、`expected_version`、`gate` `Q0`–`Q3`／`Q1a`）(k)；body 帶 `verdict` 會 422（判定只能走 `/verdict`） |
 | GET | `/reviews/{id}` | read | 單筆 review |
 | POST | `/reviews/{id}/verdict` | review | 提交判定（`verdict`：`pass`／`fail`／`unsure`／`pass-flagged`；`expected_version` 需同時等於 review 列與 subject 目前版本；`reviewer` 必填；`agent_name`、`model_name`、`reason_code`、`tags`、`notes`、`confidence`、`evidence`）(K)；已決定／superseded／shadow 列不可再判（409 `already_decided`／`superseded_review`／`shadow_not_verdictable`／`review_not_pending`）；`subject_type`／`subject_id`／`gate` 若帶且不符回 409 `review_target_mismatch`；版本不符 409 `stale_version`；**自審**（同作者 agent 或同模型家族）回 403 `self_review_forbidden`；**Q2 權威判定必須人工**（Q2 帶 `model_name` 回 403 `human_review_required`） |
-| POST | `/renders/{id}/vlm-review` | review | 觸發 **影子** VLM 預審（`provider`／`model`／`checklist`／`frames`／`context`）(k)；結果 `shadow=true`、`authoritative=false`，不改 Q2 佇列與判定；未配置回 503 `vlm_not_configured`、上游失敗 502／503 |
+| POST | `/renders/{id}/vlm-review` | review | 觸發 **影子** VLM 預審（`provider`／`model`／`checklist`／`frames`／`context`）(k)；結果 `shadow=true`、`authoritative=false`，不改 Q2 佇列與判定；未配置回 503 `vlm_not_configured`、上游失敗 502／503；逾時回 503 `provider_unavailable`（`details.reason=provider_timeout`＋`call_id`，ledger 留 pending 供對帳） |
 | GET | `/episodes/{ep}/audit-report` | read | 單集審計報告（由 reviews 擁有；delivery 只在路徑未被佔用時才掛自己的 audit route） |
 
 - Gate 語意：`Q0` 擋渲染（來源憑證、`h3-prompt-writing`、12.25s 時間軸結構）；`Q3` 擋交付（`GATE_BLOCKS`／`GATE_BLOCKS_DELIVERY`）。`Q1` 影片技術檢查（ffprobe）、`Q1a` 音訊技術檢查（`app.audio.qa.check_audio_q1a`，需 ffprobe／ffmpeg）。
 - 自動化：`reviews/automation.py` 在 render 成功後建立／重用 Q1、Q1a 與 pending Q2；`TELA_REVIEWS_AUTOMATION`（預設 on）控制自動建立，`TELA_REVIEWS_AUTO_VLM_SHADOW`（預設 off）控制是否自動附加影子 VLM。影子證據永不改 Q2 狀態。
-- VLM 設定：優先 persisted `review.vlm` route，其次 `TELA_VLM_PROVIDER`＋`TELA_VLM_MODEL`（可選 `TELA_VLM_MODEL_SNAPSHOT`、`TELA_OLLAMA_URL`）；外部供應商需 `TELA_VLM_ALLOW_ONLINE=1` 且列入 `TELA_VLM_ALLOWED_PROVIDERS`（預設拒絕）。其他：`TELA_VLM_MAX_FRAMES`（預設 6）、`TELA_VLM_TIMEOUT`（60s）、`TELA_VLM_KEEP_ALIVE`（`5m`）、`TELA_VLM_BASE_URL`、`TELA_VLM_API_KEY_ENV`（預設 `TELA_VLM_API_KEY`）。
-- 真機補充：real smoke 已用 `OllamaProvider.chat(messages, "qwen3-vl:8b", frames=[512x512 PNG])` 直連本地 Ollama 成功（166.99s、usage 1045/372、描述正確；chat 12.98s）；`/renders/{id}/vlm-review` 的完整影子流程與線上 VLM 真 key 尚未在主機演練。
+- VLM 設定：優先 persisted `review.vlm` route，其次 `TELA_VLM_PROVIDER`＋`TELA_VLM_MODEL`（可選 `TELA_VLM_MODEL_SNAPSHOT`、`TELA_OLLAMA_URL`）；外部供應商需 `TELA_VLM_ALLOW_ONLINE=1` 且列入 `TELA_VLM_ALLOWED_PROVIDERS`（預設拒絕）。其他：`TELA_VLM_MAX_FRAMES`（預設 2）、`TELA_VLM_TIMEOUT`（600s）、`TELA_VLM_KEEP_ALIVE`（`5m`）、`TELA_VLM_BASE_URL`、`TELA_VLM_API_KEY_ENV`（預設 `TELA_VLM_API_KEY`）。預設 600s／2 幀依 gpu-host 真機實測調整（純預設冷啟動 50.081s／熱啟動 47.668s 均 200；route 有 `timeout` 時優先於 env；本機可用 env 調 1–2 幀／600–900s）；`TELA_VLM_MODEL_SNAPSHOT` 對 Ollama 建議留空（回傳的 snapshot 是模型 tag `qwen3-vl:8b`，非 digest）。
+- 真機補充：real smoke 已用 `OllamaProvider.chat(messages, "qwen3-vl:8b", frames=[512x512 PNG])` 直連本地 Ollama 成功（166.99s、usage 1045/372、描述正確；chat 12.98s）；**2026-12-21 已於 gpu-host 以隔離 data root＋`POST /renders/{id}/vlm-review` 對真實 Ollie 成片（`r_b61a84a5b873`）跑通真 Ollama `qwen3-vl:8b` 影子複核**：純預設配置（不設 timeout/max_frames，600s／2 幀）冷啟動 50.081s、熱啟動 47.668s 均 200（6 檢查、usage 2296/3713 與 2296/5795）；另 env 顯式 2 幀 27.258s（6/6 pass、confidence 0.9417）、`review.vlm` route 1 幀 6.719s（6/6 pass，不能與 2 幀直接比速度）；影子列 `status=shadow`／`mode=vlm_shadow`／`authoritative=false`，pending Q2 未動、對 shadow verdict 回 409 `shadow_not_verdictable`、同 key 重播 0.061s 不重打模型；空白幀、逾時、無配置 503、缺片／缺幀與 usage ledger 皆已驗證（詳見 [`VLM_REVIEW_REAL_RUN.md`](VLM_REVIEW_REAL_RUN.md)）；線上 VLM 真 key 仍未驗證。
 
 ### 4.6 剪輯／後期／交付（`backend/app/delivery/routes.py`）
 
@@ -398,7 +398,7 @@
 | `TELA_AUDIO_TOLERANCE_LU`／`TELA_AUDIO_TRUE_PEAK_MARGIN_DB`／`TELA_AUDIO_SILENCE_SKIP_LUFS`／`TELA_AUDIO_MAX_GAIN_DB`／`TELA_AUDIO_MIN_DURATION_SEC`／`TELA_AUDIO_MASTER_TIMEOUT_SEC`／`TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC` | `1`／`0.5`／`-60`／`30`／`0.5`／`120`／`300` | 響度容差、AAC true-peak headroom、近靜音／增益上限／極短跳過門檻、單步與總逾時 |
 | `TELA_AUDIO_TARGET_LOCK_LU`／`TELA_AUDIO_DYNAMIC_FALLBACK` | `0.5`／on | 距目標在此 LU 內才視為鎖定（否則做 closed-loop 修正 pass）；`off` 停用最後一次 dynamic 回落（最多 3 次線性嘗試，見 `docs/AUDIO_LOUDNESS_MASTERING.md`） |
 | `TELA_SERVE_PRESET`／`TELA_PRESET` | 無 | 選填：目前 `tela serve` 使用的 preset 檔（絕對路徑或 `<data_root>/config/tela-presets/`／`tools/tela/presets/` 下檔名）；render 歸因據此補 `preset`／`lora`（解析 preset 文字，不呼叫 tela） |
-| `TELA_VLM_*` | 見 §4.5 | VLM 影子 runner 設定；`TELA_VLM_ALLOW_ONLINE` 預設 off、`TELA_VLM_ALLOWED_PROVIDERS` 預設空（拒絕外部） |
+| `TELA_VLM_*` | 見 §4.5 | VLM 影子 runner 設定；`TELA_VLM_ALLOW_ONLINE` 預設 off、`TELA_VLM_ALLOWED_PROVIDERS` 預設空（拒絕外部）；`TELA_VLM_MAX_FRAMES` 預設 2、`TELA_VLM_TIMEOUT` 預設 600s（見 §4.5、`docs/VLM_REVIEW_REAL_RUN.md`） |
 | `TELA_WHISPER_CMD`／`TELA_WHISPER_TIMEOUT` | 無 | 外部 Whisper 相容 CLI；未設時字幕／台詞核對不偽造 transcript |
 | `TELA_FFMPEG`／`TELA_FFPROBE` | 無 | ffmpeg／ffprobe 路徑覆寫（搜尋順序：env → PATH → P: 工具目錄） |
 | `TELA_DISK_MIN_FREE_BYTES` | `5 GiB` | `GET /system/disk` 的 `low_space` 門檻 |

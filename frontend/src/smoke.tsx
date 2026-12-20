@@ -205,7 +205,7 @@ export async function runSmoke(): Promise<{
     const usage = await api.getUsage();
     check(usage.items.length === usage.count, 'mock usage response');
     const vlm = await api.vlmReview('r_mock');
-    check(vlm.shadow === true && vlm.checks.length >= 1, 'mock vlm review');
+    check(vlm.shadow === true && vlm.authoritative === false && vlm.checks.length >= 1, 'mock vlm review');
 
     // 剪輯時間線 / tracks / 後期 / 交付（live 頁面依賴的 client 方法；mock 不發 HTTP）
     const cuts = await api.listCuts('EP07');
