@@ -461,7 +461,15 @@ def verify_delivered_checksums(deliverables: dict[str, Any]) -> dict[str, Any]:
 
     checked: list[dict[str, Any]] = []
     drifted: list[dict[str, Any]] = []
-    for key in ("full_subs", "full_nosubs", "srt", "ass", "audit_report"):
+    for key in (
+        "full_subs",
+        "full_nosubs",
+        "srt",
+        "ass",
+        "audit_report",
+        "manifest",
+        "checksums",
+    ):
         entry = deliverables.get(key)
         if not isinstance(entry, dict) or not entry.get("path"):
             continue
@@ -478,12 +486,27 @@ def verify_delivered_checksums(deliverables: dict[str, Any]) -> dict[str, Any]:
         if not row["matches"]:
             drifted.append(row)
     for entry in deliverables.get("stems") or []:
+        stem_path = entry.get("path") or entry.get("stem_path")
+        if stem_path and not entry.get("placeholder"):
+            info = file_info(stem_path)
+            row = {
+                "key": f"stem:{entry.get('track_type')}",
+                "path": stem_path,
+                "exists": info["exists"],
+                "expected_sha256": entry.get("sha256"),
+                "actual_sha256": info["sha256"],
+                "matches": bool(info["exists"])
+                and info["sha256"] == entry.get("sha256"),
+            }
+            checked.append(row)
+            if not row["matches"]:
+                drifted.append(row)
         meta_path = entry.get("metadata_path")
         if not meta_path:
             continue
         info = file_info(meta_path)
         row = {
-            "key": f"stem:{entry.get('track_type')}",
+            "key": f"stem_metadata:{entry.get('track_type')}",
             "path": meta_path,
             "exists": info["exists"],
             "expected_sha256": entry.get("metadata_sha256"),

@@ -398,50 +398,51 @@ def _materialize(
     # -- stems -----------------------------------------------------------
     stems: list[dict[str, Any]] = []
     tracks = tracks_from_row(cut_row["tracks_json"])
-    stem_sources = {
-        str(item.get("track_type")): item
-        for item in (result.get("stems") or [])
-        if item.get("exists") and item.get("path") and Path(item["path"]).is_file()
-    }
-    if tracks:
-        for ref in tracks:
-            source = stem_sources.get(ref.type.value)
-            if source is None:
-                issues.append(
+    if getattr(body, "include_stems", True):
+        stem_sources = {
+            str(item.get("track_type")): item
+            for item in (result.get("stems") or [])
+            if item.get("exists") and item.get("path") and Path(item["path"]).is_file()
+        }
+        if tracks:
+            for ref in tracks:
+                source = stem_sources.get(ref.type.value)
+                if source is None:
+                    issues.append(
+                        {
+                            "code": "stems_unavailable",
+                            "phase": "stems",
+                            "track_type": ref.type.value,
+                            "asset_id": ref.asset_id,
+                            "message": "no rendered stem for this audio lane",
+                        }
+                    )
+                    continue
+                stems.append(
                     {
-                        "code": "stems_unavailable",
-                        "phase": "stems",
                         "track_type": ref.type.value,
                         "asset_id": ref.asset_id,
-                        "message": "no rendered stem for this audio lane",
+                        "version": ref.version,
+                        "source_path": source["path"],
+                        "sha256": source.get("sha256"),
+                        "size_bytes": source.get("size_bytes"),
+                        "duration_sec": source.get("duration_sec"),
+                        "placeholder": False,
+                        "real": True,
                     }
                 )
-                continue
+        elif runner is not None and assembled_path.is_file() and result["video"].get("decodable"):
             stems.append(
                 {
-                    "track_type": ref.type.value,
-                    "asset_id": ref.asset_id,
-                    "version": ref.version,
-                    "source_path": source["path"],
-                    "sha256": source.get("sha256"),
-                    "size_bytes": source.get("size_bytes"),
-                    "duration_sec": source.get("duration_sec"),
+                    "track_type": "native",
+                    "asset_id": f"native:{cut_id}:v{cut_version}",
+                    "version": cut_version,
+                    "source_path": str(assembled_path),
+                    "extract": True,
                     "placeholder": False,
                     "real": True,
                 }
             )
-    elif runner is not None and assembled_path.is_file() and result["video"].get("decodable"):
-        stems.append(
-            {
-                "track_type": "native",
-                "asset_id": f"native:{cut_id}:v{cut_version}",
-                "version": cut_version,
-                "source_path": str(assembled_path),
-                "extract": True,
-                "placeholder": False,
-                "real": True,
-            }
-        )
 
     # -- subtitle burn-in -------------------------------------------------
     burn: dict[str, Any] = {"requested": bool(body.burn_in), "burned_in": False}
@@ -615,6 +616,39 @@ def deliver_episode(
     ).fetchone()
     if existing is not None:
         response = json.loads(existing["response_json"])
+        if body.mode == "strict" and response.get("degraded"):
+            materialization = response.get("materialization") or {}
+            replay_reasons = [
+                {
+                    "gate": "materialization",
+                    "code": reason.get("code", "materialization_failed"),
+                    "message": reason.get("message") or reason.get("code"),
+                    "phase": reason.get("phase"),
+                    "replayed_delivery_id": response.get("delivery_id"),
+                }
+                for reason in (materialization.get("reasons") or [])
+            ] or [
+                {
+                    "gate": "materialization",
+                    "code": "degraded_receipt",
+                    "message": (
+                        "an existing degraded delivery receipt exists for this cut "
+                        "version; strict mode refuses degraded placeholders"
+                    ),
+                    "replayed_delivery_id": response.get("delivery_id"),
+                }
+            ]
+            raise Error(
+                "delivery_gate_failed",
+                409,
+                gates=response.get("gates") or gates,
+                checks=response.get("checks") or [],
+                reasons=replay_reasons,
+                cut_id=cut_id,
+                cut_version=cut_version,
+                mode=body.mode,
+                existing_delivery_id=response.get("delivery_id"),
+            )
         response["idempotent_replay"] = True
         return response
 
@@ -774,13 +808,16 @@ def deliver_episode(
             )
             if burn_result.get("ok") and full_subs_path.is_file():
                 burned = True
+                burn_info["burned_in"] = True
             else:
+                burn_info["burned_in"] = False
                 burn_info.setdefault(
                     "reason",
                     burn_result.get("reason") or "burn_in_failed",
                 )
         if not burned:
             shutil.copyfile(assembled, full_subs_path)
+            burn_info["burned_in"] = False
             if body.burn_in and not burn_info.get("reason"):
                 burn_info["reason"] = "burn_in_skipped"
         video_info.update(
@@ -822,25 +859,27 @@ def deliver_episode(
     atomic_write_text(ass_path, ass_text)
 
     stems_dir = (delivery_dir / "stems").resolve()
-    stems_dir.mkdir(parents=True, exist_ok=True)
     stems_entries: list[dict[str, Any]] = []
-    stem_specs = list(materialization.get("stems") or [])
-    if not stem_specs:
-        # Degraded delivery: keep per-track stem metadata (never fake WAV bytes).
-        for ref in tracks:
-            resolved = resolve_track_path(db, settings, ep_row, ref)
-            stem_specs.append(
-                {
-                    "track_type": ref.type.value,
-                    "asset_id": ref.asset_id,
-                    "version": ref.version,
-                    "source_path": resolved["path"],
-                    "path_source": resolved["path_source"],
-                    "source_exists": resolved["path_exists"],
-                    "placeholder": True,
-                    "real": False,
-                }
-            )
+    stem_specs: list[dict[str, Any]] = []
+    if body.include_stems:
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        stem_specs = list(materialization.get("stems") or [])
+        if not stem_specs:
+            # Degraded delivery: keep per-track stem metadata (never fake WAV bytes).
+            for ref in tracks:
+                resolved = resolve_track_path(db, settings, ep_row, ref)
+                stem_specs.append(
+                    {
+                        "track_type": ref.type.value,
+                        "asset_id": ref.asset_id,
+                        "version": ref.version,
+                        "source_path": resolved["path"],
+                        "path_source": resolved["path_source"],
+                        "source_exists": resolved["path_exists"],
+                        "placeholder": True,
+                        "real": False,
+                    }
+                )
     for entry in stem_specs:
         stem_base = (
             f"{safe_segment(entry['track_type'])}_"
@@ -1005,11 +1044,14 @@ def deliver_episode(
         "created_at": stamp,
         "mode": body.mode,
         "degraded": degraded,
+        "include_stems": bool(body.include_stems),
+        "note": body.note,
     }
     audit_report["materialization"] = {
         key: materialization.get(key)
-        for key in ("status", "degraded", "assemble", "burn_in", "expected_frames", "expected_duration_sec")
+        for key in ("status", "degraded", "assemble", "expected_frames", "expected_duration_sec")
     }
+    audit_report["materialization"]["burn_in"] = copy.deepcopy(burn_info)
     audit_report["materialization"]["reasons"] = material_reasons
     audit_report["video"] = video_info
     audit_report["renders"] = audit_report.get("renders") or []
@@ -1020,7 +1062,11 @@ def deliver_episode(
         "files": {entry["relative"]: entry["sha256"] for entry in prelim},
     }
     pre_verification = verify_delivered_checksums(
-        {key: value for key, value in deliverables_plan.items() if key != "audit_report"}
+        {
+            key: value
+            for key, value in deliverables_plan.items()
+            if key not in ("audit_report", "manifest", "checksums")
+        }
     )
     _check(
         checks,
@@ -1128,6 +1174,8 @@ def deliver_episode(
         "audio_policy": policy,
         "mode": body.mode,
         "degraded": degraded,
+        "include_stems": bool(body.include_stems),
+        "note": body.note,
         "cut": cut_summary(cut),
         "gates": gates,
         "checks": checks,
@@ -1158,6 +1206,8 @@ def deliver_episode(
     manifest_text = json.dumps(manifest_data, ensure_ascii=False, indent=2, sort_keys=True)
     atomic_write_text(manifest_path, manifest_text)
     manifest_info = file_info(manifest_path)
+    deliverables_plan["manifest"]["sha256"] = manifest_info["sha256"]
+    deliverables_plan["manifest"]["size_bytes"] = manifest_info["size_bytes"]
     checksum_files[manifest_name] = manifest_info["sha256"]
     checksums_text = json.dumps(
         {"algorithm": "sha256", "files": checksum_files},
@@ -1167,6 +1217,8 @@ def deliver_episode(
     )
     atomic_write_text(checksums_path, checksums_text)
     checksums_info = file_info(checksums_path)
+    deliverables_plan["checksums"]["sha256"] = checksums_info["sha256"]
+    deliverables_plan["checksums"]["size_bytes"] = checksums_info["size_bytes"]
 
     manifest_artifact = insert_artifact(
         db,
@@ -1253,6 +1305,8 @@ def deliver_episode(
             "degraded": degraded,
             "real_video": video_info["real"],
             "burned_in": video_info["burned_in"],
+            "include_stems": bool(body.include_stems),
+            "note": body.note,
             "manifest_path": str(manifest_path),
             "audit_report_path": str(audit_path),
             "checksums": checksum_files,
@@ -1280,6 +1334,8 @@ def deliver_episode(
         "audio_policy": policy,
         "mode": body.mode,
         "degraded": degraded,
+        "include_stems": bool(body.include_stems),
+        "note": body.note,
         "cut": cut_summary(cut),
         "gates": gates,
         "checks": checks,

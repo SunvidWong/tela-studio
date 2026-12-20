@@ -224,8 +224,8 @@
 | PATCH | `/episodes/{ep}/tracks` | produce | 更新 tracks（`expected_version`、`tracks`；回 `stale_cuts`／`updated_drafts`；422 `invalid_track`）(k) |
 | POST | `/episodes/{ep}/assemble` | produce | 建立 assemble 計畫或執行 ffmpeg（`execute`、`strict`、`cut_id`、`retry_job_id`、`required_tracks`、`priority`；409 `stale_tracks`／`cut_not_frozen`；422 `missing_track`）(k) |
 | POST | `/episodes/{ep}/subtitles` | produce | 產生 SRT／ASS（`retime`、`orientation`、`snap_to_frame`、`burn_in`、`safe_area`、`font_*`、`lines`／`script`／`transcript`；Whisper 重對齊可選）(k) |
-| POST | `/episodes/{ep}/dialogue-check` | read\|produce | 台詞核對（只標疑點、`auto_reject=false`；無 transcript 時回報 unsupported／flags 而非 500）(k) |
-| POST | `/episodes/{ep}/deliver` | produce | 交付（gates：`cut_frozen`、`tracks_fresh`、`q3_review`、`audio_license`、`materialization`；`mode=auto|strict`、`force_reassemble`、`burn_in`、`include_stems`；409 `delivery_gate_failed` 含 gates／reasons）(k) |
+| POST | `/episodes/{ep}/dialogue-check` | read\|produce | 台詞核對（只標疑點、`auto_reject=false`；無 transcript 來源時回 **422 `transcriber_unavailable`**（非 500、不偽造），帶 `transcript` 或注入 Whisper 時回 `clean`／`flagged` flags）(k) |
+| POST | `/episodes/{ep}/deliver` | produce | 交付（`gates` 固定四個：`cut_frozen`、`tracks_fresh`、`q3_review`、`audio_license`；`checks`：`materialization`、`video_deliverables`、`stems`、`checksums`；`mode=auto|strict`、`force_reassemble`、`burn_in`、`include_stems`、`note`；失敗回 409 `delivery_gate_failed` 含 gates／checks／reasons；同一 cut 版本重播回執，但 `mode=strict` 不會重播 degraded 回執（回 409））(k) |
 | GET | `/episodes/{ep}/resolve-export` | read | DaVinci Resolve 精修包：`format=fcpxml|edl`、`force`；回 content、validation checks、relink、checksums；`resolve_bridge.status=planned` |
 | GET | `/episodes/{ep}/artifacts` | read | 集數 artifacts 清單（`kind` 篩選） |
 | GET | `/episodes/{ep}/artifacts/{artifact_id}` | read | artifact metadata |
@@ -233,7 +233,7 @@
 | GET | `/episodes/{ep}/delivery-audit` | read | 交付審計（delivery 版） |
 | GET | `/episodes/{ep}/audit-report` | read | 由 reviews router 提供（見 §4.5；delivery 的 `audit_router` 僅在路徑未被佔用時掛載，實際不重複） |
 
-- 交付物：`full_subs`、`full_nosubs`、`srt`、`ass`、`stems`、`manifest`、`checksums`、`audit_report` 等（依可用素材與設定）。ffmpeg 無 libass 時不燒錄字幕，`burn.reason="subtitle_burn_in_unsupported"`，`full_subs` 為 sidecar 字幕＋複製影片並在回應標明；`mode=auto` 僅在媒體存在但無法解碼時降級 placeholder（`degraded: true`），缺檔／tracks 過期／assemble 失敗為硬錯誤。
+- 交付物：`full_subs`、`full_nosubs`、`srt`、`ass`、`stems`、`manifest`、`checksums`、`audit_report` 等（依可用素材與設定；`include_stems=false` 時不輸出 `stems/`、`deliverables.stems=[]`，checksums 也不列 stems；`note` 會寫入 response／manifest／audit_report.delivery／事件）。ffmpeg 無 libass 時不燒錄字幕，`materialization.burn_in.reason="subtitle_burn_in_unsupported"`，`full_subs` 為 sidecar 字幕＋複製影片並在回應標明；`mode=auto` 僅在媒體存在但無法解碼時降級 placeholder（`degraded: true`），缺檔／tracks 過期／assemble 失敗為硬錯誤。`checksums.verification` 與 `/delivery-audit` 的 `checksum_verification` 會重算所有已交付檔案（含真正的 stem WAV、manifest、checksums；正常交付時 `checked == len(checksums.files)`）。`subtitles` 回應的 `burn_in` 只是設定與 ffmpeg 命令模板（`ffmpeg_burn_command`／`source_video`／`output_video` 為模板路徑），實際燒錄在 deliver materialization 產生 `deliverables.full_subs`。
 - 字幕／台詞核對的 ASR 來源優先序：request body `transcript` → `app.state.whisper`／`app.state.transcriber` → `TELA_WHISPER_CMD`（外部 CLI；`TELA_WHISPER_TIMEOUT`）；皆無時明確回報無 transcript 來源。ffmpeg 二進位搜尋：`TELA_FFMPEG`／`TELA_FFPROBE` → PATH → P: 工具目錄。
 
 ### 4.7 音樂／音效／聲音卡／配音／審批（`backend/app/audio_api/routes_*.py`）

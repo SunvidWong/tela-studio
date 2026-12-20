@@ -497,7 +497,11 @@ def build_burn_metadata(
         "ffmpeg_burn_command": command,
         "source_video": source_video,
         "output_video": output_video,
-        "note": "Burn-in settings metadata only; rendering happens in the assemble/ffmpeg stage.",
+        "note": (
+            "Burn-in settings and command template metadata only; the actual "
+            "burn-in runs during delivery materialization into the delivery "
+            "package (deliverables.full_subs), not in assemble."
+        ),
     }
 
 
