@@ -61,6 +61,7 @@ import type {
   EpisodeTracksOut,
   GpuLeaseFilters,
   GpuLeasesResponse,
+  GpuMetricsOut,
   ImpactBody,
   ImpactOut,
   LibraryAssetDeleteResult,
@@ -1023,6 +1024,7 @@ export interface TelaApiClient {
   systemDisk(): Promise<SystemDiskOut>;
   systemCScan(): Promise<CScanStatusOut>;
   systemBackups(): Promise<BackupsStatusOut>;
+  systemGpu(): Promise<GpuMetricsOut>;
   listGpuLeases(filters?: GpuLeaseFilters): Promise<GpuLeasesResponse>;
 }
 
@@ -2485,6 +2487,10 @@ export class HttpTelaApi implements TelaApiClient {
     return this.get<BackupsStatusOut>('/system/backups');
   }
 
+  systemGpu(): Promise<GpuMetricsOut> {
+    return this.get<GpuMetricsOut>('/system/gpu');
+  }
+
   listGpuLeases(filters: GpuLeaseFilters = {}): Promise<GpuLeasesResponse> {
     return this.get<GpuLeasesResponse>(
       `/gpu/leases${this.query({
@@ -3855,6 +3861,38 @@ function mockCScanStatus(): CScanStatusOut {
 
 function mockBackupsStatus(): BackupsStatusOut {
   return { status: 'none', backups: [], count: 0, checked_at: MOCK_TS };
+}
+
+function mockGpuMetrics(): GpuMetricsOut {
+  return {
+    status: 'available',
+    source: 'nvidia-smi',
+    read_only: true,
+    gpus: [
+      {
+        index: 0,
+        name: 'NVIDIA RTX 6000D',
+        utilization_percent: 0,
+        memory_used_mb: 0,
+        memory_total_mb: 85651,
+        memory_used_percent: 0,
+        temperature_c: 34,
+      },
+      {
+        index: 1,
+        name: 'NVIDIA GeForce GTX 1660 Ti',
+        utilization_percent: 3,
+        memory_used_mb: 4061,
+        memory_total_mb: 6144,
+        memory_used_percent: 66.1,
+        temperature_c: 51,
+      },
+    ],
+    count: 2,
+    reason: null,
+    detail: null,
+    checked_at: MOCK_TS,
+  };
 }
 
 function mockGpuLeases(): GpuLeasesResponse {
@@ -6485,6 +6523,11 @@ class MockTelaApi implements TelaApiClient {
   async systemBackups(): Promise<BackupsStatusOut> {
     await delay(20);
     return mockBackupsStatus();
+  }
+
+  async systemGpu(): Promise<GpuMetricsOut> {
+    await delay(20);
+    return mockGpuMetrics();
   }
 
   async listGpuLeases(filters: GpuLeaseFilters = {}): Promise<GpuLeasesResponse> {

@@ -29,6 +29,7 @@ import {
   LiveBackupsPanel,
   LiveCScanPanel,
   LiveDiskPanel,
+  LiveGpuMetricsPanel,
   LiveOpsStatGrid,
   useLiveOperations,
 } from '../components/LiveOperations';
@@ -120,7 +121,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
       <ApiConnectionPanel />
       {api.mode === 'live' && (
         <InfoNote tone="info">
-          Live 模式：磁碟用量（GET /system/disk）、C: 掃描 baseline 摘要（GET /system/c-scan）、備份摘要（GET /system/backups）與 GPU 租約（GET /gpu/leases）改為真實唯讀資料，沒有資料時顯示 unknown／尚未執行（不偽造掃描結果）；路徑規劃表、C: 守衛開關、音訊政策與審核規則仍是靜態規劃／尚未有寫入端點。API base、token 與連線測試見上方「API 連線與認證」。
+          Live 模式：磁碟用量（GET /system/disk）、C: 掃描 baseline 摘要（GET /system/c-scan）、備份摘要（GET /system/backups）、GPU 租約（GET /gpu/leases）與 GPU 即時指標（GET /system/gpu：利用率／顯存／溫度）改為真實唯讀資料，沒有資料時顯示 unknown／尚未執行（不偽造掃描結果或 GPU 讀數）；C: 掃描執行／備份執行為 admin-only 背景端點（POST /system/c-scan:run、POST /system/backups:run，202＋回執），本頁尚未提供觸發按鈕；路徑規劃表、C: 守衛開關、音訊政策與審核規則仍是靜態規劃／尚未有寫入端點。API base、token 與連線測試見上方「API 連線與認證」。
         </InfoNote>
       )}
 
@@ -148,6 +149,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
 
       {tab === 'paths' && (
         <>
+          {api.mode === 'live' && <LiveGpuMetricsPanel ops={ops} />}
           {api.mode === 'live' && <LiveDiskPanel ops={ops} />}
           <Panel title="路徑規劃（不使用 C:）" subtitle="專案檔、快取、模型、工具、DB、備份全部落在 <tela-root>（可選 R: 歸檔、B: 備份）。" padded={false}>
             <Table columns={pathColumns} rows={PATH_SETTINGS} rowKey={(p) => p.key} dense />
@@ -204,7 +206,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
             <>
               <LiveCScanPanel ops={ops} />
               <InfoNote tone="info">
-                Live 模式：守衛開關、Job Object 測試與手動重新掃描目前沒有後端寫入端點（唯讀 baseline 摘要如上）；以下為靜態規劃參考，不假裝掃描結果。
+                Live 模式：唯讀 baseline 摘要如上（GET /system/c-scan）。手動掃描已有 admin-only 背景端點 POST /system/c-scan:run（202＋回執，GET /system/ops/runs/:id），本頁尚未接上按鈕；守衛開關與 Job Object 測試仍無後端寫入端點，以下為靜態規劃參考，不假裝掃描結果。
               </InfoNote>
             </>
           ) : (

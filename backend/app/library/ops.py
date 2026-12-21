@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +20,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from ..core.errors import Error
 from . import paths, repository
@@ -29,6 +32,8 @@ from .models import (
     now_iso,
     scrub,
 )
+
+logger = logging.getLogger(__name__)
 
 BASELINE_CANDIDATES = (
     "config/zero-c-scan-baseline.json",
@@ -287,10 +292,16 @@ def backups_status(data_root: Path | str) -> dict[str, Any]:
     for folder, dirs, files in os.walk(logs_dir, followlinks=False):
         folder_path = Path(folder)
         try:
-            rel_depth = len(folder_path.resolve().relative_to(logs_dir.resolve()).parts)
+            relative_parts = folder_path.resolve().relative_to(logs_dir.resolve()).parts
         except (OSError, ValueError):
             dirs[:] = []
             continue
+        if relative_parts and relative_parts[0] == OPS_RUNS_DIR.split("/")[-1]:
+            # Admin ops execution receipts live in logs/ops-runs and are served
+            # by GET /system/ops/runs; they are not backup manifests.
+            dirs[:] = []
+            continue
+        rel_depth = len(relative_parts)
         if rel_depth >= 2:
             dirs[:] = []
         # Keep deterministic order and skip directories that escape the root.
@@ -687,3 +698,605 @@ def gpu_metrics(state=None) -> dict[str, Any]:
                 "result": copy.deepcopy(result),
             }
         return result
+
+
+# ---------------------------------------------------------------------------
+# Admin-triggered execution: C: zero-write scan / daily backup
+# ---------------------------------------------------------------------------
+#
+# Unlike the read-only GET endpoints above, these runs execute the existing
+# PowerShell ops scripts under ``scripts/windows`` as fixed argv (never a
+# shell string): arguments are limited to safe, validated request fields, the
+# request returns immediately (202) and the subprocess runs in a background
+# thread with a timeout.  Every run records a JSON receipt under
+# ``<data_root>/logs/ops-runs/<run_id>.json`` and is queryable through
+# ``GET /system/ops/runs`` / ``GET /system/ops/runs/{run_id}``.
+#
+# Concurrency: the per-kind lock lives in this process (and the in-memory
+# registry is capped at ``MAX_OPS_RUNS``).  The app is deployed as a single
+# uvicorn worker per ``data_root`` (SQLite is single-writer as well); running
+# multiple workers against the same data root is not supported, and startup
+# recovery marks any leftover ``running`` receipt as ``interrupted``.
+
+OPS_RUNS_DIR = "logs/ops-runs"
+MAX_OPS_RUNS = 50
+MAX_OPS_RECEIPTS_PER_KIND = 50
+MAX_OPS_RECEIPT_SCAN = 400
+MAX_OPS_OUTPUT_CHARS = 4000
+MAX_OPS_RECEIPT_BYTES = 64 * 1024
+MAX_OPS_ERROR_CHARS = 500
+DEFAULT_CSCAN_TIMEOUT = 900.0
+DEFAULT_BACKUP_TIMEOUT = 1800.0
+MIN_OPS_TIMEOUT = 1.0
+MAX_OPS_TIMEOUT = 21600.0
+OPS_KINDS = ("c_scan", "backup")
+OPS_SCRIPTS = {"c_scan": "zero-c-scan.ps1", "backup": "backup-tela-workbench.ps1"}
+OPS_SCRIPT_ENV = {"c_scan": "TELA_CSCAN_SCRIPT", "backup": "TELA_BACKUP_SCRIPT"}
+OPS_TIMEOUT_ENV = {"c_scan": "TELA_CSCAN_TIMEOUT", "backup": "TELA_BACKUP_TIMEOUT"}
+OPS_TIMEOUT_STATE_ATTR = {"c_scan": "ops_cscan_timeout", "backup": "ops_backup_timeout"}
+OPS_TIMEOUT_DEFAULT = {"c_scan": DEFAULT_CSCAN_TIMEOUT, "backup": DEFAULT_BACKUP_TIMEOUT}
+POWERSHELL_ENV = "TELA_POWERSHELL"
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+
+_MODULE_OPS_REGISTRY: dict[str, Any] = {
+    "runs": {},
+    "active": {},
+    "lock": threading.Lock(),
+}
+
+
+def _ops_registry(state) -> dict[str, Any]:
+    if state is None:
+        return _MODULE_OPS_REGISTRY
+    registry = getattr(state, "ops_run_registry", None)
+    if isinstance(registry, dict) and {"runs", "active", "lock"} <= set(registry):
+        return registry
+    registry = {"runs": {}, "active": {}, "lock": threading.Lock()}
+    try:
+        state.ops_run_registry = registry
+    except Exception:  # pragma: no cover - defensive for exotic state objects
+        return _MODULE_OPS_REGISTRY
+    return registry
+
+
+def _powershell_executable() -> str:
+    override = (os.getenv(POWERSHELL_ENV) or "").strip()
+    if override:
+        return override
+    return "powershell.exe" if os.name == "nt" else "pwsh"
+
+
+def _op_timeout(kind: str, state) -> float:
+    override = getattr(state, OPS_TIMEOUT_STATE_ATTR[kind], None) if state is not None else None
+    value: float | None = None
+    if override is not None:
+        try:
+            value = float(override)
+        except (TypeError, ValueError):
+            value = None
+    if value is None:
+        raw = (os.getenv(OPS_TIMEOUT_ENV[kind]) or "").strip()
+        if raw:
+            try:
+                value = float(raw)
+            except ValueError:
+                value = None
+    if value is None or value != value or value in (float("inf"), float("-inf")):
+        value = OPS_TIMEOUT_DEFAULT[kind]
+    return min(MAX_OPS_TIMEOUT, max(MIN_OPS_TIMEOUT, value))
+
+
+def resolve_ops_script(kind: str, data_root: Path | str) -> Path:
+    """Locate a fixed Windows ops script (never accepts arbitrary script names)."""
+
+    name = OPS_SCRIPTS[kind]
+    override = (os.getenv(OPS_SCRIPT_ENV[kind]) or "").strip()
+    if override:
+        candidate = Path(override)
+        try:
+            if candidate.is_file():
+                return candidate.resolve()
+        except OSError:
+            pass
+        raise Error("ops_script_not_found", 503, script=name, searched=[override])
+    # Only the app/repo bundle is trusted: in a deployment this resolves to
+    # <data_root>/app/scripts/windows (ops.py lives in
+    # <data_root>/app/backend/app/library/ops.py).  <data_root>/scripts and
+    # other writable data_root locations are intentionally NOT searched so a
+    # stray write under data_root cannot plant an admin-executed script.
+    repo_root = Path(__file__).resolve().parents[3]
+    candidates = (repo_root / "scripts" / "windows" / name,)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate.resolve()
+        except OSError:
+            continue
+    raise Error(
+        "ops_script_not_found",
+        503,
+        script=name,
+        searched=[str(candidate) for candidate in candidates],
+    )
+
+
+def _ops_argv(kind: str, script: Path, root: Path, params: dict[str, Any]) -> list[str]:
+    argv = [
+        _powershell_executable(),
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script),
+        "-Root",
+        str(root),
+    ]
+    if kind == "c_scan":
+        argv.extend(["-Hours", str(int(params.get("hours", 24)))])
+        argv.extend(["-MaxList", str(int(params.get("max_list", 100)))])
+        if not params.get("update_baseline"):
+            argv.append("-NoBaselineUpdate")
+    else:
+        if params.get("force"):
+            argv.append("-Force")
+        if params.get("verify_only"):
+            argv.append("-VerifyOnly")
+    return argv
+
+
+def _scrub_output(text: Any, *, limit: int = MAX_OPS_OUTPUT_CHARS) -> str | None:
+    if text is None:
+        return None
+    value = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    if len(value) > limit:
+        value = value[-limit:]
+    return scrub(value)
+
+
+def _extract_backup_receipt(stdout: str) -> str | None:
+    for line in (stdout or "").splitlines():
+        text = line.strip()
+        if text.startswith("receipt="):
+            value = text[len("receipt=") :].strip()
+            return value[:500] or None
+    return None
+
+
+def _classify_ops_result(
+    kind: str, returncode: int | None, timed_out: bool, stdout: str
+) -> tuple[str, str, str | None]:
+    """Map script exit codes / output to ``(status, outcome, error)``."""
+
+    if timed_out:
+        return "timeout", "timeout", "timeout"
+    if kind == "c_scan":
+        if returncode == 0:
+            outcome = "findings" if "VERDICT: FOUND" in stdout else "clean"
+            return "completed", outcome, None
+        if returncode == 2:
+            return "completed", "findings", None
+        return "failed", "error", f"scan exited with code {returncode}"
+    if returncode == 0:
+        if "RESULT: SKIP" in stdout:
+            return "completed", "skipped", None
+        if "RESULT: DEGRADED" in stdout:
+            return "failed", "degraded", "backup degraded"
+        return "completed", "completed", None
+    if "RESULT: DEGRADED" in stdout:
+        return "failed", "degraded", "backup degraded"
+    return "failed", "error", f"backup exited with code {returncode}"
+
+
+def _receipt_kind_prefix(kind: str) -> str:
+    return f"{kind.replace('_', '-')}-"
+
+
+def _prune_run_receipts(
+    root: Path, kind: str, *, keep: int | None = None
+) -> int:
+    """Keep only the newest ``keep`` receipts for one kind (best effort)."""
+
+    limit = MAX_OPS_RECEIPTS_PER_KIND if keep is None else max(1, int(keep))
+    try:
+        _, directory = paths.resolve_inside(root, OPS_RUNS_DIR, field="ops-runs")
+    except Error:
+        return 0
+    if not directory.is_dir():
+        return 0
+    prefix = _receipt_kind_prefix(kind)
+    try:
+        entries = [
+            item
+            for item in directory.iterdir()
+            if item.is_file()
+            and item.name.startswith(prefix)
+            and item.name.endswith(".json")
+        ]
+    except OSError:
+        return 0
+
+    def _stamp(item: Path) -> tuple[float, str]:
+        try:
+            return (item.stat().st_mtime, item.name)
+        except OSError:
+            return (0.0, item.name)
+
+    entries.sort(key=_stamp, reverse=True)
+    removed = 0
+    for stale in entries[limit:]:
+        try:
+            stale.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _write_run_receipt(root: Path, record: dict[str, Any], *, prune: bool = True) -> str:
+    relative = f"{OPS_RUNS_DIR}/{record['run_id']}.json"
+    rel, path = paths.resolve_inside(root, relative, field="ops_runs")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(scrub(record), ensure_ascii=False, indent=2, sort_keys=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(payload, encoding="utf8")
+    os.replace(temp, path)
+    if prune:
+        try:
+            _prune_run_receipts(root, str(record.get("kind") or ""))
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                "failed to prune ops receipts for %s: %s", record.get("run_id"), exc
+            )
+    return rel
+
+
+def _load_run_receipts(root: Path, kind: str | None = None) -> list[dict[str, Any]]:
+    try:
+        _, directory = paths.resolve_inside(root, OPS_RUNS_DIR, field="ops-runs")
+    except Error:
+        return []
+    if not directory.is_dir():
+        return []
+    prefix = _receipt_kind_prefix(kind) if kind else None
+    try:
+        entries = [
+            item
+            for item in directory.iterdir()
+            if item.name.endswith(".json")
+            and (prefix is None or item.name.startswith(prefix))
+        ]
+    except OSError:
+        return []
+
+    def _stamp(item: Path) -> tuple[float, str]:
+        try:
+            return (item.stat().st_mtime, item.name)
+        except OSError:
+            return (0.0, item.name)
+
+    # Newest first by mtime; filter by kind before truncating so one kind can
+    # never crowd out another (e.g. many c-scan receipts hiding backup history).
+    entries.sort(key=_stamp, reverse=True)
+    receipts: list[dict[str, Any]] = []
+    for entry in entries[:MAX_OPS_RECEIPT_SCAN]:
+        try:
+            _, resolved = paths.resolve_inside(
+                root, f"{OPS_RUNS_DIR}/{entry.name}", field="ops-runs"
+            )
+            if not resolved.is_file() or resolved.stat().st_size > MAX_OPS_RECEIPT_BYTES:
+                continue
+            doc = json.loads(resolved.read_text(encoding="utf8"))
+        except (Error, OSError, UnicodeDecodeError, ValueError):
+            continue
+        if isinstance(doc, dict) and isinstance(doc.get("run_id"), str):
+            receipts.append(scrub(doc))
+    return receipts
+
+
+def recover_interrupted_runs(data_root: Path | str) -> int:
+    """Mark leftover ``running`` receipts as interrupted on startup.
+
+    A daemon run thread dies with the process; without this a restart would
+    leave an eternally ``running`` receipt (and lose the record of the child).
+    """
+
+    root = Path(data_root).resolve()
+    recovered = 0
+    kinds: set[str] = set()
+    for receipt in _load_run_receipts(root):
+        if receipt.get("status") != "running":
+            continue
+        run_id = receipt.get("run_id")
+        if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
+            continue
+        updated = dict(receipt)
+        updated["status"] = "failed"
+        updated["outcome"] = "interrupted"
+        updated["error"] = (
+            updated.get("error")
+            or "interrupted: backend restarted while run was in progress"
+        )
+        updated["finished_at"] = updated.get("finished_at") or now_iso()
+        try:
+            # Defer pruning until all interrupted receipts are rewritten so a
+            # large backlog cannot be pruned and then re-created mid-loop.
+            _write_run_receipt(root, updated, prune=False)
+            recovered += 1
+            if isinstance(updated.get("kind"), str):
+                kinds.add(updated["kind"])
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("failed to mark ops run %s interrupted: %s", run_id, exc)
+    for kind in kinds:
+        try:
+            _prune_run_receipts(root, kind)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("failed to prune ops receipts for %s: %s", kind, exc)
+    return recovered
+
+
+def _invoke_ops_runner(state, argv: list[str], timeout: float, root: Path):
+    runner = getattr(state, "ops_runner", None) if state is not None else None
+    if runner is not None:
+        return runner(argv, timeout=timeout, data_root=root)
+    from ..core import guards
+    from ..jobs import subprocess_runner
+
+    env = guards.build_env(root, {})
+    return subprocess_runner.run_process(
+        argv,
+        env=env,
+        inherit_env=True,
+        cwd=str(root),
+        timeout=timeout,
+        max_output=1_000_000,
+    )
+
+
+def _execute_ops_run(
+    state,
+    registry: dict[str, Any],
+    root: Path,
+    record: dict[str, Any],
+    argv: list[str],
+    timeout: float,
+) -> None:
+    started = time.monotonic()
+    updates: dict[str, Any] = {}
+    try:
+        result = _invoke_ops_runner(state, argv, timeout, root)
+        duration = getattr(result, "duration", None)
+        if not isinstance(duration, (int, float)) or not duration >= 0:
+            duration = time.monotonic() - started
+        returncode = getattr(result, "returncode", None)
+        timed_out = bool(getattr(result, "timed_out", False))
+        stdout = getattr(result, "stdout", "") or ""
+        stderr = getattr(result, "stderr", "") or ""
+        status, outcome, error = _classify_ops_result(
+            record["kind"], returncode, timed_out, stdout
+        )
+        updates = {
+            "returncode": returncode,
+            "timed_out": timed_out,
+            "status": status,
+            "outcome": outcome,
+            "error": error,
+            "stdout_tail": _scrub_output(stdout),
+            "stderr_tail": _scrub_output(stderr),
+        }
+        if record["kind"] == "backup":
+            receipt = _extract_backup_receipt(stdout)
+            if receipt:
+                updates["backup_receipt"] = receipt
+    except Exception as exc:
+        duration = time.monotonic() - started
+        updates = {
+            "status": "failed",
+            "outcome": "error",
+            "error": f"{type(exc).__name__}: {exc}"[:MAX_OPS_ERROR_CHARS],
+        }
+    finally:
+        with registry["lock"]:
+            record.update(updates)
+            record["finished_at"] = now_iso()
+            record["duration_sec"] = round(float(duration), 3)
+            if record.get("status") == "running":
+                record["status"] = "failed"
+                record["outcome"] = "error"
+                record["error"] = record.get("error") or "interrupted"
+            record["receipt_path"] = f"{OPS_RUNS_DIR}/{record['run_id']}.json"
+        try:
+            _write_run_receipt(root, record)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("failed to write ops run receipt for %s: %s", record["run_id"], exc)
+        finally:
+            with registry["lock"]:
+                if registry["active"].get(record["kind"]) == record["run_id"]:
+                    del registry["active"][record["kind"]]
+
+
+def _public_run(record: dict[str, Any]) -> dict[str, Any]:
+    return scrub(copy.deepcopy(record))
+
+
+def start_ops_run(
+    state,
+    data_root: Path | str,
+    kind: str,
+    params: dict[str, Any],
+    *,
+    actor: str,
+) -> dict[str, Any]:
+    if kind not in OPS_KINDS:
+        raise Error("invalid_ops_kind", 422, kind=kind)
+    root = Path(data_root).resolve()
+    script = resolve_ops_script(kind, root)
+    argv = _ops_argv(kind, script, root, params)
+    timeout = _op_timeout(kind, state)
+    registry = _ops_registry(state)
+    run_id = (
+        f"{kind.replace('_', '-')}-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}-"
+        f"{uuid4().hex[:6]}"
+    )
+    record: dict[str, Any] = {
+        "run_id": run_id,
+        "kind": kind,
+        "action": (
+            "backup_verify"
+            if kind == "backup" and params.get("verify_only")
+            else kind
+        ),
+        "status": "running",
+        "outcome": None,
+        "returncode": None,
+        "timed_out": False,
+        "started_at": now_iso(),
+        "finished_at": None,
+        "duration_sec": None,
+        "params": dict(params),
+        "actor": actor,
+        "script": str(script),
+        "argv": argv,
+        "timeout_sec": timeout,
+        "error": None,
+        "stdout_tail": None,
+        "stderr_tail": None,
+        "receipt_path": f"{OPS_RUNS_DIR}/{run_id}.json",
+    }
+    with registry["lock"]:
+        active = registry["active"].get(kind)
+        if active:
+            raise Error("ops_run_in_progress", 409, kind=kind, run_id=active)
+        registry["active"][kind] = run_id
+        registry["runs"][run_id] = record
+        if len(registry["runs"]) > MAX_OPS_RUNS:
+            active_ids = set(registry["active"].values())
+            for stale_id in list(registry["runs"].keys()):
+                if len(registry["runs"]) <= MAX_OPS_RUNS:
+                    break
+                if stale_id not in active_ids:
+                    registry["runs"].pop(stale_id, None)
+    try:
+        # Persist the in-flight state before spawning the child so a restart
+        # during the run cannot silently lose it (recovered as interrupted).
+        with registry["lock"]:
+            snapshot = _public_run(record)
+        _write_run_receipt(root, snapshot)
+    except Exception as exc:
+        with registry["lock"]:
+            registry["runs"].pop(run_id, None)
+            if registry["active"].get(kind) == run_id:
+                registry["active"].pop(kind, None)
+        raise Error(
+            "ops_receipt_failed",
+            503,
+            detail=f"{type(exc).__name__}: {exc}"[:MAX_OPS_ERROR_CHARS],
+        ) from exc
+    threading.Thread(
+        target=_execute_ops_run,
+        args=(state, registry, root, record, argv, timeout),
+        name=f"ops-{run_id}",
+        daemon=True,
+    ).start()
+    with registry["lock"]:
+        return _public_run(record)
+
+
+def start_c_scan_run(
+    state,
+    data_root: Path | str,
+    *,
+    actor: str,
+    hours: int = 24,
+    max_list: int = 100,
+    update_baseline: bool = False,
+) -> dict[str, Any]:
+    return start_ops_run(
+        state,
+        data_root,
+        "c_scan",
+        {
+            "hours": int(hours),
+            "max_list": int(max_list),
+            "update_baseline": bool(update_baseline),
+        },
+        actor=actor,
+    )
+
+
+def start_backup_run(
+    state,
+    data_root: Path | str,
+    *,
+    actor: str,
+    force: bool = False,
+    verify_only: bool = False,
+) -> dict[str, Any]:
+    return start_ops_run(
+        state,
+        data_root,
+        "backup",
+        {"force": bool(force), "verify_only": bool(verify_only)},
+        actor=actor,
+    )
+
+
+def list_ops_runs(
+    data_root: Path | str,
+    state,
+    *,
+    kind: str | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    root = Path(data_root).resolve()
+    limit = min(100, max(1, int(limit)))
+    registry = _ops_registry(state)
+    with registry["lock"]:
+        live = {run_id: copy.deepcopy(record) for run_id, record in registry["runs"].items()}
+    merged: dict[str, dict[str, Any]] = {}
+    for receipt in _load_run_receipts(root, kind=kind):
+        merged[receipt["run_id"]] = receipt
+    for run_id, record in live.items():
+        merged[run_id] = record
+    items = [
+        record
+        for record in merged.values()
+        if kind is None or record.get("kind") == kind
+    ]
+    items.sort(
+        key=lambda item: (str(item.get("started_at") or ""), str(item.get("run_id") or "")),
+        reverse=True,
+    )
+    items = items[:limit]
+    return {
+        "runs": [scrub(item) for item in items],
+        "count": len(items),
+        "checked_at": now_iso(),
+    }
+
+
+def get_ops_run(
+    data_root: Path | str, state, run_id: str
+) -> dict[str, Any]:
+    if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
+        raise Error("ops_run_not_found", 404, run_id=run_id)
+    registry = _ops_registry(state)
+    with registry["lock"]:
+        record = registry["runs"].get(run_id)
+        if record is not None:
+            return _public_run(record)
+    root = Path(data_root).resolve()
+    try:
+        _, path = paths.resolve_inside(
+            root, f"{OPS_RUNS_DIR}/{run_id}.json", field="ops-runs"
+        )
+    except Error as exc:
+        raise Error("ops_run_not_found", 404, run_id=run_id) from exc
+    if path.is_file():
+        try:
+            if path.stat().st_size <= MAX_OPS_RECEIPT_BYTES:
+                doc = json.loads(path.read_text(encoding="utf8"))
+                if isinstance(doc, dict) and doc.get("run_id") == run_id:
+                    return scrub(doc)
+        except (OSError, UnicodeDecodeError, ValueError):
+            pass
+    raise Error("ops_run_not_found", 404, run_id=run_id)

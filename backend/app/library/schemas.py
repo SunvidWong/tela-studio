@@ -407,6 +407,26 @@ class UploadRequest(BaseModel):
         return _clean_metadata(value)
 
 
+class CScanRunRequest(BaseModel):
+    """Parameters for an admin-triggered C: zero-write scan (fixed script args)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    hours: int = Field(default=24, ge=1, le=720)
+    max_list: int = Field(default=100, ge=1, le=1000)
+    # Default is read-only: do not move the baseline unless explicitly asked.
+    update_baseline: bool = False
+
+
+class BackupRunRequest(BaseModel):
+    """Parameters for an admin-triggered daily backup / restore verification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    force: bool = False
+    verify_only: bool = False
+
+
 class LicenseUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

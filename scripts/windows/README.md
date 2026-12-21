@@ -14,7 +14,8 @@
 | 腳本 | 用途 |
 | --- | --- |
 | `setup-p-dirs.ps1` | 建立 `<tela-root>\{app,config,scripts,tools,models,secrets,cache,temp,logs,projects,library,training}` 及子目錄（`models\ollama`、`models\loras`、`models\h3`、`cache\pip`…、`training\{datasets,runs,evals,exports}`、`library\{music,voices,sfx}`）。只建目錄，不改 ACL。 |
-| `env.ps1` | 以 dot-source 套用 **19 個**行程內環境變數（`TELA_WORKBENCH_ROOT`、`TMP`/`TEMP`、`HF_HOME`、`TORCH_HOME`、`CUDA_CACHE_PATH`、`TRITON_CACHE_DIR`、`PYTHONPYCACHEPREFIX`、`PIP_CACHE_DIR`、`npm_config_cache`、`NODE_COMPILE_CACHE`、`OLLAMA_MODELS`、`H3_MODELS`、`H3_CACHE`、`TELA_OUTPUT_DIR`，及 M0 補上的 `TELA_MODELS`/`TELA_CACHE`/`TELA_SPILL_DIR`/`COMFYUI_MODELS=off`），除 `COMFYUI_MODELS=off` 外全部指向 `<tela-root>\...`。**不改系統／使用者環境變數**。 |
+| `env.ps1` | 以 dot-source 套用 **19 個** P: 路徑重導行程內環境變數（`TELA_WORKBENCH_ROOT`、`TMP`/`TEMP`、`HF_HOME`、`TORCH_HOME`、`CUDA_CACHE_PATH`、`TRITON_CACHE_DIR`、`PYTHONPYCACHEPREFIX`、`PIP_CACHE_DIR`、`npm_config_cache`、`NODE_COMPILE_CACHE`、`OLLAMA_MODELS`、`H3_MODELS`、`H3_CACHE`、`TELA_OUTPUT_DIR`，及 M0 補上的 `TELA_MODELS`/`TELA_CACHE`/`TELA_SPILL_DIR`/`COMFYUI_MODELS=off`），除 `COMFYUI_MODELS=off` 外全部指向 `<tela-root>\...`；另套用第二段 `$featureMap`（近期新增功能 env，見下方）。**不改系統／使用者環境變數**。 |
+| `rotate-logs.ps1` | 輪替 Ollama launcher 日誌（`<Root>\logs\ollama\*.log`）：`*.log` 大於 `-MaxBytes`（預設 `TELA_LOG_MAX_BYTES` 或 10 MiB）輪替為 `.log.1..N`（`-Keep`，預設 `TELA_LOG_BACKUP_COUNT` 或 5），重新列目錄後清除超過 keep 或早於 `-RetentionDays`（預設 `TELA_LOG_RETENTION_DAYS` 或 14 天）的輪替檔；`-LogDir`、`-Quiet`、`-WhatIf`。由 launcher 在啟動 ollama 前呼叫（避免 handle 佔用）：輸出先到 `rotate.out`（非 `*.log`），完成後才附加到 `launcher.log`（避免 cmd 持有 `launcher.log` handle 令其無法輪替）；單檔失敗只 warning、exit 1。2026-12-22 主機隔離冒煙 PASS（含 `launcher.log` ≥ 門檻的 cmd launcher 模式）。 |
 | `migrate-tools.ps1` | 從 C: 以 robocopy **複製** tela、ffmpeg（WinGet Gyan.FFmpeg）、git、Python、Node、Ollama 到 `<tela-root>\tools\{tela,ffmpeg,git,python,node,ollama}`；不刪來源；來源不存在則 `SKIPPED_MISSING`。工具完成後預設呼叫 `migrate-ollama-models.ps1`；可加 `-SkipModels` 跳過。 |
 | `migrate-ollama-models.ps1` | 把 `C:\Users\user\.ollama\models` 複製到 `<tela-root>\models\ollama`（robocopy `/Z` 可續傳）；只複製 `models`，不複製 `.ollama\id_ed25519` 等金鑰；複製後解析 manifests 驗證每個 blob 存在且大小相符。`-VerifyOnly` 只驗證不複製。 |
 | `acl-probe.ps1` | 驗證目前使用者對 `secrets`、`temp`、`tools`、`logs` 的建立／讀回／刪除測試檔（tools 另測 tela/git 可執行）、列出 ACL 摘要、測試中文空格路徑與 >260 字元長路徑、檢查 `LongPathsEnabled`。**不讀 secrets 內容**、不改 ACL。 |
@@ -30,7 +31,7 @@
 | `M0-CLEANUP-REPORT.md` | 上述收尾執行的盤點、備份路徑/manifest、清理清單、PATH 前後與新 session 解析結果、C: free 前後、allowlist/保留項目、回溯方式（不含敏感內容）。 |
 | `deploy-app.ps1` | 把原始碼封存檔（zip／tar／tar.gz／tgz）或目錄安全部署到 `<tela-root>\app`：解壓到 `<tela-root>\temp\deploy-app-*`、驗證（`backend\pyproject.toml` marker、無路徑穿越）、保留 `.venv` 更新 `app`、寫 `app\deploy.json`；參數見 `README-deploy.md`（`-Source`、`-Target`、`-Root`、`-CommitSha`、`-Branch`、`-Preserve`、`-WhatIf` 等）。 |
 | `README-deploy.md` | `deploy-app.ps1` 的部署說明、封存檔格式與部署後驗證步驟。 |
-| `backup-tela-workbench.ps1` | 每日備份 `<tela-root>` 關鍵資料到 `<backup-root>\<tela-root>\<yyyyMMdd-HHmmss>\`（`studio.db` SQLite 在線快照、`config`／`secrets`／`skills`／`app\deploy.json`／模型 manifest；**不抄** models 權重／tools／cache／logs）：每日一次（`-Force` 可強制）、保留天數 `-RetentionDays`（預設 14，`TELA_BACKUP_RETENTION_DAYS`）＋keep-min `-KeepMin`（預設 3，`TELA_BACKUP_KEEP_MIN`）、總量上限 `-MaxTotalBytes`（預設 2 GiB，`TELA_BACKUP_MAX_TOTAL_BYTES`）、單實例鎖、BackupRoot 防呆（拒盤根／源根及其祖先／子路徑）、ACL 收緊（精確 user／SYSTEM／Administrators）、還原驗證（原地 SHA 比對、只把 studio.db 複製到 3-principal temp 跑 `PRAGMA integrity_check`／quick_check、清理失敗記錄）、回執寫 `logs\backups\backup-<stamp>.json`；`-VerifyOnly` 可只驗證既有備份；B: 不存在回退同卷 `<tela-root>\backups` 並標記 `completed_degraded`（除非 `-AllowLocalFallback`）；`-BackupRoot`／`TELA_BACKUP_ROOT` 可覆寫。排程與還原步驟見 `OPS-BACKUP-GPU-LOGS-REPORT.md`／`docs/OPERATIONS-P-WORKBENCH.md` §9.1。 |
+| `backup-tela-workbench.ps1` | （2026-12-22 起排程 `TelaBackupDaily` 已在 gpu-host 登記並觸發驗證；admin 亦可用 `POST /api/v1/system/backups:run` 背景觸發，見 `docs/OPERATIONS-P-WORKBENCH.md` §9.1／§9.4）每日備份 `<tela-root>` 關鍵資料到 `<backup-root>\<tela-root>\<yyyyMMdd-HHmmss>\`（`studio.db` SQLite 在線快照、`config`／`secrets`／`skills`／`app\deploy.json`／模型 manifest；**不抄** models 權重／tools／cache／logs）：每日一次（`-Force` 可強制）、保留天數 `-RetentionDays`（預設 14，`TELA_BACKUP_RETENTION_DAYS`）＋keep-min `-KeepMin`（預設 3，`TELA_BACKUP_KEEP_MIN`）、總量上限 `-MaxTotalBytes`（預設 2 GiB，`TELA_BACKUP_MAX_TOTAL_BYTES`）、單實例鎖、BackupRoot 防呆（拒盤根／源根及其祖先／子路徑）、ACL 收緊（精確 user／SYSTEM／Administrators）、還原驗證（原地 SHA 比對、只把 studio.db 複製到 3-principal temp 跑 `PRAGMA integrity_check`／quick_check、清理失敗記錄）、回執寫 `logs\backups\backup-<stamp>.json`；`-VerifyOnly` 可只驗證既有備份；B: 不存在回退同卷 `<tela-root>\backups` 並標記 `completed_degraded`（除非 `-AllowLocalFallback`）；`-BackupRoot`／`TELA_BACKUP_ROOT` 可覆寫。排程與還原步驟見 `OPS-BACKUP-GPU-LOGS-REPORT.md`／`docs/OPERATIONS-P-WORKBENCH.md` §9.1。 |
 | `DEPLOY-VERIFY-W2.md`／`DEPLOY-VERIFY-FINAL.md` | 各次部署到 gpu-host 後的實際驗證紀錄（ruff／pytest／Job Object smoke／uvicorn smoke／前端 build／C: 掃描）；`DEPLOY-VERIFY-FINAL.md` 以最新節為準。 |
 | `REAL-SMOKE-REPORT.md` | W4 真機 smoke：真實 tela 首幀／短片、Ollama `qwen3-vl:8b` chat/vision、Whisper／cancel 修正與主機數字。 |
 | `TELA-0.5.20-PROBE.md` | tela 0.5.20 能力探測結果（CLI／doctor／serve 端點／環境變數／模型與 adapter 對齊結論）。 |
@@ -121,7 +122,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy-app.ps1 -Source <zi
 | `TELA_SPILL_DIR` | `<tela-root>\cache\tela\spill` | **M0 實測補上**：tela spill 目錄 |
 | `COMFYUI_MODELS` | `off` | **M0 實測補上**：tela 預設會唯讀 `~/ComfyUI/models`（C:），設 `off` 停用 |
 
-`env.ps1` 共設定 19 個 key，只做 `Set-Item Env:...`，關掉 PowerShell 即失效；**不會**呼叫 `setx`、不寫 Machine/User 環境變數、不改登錄檔。要讓 Windows 服務／工作排程長期使用，需另外由 owner 決定（見下方注意事項）。
+`env.ps1` 的 P: 路徑重導共 19 個 key，另加第二段 `$featureMap`（`$global:TelaWorkbenchFeatureEnv`，與程式預設一致，只做 `Set-Item Env:...`，關掉 PowerShell 即失效；**不會**呼叫 `setx`、不寫 Machine/User 環境變數、不改登錄檔）：
+
+| 變數 | env.ps1 預設 | 說明 |
+| --- | --- | --- |
+| `TELA_SERVE_PREFLIGHT`／`TELA_GPU_METRICS`／`TELA_GPU_METRICS_TIMEOUT`／`TELA_GPU_METRICS_TTL` | `1`／`on`／`5`／`1.5` | tela serve 預檢與 `GET /system/gpu` 指標 |
+| `TELA_LOG_ENABLED`／`TELA_LOG_LEVEL`／`TELA_LOG_ROTATION`／`TELA_LOG_MAX_BYTES`／`TELA_LOG_BACKUP_COUNT`／`TELA_LOG_RETENTION_DAYS` | `on`／`INFO`／`size`／`10485760`／`5`／`14` | log rotation（`TELA_LOG_DIR` 不設，保留 `<data_root>\logs`） |
+| `TELA_BACKUP_RETENTION_DAYS`／`TELA_BACKUP_KEEP_MIN`／`TELA_BACKUP_MAX_TOTAL_BYTES` | `14`／`3`／`2147483648` | 每日備份保留策略（`TELA_BACKUP_ROOT` 不設，保留 B: 缺失回退） |
+| `TORCHINDUCTOR_CACHE_DIR` | `<Root>\cache\torchinductor` | torch.compile 快取 |
+| `TELA_WHISPER_CMD`／`TELA_WHISPER_TIMEOUT` | 條件式設定（指令字串模板）／`300` | 僅當 S: ComfyUI `.venv` python 與 `$Root\app\scripts\adapters\whisper_faster.py` 存在才設；缺則 `[WARN]` 不設 |
+| `TELA_VOICE_CLONE_ADAPTER_MODE`／`TELA_VOICE_CLONE_CMD`／`TELA_VOICE_CLONE_CMD_TIMEOUT`／`TELA_VOICE_CLONE_PROVIDER`／`TELA_VOICE_CLONE_MODEL`／`TELA_QWEN_TTS_CLONE_TEXT` | `command`／JSON argv／`900`／`command-qwen3-tts-clone`／`qwen3-tts-1.7b-base`／範例句 | 僅當 S: `tts_audio_suite` runtime python 與 `$Root\app\scripts\adapters\qwen3_tts_local.py` 存在才設；`TELA_VOICE_CLONE_CMD` 以 `ConvertTo-Json -Compress` 產生（正確轉義反斜線） |
+
+`env.ps1` 與 `apply-owner-m0-decisions.ps1` 已於 2026-12-22 備份主機原檔（`<tela-root>\logs\mopup\backup-20261222-062435\`）後同步到主機 `scripts\windows\`；`verify-tools.ps1` 的 19-key 檢查不變。要讓 Windows 服務／工作排程長期使用，需另外由 owner 決定（見下方注意事項）。
 
 ---
 
@@ -151,6 +163,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy-app.ps1 -Source <zi
 
 ### 5. Ollama 服務已切到 P:（item 5 切換、item 6／item 17 驗證）
 * `apply-owner-m0-decisions.ps1` 已停止舊 C: Ollama、停用舊 Startup shortcut，建立工作排程 `TelaOllama`（AtStartup／SYSTEM）執行 `<tela-root>\scripts\windows\start-tela-ollama.cmd`，以 `OLLAMA_MODELS=<tela-root>\models\ollama` 啟動 `<tela-root>\tools\ollama\ollama.exe` 並監聽 11434。
+* `apply-owner-m0-decisions.ps1` 的 launcher 模板已加入 `rotate-logs.ps1` 呼叫（啟動 ollama 前輪替 `logs\ollama\*.log`；輸出寫 `rotate.out`、完成後才附加到 `launcher.log`，不再在 rotate 期間持有 `launcher.log`）；主機既有 `start-tela-ollama.cmd` 仍是舊版，下次重建 launcher 後生效。
 * `apply-owner-m0-final.ps1` 與 `apply-owner-m0-cleanup.ps1` 驗證 `TelaOllama` stop→start 成功、`http://127.0.0.1:11434/api/tags` 回 3 個模型（`qwen3-vl:8b`、`qwen3.5:27b`、`qwen38-uncensored:27b`）、process 為 `<tela-root>\tools\ollama\ollama.exe`、systemprofile 0 新檔（見 `M0-FINAL-REPORT.md`／`M0-CLEANUP-REPORT.md`）。
 * **仍待驗證**：`TelaOllama` 的 AtStartup 觸發未經實機 reboot 驗證（已驗證工作排程 stop→start）。
 * `verify-tools.ps1` 仍會啟動一個臨時隔離的 `ollama serve`（127.0.0.1:11499）檢查 P: 模型；該子行程的 `USERPROFILE`／`LOCALAPPDATA` 指向 `<tela-root>\config\ollama-home` 與 `<tela-root>\cache\ollama-appdata`（腳本結束還原），第一次執行會在 `config\ollama-home\.ollama\` 產生該臨時 serve 的 host key（不是從 C: 複製的密鑰）。預設不呼叫 11434（`-CheckLegacyService11434` 才檢查），`-SkipOllamaServeCheck` 可跳過臨時 serve。

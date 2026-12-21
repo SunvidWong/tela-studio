@@ -84,6 +84,64 @@ foreach ($key in $map.Keys) {
 $global:TelaWorkbenchEnv = $map
 $global:TelaWorkbenchRoot = $Root
 
+# --- 近期新增功能 env（非路徑重導；與程式預設值一致，僅集中列出便於覆寫） ----
+# TELA_LOG_DIR 不在此設定：logging_config 預設 <data_root>\logs（Windows 即
+# <tela-root>\logs），保留預設才能讓自訂 TELA_DATA_ROOT（測試／冒煙）寫到自己的 logs。
+# TELA_BACKUP_ROOT 也不預設：backup-tela-workbench.ps1 預設 <backup-root>\<tela-root>，
+# 且 B: 不存在時才回退同卷（預設 degraded）；若這裡硬設值會繞過該回退。
+$featureMap = [ordered]@{
+    'TELA_SERVE_PREFLIGHT'        = '1'
+    'TELA_GPU_METRICS'            = 'on'
+    'TELA_GPU_METRICS_TIMEOUT'    = '5'
+    'TELA_GPU_METRICS_TTL'        = '1.5'
+    'TELA_LOG_ENABLED'            = 'on'
+    'TELA_LOG_LEVEL'              = 'INFO'
+    'TELA_LOG_ROTATION'           = 'size'
+    'TELA_LOG_MAX_BYTES'          = '10485760'
+    'TELA_LOG_BACKUP_COUNT'       = '5'
+    'TELA_LOG_RETENTION_DAYS'     = '14'
+    'TELA_BACKUP_RETENTION_DAYS'  = '14'
+    'TELA_BACKUP_KEEP_MIN'        = '3'
+    'TELA_BACKUP_MAX_TOTAL_BYTES' = '2147483648'
+    'TORCHINDUCTOR_CACHE_DIR'     = (Join-Root $Root 'cache\torchinductor')
+}
+
+$featureWarnings = New-Object System.Collections.Generic.List[string]
+
+# Whisper ASR（PR #85 真跑配置）：TELA_WHISPER_CMD 是指令字串模板（不是 JSON argv），
+# 只有 ComfyUI .venv 的 python 與部署的 whisper_faster.py 都存在時才設定，避免指到不存在的執行檔。
+$whisperRuntime = '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe'
+$whisperScript = Join-Root $Root 'app\scripts\adapters\whisper_faster.py'
+if ((Test-Path -LiteralPath $whisperRuntime -PathType Leaf) -and (Test-Path -LiteralPath $whisperScript -PathType Leaf)) {
+    $featureMap['TELA_WHISPER_CMD'] = '"' + $whisperRuntime + '" "' + $whisperScript + '" --model small.en --audio {audio}'
+    $featureMap['TELA_WHISPER_TIMEOUT'] = '300'
+}
+else {
+    $featureWarnings.Add(('TELA_WHISPER_CMD 未設定（缺少 S: runtime 或 {0}）' -f $whisperScript))
+}
+
+# Voice clone（Qwen3-TTS Base）：JSON argv 字串；參考逐字稿由每次 POST /voices/{id}/clone
+# 的 ref_text 帶入（不要在此設全域 TELA_QWEN_TTS_CLONE_REF_TEXT，裸 env 會被忽略）。
+$cloneRuntime = '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\custom_nodes\tts_audio_suite\runtimes\shared_legacy_t4\Scripts\python.exe'
+$cloneScript = Join-Root $Root 'app\scripts\adapters\qwen3_tts_local.py'
+if ((Test-Path -LiteralPath $cloneRuntime -PathType Leaf) -and (Test-Path -LiteralPath $cloneScript -PathType Leaf)) {
+    $cloneArgv = @($cloneRuntime, $cloneScript, '--out-path', '{out_path}', '--capability', 'voice_clone') | ConvertTo-Json -Compress
+    $featureMap['TELA_VOICE_CLONE_ADAPTER_MODE'] = 'command'
+    $featureMap['TELA_VOICE_CLONE_CMD'] = $cloneArgv
+    $featureMap['TELA_VOICE_CLONE_CMD_TIMEOUT'] = '900'
+    $featureMap['TELA_VOICE_CLONE_PROVIDER'] = 'command-qwen3-tts-clone'
+    $featureMap['TELA_VOICE_CLONE_MODEL'] = 'qwen3-tts-1.7b-base'
+    $featureMap['TELA_QWEN_TTS_CLONE_TEXT'] = "Hello! I'm Ollie. Let's learn some English together today!"
+}
+else {
+    $featureWarnings.Add(('TELA_VOICE_CLONE_CMD 未設定（缺少 S: runtime 或 {0}）' -f $cloneScript))
+}
+
+foreach ($key in $featureMap.Keys) {
+    Set-Item -Path ('Env:' + $key) -Value ([string]$featureMap[$key])
+}
+$global:TelaWorkbenchFeatureEnv = $featureMap
+
 if (-not $Quiet) {
     Write-Output ("Tela Studio env -> {0}（僅目前 PowerShell 行程，未改系統環境變數）" -f $Root)
     $rows = foreach ($key in $map.Keys) {
@@ -94,6 +152,12 @@ if (-not $Quiet) {
         Write-Output ("[WARN] 以下目錄不存在，請先執行 setup-p-dirs.ps1：")
         foreach ($d in $missingDirs) { Write-Output ("  - {0}" -f $d) }
     }
+    Write-Output ("近期新增功能 env（{0} 項；TELA_WHISPER_CMD／TELA_VOICE_CLONE_* 依 S: runtime 與部署腳本存在才設定）：" -f $featureMap.Count)
+    $featureRows = foreach ($key in $featureMap.Keys) {
+        [pscustomobject]@{ Name = $key; Value = [string]$featureMap[$key] }
+    }
+    $featureRows | Format-Table -AutoSize | Out-String -Width 250 | Write-Output
+    foreach ($w in $featureWarnings) { Write-Output ("[WARN] {0}" -f $w) }
 }
 
 if ($PassThru) { return $map }

@@ -234,17 +234,26 @@ def test_completion_barrier_cancel_rolls_back_and_marks_cancelled(tmp_path):
 
 
 def test_completion_barrier_timeout_rolls_back_sidecar(tmp_path):
-    """N1: job timeout during the mastering barrier must roll back the sidecar."""
+    """N1: job timeout during the mastering barrier must roll back the sidecar.
+
+    Deterministic: the barrier blocks on an event instead of sleeping, so the
+    timeout cannot race a fast barrier finishing first (which used to make the
+    job succeed on slow runners) or a slow scheduler thread timing out before
+    the barrier even starts.  The test only releases the barrier after
+    ``run_once()`` has returned, then waits for the late barrier thread to see
+    the cancel token and roll back.
+    """
     cfg = SchedulerConfig(
         poll_interval=0.005,
         heartbeat_interval=0.02,
-        job_timeout=0.05,
-        cancel_grace=1.0,
+        job_timeout=0.2,
+        cancel_grace=0.05,
     )
     q, sched, *_ = build(tmp_path, MockEngine(render_seconds=0.0), cfg=cfg)
     sidecar = tmp_path / "out" / "render.sidecar.json"
     rolled = {"n": 0}
     started = threading.Event()
+    release = threading.Event()
 
     class Prepared:
         def rollback(self):
@@ -256,19 +265,39 @@ def test_completion_barrier_timeout_rolls_back_sidecar(tmp_path):
         sidecar.parent.mkdir(parents=True, exist_ok=True)
         sidecar.write_text('{"status":"succeeded","audio_mastering":{"status":"normalized"}}', encoding="utf8")
         started.set()
-        time.sleep(0.15)
+        # Block until the test confirms the scheduler already timed out.
+        assert release.wait(5)
         return Prepared()
 
     sched.before_complete = barrier
-    _job, _ = q.submit(payload())
-    out = sched.run_once()
-    assert started.is_set()
+    job, _ = q.submit(payload())
+    box = {}
+    thread = threading.Thread(target=lambda: box.update(out=sched.run_once()))
+    thread.start()
+    assert started.wait(5)
+    # The barrier never completes before the timeout, regardless of host speed.
+    thread.join(5)
+    assert not thread.is_alive()
+    out = box["out"]
     assert out.state == "timeout"
+    # Barrier timeout is terminal (no queued/failed race).
+    assert q.store.get(job.id).state is JobState.FAILED
+    # The blocked barrier did not finish inside cancel_grace; release it now.
+    assert rolled["n"] == 0
+    release.set()
+    deadline = time.time() + 5
+    while rolled["n"] < 1 and time.time() < deadline:
+        time.sleep(0.01)
     assert rolled["n"] == 1
+    deadline = time.time() + 5
+    while sidecar.exists() and time.time() < deadline:
+        time.sleep(0.01)
     assert not sidecar.exists()
-    # Barrier timeout is terminal even when the late barrier exits inside
-    # cancel_grace after seeing the cancel token (no queued/failed race).
-    assert q.store.get(_job.id).state is JobState.FAILED
+    # The late barrier exits inside cancel_grace after seeing the cancel
+    # token; a second rollback must not happen or change the failed state.
+    time.sleep(0.05)
+    assert rolled["n"] == 1
+    assert q.store.get(job.id).state is JobState.FAILED
 
 
 def test_completion_barrier_gpu_lease_loss_rolls_back_sidecar(tmp_path):

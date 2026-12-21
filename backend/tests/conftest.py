@@ -145,6 +145,67 @@ def ascii_tmp():
     pytest.skip("no writable ASCII temp directory available")
 
 
+# Machine/service env vars set by scripts/windows/env.ps1 (or a Windows launcher)
+# that would otherwise leak into tests on the real host (e.g. running pytest after
+# dot-sourcing env.ps1 enables the real Whisper/voice-clone adapters).  Tests set
+# the vars they need with monkeypatch; the conftest keeps each test hermetic.
+_HOST_FEATURE_ENV_VARS = (
+    "TELA_WHISPER_CMD",
+    "TELA_WHISPER_TIMEOUT",
+    "TELA_WHISPER_MODEL",
+    "TELA_WHISPER_MODEL_DIR",
+    "TELA_WHISPER_HF_HUB",
+    "TELA_WHISPER_DEVICE",
+    "TELA_WHISPER_COMPUTE_TYPE",
+    "TELA_WHISPER_BEAM_SIZE",
+    "TELA_WHISPER_LANGUAGE",
+    "TELA_AUDIO_ADAPTER_MODE",
+    "TELA_MUSIC_ADAPTER_MODE",
+    "TELA_SFX_ADAPTER_MODE",
+    "TELA_TTS_ADAPTER_MODE",
+    "TELA_VOICE_DESIGN_ADAPTER_MODE",
+    "TELA_VOICE_CLONE_ADAPTER_MODE",
+    "TELA_TRAINING_ADAPTER",
+    "TELA_TRAINER_ADAPTER",
+    "TELA_EVALUATOR_ADAPTER",
+    "TELA_BAKER_ADAPTER",
+    "TELA_VOICE_CLONE_CMD",
+    "TELA_VOICE_CLONE_CMD_TIMEOUT",
+    "TELA_VOICE_CLONE_PROVIDER",
+    "TELA_VOICE_CLONE_MODEL",
+    "TELA_QWEN_TTS_CLONE_TEXT",
+    "TELA_QWEN_TTS_CLONE_REF_TEXT",
+    "TELA_QWEN_TTS_CLONE_REF_AUDIO",
+    "TELA_LOG_ENABLED",
+    "TELA_LOG_DIR",
+    "TELA_LOG_LEVEL",
+    "TELA_LOG_ROTATION",
+    "TELA_LOG_MAX_BYTES",
+    "TELA_LOG_BACKUP_COUNT",
+    "TELA_LOG_RETENTION_DAYS",
+    "TELA_GPU_METRICS",
+    "TELA_GPU_METRICS_TIMEOUT",
+    "TELA_GPU_METRICS_TTL",
+    "TELA_NVIDIA_SMI",
+    "TELA_SERVE_PREFLIGHT",
+    "TELA_BACKUP_ROOT",
+    "TELA_BACKUP_RETENTION_DAYS",
+    "TELA_BACKUP_KEEP_MIN",
+    "TELA_BACKUP_MAX_TOTAL_BYTES",
+    "TELA_BACKUP_SCRIPT",
+    "TELA_BACKUP_TIMEOUT",
+    "TELA_CSCAN_SCRIPT",
+    "TELA_CSCAN_TIMEOUT",
+    "TELA_POWERSHELL",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_feature_env(monkeypatch):
+    for name in _HOST_FEATURE_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _cleanup_windows_alias_anchors(tmp_path):
     """Remove ``.tela-path-aliases`` anchors created by a test on Windows.
