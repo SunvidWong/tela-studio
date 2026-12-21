@@ -144,11 +144,11 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 | `Invalid value for data_root: Choose a non-system data drive` | `Settings.data_root` 不接受 `C:`；用 `TELA_DATA_ROOT=/tmp/...`（或 P: 路徑）。 |
 | MCP 工具回 `unauthorized`／`forbidden` | 確認 `TELA_STUDIO_API_URL`（預設與後端同為 8000；若以 `TELA_PORT` 改 port 需同步）與 `TELA_STUDIO_TOKEN`；token scope 要含工具所需 scope；admin 工具需本機 admin token（不建議給 MCP）。 |
 | MCP 工具回 `vlm_not_configured` | 未配置 VLM：設 `review.vlm` route 或 `TELA_VLM_PROVIDER`／`TELA_VLM_MODEL`（本地 Ollama）；外部供應商需 `TELA_VLM_ALLOW_ONLINE=1`＋`TELA_VLM_ALLOWED_PROVIDERS`。預設 `TELA_VLM_MAX_FRAMES=2`、`TELA_VLM_TIMEOUT=600`（依 gpu-host 真機實測，可用 env／route 覆寫），詳見 [`VLM_REVIEW_REAL_RUN.md`](VLM_REVIEW_REAL_RUN.md)。 |
-| 音訊／訓練回 `adapter_not_configured`／`adapter_egress_blocked` | 檢查 `TELA_AUDIO_ADAPTER_MODE`／`TELA_<CAP>_ADAPTER_MODE`（預設 mock）與 `TELA_<CAP>_API_URL`／`TELA_<CAP>_CMD`；公開 URL 需 `TELA_AUDIO_ALLOW_ONLINE=1`；training 需 `TELA_TRAINING_ADAPTER=command` ＋ `TELA_TRAINER_CMD`／`TELA_EVALUATOR_CMD`（詳細 env 見 `docs/OPERATIONS-P-WORKBENCH.md` §3.3）。實際模型（ACE-Step／Qwen3-TTS／VoxCPM2／trainer）尚未安裝，不會有真實生成。 |
+| 音訊／訓練回 `adapter_not_configured`／`adapter_egress_blocked` | 檢查 `TELA_AUDIO_ADAPTER_MODE`／`TELA_<CAP>_ADAPTER_MODE`（預設 mock）與 `TELA_<CAP>_API_URL`／`TELA_<CAP>_CMD`；公開 URL 需 `TELA_AUDIO_ALLOW_ONLINE=1`；training 需 `TELA_TRAINING_ADAPTER=command` ＋ `TELA_TRAINER_CMD`／`TELA_EVALUATOR_CMD`／`TELA_BAKER_ADAPTER`／`TELA_TELA_BIN`（詳細 env 與真跑模板見 `docs/OPERATIONS-P-WORKBENCH.md` §3.3.4、`docs/TRAINING_REAL_RUN.md`）。音訊與訓練的 command adapter 已在 gpu-host 真跑（見 `AUDIO_REAL_RUN.md`／`TRAINING_REAL_RUN.md`）；ACE-Step 1.5／VoxCPM2／線上 TTS 等仍未安裝；Whisper ASR（`TELA_WHISPER_CMD`＋`scripts/adapters/whisper_faster.py`）與 Qwen3-TTS Base voice clone（`scripts/adapters/qwen3_tts_local.py --capability voice_clone`）也已於 gpu-host 真跑（見 `ASR_AND_VOICE_REPORT.md`） |
 | 真實 adapter 測試想連真 HTTP／真模型？ | 不要：repo 測試全部 mock／fake，使用 `httpx.MockTransport`、注入 runner、假 subprocess；真機 E2E 只在 gpu-host 由維運流程執行並寫報告。 |
 | 交付回 `delivery_gate_failed` | 看 `gates`／`reasons`：需有 frozen cut、tracks 未過期、Q3 通過、音訊 license／同意有效、素材可 materialize；未通過就不會交付。 |
 | 字幕沒有燒錄 | 檢查 ffmpeg 是否有 libass／`ass` filter；沒有時屬已知限制（`subtitle_burn_in_unsupported`），交付以 SRT／ASS sidecar＋複製影片並在回應標明。 |
-| `dialogue-check`／字幕回報無 transcript | 未配置 ASR：request 帶 `transcript`、注入 `app.state.whisper`／`transcriber`，或設 `TELA_WHISPER_CMD`；不會偽造結果。 |
+| `dialogue-check`／字幕回報無 transcript | 未配置 ASR：request 帶 `transcript`、注入 `app.state.whisper`／`transcriber`，或設 `TELA_WHISPER_CMD`（**指令字串模板**，非 JSON argv，例 `<ComfyUI venv python> "<tela-root>\app\scripts\adapters\whisper_faster.py" --model small.en --audio {audio}`；`.en` 模型對非英語 `language` 回 exit 2，需改用 `medium`；詳見 [`ASR_AND_VOICE_REPORT.md`](ASR_AND_VOICE_REPORT.md) §2）；不會偽造結果。 |
 | 409 `stale_version` | 重新載入取得最新版本（看 `details.current_version`）再帶新的 `expected_version` 重送；不要自動重試舊版本。 |
 | 409 `delivery_blocked`／`audio_license` | 音訊資產預設 `unverified`；需以 `POST /library/assets/{id}/license` 設 `verified`（附 evidence），聲音同意需有效（未過期、未撤銷）。 |
 | Windows `.ps1` 亂碼／解析錯誤 | 保持 UTF-8 with BOM；長命令用 `-EncodedCommand`；Dot-source `env.ps1`。 |
@@ -166,7 +166,7 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 | `backend/app/generation/` | 生成服務、引擎管理、providers/routes/usage API、worker | 掛載在 core 前；`GET /jobs` 形狀要保持相容 |
 | `backend/app/delivery/` | cuts/tracks、assemble、subtitles、dialogue、deliver、resolve export、audit | 路徑沙箱與 checksum 一致（LF 換行、POSIX 分隔線）；無 libass 要明確標示 |
 | `backend/app/audio/`、`audio_api/` | 音訊契約、timeline/mix/qa、音樂音效、聲音卡／同意、配音、審批、W5 http／command adapters | license／consent 預設嚴格；預設仍是 fake adapter，真實模式需明確 env 且模型／服務未安裝未真跑，UI／文件要標明 |
-| `backend/app/training/` | 資料集快照、訓練 job、eval、Skill、W5 command adapters | 預設 fake adapters（可配置 command）；promote／bake／export 的 gate 不可繞過；實際 trainer／`tela quantize` 未安裝未真跑 |
+| `backend/app/training/` | 資料集快照、訓練 job、eval、Skill、W5 command adapters | 預設 fake adapters（可配置 command）；promote／bake／export 的 gate 不可繞過；command trainer（ai-toolkit Qwen-Image 2.1 2-step）、結構 evaluator 與 `tela quantize --in/-o/--format int4/--lora` 已於 gpu-host 真跑（`TRAINING_REAL_RUN.md`）；H3 正式 LoRA 訓練待跑 |
 | `backend/app/library/`、`admin_api/` | Library CRUD／上傳／license／ops、api-keys／agents／assets／audit／CORS | 路徑限 `data_root`；admin 端點僅本機；assets 聚合視圖 |
 | `backend/app/production/` | 一鍵製作 orchestrator | 只到 `awaiting_human_review`；不可自動放行 Q2/Q3／freeze／deliver |
 | `backend/app/mcp_server/` | MCP server（stdio／HTTP、90 工具） | 只透過 REST；token 不出現在輸出／錯誤；工具清單與 REST 對照要以真 `create_app()` 路由驗證 |

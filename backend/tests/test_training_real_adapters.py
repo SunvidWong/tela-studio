@@ -552,31 +552,39 @@ def test_command_evaluator_out_file_stdout_and_failures(tmp_path, monkeypatch):
 
 
 def test_command_baker_dry_run_execute_argv_and_failures(tmp_path, monkeypatch):
-    base_dir = tmp_path / "models" / "h3"
+    base_dir = tmp_path / "models" / "h3" / "diffusion_models"
     base_dir.mkdir(parents=True)
-    base_file = base_dir / "h3-int4-v1.3.safetensors"
+    base_file = base_dir / "minimax_h3_fl2va_int8.safetensors"
     base_file.write_bytes(b"base-model")
+    lora_dir = tmp_path / "models" / "loras" / "trj_bake"
+    lora_dir.mkdir(parents=True)
+    lora_file = lora_dir / "lora.safetensors"
+    lora_file.write_bytes(b"lora-weights")
+    lora_sha = hashlib.sha256(b"lora-weights").hexdigest()
     skill = {
         "id": "skl_bake",
         "name": "Bake Skill",
-        "model_sha256": "b" * 64,
+        "model_sha256": lora_sha,
+        "lora_path": "models/loras/trj_bake/lora.safetensors",
         "semver": "1.0.0",
         "trigger_word": "bake_trigger",
         "base_model": "MiniMax-H3-Base-FL2VA",
     }
-    request = {"quant": "int4", "base_checkpoint": "h3-int4-v1.3.safetensors"}
+    request = {"quant": "int4", "base_checkpoint": base_file.name}
     expected_output = (
         tmp_path / "models" / "loras" / "baked" / "skl_bake" / "int4.safetensors"
     ).resolve()
     expected_argv = [
         "tela",
         "quantize",
-        "--lora",
-        "Bake Skill:int4",
-        "--base",
+        "--in",
         str(base_file.resolve()),
-        "--output",
+        "-o",
         str(expected_output),
+        "--format",
+        "int4",
+        "--lora",
+        f"{lora_file.resolve()}:1:fold",
     ]
 
     runner = RecordingRunner(lambda call: (_ for _ in ()).throw(AssertionError("not called")))
@@ -596,7 +604,7 @@ def test_command_baker_dry_run_execute_argv_and_failures(tmp_path, monkeypatch):
 
     def execute_behavior(call):
         argv = call["argv"]
-        output = Path(argv[argv.index("--output") + 1])
+        output = Path(argv[argv.index("-o") + 1])
         output.write_bytes(b"baked-weights")
         return proc(stdout="quantized")
 
@@ -615,6 +623,107 @@ def test_command_baker_dry_run_execute_argv_and_failures(tmp_path, monkeypatch):
     assert execute_runner.calls[0]["argv"] == expected_argv
     assert execute_runner.calls[0]["env"]["TMP"] == str((tmp_path / "temp").resolve())
     assert execute_runner.calls[0]["env"]["TELA_BAKER_QUANT"] == "int4"
+    assert execute_runner.calls[0]["env"]["TELA_BAKER_FORMAT"] == "int4"
+    assert execute_runner.calls[0]["env"]["TELA_BAKER_LORA"] == str(lora_file.resolve())
+    assert baked["metadata"]["lora_path"] == "models/loras/trj_bake/lora.safetensors"
+    assert baked["metadata"]["lora_sha256"] == lora_sha
+
+    nvfp4 = CommandBakerAdapter(
+        data_root=tmp_path, tela_bin="tela", dry_run=True, runner=runner
+    )
+    nvfp4_plan = nvfp4.bake(skill, {"quant": "nvfp4", "base_checkpoint": base_file.name})
+    assert nvfp4_plan["command"][nvfp4_plan["command"].index("--format") + 1] == "nvfp4"
+    assert nvfp4_plan["path"].endswith("/nvfp4.safetensors")
+
+    unsupported = CommandBakerAdapter(
+        data_root=tmp_path, tela_bin="tela", dry_run=True, runner=runner
+    )
+    with pytest.raises(TrainingFailed) as bad_quant:
+        unsupported.bake(skill, request | {"quant": "int8"})
+    assert bad_quant.value.code == "invalid_quant"
+
+    no_lora = dict(skill)
+    no_lora.pop("lora_path")
+    with pytest.raises(TrainingFailed) as lora_missing:
+        unsupported.bake(no_lora, request)
+    assert lora_missing.value.code == "lora_missing"
+
+    bad_sha = dict(skill, model_sha256="c" * 64)
+    with pytest.raises(TrainingFailed) as sha_mismatch:
+        unsupported.bake(bad_sha, request)
+    assert sha_mismatch.value.code == "lora_sha_mismatch"
+
+    empty_lora = lora_dir / "empty.safetensors"
+    empty_lora.write_bytes(b"")
+    empty_skill = dict(
+        skill,
+        lora_path="models/loras/trj_bake/empty.safetensors",
+        model_sha256=hashlib.sha256(b"").hexdigest(),
+    )
+    with pytest.raises(TrainingFailed) as lora_empty:
+        unsupported.bake(empty_skill, request)
+    assert lora_empty.value.code == "lora_empty"
+
+    for bad_lora_path in (
+        "../escape.safetensors",
+        str(tmp_path.parent / "outside.safetensors"),
+        "C:/secret.safetensors",
+    ):
+        with pytest.raises(TrainingFailed) as escaped_lora:
+            unsupported.bake(dict(skill, lora_path=bad_lora_path), request)
+        assert escaped_lora.value.code == "invalid_path", bad_lora_path
+
+    for bad_mode in ("ref", ""):
+        bad_mode_adapter = CommandBakerAdapter(
+            data_root=tmp_path,
+            tela_bin="tela",
+            dry_run=True,
+            runner=runner,
+            lora_mode=bad_mode,
+        )
+        with pytest.raises(TrainingFailed) as invalid_mode:
+            bad_mode_adapter.bake(skill, request)
+        assert invalid_mode.value.code == "invalid_lora_mode"
+    monkeypatch.setenv("TELA_BAKER_LORA_MODE", "ref")
+    with pytest.raises(TrainingFailed) as invalid_env_mode:
+        CommandBakerAdapter(
+            data_root=tmp_path, tela_bin="tela", dry_run=True, runner=runner
+        ).bake(skill, request)
+    assert invalid_env_mode.value.code == "invalid_lora_mode"
+    monkeypatch.delenv("TELA_BAKER_LORA_MODE", raising=False)
+
+    missing_models = CommandBakerAdapter(
+        data_root=tmp_path,
+        tela_bin="tela",
+        dry_run=True,
+        runner=runner,
+        models_dir="models/missing",
+    )
+    with pytest.raises(TrainingFailed) as models_missing:
+        missing_models.bake(skill, request)
+    assert models_missing.value.code == "models_dir_missing"
+    models_ok = CommandBakerAdapter(
+        data_root=tmp_path,
+        tela_bin="tela",
+        dry_run=True,
+        runner=runner,
+        models_dir="models/h3",
+    )
+    models_plan = models_ok.bake(skill, request)
+    models_flag = models_plan["command"].index("--models")
+    assert models_plan["command"][models_flag + 1] == str(
+        (tmp_path / "models" / "h3").resolve()
+    )
+
+    qwen_skill = dict(skill, base_model="Qwen-Image-2.1")
+    with pytest.raises(TrainingFailed) as incompatible:
+        unsupported.bake(qwen_skill, request)
+    assert incompatible.value.code == "incompatible_base"
+    qwen_base = base_dir / "qwen_image_2.1_int8_convrot.safetensors"
+    qwen_base.write_bytes(b"qwen-base")
+    with pytest.raises(TrainingFailed) as incompatible2:
+        unsupported.bake(skill, request | {"base_checkpoint": qwen_base.name})
+    assert incompatible2.value.code == "incompatible_base"
 
     missing_base = CommandBakerAdapter(
         data_root=tmp_path, tela_bin="tela", dry_run=True, runner=runner

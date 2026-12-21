@@ -320,9 +320,19 @@ def test_command_baker_api_dry_run_and_missing_base_structured_error(ctx):
     )
     assert promoted.status_code == 200, promoted.text
 
-    base_dir = ctx.tmp_path / "models" / "h3"
+    base_dir = ctx.tmp_path / "models" / "h3" / "diffusion_models"
     base_dir.mkdir(parents=True, exist_ok=True)
     (base_dir / "h3-int4-v1.3.safetensors").write_bytes(b"base-checkpoint")
+    lora_rel = str(job["artifact"]["path"])
+    lora_path = ctx.tmp_path / lora_rel
+    lora_path.parent.mkdir(parents=True, exist_ok=True)
+    lora_path.write_bytes(b"trained-lora-weights")
+    lora_sha = hashlib.sha256(b"trained-lora-weights").hexdigest()
+    with ctx.app.state.db.write() as db:
+        db.execute(
+            "UPDATE skill SET model_sha256=? WHERE id=?",
+            (lora_sha, skill_id),
+        )
     runner_calls: list[int] = []
     baker = CommandBakerAdapter(
         data_root=ctx.tmp_path,
@@ -341,9 +351,17 @@ def test_command_baker_api_dry_run_and_missing_base_structured_error(ctx):
     assert bake["kind"] == "bake_plan"
     assert bake["planned"] is True and bake["placeholder"] is False
     assert bake["model_sha256"] is None
-    assert bake["command"][:4] == ["tela", "quantize", "--lora", "Command Bake LoRA:int4"]
-    assert bake["command"][4] == "--base"
-    assert bake["command"][5] == str((base_dir / "h3-int4-v1.3.safetensors").resolve())
+    assert bake["command"][:2] == ["tela", "quantize"]
+    assert bake["command"][2] == "--in"
+    assert bake["command"][3] == str((base_dir / "h3-int4-v1.3.safetensors").resolve())
+    assert bake["command"][4] == "-o"
+    assert bake["command"][5] == str(
+        (ctx.tmp_path / "models/loras/baked" / skill_id / "int4.safetensors").resolve()
+    )
+    assert bake["command"][6:8] == ["--format", "int4"]
+    assert bake["command"][8] == "--lora"
+    assert bake["command"][9] == f"{lora_path.resolve()}:1:fold"
+    assert bake["lora_sha256"] == lora_sha
     assert bake["metadata"]["dry_run"] is True
     assert bake["metadata"]["real_model_modified"] is False
     assert runner_calls == []
@@ -365,3 +383,122 @@ def test_command_baker_api_dry_run_and_missing_base_structured_error(ctx):
     )
     assert missing.status_code == 409
     assert missing.json()["code"] == "base_checkpoint_missing"
+
+
+def test_structural_evaluator_cannot_promote_without_explicit_override(ctx, monkeypatch):
+    _frozen, job = make_succeeded_job(ctx)
+    monkeypatch.delenv("TELA_EVALUATOR_ALLOW_STRUCTURAL_PROMOTE", raising=False)
+
+    def structural_runner(
+        argv, *, stdin_data=None, env=None, cwd=None, timeout=None, cancel=None
+    ):
+        argv_list = list(argv)
+        out_path = Path(argv_list[argv_list.index("--out-path") + 1])
+        out_path.write_text(
+            json.dumps(
+                {
+                    "score_grade": "structural",
+                    "quality_judgement": False,
+                    "structural_only": True,
+                    "metrics": {
+                        "structural_artifact_integrity": 1.0,
+                        "structural_lora_pair_consistency": 1.0,
+                        "structural_trigger_coverage": 1.0,
+                        "structural_prompt_set_validation": 1.0,
+                    },
+                    "proxy_quality_scores": {
+                        "style_consistency": 1.0,
+                        "character_consistency": 1.0,
+                        "qa_pass_rate": 1.0,
+                        "fail_recall": 1.0,
+                    },
+                    "sample_count": 12,
+                    "seed": 123,
+                    "eval_set_hash": "struct-eval-hash",
+                    "ab_blind_review_required": True,
+                    "ab_blind_review_completed": False,
+                    "self_evaluated": False,
+                }
+            ),
+            encoding="utf8",
+        )
+        return proc()
+
+    evaluator = CommandEvaluatorAdapter(
+        data_root=ctx.tmp_path,
+        command=["eval.py", "--request", "{request_json}", "--out-path", "{out_path}"],
+        runner=structural_runner,
+    )
+    _replace_adapters(ctx, evaluator=evaluator)
+    skill = ctx.client.post(
+        BASE + "/training/skills",
+        json={
+            "name": "Structural Smoke LoRA",
+            "kind": "lora",
+            "base_model": "Comfy-Org/Qwen-Image-2.1",
+            "semver": "0.1.0",
+            "trigger_word": "struct_smoke",
+            "training_job_id": job["id"],
+            "license": "internal-owner-approved",
+        },
+        headers=headers(ctx, "trainer", "skill-struct-1"),
+    )
+    assert skill.status_code == 201, skill.text
+    skill_id = skill.json()["id"]
+    assert approve_approval(ctx, job["approval_id"]).status_code == 200
+
+    evaluated = ctx.client.post(
+        BASE + f"/training/jobs/{job['id']}/eval",
+        json={"skill_id": skill_id},
+        headers=headers(ctx, "trainer", "eval-struct-1"),
+    )
+    assert evaluated.status_code == 200, evaluated.text
+    view = evaluated.json()
+    assert view["verdict"] == "structural_only"
+    assert view["thresholds_met"] is False
+    assert view["evaluation_grade"] == "structural"
+    assert view["structural_only"] is True
+    assert view["structural_promote_override"] is False
+    assert view["evaluator"]["evaluation_grade"] == "structural"
+    assert view["evaluator"]["quality_judgement"] is False
+    assert view["metrics"]["evaluation_grade"] == "structural"
+    assert view["metrics"]["quality_judgement"] is False
+    assert view["metrics"]["structural_only"] is True
+    assert view["metrics"]["structural_promote_override"] is False
+    assert view["metrics"]["structural_metrics"]["structural_artifact_integrity"] == 1.0
+    for key in ("style_consistency", "character_consistency", "qa_pass_rate", "fail_recall"):
+        assert view["metrics"][key] == 0.0
+    skill_after = ctx.client.get(
+        BASE + f"/training/skills/{skill_id}", headers=auth(ctx, "trainer")
+    )
+    assert skill_after.json()["status"] == "draft"
+
+    blocked = ctx.client.post(
+        BASE + f"/training/skills/{skill_id}/promote",
+        headers=headers(ctx, "trainer", "promote-struct-1"),
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["code"] == "evaluation_structural_only"
+
+    monkeypatch.setenv("TELA_EVALUATOR_ALLOW_STRUCTURAL_PROMOTE", "1")
+    overridden = ctx.client.post(
+        BASE + f"/training/jobs/{job['id']}/eval",
+        json={"skill_id": skill_id},
+        headers=headers(ctx, "trainer", "eval-struct-2"),
+    )
+    assert overridden.status_code == 200, overridden.text
+    override_view = overridden.json()
+    assert override_view["verdict"] == "pass"
+    assert override_view["thresholds_met"] is True
+    assert override_view["evaluation_grade"] == "structural"
+    assert override_view["structural_promote_override"] is True
+    assert override_view["metrics"]["style_consistency"] == 1.0
+    assert override_view["metrics"]["structural_promote_override"] is True
+    assert override_view["evaluator"]["structural_promote_override"] is True
+
+    promoted = ctx.client.post(
+        BASE + f"/training/skills/{skill_id}/promote",
+        headers=headers(ctx, "trainer", "promote-struct-2"),
+    )
+    assert promoted.status_code == 200, promoted.text
+    assert promoted.json()["status"] == "promoted"

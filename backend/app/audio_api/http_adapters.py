@@ -996,6 +996,8 @@ class HttpVoiceCloner(_HttpAudioBase):
             "description": request.description,
             "style": request.style,
         }
+        if request.ref_text is not None:
+            payload["ref_text"] = request.ref_text
         if self.config.clone_inline_ref:
             size = ref_path.stat().st_size
             if size > self.config.max_bytes:
@@ -1029,6 +1031,8 @@ class HttpVoiceCloner(_HttpAudioBase):
             metadata["description"] = request.description
         if request.style is not None:
             metadata["style"] = request.style
+        if request.ref_text is not None:
+            metadata["ref_text"] = request.ref_text
         audio = parsed.get("audio")
         return VoiceCloneResult(
             provider=self.config.provider_id,

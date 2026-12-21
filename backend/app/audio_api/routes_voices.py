@@ -154,8 +154,16 @@ class VoiceCloneRequest(BaseModel):
     ref_audio_path: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1024)] | None = None
     description: Long | None = None
     style: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] | None = None
+    ref_text: Long | None = None
     provider: Annotated[str, StringConstraints(strip_whitespace=True, max_length=100)] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("ref_text")
+    @classmethod
+    def _ref_text(cls, value):
+        if value is None:
+            return None
+        return value.strip() or None
 
     @field_validator("metadata")
     @classmethod
@@ -738,6 +746,7 @@ def clone_voice(
             "ref_audio_path": validate_optional_path(body.ref_audio_path, "ref_audio_path"),
             "description": body.description,
             "style": body.style,
+            "ref_text": body.ref_text,
             "provider": body.provider,
             "metadata": body.metadata,
         }
