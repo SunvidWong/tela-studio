@@ -1,0 +1,813 @@
+#!/usr/bin/env python3
+"""Build an A/B blind-review page (or aggregate votes) for training samples.
+
+The tool takes two batches of finished images (base model vs new LoRA, or any
+two candidate sets), pairs them by manifest or by matching filename stem, and
+writes a self-contained HTML review page:
+
+* every pair is shown as "Image A" / "Image B" in a **deterministic randomized
+  order** derived from ``seed`` + sample id (the reviewer does not see which
+  side is the candidate),
+* the reviewer records votes (A better / B better / tie / both bad / skip)
+  in the browser (localStorage) with a progress counter,
+* when finished, the page computes the paired win rate and offers a
+  ``votes.json`` download; ``--aggregate votes.json`` recomputes the same
+  summary offline.
+
+Usage (build a page from a manifest or two directories)::
+
+    python scripts/adapters/training_ab_blind_review.py \\
+        --manifest pairs.json --out-dir out/blind --seed 42 \\
+        --title "Ollie LoRA A/B blind review"
+
+    python scripts/adapters/training_ab_blind_review.py \\
+        --base-dir base/ --candidate-dir lora/ --out-dir out/blind --embed
+
+Manifest format (paths relative to data/manifest directory are resolved
+relative to the manifest file)::
+
+    {"pairs": [
+      {"id": "sample_01", "prompt": "...",
+       "base_image": "base/01.png", "candidate_image": "lora/01.png"}
+    ]}
+
+The mapping (which side is the candidate) is written to ``review.json`` in the
+output directory for the organiser only; do not hand it to the reviewer.
+Only the Python standard library is used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import html
+import json
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+VOTE_CHOICES = ("a", "b", "tie", "both_bad", "skip")
+
+
+class AbReviewError(Exception):
+    pass
+
+
+def _image_extension(path: Path) -> str:
+    return path.suffix.lower()
+
+
+def _is_image(path: Path) -> bool:
+    return path.is_file() and _image_extension(path) in IMAGE_EXTS
+
+
+def _pair_id(index: int, raw: Any) -> str:
+    text = str(raw or "").strip()
+    return text or f"pair_{index + 1:03d}"
+
+
+def load_manifest_pairs(manifest_path: str | Path) -> list[dict[str, Any]]:
+    path = Path(manifest_path).expanduser().resolve()
+    if not path.is_file():
+        raise AbReviewError(f"manifest does not exist: {path}")
+    try:
+        document = json.loads(path.read_text(encoding="utf8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise AbReviewError(f"manifest is invalid JSON: {exc}") from None
+    if isinstance(document, list):
+        raw_pairs: Any = document
+    elif isinstance(document, Mapping):
+        raw_pairs = None
+        for key in ("pairs", "samples", "items", "sample_pairs"):
+            value = document.get(key)
+            if isinstance(value, list):
+                raw_pairs = value
+                break
+    else:
+        raw_pairs = None
+    if not isinstance(raw_pairs, list) or not raw_pairs:
+        raise AbReviewError("manifest must contain a non-empty pairs/samples list")
+    base_dir = path.parent
+    pairs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for index, item in enumerate(raw_pairs):
+        if not isinstance(item, Mapping):
+            raise AbReviewError(f"manifest pair {index} must be an object")
+        pair_id = _pair_id(index, item.get("id"))
+        if pair_id in seen_ids:
+            raise AbReviewError(f"duplicate pair id in manifest: {pair_id!r}")
+        seen_ids.add(pair_id)
+        base_raw = item.get("base_image") or item.get("base")
+        candidate_raw = (
+            item.get("candidate_image")
+            or item.get("candidate")
+            or item.get("lora_image")
+            or item.get("lora")
+        )
+        if not base_raw or not candidate_raw:
+            raise AbReviewError(
+                f"manifest pair {pair_id!r} needs base_image and candidate_image"
+            )
+        base_path = Path(str(base_raw)).expanduser()
+        if not base_path.is_absolute():
+            base_path = (base_dir / base_path).resolve()
+        candidate_path = Path(str(candidate_raw)).expanduser()
+        if not candidate_path.is_absolute():
+            candidate_path = (base_dir / candidate_path).resolve()
+        if not _is_image(base_path):
+            raise AbReviewError(
+                f"base_image is missing or not a supported image: {base_path}"
+            )
+        if not _is_image(candidate_path):
+            raise AbReviewError(
+                f"candidate_image is missing or not a supported image: {candidate_path}"
+            )
+        prompt = item.get("prompt")
+        pairs.append(
+            {
+                "id": pair_id,
+                "prompt": str(prompt).strip() if isinstance(prompt, str) else "",
+                "base_path": base_path,
+                "candidate_path": candidate_path,
+            }
+        )
+    return pairs
+
+
+def load_directory_pairs(
+    base_dir: str | Path, candidate_dir: str | Path
+) -> list[dict[str, Any]]:
+    base_root = Path(base_dir).expanduser().resolve()
+    candidate_root = Path(candidate_dir).expanduser().resolve()
+    if not base_root.is_dir():
+        raise AbReviewError(f"base directory does not exist: {base_root}")
+    if not candidate_root.is_dir():
+        raise AbReviewError(f"candidate directory does not exist: {candidate_root}")
+
+    def collect(root: Path) -> dict[str, Path]:
+        found: dict[str, Path] = {}
+        for child in sorted(root.iterdir(), key=lambda item: item.name.lower()):
+            if not _is_image(child):
+                continue
+            stem = child.stem.lower()
+            if stem in found:
+                raise AbReviewError(
+                    f"ambiguous duplicate stem {stem!r} in {root} "
+                    f"({found[stem].name} and {child.name})"
+                )
+            found[stem] = child
+        return found
+
+    base_files = collect(base_root)
+    candidate_files = collect(candidate_root)
+    if not base_files:
+        raise AbReviewError(f"no images found in base directory: {base_root}")
+    if not candidate_files:
+        raise AbReviewError(
+            f"no images found in candidate directory: {candidate_root}"
+        )
+    missing_candidates = sorted(set(base_files) - set(candidate_files))
+    missing_bases = sorted(set(candidate_files) - set(base_files))
+    if missing_candidates or missing_bases:
+        raise AbReviewError(
+            "image sets do not match by filename stem: "
+            f"missing_candidates={missing_candidates[:5]} "
+            f"missing_bases={missing_bases[:5]}"
+        )
+    pairs: list[dict[str, Any]] = []
+    for stem in sorted(base_files):
+        pairs.append(
+            {
+                "id": stem,
+                "prompt": "",
+                "base_path": base_files[stem],
+                "candidate_path": candidate_files[stem],
+            }
+        )
+    return pairs
+
+
+def candidate_is_a_for(pair_id: str, seed: Any) -> bool:
+    """Deterministic blind order; True means Image A is the candidate."""
+
+    digest = hashlib.sha256(f"{seed}:{pair_id}".encode()).digest()
+    return bool(digest[0] & 1)
+
+
+def prepare_items(pairs: Sequence[Mapping[str, Any]], seed: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for pair in pairs:
+        pair_id = str(pair["id"])
+        candidate_is_a = candidate_is_a_for(pair_id, seed)
+        items.append(
+            {
+                "id": pair_id,
+                "prompt": str(pair.get("prompt") or ""),
+                "base_path": Path(str(pair["base_path"])),
+                "candidate_path": Path(str(pair["candidate_path"])),
+                "candidate_is_a": candidate_is_a,
+            }
+        )
+    return items
+
+
+def _data_uri(path: Path) -> str:
+    data = path.read_bytes()
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        mime = "image/webp"
+    else:
+        raise AbReviewError(f"unsupported image header: {path}")
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def _script_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False).replace("</", "<\\/")
+
+
+def _html_escape(value: Any) -> str:
+    return html.escape(str(value), quote=True)
+
+
+_HTML_TEMPLATE = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+  :root { color-scheme: light; --ok: #1a7f37; --bad: #b42318; --muted: #667085; --line: #d0d5dd; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; padding: 20px; max-width: 1400px; margin-inline: auto; background: #f8fafc; color: #101828; }
+  h1 { font-size: 22px; margin: 0 0 8px; }
+  .hint { color: var(--muted); font-size: 13px; line-height: 1.6; margin: 0 0 14px; }
+  .bar { position: sticky; top: 0; z-index: 10; display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+         background: #f8fafc; padding: 10px 0; border-bottom: 1px solid var(--line); margin-bottom: 16px; }
+  .bar strong { font-variant-numeric: tabular-nums; }
+  button { border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 7px 12px; cursor: pointer;
+           font-size: 13px; color: #101828; }
+  button:hover { border-color: #475467; }
+  button.active { background: #101828; color: #fff; border-color: #101828; }
+  button[data-choice="a"].active, button[data-choice="b"].active { background: var(--ok); border-color: var(--ok); }
+  button[data-choice="both_bad"].active { background: var(--bad); border-color: var(--bad); }
+  button.primary { background: #155eef; color: #fff; border-color: #155eef; }
+  .item { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 16px; }
+  .item-head { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; margin-bottom: 8px; }
+  .item-id { font-weight: 600; font-size: 14px; }
+  .item-status { color: var(--muted); font-size: 12px; }
+  .prompt { color: #344054; font-size: 13px; margin: 0 0 10px; white-space: pre-wrap; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  figure { margin: 0; border: 1px solid var(--line); border-radius: 10px; padding: 8px; background: #f9fafb; }
+  figcaption { font-weight: 700; font-size: 13px; margin-bottom: 6px; }
+  img { width: 100%; height: auto; max-height: 460px; object-fit: contain; display: block; background: #fff;
+        border-radius: 6px; }
+  .choices { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .summary { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-top: 16px; }
+  .summary table { border-collapse: collapse; margin: 10px 0; font-size: 13px; }
+  .summary td, .summary th { border: 1px solid var(--line); padding: 5px 9px; text-align: left; }
+  .summary pre { background: #0b1220; color: #e2e8f0; padding: 12px; border-radius: 8px; overflow: auto;
+                 font-size: 12px; max-height: 360px; }
+  .hidden { display: none; }
+  @media (max-width: 760px) { .pair { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>__TITLE__</h1>
+<p class="hint">盲评说明：每一对图片以随机顺序显示为 <strong>Image A</strong> / <strong>Image B</strong>（页面不显示哪一张是候选 LoRA）。
+请分别查看两张图，然后选择哪一张更好；可先投票，进度保存在本浏览器（localStorage）。完成后点击「查看汇总」并下载 votes.json 交给组织者。</p>
+<div class="bar">
+  <strong id="progress">0 / __COUNT__</strong>
+  <button id="show-summary" class="primary" type="button">查看汇总</button>
+  <button id="download-votes" type="button">下载 votes.json</button>
+  <button id="reset" type="button">重置投票</button>
+</div>
+<main id="items"></main>
+<section id="summary" class="summary hidden">
+  <h2>盲评汇总</h2>
+  <div id="summary-body"></div>
+  <pre id="summary-json"></pre>
+</section>
+<script>
+const REVIEW = __REVIEW_JSON__;
+const ITEMS = __ITEMS_JSON__;
+const CHOICES = __CHOICES_JSON__;
+const CHOICE_LABELS = { a: "Image A 更好", b: "Image B 更好", tie: "平手", both_bad: "两者都差", skip: "跳过" };
+const STORAGE_KEY = __STORAGE_KEY__;
+let state = {};
+
+function loadState() {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    if (parsed && typeof parsed === "object") state = parsed;
+  } catch (err) { state = {}; }
+}
+
+function saveState() {
+  try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (err) {}
+}
+
+function votedCount() {
+  return Object.keys(state).filter(function (key) {
+    const value = state[key];
+    return CHOICES.indexOf(value) >= 0;
+  }).length;
+}
+
+function decidedCount() {
+  return Object.keys(state).filter(function (key) {
+    const value = state[key];
+    return value === "a" || value === "b" || value === "tie" || value === "both_bad";
+  }).length;
+}
+
+function updateProgress() {
+  document.getElementById("progress").textContent = votedCount() + " / " + ITEMS.length;
+}
+
+function vote(index, choice) {
+  state[String(index)] = choice;
+  saveState();
+  updateItem(index);
+  updateProgress();
+}
+
+function updateItem(index) {
+  const itemEl = document.querySelector('[data-item-index="' + index + '"]');
+  if (!itemEl) return;
+  const current = state[String(index)] || "";
+  itemEl.querySelectorAll("button[data-choice]").forEach(function (button) {
+    button.classList.toggle("active", button.getAttribute("data-choice") === current);
+  });
+  const status = itemEl.querySelector(".item-status");
+  status.textContent = current ? ("已记录：" + (CHOICE_LABELS[current] || current)) : "未投票";
+}
+
+function renderItems() {
+  const root = document.getElementById("items");
+  ITEMS.forEach(function (item, index) {
+    const section = document.createElement("section");
+    section.className = "item";
+    section.setAttribute("data-item-index", String(index));
+    const head = document.createElement("div");
+    head.className = "item-head";
+    const idEl = document.createElement("span");
+    idEl.className = "item-id";
+    idEl.textContent = "样本 " + (index + 1) + " / " + ITEMS.length + " · " + item.id;
+    const statusEl = document.createElement("span");
+    statusEl.className = "item-status";
+    statusEl.textContent = "未投票";
+    head.appendChild(idEl);
+    head.appendChild(statusEl);
+    section.appendChild(head);
+    if (item.prompt) {
+      const promptEl = document.createElement("p");
+      promptEl.className = "prompt";
+      promptEl.textContent = item.prompt;
+      section.appendChild(promptEl);
+    }
+    const pair = document.createElement("div");
+    pair.className = "pair";
+    [["A", item.aSrc], ["B", item.bSrc]].forEach(function (entry) {
+      const figure = document.createElement("figure");
+      const caption = document.createElement("figcaption");
+      caption.textContent = "Image " + entry[0];
+      const img = document.createElement("img");
+      img.loading = "lazy";
+      img.alt = "Image " + entry[0];
+      img.src = entry[1];
+      figure.appendChild(caption);
+      figure.appendChild(img);
+      pair.appendChild(figure);
+    });
+    section.appendChild(pair);
+    const choices = document.createElement("div");
+    choices.className = "choices";
+    CHOICES.forEach(function (choice) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("data-choice", choice);
+      button.textContent = CHOICE_LABELS[choice] || choice;
+      button.addEventListener("click", function () { vote(index, choice); });
+      choices.appendChild(button);
+    });
+    section.appendChild(choices);
+    root.appendChild(section);
+    updateItem(index);
+  });
+}
+
+function computeSummary() {
+  const counts = { a: 0, b: 0, tie: 0, both_bad: 0, skip: 0 };
+  let candidateWins = 0;
+  let baseWins = 0;
+  let ties = 0;
+  let bothBad = 0;
+  let skipped = 0;
+  ITEMS.forEach(function (item, index) {
+    const raw = state[String(index)] || "skip";
+    const choice = CHOICES.indexOf(raw) >= 0 ? raw : "skip";
+    counts[choice] += 1;
+    if (choice === "skip") { skipped += 1; return; }
+    if (choice === "both_bad") { bothBad += 1; return; }
+    if (choice === "tie") { ties += 1; return; }
+    const votedA = choice === "a";
+    const candidateWon = votedA === item.aIsCandidate;
+    if (candidateWon) candidateWins += 1; else baseWins += 1;
+  });
+  const scored = candidateWins + baseWins + ties;
+  const preference = scored ? (candidateWins + 0.5 * ties) / scored : null;
+  let conclusion = "undecided";
+  if (preference !== null) {
+    conclusion = preference > 0.5 ? "candidate" : preference < 0.5 ? "base" : "tie";
+  }
+  return {
+    title: REVIEW.title,
+    seed: REVIEW.seed,
+    total: ITEMS.length,
+    voted: votedCount(),
+    decided: decidedCount(),
+    counts: counts,
+    candidate_wins: candidateWins,
+    base_wins: baseWins,
+    ties: ties,
+    both_bad: bothBad,
+    skipped: skipped,
+    scored: scored,
+    candidate_win_rate: scored ? candidateWins / scored : null,
+    base_win_rate: scored ? baseWins / scored : null,
+    tie_rate: scored ? ties / scored : null,
+    preference_score: preference,
+    conclusion: conclusion
+  };
+}
+
+function buildVotesDocument() {
+  const votes = ITEMS.map(function (item, index) {
+    const raw = state[String(index)] || "skip";
+    const vote = CHOICES.indexOf(raw) >= 0 ? raw : "skip";
+    return { id: item.id, index: index, vote: vote, a_is_candidate: item.aIsCandidate };
+  });
+  return {
+    title: REVIEW.title,
+    seed: REVIEW.seed,
+    total: ITEMS.length,
+    votes: votes,
+    summary: computeSummary()
+  };
+}
+
+function renderSummary() {
+  const summary = computeSummary();
+  const body = document.getElementById("summary-body");
+  const rows = [
+    ["总样本数", summary.total],
+    ["已投票", summary.voted],
+    ["已判定（a/b/tie/both_bad）", summary.decided],
+    ["候选（LoRA）胜", summary.candidate_wins],
+    ["基线胜", summary.base_wins],
+    ["平手", summary.ties],
+    ["两者都差", summary.both_bad],
+    ["跳过", summary.skipped],
+    ["候选胜率（a/b/tie）", summary.candidate_win_rate === null ? "n/a" : (summary.candidate_win_rate * 100).toFixed(1) + "%"],
+    ["基线胜率", summary.base_win_rate === null ? "n/a" : (summary.base_win_rate * 100).toFixed(1) + "%"],
+    ["平手率", summary.tie_rate === null ? "n/a" : (summary.tie_rate * 100).toFixed(1) + "%"],
+    ["偏好分（胜 + 0.5×平）", summary.preference_score === null ? "n/a" : summary.preference_score.toFixed(3)],
+    ["结论", summary.conclusion]
+  ];
+  let table = "<table><tbody>";
+  rows.forEach(function (row) {
+    table += "<tr><th>" + row[0] + "</th><td>" + row[1] + "</td></tr>";
+  });
+  table += "</tbody></table>";
+  body.innerHTML = table;
+  document.getElementById("summary-json").textContent = JSON.stringify(buildVotesDocument(), null, 2);
+  document.getElementById("summary").classList.remove("hidden");
+}
+
+function downloadVotes() {
+  const doc = buildVotesDocument();
+  const blob = new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "votes.json";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+function resetVotes() {
+  if (!window.confirm("确定清空当前浏览器里的所有投票？")) return;
+  state = {};
+  saveState();
+  ITEMS.forEach(function (_item, index) { updateItem(index); });
+  updateProgress();
+  document.getElementById("summary").classList.add("hidden");
+}
+
+loadState();
+renderItems();
+updateProgress();
+document.getElementById("show-summary").addEventListener("click", renderSummary);
+document.getElementById("download-votes").addEventListener("click", downloadVotes);
+document.getElementById("reset").addEventListener("click", resetVotes);
+</script>
+</body>
+</html>
+"""
+
+
+def render_html(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    title: str,
+    seed: Any,
+    refs: Sequence[Mapping[str, str]],
+) -> str:
+    js_items = []
+    for item, ref in zip(items, refs, strict=True):
+        js_items.append(
+            {
+                "id": item["id"],
+                "prompt": item["prompt"],
+                "aSrc": ref["a"],
+                "bSrc": ref["b"],
+                "aIsCandidate": bool(item["candidate_is_a"]),
+            }
+        )
+    storage_key = (
+        "tela_ab_blind_review:"
+        + hashlib.sha256(f"{title}:{seed}".encode()).hexdigest()[:16]
+    )
+    review_json = _script_json(
+        {"title": title, "seed": seed, "total": len(js_items)}
+    )
+    items_json = _script_json(js_items)
+    choices_json = _script_json(list(VOTE_CHOICES))
+    storage_json = _script_json(storage_key)
+    return (
+        _HTML_TEMPLATE.replace("__TITLE__", _html_escape(title))
+        .replace("__COUNT__", str(len(js_items)))
+        .replace("__REVIEW_JSON__", review_json)
+        .replace("__ITEMS_JSON__", items_json)
+        .replace("__CHOICES_JSON__", choices_json)
+        .replace("__STORAGE_KEY__", storage_json)
+    )
+
+
+def write_review(
+    pairs: Sequence[Mapping[str, Any]],
+    *,
+    out_dir: str | Path,
+    title: str,
+    seed: Any,
+    embed: bool = False,
+) -> dict[str, Any]:
+    if not pairs:
+        raise AbReviewError("no pairs to render")
+    out_root = Path(out_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    items = prepare_items(pairs, seed)
+    refs: list[dict[str, str]] = []
+    image_dir = out_root / "images"
+    if embed:
+        for item in items:
+            candidate_src = _data_uri(item["candidate_path"])
+            base_src = _data_uri(item["base_path"])
+            if item["candidate_is_a"]:
+                refs.append({"a": candidate_src, "b": base_src})
+            else:
+                refs.append({"a": base_src, "b": candidate_src})
+    else:
+        image_dir.mkdir(parents=True, exist_ok=True)
+        for index, item in enumerate(items):
+            base_ext = _image_extension(item["base_path"])
+            candidate_ext = _image_extension(item["candidate_path"])
+            if item["candidate_is_a"]:
+                a_source, a_ext = item["candidate_path"], candidate_ext
+                b_source, b_ext = item["base_path"], base_ext
+            else:
+                a_source, a_ext = item["base_path"], base_ext
+                b_source, b_ext = item["candidate_path"], candidate_ext
+            a_name = f"item_{index + 1:03d}_a{a_ext}"
+            b_name = f"item_{index + 1:03d}_b{b_ext}"
+            (image_dir / a_name).write_bytes(a_source.read_bytes())
+            (image_dir / b_name).write_bytes(b_source.read_bytes())
+            refs.append({"a": f"images/{a_name}", "b": f"images/{b_name}"})
+    html_text = render_html(items, title=title, seed=seed, refs=refs)
+    html_path = out_root / "blind_review.html"
+    html_path.write_text(html_text, encoding="utf8", newline="\n")
+    review_doc = {
+        "title": title,
+        "seed": seed,
+        "total": len(items),
+        "items": [
+            {
+                "id": item["id"],
+                "prompt": item["prompt"],
+                "base_image": str(item["base_path"]),
+                "candidate_image": str(item["candidate_path"]),
+                "a_is_candidate": bool(item["candidate_is_a"]),
+                "a_ref": refs[index]["a"],
+                "b_ref": refs[index]["b"],
+            }
+            for index, item in enumerate(items)
+        ],
+    }
+    review_path = out_root / "review.json"
+    review_path.write_text(
+        json.dumps(review_doc, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf8",
+        newline="\n",
+    )
+    return {
+        "html_path": str(html_path),
+        "review_json_path": str(review_path),
+        "images_dir": str(image_dir) if not embed else None,
+        "count": len(items),
+        "seed": seed,
+        "title": title,
+        "embed": bool(embed),
+    }
+
+
+def aggregate_votes(
+    votes_document: Any,
+    *,
+    items: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if isinstance(votes_document, Mapping):
+        votes_raw = votes_document.get("votes")
+        title = str(votes_document.get("title") or "")
+        seed = votes_document.get("seed")
+    else:
+        votes_raw = votes_document
+        title = ""
+        seed = None
+    if not isinstance(votes_raw, list) or not votes_raw:
+        raise AbReviewError("votes.json must contain a non-empty votes list")
+    mapping_by_id: dict[str, bool] = {}
+    if items:
+        for item in items:
+            mapping_by_id[str(item["id"])] = bool(item.get("candidate_is_a"))
+    counts = {"a": 0, "b": 0, "tie": 0, "both_bad": 0, "skip": 0}
+    candidate_wins = 0
+    base_wins = 0
+    ties = 0
+    both_bad = 0
+    skipped = 0
+    seen_ids: set[str] = set()
+    for index, entry in enumerate(votes_raw):
+        if not isinstance(entry, Mapping):
+            raise AbReviewError(f"vote entry {index} must be an object")
+        pair_id = str(entry.get("id") or "").strip()
+        if pair_id:
+            if pair_id in seen_ids:
+                raise AbReviewError(f"duplicate vote for id {pair_id!r}")
+            seen_ids.add(pair_id)
+        raw_vote = str(entry.get("vote") or "skip").strip().lower()
+        if raw_vote not in VOTE_CHOICES:
+            raise AbReviewError(f"invalid vote {raw_vote!r} for entry {index}")
+        counts[raw_vote] += 1
+        if raw_vote == "skip":
+            skipped += 1
+            continue
+        if raw_vote == "both_bad":
+            both_bad += 1
+            continue
+        mapping = entry.get("a_is_candidate")
+        if mapping is None and pair_id:
+            mapping = mapping_by_id.get(pair_id)
+        if not isinstance(mapping, bool):
+            raise AbReviewError(
+                f"vote entry {index} is missing a_is_candidate mapping"
+            )
+        if raw_vote == "tie":
+            ties += 1
+            continue
+        voted_a = raw_vote == "a"
+        if voted_a == mapping:
+            candidate_wins += 1
+        else:
+            base_wins += 1
+    total = len(votes_raw)
+    decided = total - skipped
+    scored = candidate_wins + base_wins + ties
+    preference = (
+        (candidate_wins + 0.5 * ties) / scored if scored else None
+    )
+    if preference is None:
+        conclusion = "undecided"
+    elif preference > 0.5:
+        conclusion = "candidate"
+    elif preference < 0.5:
+        conclusion = "base"
+    else:
+        conclusion = "tie"
+    return {
+        "title": title,
+        "seed": seed,
+        "total": total,
+        "voted": total,
+        "decided": decided,
+        "counts": counts,
+        "candidate_wins": candidate_wins,
+        "base_wins": base_wins,
+        "ties": ties,
+        "both_bad": both_bad,
+        "skipped": skipped,
+        "scored": scored,
+        "candidate_win_rate": round(candidate_wins / scored, 4) if scored else None,
+        "base_win_rate": round(base_wins / scored, 4) if scored else None,
+        "tie_rate": round(ties / scored, 4) if scored else None,
+        "preference_score": round(preference, 4) if preference is not None else None,
+        "conclusion": conclusion,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Build an A/B blind-review HTML page or aggregate votes"
+    )
+    parser.add_argument("--manifest", help="pairs manifest JSON")
+    parser.add_argument("--base-dir", help="directory of base-batch images")
+    parser.add_argument("--candidate-dir", help="directory of candidate-batch images")
+    parser.add_argument("--out-dir", help="output directory for blind_review.html")
+    parser.add_argument("--seed", default="0", help="seed for deterministic A/B order")
+    parser.add_argument(
+        "--title", default="Tela training A/B blind review", help="page title"
+    )
+    parser.add_argument(
+        "--embed",
+        action="store_true",
+        help="embed images as data URIs (single-file HTML) instead of copying files",
+    )
+    parser.add_argument(
+        "--aggregate",
+        help="path to a votes.json file; print summary JSON instead of building a page",
+    )
+    parser.add_argument("--summary-out", help="optional path to write the summary JSON")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.aggregate:
+            votes_path = Path(args.aggregate).expanduser().resolve()
+            if not votes_path.is_file():
+                raise AbReviewError(f"votes file does not exist: {votes_path}")
+            try:
+                document = json.loads(votes_path.read_text(encoding="utf8"))
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise AbReviewError(f"votes JSON is invalid: {exc}") from None
+            summary = aggregate_votes(document)
+            text = json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True)
+            if args.summary_out:
+                target = Path(args.summary_out).expanduser()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text + "\n", encoding="utf8", newline="\n")
+            print(text, flush=True)
+            return 0
+        if not args.out_dir:
+            raise AbReviewError("--out-dir is required to build a blind review page")
+        if args.manifest:
+            pairs = load_manifest_pairs(args.manifest)
+        elif args.base_dir and args.candidate_dir:
+            pairs = load_directory_pairs(args.base_dir, args.candidate_dir)
+        else:
+            raise AbReviewError(
+                "provide --manifest or both --base-dir and --candidate-dir"
+            )
+        result = write_review(
+            pairs,
+            out_dir=args.out_dir,
+            title=args.title,
+            seed=args.seed,
+            embed=bool(args.embed),
+        )
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True), flush=True)
+        return 0
+    except AbReviewError as exc:
+        print(f"training_ab_blind_review: {exc}", file=sys.stderr, flush=True)
+        return 2
+    except Exception as exc:  # pragma: no cover - defensive
+        print(
+            f"training_ab_blind_review: unexpected {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

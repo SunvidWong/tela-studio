@@ -51,6 +51,10 @@ from .adapters import (
     TrainResult,
 )
 from .common import atomic_write_text, canonical_hash, now_iso, redact, safe_component
+from .quality import (
+    QUALITY_CORE_KEYS,
+    quality_min_samples,
+)
 
 _SCORE_KEYS = (
     "style_consistency",
@@ -1268,6 +1272,9 @@ class CommandEvaluatorAdapter:
             "artifact_sha256": artifact.get("model_sha256") or artifact.get("sha256"),
             "data_root": data_root_str,
             "eval_set": list(request.get("eval_set") or []),
+            "sample_pairs": list(request.get("sample_pairs") or []),
+            "samples_manifest": request.get("samples_manifest")
+            or os.environ.get("TELA_EVALUATOR_SAMPLES_MANIFEST"),
             "sample_count": request.get("sample_count"),
             "seed": request.get("seed") or DEFAULT_EVAL_SEED,
             "eval_set_hash": request.get("eval_set_hash"),
@@ -1458,6 +1465,115 @@ class CommandEvaluatorAdapter:
                     "quality_judgement": False,
                     "structural_only": True,
                     "structural_promote_override": allow_override,
+                },
+            }
+        quality_scores: dict[str, float] = {}
+        for key, value in source.items():
+            name = str(key)
+            if not name.startswith("quality_") or name == "quality_judgement":
+                continue
+            quality_scores[name] = _finite_metric(name, value)
+        if quality_scores:
+            details_map = details if isinstance(details, Mapping) else {}
+            paired_flag = raw_output.get("paired_comparison")
+            paired_metric = quality_scores.get("quality_paired_comparison")
+            if paired_metric is not None and paired_metric != 1.0:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail="quality evaluator requires paired_comparison=true",
+                )
+            if paired_flag is not True:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality evaluator requires paired_comparison=true "
+                        "(base vs candidate paired samples)"
+                    ),
+                )
+            quality_scores["quality_paired_comparison"] = 1.0
+            if raw_output.get("quality_judgement") is False:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail="quality evaluator reported quality_judgement=false",
+                )
+            missing_quality = [
+                key for key in QUALITY_CORE_KEYS if key not in quality_scores
+            ]
+            if missing_quality:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality evaluator metrics missing required quality_* keys: "
+                        + ", ".join(missing_quality)
+                    ),
+                )
+            raw_sample_count = raw_output.get("sample_count")
+            if raw_sample_count is None:
+                raw_sample_count = source.get("sample_count")
+            if raw_sample_count is None:
+                raw_sample_count = quality_scores.get("quality_sample_count")
+            try:
+                sample_count = int(raw_sample_count)
+            except (TypeError, ValueError):
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail="quality evaluator sample_count must be an integer",
+                ) from None
+            metric_sample_count = quality_scores.get("quality_sample_count")
+            if metric_sample_count is not None and int(metric_sample_count) != sample_count:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality evaluator sample_count does not match "
+                        "quality_sample_count"
+                    ),
+                )
+            quality_scores["quality_sample_count"] = sample_count
+            try:
+                minimum_samples = quality_min_samples()
+            except ValueError as exc:
+                raise TrainingFailed(
+                    "evaluator_not_configured", detail=str(exc)
+                ) from None
+            if sample_count < minimum_samples:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        f"quality evaluator requires at least {minimum_samples} paired "
+                        f"samples (got {sample_count}); set TELA_QUALITY_MIN_SAMPLES"
+                    ),
+                )
+            vlm_judge = raw_output.get("vlm_judge")
+            if not isinstance(vlm_judge, bool):
+                vlm_judge = bool(details_map.get("vlm_judge", True))
+            method = str(details_map.get("method") or "").strip()
+            return {
+                "metrics": quality_scores,
+                "evaluation_grade": "quality",
+                "quality_judgement": True,
+                "structural_only": False,
+                "structural_promote_override": False,
+                "paired_comparison": True,
+                "sample_count": sample_count,
+                "seed": request.get("seed"),
+                "eval_set_hash": request.get("eval_set_hash"),
+                "ab_blind_review_required": True,
+                "ab_blind_review_completed": False,
+                "self_evaluated": False,
+                "evaluator": {
+                    "name": self.name,
+                    "version": self.version,
+                    "independent": True,
+                    "self_evaluated": False,
+                    "command": True,
+                    "evaluation_grade": "quality",
+                    "quality_judgement": True,
+                    "structural_only": False,
+                    "structural_promote_override": False,
+                    "vlm_judge": vlm_judge,
+                    "method": method or None,
+                    "paired_comparison": True,
+                    "minimum_samples": minimum_samples,
                 },
             }
         scores: dict[str, float] = {}

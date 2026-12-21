@@ -230,6 +230,10 @@ def serialize_eval(row: Any) -> dict[str, Any]:
             "quality_judgement",
             "structural_only",
             "structural_promote_override",
+            "vlm_judge",
+            "method",
+            "paired_comparison",
+            "minimum_samples",
         )
         if key in evaluator
     }
@@ -266,13 +270,21 @@ def serialize_eval(row: Any) -> dict[str, Any]:
             if isinstance(entry, dict) and not entry.get("beats", True):
                 thresholds_met = False
     verdict = data.get("verdict") or ("pass" if thresholds_met else "fail")
+    sample_count_raw = metrics.get("sample_count")
+    if (
+        isinstance(sample_count_raw, (int, float))
+        and not isinstance(sample_count_raw, bool)
+    ):
+        sample_count = int(sample_count_raw)
+    else:
+        sample_count = len(eval_set)
     return {
         "id": data.get("id"),
         "job_id": data.get("job_id"),
         "skill_id": data.get("skill_id"),
         "eval_set": eval_set,
         "eval_set_hash": data.get("eval_set_hash"),
-        "sample_count": len(eval_set),
+        "sample_count": sample_count,
         "seed": data.get("seed"),
         "metrics": metrics,
         "thresholds": thresholds if isinstance(thresholds, dict) else {},
