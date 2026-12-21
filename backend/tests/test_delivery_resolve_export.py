@@ -74,7 +74,11 @@ def test_fcpxml_export_readback_relink_checksum_cache(dclient):
     assert body["version"] == 1
     assert body["cut_id"] == cut["id"]
     assert body["cut_version"] == cut["version"]
-    assert body["resolve_bridge"]["status"] == "planned"
+    bridge = body["resolve_bridge"]
+    assert bridge["status"] in ("available", "available_needs_resolve")
+    assert bridge["script"] == "scripts/resolve/resolve_bridge.py"
+    assert bridge["verified"] is False
+    assert bridge["last_receipt"] is None
     export_path = Path(body["path"])
     assert export_path.is_file() and export_path.suffix == ".fcpxml"
     assert export_path.is_relative_to(dclient.tmp_path)
@@ -259,7 +263,11 @@ def test_edl_export_readback_and_tracks(dclient):
         assert checks[name] is True, name
     assert body["relink"]["missing"] == 1
     assert body["checksum_manifest"]["files"][body["path"]] == body["sha256"]
-    assert body["resolve_bridge"]["status"] == "planned"
+    bridge = body["resolve_bridge"]
+    assert bridge["status"] in ("available", "available_needs_resolve")
+    assert bridge["script"] == "scripts/resolve/resolve_bridge.py"
+    assert bridge["verified"] is False
+    assert bridge["last_receipt"] is None
 
     cached = dclient.get(
         f"{BASE}/episodes/{EP}/resolve-export", params={"format": "edl"}

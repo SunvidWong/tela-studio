@@ -14,6 +14,8 @@ few extra columns plus three small tables:
   delivery manifest/FCPXML/EDL) with sha256 + metadata JSON.
 * ``delivery_receipt``: one immutable delivery receipt per frozen cut version
   (unique on episode_id + cut_id + cut_version) used for idempotent replay.
+* ``webhook_outbox``: failed/blocked delivery webhook payloads for manual
+  resend (``GET/POST /api/v1/webhooks/outbox*``).
 
 All statements are idempotent and can be applied repeatedly.
 """
@@ -76,6 +78,20 @@ TABLES: tuple[str, ...] = (
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
         UNIQUE(episode_id, cut_id, cut_version)
     )""",
+    """CREATE TABLE IF NOT EXISTS webhook_outbox (
+        id TEXT PRIMARY KEY,
+        episode_id TEXT,
+        event TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'failed',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_status_code INTEGER,
+        last_error TEXT,
+        receipt_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        delivered_at TEXT
+    )""",
 )
 
 INDEXES: tuple[str, ...] = (
@@ -90,6 +106,14 @@ INDEXES: tuple[str, ...] = (
     (
         "CREATE INDEX IF NOT EXISTS delivery_receipt_episode_idx "
         "ON delivery_receipt(episode_id, version)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS webhook_outbox_status_idx "
+        "ON webhook_outbox(status, created_at)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS webhook_outbox_episode_idx "
+        "ON webhook_outbox(episode_id, event)"
     ),
 )
 

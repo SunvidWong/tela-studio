@@ -1,4 +1,10 @@
-"""DaVinci Resolve P0 export pack: FCPXML / EDL with readback validation."""
+"""DaVinci Resolve export pack: FCPXML / EDL with readback validation.
+
+The response carries a truthful ``resolve_bridge`` block from
+:mod:`app.delivery.resolve_bridge` (availability ``available`` /
+``available_needs_resolve`` plus the latest ``resolve_bridge_receipt`` artifact
+when ``POST /episodes/{ep}/resolve-bridge`` has pushed the export to Resolve).
+"""
 
 from __future__ import annotations
 
@@ -22,6 +28,7 @@ from .repo import (
     next_artifact_version,
     series_row,
 )
+from .resolve_bridge import resolve_bridge_block
 from .storage import (
     atomic_write_text,
     file_info,
@@ -639,13 +646,6 @@ def resolve_export(
     cut_version = int(cut_row["version"] or 1)
     ctx = build_export_context(db, settings, ep_row, cut_row)
     validator = validate_fcpxml if fmt == "fcpxml" else validate_edl
-    bridge = {
-        "status": "planned",
-        "note": (
-            "Resolve Bridge timeline script is P1/planned; Delivery only exports "
-            "FCPXML/EDL + relink/checksum manifests (P0) and never claims a Resolve run."
-        ),
-    }
     cached = None if force else _find_cached_export(db, episode_id, fmt, cut_id, cut_version)
     if cached is not None:
         export_path = Path(cached["path"])
@@ -736,7 +736,15 @@ def resolve_export(
                 ],
             },
             "media_integrity": verify_media_integrity(ctx, checksum_manifest),
-            "resolve_bridge": bridge,
+            "resolve_bridge": resolve_bridge_block(
+                settings,
+                db,
+                episode_id,
+                cut_id=cut_id,
+                cut_version=cut_version,
+                fmt=fmt,
+                export_sha256=cached.get("sha256") or sha256_text(text),
+            ),
             "generated_at": metadata.get("generated_at"),
         }
 
@@ -767,6 +775,15 @@ def resolve_export(
             checks=validation["checks"],
         )
     export_sha = sha256_text(readback_text)
+    bridge = resolve_bridge_block(
+        settings,
+        db,
+        episode_id,
+        cut_id=cut_id,
+        cut_version=cut_version,
+        fmt=fmt,
+        export_sha256=export_sha,
+    )
     media, checksum_files = media_and_checksums(ctx)
     checksum_files[str(export_path)] = export_sha
     missing = sum(1 for item in media if item["relink_required"])

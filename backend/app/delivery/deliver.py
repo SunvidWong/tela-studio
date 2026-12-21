@@ -65,6 +65,7 @@ from .repo import (
     series_row,
     tracks_from_row,
 )
+from .resolve_bridge import resolve_bridge_block
 from .reviews_bridge import collect_review_summary
 from .storage import (
     atomic_write_text,
@@ -785,6 +786,14 @@ def deliver_episode(
                 ),
             )
         response["idempotent_replay"] = True
+        response["resolve_bridge"] = resolve_bridge_block(
+            settings,
+            db,
+            episode_id,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            fmt="fcpxml",
+        )
         return response
 
     strict = body.mode == "strict"
@@ -1967,6 +1976,14 @@ def deliver_episode(
         },
         "manifest": manifest_data,
         "audit_report": audit_report,
+        "resolve_bridge": resolve_bridge_block(
+            settings,
+            db,
+            episode_id,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            fmt="fcpxml",
+        ),
         "events": [{"type": "episode.delivered", "cursor": event_cursor}],
     }
     db.execute(

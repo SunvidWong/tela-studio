@@ -4828,8 +4828,14 @@ class MockTelaApi implements TelaApiClient {
         tracks: [{ track_type: 'native', asset_id: 'native_ep07_v1', version: 1, path: '' }],
       },
       resolve_bridge: {
-        status: 'planned',
-        note: 'Resolve Bridge timeline script is P1/planned; Delivery only exports FCPXML/EDL + relink/checksum manifests (P0).',
+        status: 'available_needs_resolve',
+        note: 'Resolve Bridge script is implemented; DaVinci Resolve is not installed/configured on this host.',
+        script: 'scripts/resolve/resolve_bridge.py',
+        script_exists: true,
+        installed: false,
+        install_dir: null,
+        verified: false,
+        last_receipt: null,
       },
       generated_at: new Date().toISOString(),
     };
