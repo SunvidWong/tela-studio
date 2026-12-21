@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import subprocess
+import threading
+import time
 
+import pytest
 from test_library_support import (
     BASE,
     auth,
@@ -11,6 +14,14 @@ from test_library_support import (
 )
 
 from app.library import ops
+
+
+@pytest.fixture(autouse=True)
+def _gpu_metrics_cache_disabled(monkeypatch):
+    ops.clear_gpu_metrics_cache()
+    monkeypatch.setenv("TELA_GPU_METRICS_TTL", "0")
+    yield
+    ops.clear_gpu_metrics_cache()
 
 
 class FakeCompleted:
@@ -186,6 +197,50 @@ def test_system_gpu_timeout_and_failures_return_unknown(lib, monkeypatch):
     missing = lib.client.get(BASE + "/system/gpu", headers=auth(lib, "reader")).json()
     assert missing["status"] == "unknown"
     assert missing["reason"] == "nvidia_smi_not_found"
+
+
+def test_system_gpu_ttl_cache_and_singleflight(lib, monkeypatch):
+    ops.clear_gpu_metrics_cache()
+    monkeypatch.setenv("TELA_GPU_METRICS_TTL", "2")
+    calls = []
+
+    def slow_run(argv, **kwargs):
+        calls.append(argv)
+        time.sleep(0.1)
+        return FakeCompleted(stdout="0, GPU A, 1, 2, 4, 40\n")
+
+    monkeypatch.setattr(ops.shutil, "which", _fake_which())
+    monkeypatch.setattr(ops.subprocess, "run", slow_run)
+
+    results = []
+    errors = []
+
+    def worker():
+        try:
+            results.append(ops.gpu_metrics())
+        except Exception as exc:  # pragma: no cover - defensive
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    started = time.monotonic()
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    elapsed = time.monotonic() - started
+    assert not errors
+    assert len(calls) == 1
+    assert len(results) == 4
+    assert all(item["status"] == "available" for item in results)
+    assert results[0] is not results[1]
+    assert elapsed < 1.0
+    sequential = ops.gpu_metrics()
+    assert sequential["gpus"][0]["name"] == "GPU A"
+    assert len(calls) == 1
+
+    monkeypatch.setenv("TELA_GPU_METRICS_TTL", "0")
+    ops.gpu_metrics()
+    assert len(calls) == 2
 
 
 def test_system_gpu_scopes(lib):

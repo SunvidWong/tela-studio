@@ -29,6 +29,7 @@ import logging.handlers
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ MAX_LOG_RETENTION_DAYS = 365
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 ENGINE_LOG_FORMAT = "%(asctime)s %(message)s"
 ENGINE_LOGGER_NAME = "tela.engine.serve"
+ROLLOVER_RETRY_SEC = 30.0
 # Note: do not add children of loggers that are listed here (e.g.
 # ``uvicorn.error`` is reached through ``uvicorn``) or lines would be written
 # twice to the same file.
@@ -62,10 +64,20 @@ _LOG_LEVELS = {
 
 
 def _env_flag(name: str, default: bool) -> bool:
+    """Boolean env parsing consistent with ``TELA_GPU_METRICS``.
+
+    Explicit off values (``0``/``false``/``no``/``off``/``disabled``) disable
+    the feature; everything else (including ``1``/``true``/``on``/``enable``)
+    enables it. An empty value keeps the default.
+    """
+
     raw = os.getenv(name)
     if raw is None:
         return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    text = raw.strip().lower()
+    if not text:
+        return default
+    return text not in ("0", "false", "no", "off", "disabled")
 
 
 def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
@@ -156,6 +168,7 @@ class _AgePruneMixin:
     baseFilename: str
     retention_days: int
     _backup_suffix_re: re.Pattern[str]
+    _rollover_retry_after: float = 0.0
 
     def _prune_old_backups(self) -> list[str]:
         retention = int(getattr(self, "retention_days", 0) or 0)
@@ -183,6 +196,36 @@ class _AgePruneMixin:
                 continue
         return removed
 
+    def _rollover_safely(self, rollover: Callable[[], None]) -> None:
+        """Run ``doRollover`` without breaking the caller on Windows sharing.
+
+        Multiple processes may hold the same log file open; renaming it then
+        raises ``PermissionError`` (``OSError``). Instead of emitting a
+        traceback for every log record we keep appending to the current file
+        and retry the rollover after ``ROLLOVER_RETRY_SEC`` seconds.
+        """
+
+        now = time.monotonic()
+        if now < getattr(self, "_rollover_retry_after", 0.0):
+            return
+        try:
+            rollover()
+        except OSError:
+            self._rollover_retry_after = now + ROLLOVER_RETRY_SEC
+            stream = getattr(self, "stream", None)
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:  # pragma: no cover - defensive
+                    pass
+            try:
+                self.stream = self._open()  # type: ignore[attr-defined]
+            except Exception:  # pragma: no cover - defensive
+                self.stream = None  # type: ignore[assignment]
+            return
+        self._rollover_retry_after = 0.0
+        self._prune_old_backups()
+
 
 class AgePrunedRotatingFileHandler(_AgePruneMixin, logging.handlers.RotatingFileHandler):
     """Size-based rotating handler that also prunes copies older than N days."""
@@ -209,8 +252,9 @@ class AgePrunedRotatingFileHandler(_AgePruneMixin, logging.handlers.RotatingFile
         self._prune_old_backups()
 
     def doRollover(self) -> None:
-        super().doRollover()
-        self._prune_old_backups()
+        self._rollover_safely(
+            lambda: logging.handlers.RotatingFileHandler.doRollover(self)
+        )
 
 
 class AgePrunedTimedRotatingFileHandler(_AgePruneMixin, logging.handlers.TimedRotatingFileHandler):
@@ -240,8 +284,9 @@ class AgePrunedTimedRotatingFileHandler(_AgePruneMixin, logging.handlers.TimedRo
         self._prune_old_backups()
 
     def doRollover(self) -> None:
-        super().doRollover()
-        self._prune_old_backups()
+        self._rollover_safely(
+            lambda: logging.handlers.TimedRotatingFileHandler.doRollover(self)
+        )
 
 
 def build_handler(path: Path, config: LoggingConfig) -> logging.Handler:
@@ -267,6 +312,7 @@ class LoggingState:
     config: LoggingConfig | None = None
     handlers: list[logging.Handler] = field(default_factory=list)
     attachments: list[tuple[logging.Logger, int]] = field(default_factory=list)
+    propagations: list[tuple[logging.Logger, bool]] = field(default_factory=list)
     error: str | None = None
 
     @property
@@ -288,6 +334,9 @@ class LoggingState:
                     logger.removeHandler(handler)
             logger.setLevel(previous_level)
         self.attachments.clear()
+        for logger, previous_propagate in self.propagations:
+            logger.propagate = previous_propagate
+        self.propagations.clear()
         for handler in self.handlers:
             try:
                 handler.close()
@@ -321,7 +370,13 @@ def configure_file_logging(data_root: Path | str) -> LoggingState:
         state.handlers = [backend_handler, engine_handler]
         for name in BACKEND_LOGGER_NAMES:
             _attach(state, logging.getLogger(name), backend_handler, level)
-        _attach(state, logging.getLogger(ENGINE_LOGGER_NAME), engine_handler, level)
+        _attach(
+            state,
+            logging.getLogger(ENGINE_LOGGER_NAME),
+            engine_handler,
+            level,
+            propagate_false=True,
+        )
         state.enabled = True
     except Exception as exc:
         state.error = f"{type(exc).__name__}: {exc}"
@@ -334,9 +389,14 @@ def _attach(
     target: logging.Logger,
     handler: logging.Handler,
     level: int,
+    *,
+    propagate_false: bool = False,
 ) -> None:
     previous_level = target.level
     state.attachments.append((target, previous_level))
+    if propagate_false:
+        state.propagations.append((target, target.propagate))
+        target.propagate = False
     target.addHandler(handler)
     if target.getEffectiveLevel() > level:
         target.setLevel(level)

@@ -1105,24 +1105,26 @@ class LogRing:
                 self._appended += 1
                 fresh.append(line)
             self._partial_truncated = partial_truncated
-            self._emit(fresh)
-            return fresh
+        self._emit(fresh)
+        return fresh
 
     def flush(self) -> list[str]:
+        line: str | None = None
         with self._lock:
             rest, self._partial = self._partial, ""
-            if not rest.strip():
-                return []
-            if self._partial_truncated:
-                rest += "x"
-            self._partial_truncated = False
-            line = self._clean(rest)
-            if not line:
-                return []
-            self._lines.append(line)
-            self._appended += 1
-            self._emit([line])
-            return [line]
+            if rest.strip():
+                if self._partial_truncated:
+                    rest += "x"
+                self._partial_truncated = False
+                cleaned = self._clean(rest)
+                if cleaned:
+                    self._lines.append(cleaned)
+                    self._appended += 1
+                    line = cleaned
+        if line is None:
+            return []
+        self._emit([line])
+        return [line]
 
     def append_line(self, line: str) -> None:
         self.feed(f"{line}\n")
@@ -1551,7 +1553,7 @@ class TelaServeManager:
     def _persist_engine_log(self, line: str) -> None:
         """Mirror redacted serve output into the rotating engine log file."""
 
-        engine_logger.info("%s", line)
+        engine_logger.info("%s", redact_text(line, self._secrets))
 
     def _diagnostics_ops(self) -> PathOps:
         if self._path_ops is not None:

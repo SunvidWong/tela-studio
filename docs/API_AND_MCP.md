@@ -345,7 +345,7 @@
 | GET | `/system/disk` | read\|admin | 磁碟用量（`shutil.disk_usage`；`low_space` 門檻 `TELA_DISK_MIN_FREE_BYTES` 預設 5 GiB；失敗 503） |
 | GET | `/system/c-scan` | read\|admin | C: 掃描 baseline 摘要（只讀 `data_root` 下候選 JSON；找不到回 `status:"unknown"`、`scan_executed:false`；**永不執行掃描**） |
 | GET | `/system/backups` | read\|admin | 備份摘要（只掃 `data_root/logs` 深度 ≤2 的 `*backup*.json`；無則 `status:"none"`；`scripts/windows/backup-tela-workbench.ps1` 的回執寫到 `logs/backups/backup-<stamp>.json` 會出現在此） |
-| GET | `/system/gpu` | read\|admin | GPU 即時使用率／顯存／溫度（唯讀 `nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits`；固定參數、`shell=False`、timeout（`TELA_GPU_METRICS_TIMEOUT` 預設 5s，clamp 0.5–30s）；找不到執行檔／macOS／逾時／非零退出／空輸出／解析錯誤皆回 `status:"unknown"`＋`reason`＋`gpus:[]` 不偽造；`TELA_NVIDIA_SMI` 可指定執行檔、`TELA_GPU_METRICS=off` 停用；回應含 `read_only:true`、`count`、`checked_at`；每卡 `index/name/utilization_percent/memory_used_mb/memory_total_mb/memory_used_percent/temperature_c`，`N/A` 轉 `null`） |
+| GET | `/system/gpu` | read\|admin | GPU 即時使用率／顯存／溫度（唯讀 `nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits`；固定參數、`shell=False`、timeout（`TELA_GPU_METRICS_TIMEOUT` 預設 5s，clamp 0.5–30s）；1.5s TTL 快取＋全域鎖 singleflight（`TELA_GPU_METRICS_TTL` 預設 1.5s，0 停用）；找不到執行檔／macOS／逾時／非零退出／空輸出／解析錯誤皆回 `status:"unknown"`＋`reason`＋`gpus:[]` 不偽造；`TELA_NVIDIA_SMI` 可指定執行檔、`TELA_GPU_METRICS=off` 停用；回應含 `read_only:true`、`count`、`checked_at`；每卡 `index/name/utilization_percent/memory_used_mb/memory_total_mb/memory_used_percent/temperature_c`，`N/A` 轉 `null`） |
 | GET | `/gpu/leases` | read\|admin | GPU 租約列表（`state`／`job_type`／`active`／`limit`；`expired` 由時間推算；token 只回 `lease_token_present`） |
 
 > `GET /library/assets/{id}/thumb`／`content` 與 `GET /assets/...` 皆需 Bearer；檔名／路徑皆限制在 `data_root` 內並回 `X-Content-Type-Options: nosniff`。Library 上傳與模型註冊的 `path` 僅接受 `data_root` 內相對路徑（越界 422 `invalid_path`）。
@@ -405,7 +405,7 @@
 | `TELA_WHISPER_CMD`／`TELA_WHISPER_TIMEOUT` | 無 | 外部 Whisper 相容 CLI；未設時字幕／台詞核對不偽造 transcript |
 | `TELA_FFMPEG`／`TELA_FFPROBE` | 無 | ffmpeg／ffprobe 路徑覆寫（搜尋順序：env → PATH → P: 工具目錄） |
 | `TELA_DISK_MIN_FREE_BYTES` | `5 GiB` | `GET /system/disk` 的 `low_space` 門檻 |
-| `TELA_GPU_METRICS`／`TELA_NVIDIA_SMI`／`TELA_GPU_METRICS_TIMEOUT` | on／無／`5` | `GET /system/gpu`：是否啟用（`off`／`0`／`false` 停用）、`nvidia-smi` 執行檔覆寫、查詢逾時秒數（clamp 0.5–30s） |
+| `TELA_GPU_METRICS`／`TELA_NVIDIA_SMI`／`TELA_GPU_METRICS_TIMEOUT`／`TELA_GPU_METRICS_TTL` | on／無／`5`／`1.5` | `GET /system/gpu`：是否啟用（`off`／`0`／`false` 停用）、`nvidia-smi` 執行檔覆寫、查詢逾時秒數（clamp 0.5–30s）、TTL 快取秒數（clamp 0–60s，0 停用） |
 | `TELA_LOG_ENABLED`／`TELA_LOG_DIR`／`TELA_LOG_LEVEL` | on／`<data_root>/logs`／`INFO` | 後端／引擎 rotating file logging：是否寫檔、日誌根目錄（後端 `backend\app.log`、引擎 `engine\tela-serve.log`）、級別 |
 | `TELA_LOG_ROTATION`／`TELA_LOG_MAX_BYTES`／`TELA_LOG_BACKUP_COUNT`／`TELA_LOG_RETENTION_DAYS` | `size`／`10485760`（10 MiB）／`5`／`14` | 輪替模式（`size` 或 `time` 每日午夜）；單檔大小門檻、保留輪替份數（1–100）、輪替檔最長保留天數（1–365，輪替時清理） |
 | `TELA_LIBRARY_UPLOAD_MAX_BYTES` | `25 MiB` | `POST /library/uploads` 大小上限（超過 413） |

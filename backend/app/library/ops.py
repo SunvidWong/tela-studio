@@ -7,11 +7,13 @@ presence flag).
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -61,10 +63,16 @@ GPU_CSV_FORMAT = "csv,noheader,nounits"
 DEFAULT_GPU_METRICS_TIMEOUT = 5.0
 MIN_GPU_METRICS_TIMEOUT = 0.5
 MAX_GPU_METRICS_TIMEOUT = 30.0
+DEFAULT_GPU_METRICS_TTL = 1.5
+MAX_GPU_METRICS_TTL = 60.0
 MAX_GPU_DETAIL_CHARS = 240
 NVIDIA_SMI_ENV = "TELA_NVIDIA_SMI"
 GPU_METRICS_TIMEOUT_ENV = "TELA_GPU_METRICS_TIMEOUT"
 GPU_METRICS_ENABLED_ENV = "TELA_GPU_METRICS"
+GPU_METRICS_TTL_ENV = "TELA_GPU_METRICS_TTL"
+
+_GPU_CACHE: dict[str, Any] = {}
+_GPU_CACHE_LOCK = threading.Lock()
 
 
 def _iso_from_epoch(value: float) -> str:
@@ -469,6 +477,24 @@ def _find_nvidia_smi() -> str | None:
     return None
 
 
+def clear_gpu_metrics_cache() -> None:
+    with _GPU_CACHE_LOCK:
+        _GPU_CACHE.clear()
+
+
+def _gpu_metrics_ttl() -> float:
+    raw = os.getenv(GPU_METRICS_TTL_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_GPU_METRICS_TTL
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return DEFAULT_GPU_METRICS_TTL
+    if value != value or value in (float("inf"), float("-inf")):
+        return DEFAULT_GPU_METRICS_TTL
+    return min(MAX_GPU_METRICS_TTL, max(0.0, value))
+
+
 def _parse_optional_number(raw: str) -> float | None:
     text = raw.strip()
     if not text or text.upper() in {"N/A", "[N/A]", "NA", "[NA]", "UNKNOWN", "[UNKNOWN]", "NOT SUPPORTED", "[NOT SUPPORTED]"}:
@@ -533,14 +559,7 @@ def parse_gpu_csv(stdout: str) -> tuple[list[dict[str, Any]] | None, str | None]
     return gpus, None
 
 
-def gpu_metrics(state=None) -> dict[str, Any]:
-    """Read-only live GPU utilization/memory via ``nvidia-smi``.
-
-    Never fabricates readings: missing binary, unsupported platform, timeout,
-    non-zero exit, empty output or unparseable output all return
-    ``status="unknown"`` with a reason and an empty ``gpus`` list.
-    """
-
+def _run_gpu_probe(executable: str, timeout: float) -> dict[str, Any]:
     result: dict[str, Any] = {
         "status": "unknown",
         "source": "nvidia-smi",
@@ -551,21 +570,11 @@ def gpu_metrics(state=None) -> dict[str, Any]:
         "detail": None,
         "checked_at": now_iso(),
     }
-    if not _gpu_metrics_enabled():
-        result["reason"] = "disabled"
-        return result
-    executable = _find_nvidia_smi()
-    if executable is None:
-        result["reason"] = (
-            "unsupported_platform" if sys.platform == "darwin" else "nvidia_smi_not_found"
-        )
-        return result
     argv = [
         executable,
         "--query-gpu=" + ",".join(GPU_QUERY_FIELDS),
         "--format=" + GPU_CSV_FORMAT,
     ]
-    timeout = _gpu_metrics_timeout(state)
     kwargs: dict[str, Any] = {
         "capture_output": True,
         "text": True,
@@ -617,3 +626,64 @@ def gpu_metrics(state=None) -> dict[str, Any]:
     result["gpus"] = gpus
     result["count"] = len(gpus)
     return result
+
+
+def gpu_metrics(state=None) -> dict[str, Any]:
+    """Read-only live GPU utilization/memory via ``nvidia-smi``.
+
+    Never fabricates readings: missing binary, unsupported platform, timeout,
+    non-zero exit, empty output or unparseable output all return
+    ``status="unknown"`` with a reason and an empty ``gpus`` list.
+
+    Successful/unavailable probes are cached for ``TELA_GPU_METRICS_TTL``
+    seconds (default 1.5s, ``0`` disables) and serialized with a lock so
+    concurrent pollers share one ``nvidia-smi`` subprocess (singleflight).
+    """
+
+    if not _gpu_metrics_enabled():
+        result: dict[str, Any] = {
+            "status": "unknown",
+            "source": "nvidia-smi",
+            "read_only": True,
+            "gpus": [],
+            "count": 0,
+            "reason": "disabled",
+            "detail": None,
+            "checked_at": now_iso(),
+        }
+        return result
+    executable = _find_nvidia_smi()
+    if executable is None:
+        return {
+            "status": "unknown",
+            "source": "nvidia-smi",
+            "read_only": True,
+            "gpus": [],
+            "count": 0,
+            "reason": (
+                "unsupported_platform" if sys.platform == "darwin" else "nvidia_smi_not_found"
+            ),
+            "detail": None,
+            "checked_at": now_iso(),
+        }
+    timeout = _gpu_metrics_timeout(state)
+    ttl = _gpu_metrics_ttl()
+    key = (executable, timeout)
+    with _GPU_CACHE_LOCK:
+        now = time.monotonic()
+        if ttl > 0:
+            cached = _GPU_CACHE.get("entry")
+            if (
+                isinstance(cached, dict)
+                and cached.get("key") == key
+                and float(cached.get("expires_at", 0.0)) > now
+            ):
+                return copy.deepcopy(cached["result"])
+        result = _run_gpu_probe(executable, timeout)
+        if ttl > 0:
+            _GPU_CACHE["entry"] = {
+                "key": key,
+                "expires_at": now + ttl,
+                "result": copy.deepcopy(result),
+            }
+        return result

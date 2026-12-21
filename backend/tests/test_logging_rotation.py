@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import logging.handlers
 import os
 import time
 
@@ -133,6 +134,8 @@ def test_disabled_and_invalid_env_fallbacks(tmp_path, monkeypatch):
     assert not (tmp_path / "logs").exists()
 
     monkeypatch.setenv("TELA_LOG_ENABLED", "on")
+    monkeypatch.setenv("TELA_LOG_ENABLED", "enable")
+    assert load_logging_config(tmp_path).enabled is True
     monkeypatch.setenv("TELA_LOG_ROTATION", "bogus")
     monkeypatch.setenv("TELA_LOG_LEVEL", "LOUD")
     monkeypatch.setenv("TELA_LOG_MAX_BYTES", "nope")
@@ -157,6 +160,8 @@ def test_engine_serve_output_written_to_rotating_file(tmp_path, monkeypatch):
     monkeypatch.setenv("TELA_LOG_DIR", str(root / "logs"))
     state = configure_file_logging(root)
     engine_handler = state.handlers[1]
+    engine_logger = logging.getLogger("tela.engine.serve")
+    assert engine_logger.propagate is False
 
     class FakeStream:
         def __init__(self, chunks):
@@ -175,7 +180,7 @@ def test_engine_serve_output_written_to_rotating_file(tmp_path, monkeypatch):
         )
         manager._secrets = ("super-secret-token",)
         await manager._read_logs(
-            FakeProc([b"[serve] loading model super-secret-token\n", b"ready line\n"])
+            FakeProc([b"[serve] loading model super-", b"secret-token\n", b"ready line\n"])
         )
 
     try:
@@ -184,11 +189,47 @@ def test_engine_serve_output_written_to_rotating_file(tmp_path, monkeypatch):
         asyncio.run(run())
         engine_handler.flush()
         text = state.engine_path.read_text(encoding="utf8")
-        assert "[serve] loading model" in text
+        assert "[serve] loading model ***" in text
         assert "ready line" in text
         assert "super-secret-token" not in text
     finally:
         state.close()
+    assert engine_logger.propagate is True
+
+
+def test_rollover_permission_error_is_suppressed_and_retried(tmp_path, monkeypatch):
+    log_path = tmp_path / "app.log"
+    handler = AgePrunedRotatingFileHandler(
+        log_path, max_bytes=50, backup_count=2, retention_days=1
+    )
+    logger = logging.getLogger("test.rollover_safe")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    logger.addHandler(handler)
+    original_rollover = logging.handlers.RotatingFileHandler.doRollover
+
+    def boom(self):
+        raise PermissionError("file is held by another process")
+
+    try:
+        monkeypatch.setattr(logging.handlers.RotatingFileHandler, "doRollover", boom)
+        logger.info("%s", "x" * 80)
+        logger.info("%s", "y" * 80)
+        handler.flush()
+        text = log_path.read_text(encoding="utf8")
+        assert "x" * 80 in text and "y" * 80 in text
+        assert handler._rollover_retry_after > 0
+
+        monkeypatch.setattr(
+            logging.handlers.RotatingFileHandler, "doRollover", original_rollover
+        )
+        handler._rollover_retry_after = 0.0
+        logger.info("%s", "z" * 80)
+        handler.flush()
+        assert (tmp_path / "app.log.1").exists()
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
 
 
 def test_log_ring_sink_receives_lines_and_cleanup_on_close():
