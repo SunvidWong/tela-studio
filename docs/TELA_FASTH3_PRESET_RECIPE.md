@@ -28,13 +28,13 @@
 
 - `collect_block_indices(tensor_names)`：用 `^(?:model\.diffusion_model\.|diffusion_model\.)?blocks\.(\d+)(?:\.|$)` 收集主擴散 blocks 編號；**不把 `token_refiner.blocks.0/1` 算進去**。
 - `detect_trim_block_count(block_indices)`：若主 blocks 是從 0 開始的連續區間、至少 2 個、且最大值小於 50（`EXPECTED_H3_BLOCKS = 50`），就是 trim checkpoint，回傳實際 block 數（例如 42）。
-- `detect_missing_block(block_indices)`：tela-layout 下只要 `blocks.0..49` 有任何缺失（至少 2 個主 block）就回傳第一個缺失 index；因此中間缺塊（例如缺 `blocks.7`）也會快速失敗，不再只限連續 0..N-1 的 trim。其他模型族若是連續 `0..N-1`、`4 <= N < 50`，即使沒有 `adaln_t_table` 也會先報 trim（避免把沒有 adaln 的 trim 誤報成 `incompatible_model_family`）。
+- `detect_missing_block(block_indices)`：tela-layout 下只要 `blocks.0..49` 有任何缺失（至少 2 個主 block）就回傳第一個缺失 index；因此中間缺塊（例如缺 `blocks.7`）也會快速失敗，不再只限連續 0..N-1 的 trim。**已識別的 Comfy H3 模型族**（`h3-comfy-ref2va-v2`／`h3-comfy-unknown`）若是連續 `0..N-1`、`4 <= N < 50`，即使沒有 `adaln_t_table` 也會先報 trim（避免把沒有 adaln 的 trim 誤報成 `incompatible_model_family`）；`unknown` family 不套用這個分支，一律 fail-open（見 #75）。注意 `h3-comfy-unknown` 只是任何 `model.diffusion_model.*` 前綴的兜底、不保證是 H3；非 H3 的 Comfy DiT 若剛好也是連續 4–49 blocks，會收到 trim 提示（攔截行為不變，錯誤文字已加註此限制，後續可用更細的家族特徵收緊）。
   - 單一 block 的極簡測試 header（既有 `blocks.0` 測試夾具）不會被誤判。
   - 50-block（`blocks.0..49`）正常通過。
 - 觸發點：
   1. CLI：`python -m app.engine.tela_preflight --preset <preset.txt> --models <models/h3>`（或 `--serve` 先預檢再啟動）。
   2. `TelaServeManager.start()`／`ensure_running()`：在 spawn 任何 `tela serve` 子進程**之前**呼叫 `preflight_serve_profile(profile)`（支援 `--preset` 與 `--checkpoint` 兩種 profile；經 `asyncio.to_thread` 讀 header，不阻塞 event loop，`await` 後會再檢查停止代次）。
-  - **serve 預檢是 fail-open（只擋確認的問題）**：只有確認的 trim／缺主 block 佈局（`trim_checkpoint_unsupported`）或明確識別的 Comfy H3 模型族不相容（`incompatible_model_family` 且 `actual_family` 是 `h3-comfy-ref2va-v2`／`h3-comfy-unknown`）才拒絕啟動。preset／checkpoint 找不到、preset 格式錯誤（`invalid_preset`）、header 損壞／非 safetensors（例如 `.gguf`）、無法讀取、或 `unknown` family 都回傳 `None` 放行，交給 tela 自己報錯。這避免預檢把本來會自行報錯的輸入變成新的啟動阻擋。
+  - **serve 預檢是 fail-open（只擋確認的問題）**：只有確認的 trim／缺主 block 佈局（`trim_checkpoint_unsupported`；tela layout 的 `blocks.0..49` 缺失，或已識別 Comfy H3 家族 `h3-comfy-ref2va-v2`／`h3-comfy-unknown` 的連續 4–49 blocks trim）或明確識別的 Comfy H3 模型族不相容（`incompatible_model_family` 且 `actual_family` 是 `h3-comfy-ref2va-v2`／`h3-comfy-unknown`）才拒絕啟動。preset／checkpoint 找不到、preset 格式錯誤（`invalid_preset`）、header 損壞／非 safetensors（例如 `.gguf`）、無法讀取、或 `unknown` family（**即使 header 有 4–49 個連續裸 `blocks.N`**，也不會被當成 trim）都回傳 `None` 放行，交給 tela 自己報錯。這避免預檢把本來會自行報錯的輸入變成新的啟動阻擋。
   - **逃生開關**：設 `TELA_SERVE_PREFLIGHT=0`（也接受 `off`／`false`／`no`／`disable`／`disabled`；可放在後端環境、serve `_base_env` 或 profile `env`）可完全略過 serve 預檢，日誌記 `[serve] preflight disabled via TELA_SERVE_PREFLIGHT`。誤判時不必改程式碼即可啟動 serve。
   - 預檢邊界：目前只涵蓋 `TelaServeManager`（`POST /api/v1/engines/tela/serve/start` 與 `TELA_SERVE_*` 預設 profile）及 `python -m app.engine.tela_preflight` CLI。legacy `tela render`（`TelaCliAdapter`）、`/v1/videos` 請求級的 `checkpoint` 欄位、以及 Windows `.ps1` 直接執行 `tela.exe serve` 不經過這個後端關卡。
 - 失敗代碼：`trim_checkpoint_unsupported`。錯誤本文（中文）包含：checkpoint 與 preset 名稱、實際 block 數（例如 `42 个主 blocks`）、範圍 `blocks.0..41`、tela 預期 `50-block`／`blocks.0..49`、缺少 `blocks.42`、原引擎錯誤 `no tensor blocks.42`、替代 checkpoint（`minimax_h3_fl2va_pruned_int8_convrot.safetensors`／`minimax_h3_ref2va_pruned_int8_convrot.safetensors`），以及「tela 0.5.20 沒有 trim/block-count 參數」。
@@ -49,7 +49,7 @@
 
 ### 1.3 測試
 
-- `backend/tests/test_engine_tela_preflight.py`：用最小 fake safetensors header 建 42-block（含 `adaln_t_table`、`token_refiner.blocks.0/1` 干擾項）、缺中間 block（缺 `blocks.7`）、沒有 adaln 的 trim 與 50-block checkpoint，驗證 trim／缺塊偵測、CLI `--serve` 閘門不呼叫 runner、checkpoint-only profile、缺檔／損壞頭／`.gguf`／unknown family／invalid preset fail-open。
+- `backend/tests/test_engine_tela_preflight.py`：用最小 fake safetensors header 建 42-block（含 `adaln_t_table`、`token_refiner.blocks.0/1` 干擾項）、缺中間 block（缺 `blocks.7`）、沒有 adaln 的 Comfy H3 trim（`h3-comfy-unknown`／`h3-comfy-ref2va-v2`）與 50-block checkpoint，驗證 trim／缺塊偵測、CLI `--serve` 閘門不呼叫 runner、checkpoint-only profile、缺檔／損壞頭／`.gguf`／unknown family／invalid preset fail-open；#75 另外驗證 `unknown` family 的 4／42／49 個連續裸 `blocks.N` 不會被當成 trim（serve 預檢回 `None` 放行），以及 `h3-comfy-unknown` trim 錯誤文字含家族兜底說明。
 - `backend/tests/test_tela_serve.py`：`TelaServeManager.start()` 對 42-block trim 在 spawn 前拋 `TelaServeError(code="trim_checkpoint_unsupported", status=422, retryable=False)`，`spawn` 呼叫次數 0、狀態 `failed`、`last_error` 有中文訊息、`explanation`、hints、preflight 欄位；50-block 正常啟動；損壞頭／unknown family／invalid preset 放行；`TELA_SERVE_PREFLIGHT=0`／profile env 逃生開關與預檢函式拋異常時放行。
 - `backend/tests/test_generation_serve_api.py`：`POST /engines/tela/serve/start` 背景啟動後輪詢到 `failed`，`last_error` 與 logs 都有 trim 診斷，`procs==[]`。
 - `backend/tests/test_tela_messages.py`：`no tensor blocks.42` 與預檢中文錯誤都命中 `trim_checkpoint_unsupported`，formatter 抽出 `blocks.42` 與 `42 个主 blocks`。

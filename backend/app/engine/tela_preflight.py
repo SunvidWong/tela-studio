@@ -386,13 +386,16 @@ def _checkpoint_diagnosis(
     if family == EXPECTED_FAMILY:
         missing_block = detect_missing_block(block_indices)
     elif (
-        len(block_indices) >= MIN_TRIM_BLOCK_EVIDENCE
+        family in (FAMILY_COMFY_REF2VA_V2, FAMILY_COMFY_UNKNOWN)
+        and len(block_indices) >= MIN_TRIM_BLOCK_EVIDENCE
         and contiguous_from_zero
         and len(block_indices) < EXPECTED_H3_BLOCKS
     ):
-        # A trim checkpoint from another H3 family may lack adaln_t_table;
-        # report the trim block layout before the family mismatch so the
-        # guidance is about the 42-block trim model instead of ref2va/adaln.
+        # A trim checkpoint from a recognised Comfy H3 family may lack
+        # adaln_t_table; report the trim block layout before the family
+        # mismatch so the guidance is about the 42-block trim model instead
+        # of ref2va/adaln.  Unknown families fail open: only tela layouts and
+        # recognised Comfy H3 families get trim/missing-block diagnostics.
         missing_block = len(block_indices)
     actual_detail_parts = [f"{header.tensor_count} tensors"]
     actual_detail_parts.append(
@@ -415,6 +418,15 @@ def _checkpoint_diagnosis(
             block_count=len(block_indices),
             missing_block=missing_block,
         )
+        if family == FAMILY_COMFY_UNKNOWN:
+            # ``h3-comfy-unknown`` is only the generic ``model.diffusion_model.*``
+            # fallback (it does not prove H3); keep the trim guidance but flag
+            # that a non-H3 Comfy DiT with a matching block layout lands here.
+            error += (
+                "（注意：family 'h3-comfy-unknown' 只是 "
+                "`model.diffusion_model.*` 前缀的兜底，不一定是 H3；非 H3 的 "
+                "Comfy DiT 若剛好是這種連續 block 佈局，也會收到同樣的 trim 提示。）"
+            )
         explanation = explain(error)
         hints = tuple(explanation.hints) if explanation.known else ()
         return PreflightResult(

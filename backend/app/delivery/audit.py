@@ -382,6 +382,7 @@ def build_episode_audit(
             db,
             tracks_from_row(target_row["tracks_json"]) if target_row is not None else [],
             episode_id=episode_id,
+            policy=col(series, "audio_policy", "native") or "native",
         )
     )
     subtitles = latest_subtitle_summary(db, episode_id)

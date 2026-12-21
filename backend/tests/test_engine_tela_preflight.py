@@ -13,6 +13,7 @@ from app.engine.tela_preflight import (
     EXPECTED_FAMILY,
     EXPECTED_H3_BLOCKS,
     FAMILY_COMFY_REF2VA_V2,
+    FAMILY_COMFY_UNKNOWN,
     build_serve_command,
     classify_h3_model_family,
     collect_block_indices,
@@ -229,12 +230,12 @@ def test_preflight_rejects_missing_middle_block_and_trim_without_adaln(tmp_path)
     assert "主 blocks 不完整" in error
     assert "blocks.7" in error and "no tensor blocks.7" in error
 
-    # A trim checkpoint from another H3 family without adaln_t_table must
-    # report the trim layout instead of the generic incompatible family hint.
+    # A trim checkpoint from a recognised Comfy H3 family without adaln_t_table
+    # must report the trim layout instead of the generic incompatible family hint.
     no_adaln = _write_safetensors(
         models / "diffusion_models" / "trim-no-adaln.safetensors",
         [
-            f"blocks.{index}.attn.qkv_proj.weight_scale"
+            f"model.diffusion_model.blocks.{index}.attn.qkv_proj.weight_scale"
             for index in range(42)
         ],
     )
@@ -244,10 +245,49 @@ def test_preflight_rejects_missing_middle_block_and_trim_without_adaln(tmp_path)
     )
     assert trim_result.ok is False
     assert trim_result.code == "trim_checkpoint_unsupported"
-    assert trim_result.actual_family == "unknown"
+    assert trim_result.actual_family == FAMILY_COMFY_UNKNOWN
     assert trim_result.block_count == 42
     assert trim_result.missing_block == 42
     assert "no tensor blocks.42" in (trim_result.error or "")
+    assert "h3-comfy-unknown" in (trim_result.error or "")
+    assert "兜底" in (trim_result.error or "")
+
+
+@pytest.mark.parametrize("block_count", [4, 42, 49])
+def test_preflight_unknown_family_contiguous_bare_blocks_fails_open(
+    tmp_path, block_count
+):
+    models = _models(tmp_path)
+    unknown = _write_safetensors(
+        models / "diffusion_models" / f"unknown-{block_count}-blocks.safetensors",
+        [
+            f"blocks.{index}.attn.qkv_proj.weight_scale"
+            for index in range(block_count)
+        ]
+        + ["final_layer.weight"],
+    )
+    preset = _preset(tmp_path / f"unknown-{block_count}.txt", unknown.name)
+
+    # CLI preset diagnosis does not misclassify the unknown family as a trim
+    # checkpoint; it falls through to the generic family mismatch.
+    result = preflight_preset(preset, models_dir=models)
+    assert result.ok is False
+    assert result.code == "incompatible_model_family"
+    assert result.actual_family == "unknown"
+    assert result.block_count == block_count
+    assert result.missing_block is None
+    assert "trim checkpoint" not in (result.error or "")
+
+    # Serve preflight is fail-open for unknown families: the manager lets the
+    # engine report the incompatibility instead of blocking the spawn.
+    serve_result = preflight_serve_profile(
+        _serve_profile(preset=str(preset), models_dir=models)
+    )
+    assert serve_result is None
+    checkpoint_result = preflight_serve_profile(
+        _serve_profile(checkpoint=unknown.name, models_dir=models)
+    )
+    assert checkpoint_result is None
 
 
 def test_preflight_serve_profile_checkpoint_mode_and_missing_files(tmp_path):
@@ -411,6 +451,26 @@ def test_preflight_rejects_incompatible_comfy_ref2va_v2_family(tmp_path):
     assert checkpoint.name in error
     assert "time_embedder" in error and "adaln_t_table" in error
     assert COMPATIBLE_PRESET_HINT in error
+
+
+def test_preflight_rejects_trim_for_recognised_comfy_ref2va_v2_family(tmp_path):
+    models = _models(tmp_path)
+    checkpoint = _write_safetensors(
+        models / "diffusion_models" / "comfy-trim-ref2va-v2.safetensors",
+        ["model.diffusion_model.time_embedder.weight"]
+        + [
+            f"model.diffusion_model.blocks.{index}.adaln_proj.linear.weight_scale"
+            for index in range(42)
+        ],
+    )
+    preset = _preset(tmp_path / "comfy-trim.txt", checkpoint.name)
+    result = preflight_preset(preset, models_dir=models)
+    assert result.ok is False
+    assert result.code == "trim_checkpoint_unsupported"
+    assert result.actual_family == FAMILY_COMFY_REF2VA_V2
+    assert result.block_count == 42
+    assert result.missing_block == 42
+    assert "no tensor blocks.42" in (result.error or "")
 
 
 def test_preflight_missing_checkpoint_preset_and_invalid_header(tmp_path):
