@@ -386,13 +386,16 @@ def _checkpoint_diagnosis(
     if family == EXPECTED_FAMILY:
         missing_block = detect_missing_block(block_indices)
     elif (
-        len(block_indices) >= MIN_TRIM_BLOCK_EVIDENCE
+        family in (FAMILY_COMFY_REF2VA_V2, FAMILY_COMFY_UNKNOWN)
+        and len(block_indices) >= MIN_TRIM_BLOCK_EVIDENCE
         and contiguous_from_zero
         and len(block_indices) < EXPECTED_H3_BLOCKS
     ):
-        # A trim checkpoint from another H3 family may lack adaln_t_table;
-        # report the trim block layout before the family mismatch so the
-        # guidance is about the 42-block trim model instead of ref2va/adaln.
+        # A trim checkpoint from a recognised Comfy H3 family may lack
+        # adaln_t_table; report the trim block layout before the family
+        # mismatch so the guidance is about the 42-block trim model instead
+        # of ref2va/adaln.  Unknown families fail open: only tela layouts and
+        # recognised Comfy H3 families get trim/missing-block diagnostics.
         missing_block = len(block_indices)
     actual_detail_parts = [f"{header.tensor_count} tensors"]
     actual_detail_parts.append(

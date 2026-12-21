@@ -252,20 +252,54 @@ def test_deliver_gate_license_unverified_and_voice_consent(dclient):
     assert ok.json()["license"]["assets_checked"] == 2
 
 
-def test_deliver_empty_audio_asset_table_passes_with_gate_note(dclient):
+def test_deliver_empty_audio_asset_table_strict_blocks_auto_passes_with_gate_note(
+    dclient,
+):
     seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
     m_file = make_file(dclient, "audio/m.wav", "music-bytes")
     cut = _deliver_ready(
         dclient,
-            tracks=[
-                {
-                    "type": "music",
-                    "asset_id": "m-missing-row",
-                    "version": 1,
-                    "path": m_file,
-                }
-            ],
+        tracks=[
+            {
+                "type": "music",
+                "asset_id": "m-missing-row",
+                "version": 1,
+                "path": m_file,
+            }
+        ],
     )
+
+    # Strict delivery may not skip audio license verification when audio is
+    # expected: 0 audio_asset rows is a blocking gate failure.
+    strict = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": cut["id"], "mode": "strict"},
+    )
+    assert strict.status_code == 409, strict.text
+    assert strict.json()["code"] == "delivery_gate_failed"
+    detail = strict.json()["details"]
+    assert detail["mode"] == "strict"
+    reason = next(
+        r for r in detail["reasons"] if r["gate"] == "audio_license"
+    )
+    assert reason["code"] == "license_skipped_no_assets"
+    assert reason["audio_expected_reason"] == "lanes:music"
+    gate = next(g for g in detail["gates"] if g["gate"] == "audio_license")
+    assert gate["passed"] is False
+    assert gate["detail"]["skipped_no_assets"] is True
+    assert gate["detail"]["strict_blocked"] is True
+    assert gate["detail"]["assets_checked"] == 0
+    assert gate["detail"]["assets_table_rows"] == 0
+    assert gate["detail"]["audio_expected"] is True
+    assert gate["detail"]["violations"][0]["code"] == "license_skipped_no_assets"
+    with dclient.app.state.db.connect() as db:
+        assert (
+            db.execute("SELECT COUNT(*) FROM delivery_receipt").fetchone()[0]
+            == 0
+        )
+
+    # Auto mode keeps the legacy pass-with-note contract, but marks explicitly
+    # that no audio assets were checked.
     response = dclient.post(
         f"{BASE}/episodes/{EP}/deliver", json={"cut_id": cut["id"]}
     )
@@ -274,8 +308,106 @@ def test_deliver_empty_audio_asset_table_passes_with_gate_note(dclient):
     assert license_info["passed"] is True
     assert license_info["assets_checked"] == 0
     assert license_info["assets_table_rows"] == 0
+    assert license_info["skipped_no_assets"] is True
+    assert license_info["audio_expected"] is True
+    assert license_info["audio_expected_reason"] == "lanes:music"
     assert "0 rows" in license_info["note"]
     assert license_info["unresolved"][0]["asset_id"] == "m-missing-row"
+
+
+def test_deliver_strict_blocks_no_tracks_when_episode_expects_audio(dclient):
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
+    cut = _deliver_ready(dclient)
+    strict = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": cut["id"], "mode": "strict"},
+    )
+    assert strict.status_code == 409, strict.text
+    detail = strict.json()["details"]
+    reason = next(
+        r for r in detail["reasons"] if r["gate"] == "audio_license"
+    )
+    assert reason["code"] == "license_skipped_no_assets"
+    assert reason["audio_expected_reason"] == "audio_policy:native"
+    gate = next(g for g in detail["gates"] if g["gate"] == "audio_license")
+    assert gate["passed"] is False
+    assert gate["detail"]["audio_expected"] is True
+    assert gate["detail"]["audio_expected_reason"] == "audio_policy:native"
+    assert gate["detail"]["skipped_no_assets"] is True
+    assert gate["detail"]["assets_table_rows"] == 0
+
+    auto = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver", json={"cut_id": cut["id"]}
+    )
+    assert auto.status_code == 200, auto.text
+    license_info = auto.json()["license"]
+    assert license_info["passed"] is True
+    assert license_info["skipped_no_assets"] is True
+    assert license_info["audio_expected"] is True
+    assert license_info["audio_expected_reason"] == "audio_policy:native"
+
+
+def test_deliver_strict_requires_all_referenced_track_assets_registered(dclient):
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
+    m_file = make_file(dclient, "audio/m.wav", "music-bytes")
+    # audio_asset has rows, but none matches the track referenced by the cut.
+    seed_audio_asset(dclient, "unrelated", license_status="verified")
+    cut = _deliver_ready(
+        dclient,
+        tracks=[
+            {
+                "type": "music",
+                "asset_id": "m-missing-row",
+                "version": 1,
+                "path": m_file,
+            }
+        ],
+    )
+    strict = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": cut["id"], "mode": "strict"},
+    )
+    assert strict.status_code == 409, strict.text
+    detail = strict.json()["details"]
+    reason = next(
+        r for r in detail["reasons"] if r["gate"] == "audio_license"
+    )
+    assert reason["code"] == "license_skipped_no_assets"
+    gate = next(g for g in detail["gates"] if g["gate"] == "audio_license")
+    assert gate["detail"]["assets_table_rows"] == 1
+    assert gate["detail"]["assets_checked"] == 0
+    assert gate["detail"]["unresolved"][0]["asset_id"] == "m-missing-row"
+
+    # One verified asset does not mask a second, unregistered lane.
+    d_file = make_file(dclient, "audio/d.wav", "dialogue-bytes")
+    seed_audio_asset(dclient, "d1", license_status="verified", type="dialogue")
+    partial_cut = _deliver_ready(
+        dclient,
+        tracks=[
+            {"type": "dialogue", "asset_id": "d1", "version": 1, "path": d_file},
+            {
+                "type": "music",
+                "asset_id": "m-missing-row",
+                "version": 1,
+                "path": m_file,
+            },
+        ],
+    )
+    partial = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": partial_cut["id"], "mode": "strict"},
+    )
+    assert partial.status_code == 409, partial.text
+    detail = partial.json()["details"]
+    reason = next(
+        r for r in detail["reasons"] if r["gate"] == "audio_license"
+    )
+    assert reason["code"] == "license_asset_unregistered"
+    assert reason["asset_id"] == "m-missing-row"
+    gate = next(g for g in detail["gates"] if g["gate"] == "audio_license")
+    assert gate["detail"]["assets_checked"] == 1
+    assert gate["detail"]["skipped_no_assets"] is False
+    assert gate["detail"]["strict_blocked"] is True
 
 
 def test_deliver_success_manifest_audit_checksums_event_replay(dclient):

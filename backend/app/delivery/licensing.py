@@ -20,6 +20,8 @@ BLOCKED_LICENSE = {
     "stale",
 }
 REVOKED_VOICE_STATUS = {"revoked", "expired", "stale"}
+AUDIO_POLICIES_EXPECTING_AUDIO = {"native", "native_music_off", "external_dub"}
+NON_NATIVE_AUDIO_TRACK_TYPES = {"dialogue", "music", "sfx"}
 
 
 def _asset_columns(db) -> set[str]:
@@ -79,8 +81,82 @@ def _voice_violation(db, asset: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def audio_expectation(
+    tracks: EpisodeTracks, policy: str | None
+) -> tuple[bool, str]:
+    """Return ``(audio_expected, reason)`` for an episode delivery.
+
+    Any explicit audio lane (native or dialogue/music/sfx) means audio is
+    expected.  A cut with no lanes still expects audio when the series
+    ``audio_policy`` is one of the known audio policies (native,
+    native_music_off, external_dub), because the delivered video still
+    carries an audio bed that must be licensed/verified in strict mode.
+    """
+
+    lane_types = {ref.type.value for ref in tracks}
+    non_native = sorted(lane_types & NON_NATIVE_AUDIO_TRACK_TYPES)
+    if non_native:
+        return True, f"lanes:{','.join(non_native)}"
+    if lane_types:
+        return True, f"lanes:{','.join(sorted(lane_types))}"
+    normalized_policy = str(policy or "").strip().lower()
+    if normalized_policy in AUDIO_POLICIES_EXPECTING_AUDIO:
+        return True, f"audio_policy:{normalized_policy}"
+    return False, "no_audio_expected"
+
+
+def strict_audio_license_violations(
+    result: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Strict-mode violations for a license gate result.
+
+    ``evaluate_license_gate`` keeps the legacy auto-mode contract (0 unknown
+    rows pass with an explanatory note).  Strict delivery may not skip
+    verification when audio is expected: 0 checked assets or unresolved track
+    references become blocking violations.
+    """
+
+    if not result.get("passed"):
+        return []
+    if not result.get("audio_expected"):
+        return []
+    checked = int(result.get("assets_checked") or 0)
+    if checked == 0:
+        return [
+            {
+                "code": "license_skipped_no_assets",
+                "message": (
+                    "strict delivery requires audio license verification, but 0 audio "
+                    "assets were checked (no audio_asset rows matched this cut); "
+                    "register and verify the audio assets or use mode=auto"
+                ),
+                "assets_table_rows": int(result.get("assets_table_rows") or 0),
+                "audio_expected_reason": result.get("audio_expected_reason"),
+                "skipped_no_assets": True,
+            }
+        ]
+    violations: list[dict[str, Any]] = []
+    for item in result.get("unresolved") or []:
+        violations.append(
+            {
+                "code": "license_asset_unregistered",
+                "asset_id": item.get("asset_id"),
+                "track_type": item.get("track_type"),
+                "message": (
+                    f"audio asset {item.get('asset_id')!r} referenced by the cut has "
+                    "no audio_asset row; strict delivery requires verified audio assets"
+                ),
+            }
+        )
+    return violations
+
+
 def evaluate_license_gate(
-    db, tracks: EpisodeTracks, *, episode_id: str | None = None
+    db,
+    tracks: EpisodeTracks,
+    *,
+    episode_id: str | None = None,
+    policy: str | None = None,
 ) -> dict[str, Any]:
     total_rows = db.execute("SELECT COUNT(*) FROM audio_asset").fetchone()[0]
     columns = _asset_columns(db)
@@ -88,6 +164,19 @@ def evaluate_license_gate(
     unresolved: list[dict[str, Any]] = []
     violations: list[dict[str, Any]] = []
     seen_asset_ids: set[str] = set()
+
+    if policy is None and episode_id:
+        try:
+            episode_row = db.execute(
+                """SELECT s.audio_policy AS audio_policy
+                   FROM episode e JOIN series s ON s.id=e.series_id
+                   WHERE e.id=?""",
+                (episode_id,),
+            ).fetchone()
+        except Exception:  # pragma: no cover - schema tolerant
+            episode_row = None
+        if episode_row is not None:
+            policy = episode_row["audio_policy"]
 
     def inspect(ref, row, track_type=None):
         asset_id = row["id"] if row is not None else ref.asset_id
@@ -158,10 +247,14 @@ def evaluate_license_gate(
         note = "none of the referenced track asset_ids exist in audio_asset; 0 assets checked"
     else:
         note = f"{len(assets)} audio asset(s) checked"
+    audio_expected, audio_expected_reason = audio_expectation(tracks, policy)
     return {
         "passed": not violations,
         "assets_checked": len(assets),
         "assets_table_rows": int(total_rows),
+        "skipped_no_assets": len(assets) == 0,
+        "audio_expected": audio_expected,
+        "audio_expected_reason": audio_expected_reason,
         "assets": assets,
         "unresolved": unresolved,
         "violations": violations,

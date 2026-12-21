@@ -34,7 +34,7 @@ from ..core.errors import Error
 from .assemble import create_assemble_plan
 from .audit import build_episode_audit, verify_delivered_checksums
 from .ffmpeg_runner import resolve_runner
-from .licensing import evaluate_license_gate
+from .licensing import evaluate_license_gate, strict_audio_license_violations
 from .media_ops import burn_subtitles, extract_audio, media_summary
 from .metadata_flow import (
     embed_artifact_metadata,
@@ -629,19 +629,30 @@ def deliver_episode(
     else:
         _gate(gates, "q3_review", True, q3)
 
-    license_result = evaluate_license_gate(db, tracks, episode_id=episode_id)
+    license_result = evaluate_license_gate(
+        db, tracks, episode_id=episode_id, policy=policy
+    )
+    if body.mode == "strict" and license_result.get("passed"):
+        strict_violations = strict_audio_license_violations(license_result)
+        if strict_violations:
+            license_result["passed"] = False
+            license_result["violations"] = list(strict_violations)
+            license_result["strict_blocked"] = True
     if not license_result.get("passed"):
         _gate(gates, "audio_license", False, license_result)
         for violation in license_result.get("violations") or []:
-            reasons.append(
-                {
-                    "gate": "audio_license",
-                    "code": violation.get("code", "license_unverified"),
-                    "message": violation.get("message"),
-                    "asset_id": violation.get("asset_id"),
-                    "license_status": violation.get("license_status"),
-                }
-            )
+            reason = {
+                "gate": "audio_license",
+                "code": violation.get("code", "license_unverified"),
+                "message": violation.get("message"),
+                "asset_id": violation.get("asset_id"),
+                "license_status": violation.get("license_status"),
+            }
+            if violation.get("track_type"):
+                reason["track_type"] = violation["track_type"]
+            if violation.get("audio_expected_reason"):
+                reason["audio_expected_reason"] = violation["audio_expected_reason"]
+            reasons.append(reason)
     else:
         _gate(gates, "audio_license", True, license_result)
 
@@ -653,6 +664,7 @@ def deliver_episode(
             reasons=reasons,
             cut_id=cut_id,
             cut_version=cut_version,
+            mode=body.mode,
         )
 
     existing = db.execute(

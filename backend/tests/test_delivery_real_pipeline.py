@@ -655,6 +655,12 @@ def test_deliver_include_stems_false_omits_stems_and_persists_note(dclient):
         "force_reassemble": False,
         "note": "video only",
     }
+    license_info = body["license"]
+    assert license_info["passed"] is True
+    assert license_info["skipped_no_assets"] is False
+    assert license_info["audio_expected"] is True
+    assert license_info["assets_checked"] == 2
+    assert license_info["assets_table_rows"] == 2
     deliverables = body["deliverables"]
     assert deliverables["stems"] == []
     delivery_dir = Path(deliverables["manifest"]["path"]).parent
@@ -759,9 +765,16 @@ def test_deliver_reuses_assembled_artifact_and_detects_checksum_drift(dclient):
 
 def test_deliver_strict_vs_auto_with_missing_and_undecodable_media(dclient):
     require_ffmpeg(dclient.tmp_path)
+    # Register a verified audio lane so the strict audio_license gate is
+    # satisfied and these cases still exercise materialization failures.
+    dialogue = make_wav(dclient, "audio/d1.wav")
+    seed_audio_asset(dclient, "d1", license_status="verified", type="dialogue")
+    tracks = [
+        {"type": "dialogue", "asset_id": "d1", "version": 1, "path": dialogue}
+    ]
     # 1) Missing render file -> hard failure in both modes (never faked).
     seed_render(dclient, "r1", path=str(dclient.tmp_path / "clips" / "missing.mp4"))
-    cut = create_approved_cut(dclient, ("r1",))
+    cut = create_approved_cut(dclient, ("r1",), tracks=tracks)
     add_review(dclient, cut["id"], cut["version"], verdict="pass", reviewer="alice")
     for mode in ("auto", "strict"):
         response = dclient.post(
@@ -784,7 +797,7 @@ def test_deliver_strict_vs_auto_with_missing_and_undecodable_media(dclient):
     #    strict refuses.
     dummy = make_file(dclient, "clips/dummy.mp4", "definitely not a video")
     seed_render(dclient, "r1", path=dummy)
-    cut2 = create_approved_cut(dclient, ("r1",))
+    cut2 = create_approved_cut(dclient, ("r1",), tracks=tracks)
     add_review(dclient, cut2["id"], cut2["version"], verdict="pass", reviewer="alice")
     strict = dclient.post(
         f"{BASE}/episodes/{EP}/deliver",
