@@ -65,6 +65,7 @@ from .repo import (
     series_row,
     tracks_from_row,
 )
+from .resolve_bridge import resolve_bridge_block
 from .reviews_bridge import collect_review_summary
 from .storage import (
     atomic_write_text,
@@ -529,6 +530,26 @@ def _materialize(
     return result
 
 
+
+
+def _latest_export_sha(
+    db, episode_id: str, cut_id: str, cut_version: int, fmt: str = "fcpxml"
+) -> str | None:
+    """Latest exported artifact sha for this cut/version (for bridge receipt binding)."""
+
+    rows = list_artifact_rows(db, episode_id, kinds=(fmt,))
+    for row in rows:
+        item = artifact_row_to_dict(row)
+        metadata = item.get("metadata") or {}
+        if metadata.get("cut_id") != cut_id:
+            continue
+        if int(metadata.get("cut_version") or 0) != int(cut_version):
+            continue
+        if item.get("sha256"):
+            return item["sha256"]
+    return None
+
+
 def deliver_episode(
     db,
     settings,
@@ -785,6 +806,16 @@ def deliver_episode(
                 ),
             )
         response["idempotent_replay"] = True
+        response["resolve_bridge"] = resolve_bridge_block(
+            settings,
+            db,
+            episode_id,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            fmt="fcpxml",
+            export_sha256=_latest_export_sha(db, episode_id, cut_id, cut_version),
+            require_export_sha=True,
+        )
         return response
 
     strict = body.mode == "strict"
@@ -1967,6 +1998,16 @@ def deliver_episode(
         },
         "manifest": manifest_data,
         "audit_report": audit_report,
+        "resolve_bridge": resolve_bridge_block(
+            settings,
+            db,
+            episode_id,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            fmt="fcpxml",
+            export_sha256=_latest_export_sha(db, episode_id, cut_id, cut_version),
+            require_export_sha=True,
+        ),
         "events": [{"type": "episode.delivered", "cursor": event_cursor}],
     }
     db.execute(

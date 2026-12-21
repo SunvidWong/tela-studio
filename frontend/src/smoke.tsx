@@ -237,7 +237,7 @@ export async function runSmoke(): Promise<{
     const exportDoc = await api.resolveExport('EP07', 'fcpxml', { force: true });
     check(exportDoc.validation.passed === true && exportDoc.content.length > 0, 'mock resolve export fcpxml');
     const edlDoc = await api.resolveExport('EP07', 'edl');
-    check(edlDoc.format === 'edl' && edlDoc.resolve_bridge.status === 'planned', 'mock resolve export edl');
+    check(edlDoc.format === 'edl' && edlDoc.resolve_bridge.status === 'available_needs_resolve', 'mock resolve export edl');
     const artifacts = await api.listArtifacts('EP07', 'srt');
     check(artifacts.count === artifacts.artifacts.length, 'mock artifacts list');
     const artifact = await api.getArtifact('EP07', 'art_mock_srt');

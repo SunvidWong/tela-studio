@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator
 
 TrackTypeName = Literal["native", "dialogue", "music", "sfx"]
+_RESOLVE_NAME_RE = re.compile(r"^[\w .\-()]+$")
 
 
 def _strip(value: Any) -> Any:
@@ -263,3 +265,33 @@ class DeliverRequest(BaseModel):
     # Optional fit override (``auto`` aspect-aware / ``pad`` letterbox /
     # ``crop`` fill / ``stretch``).
     fit: Literal["auto", "pad", "crop", "stretch"] | None = None
+
+
+class ResolveBridgeRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    cut_id: str | None = None
+    format: Literal["fcpxml", "edl"] = "fcpxml"
+    force: bool = False
+    project_name: str | None = Field(default=None, max_length=120)
+    timeline_name: str | None = Field(default=None, max_length=120)
+    include_subtitles: bool = True
+    srt_path: str | None = Field(default=None, max_length=1024)
+    include_subtitle_track: bool = False
+    launch_nogui: bool = False
+    stop_resolve: bool = False
+    delete_project: bool = False
+
+    @field_validator("project_name", "timeline_name")
+    @classmethod
+    def _clean_resolve_name(cls, value):
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        if len(text) > 120 or text.startswith("-") or not _RESOLVE_NAME_RE.fullmatch(text):
+            raise ValueError(
+                "name must be <=120 chars using letters/digits/underscore/space/.-()/CJK, not starting with '-'"
+            )
+        return text

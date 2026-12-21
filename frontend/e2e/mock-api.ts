@@ -2292,7 +2292,7 @@ export class MockTelaApi {
               clips: [{ name: 'EP07-01', path: 'clips/clip01.mp4', offset_frames: 0, effective_frames: 294 }],
               tracks: [{ track_type: 'music', asset_id: 'music_colors_v2', version: 2, path: '' }],
             },
-            resolve_bridge: { status: 'planned', note: 'Resolve Bridge is planned.' },
+            resolve_bridge: { status: 'available_needs_resolve', note: 'Resolve Bridge script is implemented; DaVinci Resolve is not installed/configured on this host.', verified: false, last_receipt: null },
             generated_at: T2,
           });
         }

@@ -1306,7 +1306,26 @@ export interface ResolveExportOut {
       path: string;
     }>;
   };
-  resolve_bridge: { status: string; note: string };
+  resolve_bridge: {
+    status: string;
+    note: string;
+    script?: string;
+    script_exists?: boolean;
+    installed?: boolean;
+    install_dir?: string | null;
+    verified?: boolean;
+    last_receipt?: {
+      artifact_id: string;
+      url: string;
+      path: string | null;
+      status: string;
+      ok: boolean;
+      project?: Record<string, unknown> | null;
+      timeline?: Record<string, unknown> | null;
+      generated_at?: string | null;
+    } | null;
+    [key: string]: unknown;
+  };
   generated_at: string | null;
 }
 

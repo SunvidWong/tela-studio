@@ -7,7 +7,7 @@ CI 的正式定義在 `.github/workflows/ci.yml`；本目錄放本機等效指�
 
 | Job | Runner | 內容 |
 | --- | --- | --- |
-| `backend` | ubuntu-latest（Python 3.12） | `cd backend`、`python -m pip install -e ".[mcp,test]"`、`python -m ruff check .`（gating lint）、`python -m compileall -q app tests`、`python -m pytest -q` |
+| `backend` | ubuntu-latest（Python 3.12） | `cd backend`、`python -m pip install -e ".[mcp,test]"`、`python -m ruff check . ../scripts/adapters ../scripts/resolve`（gating lint）、`python -m compileall -q app tests ../scripts/adapters ../scripts/resolve`、`python -m pytest -q` |
 | `frontend` | ubuntu-latest（Node 22） | `cd frontend`、`npm ci`、`npm run build`（先 `tsc --noEmit` 再 `vite build`） |
 | `detect-windows-scripts` | ubuntu-latest | 檢查 `scripts/windows` 是否已有追蹤的 `*.ps1`／`*.psm1`，輸出 `has_scripts` |
 | `windows-scripts` | windows-latest（條件執行） | 以 `[System.Management.Automation.Language.Parser]::ParseFile` 解析 `scripts/windows` 的 PowerShell 語法，並用 `scripts/ci/validate_yaml.py` 檢查 YAML；僅當 `detect-windows-scripts` 找到 PowerShell 檔才跑 |
@@ -33,8 +33,8 @@ scripts/ci/run_frontend_build.sh
 ```bash
 cd backend
 python -m pip install -e ".[mcp,test]"
-python -m ruff check .
-python -m compileall -q app tests
+python -m ruff check . ../scripts/adapters ../scripts/resolve
+python -m compileall -q app tests ../scripts/adapters ../scripts/resolve
 python -m pytest -q
 ```
 
