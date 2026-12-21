@@ -30,9 +30,11 @@
 | `M0-CLEANUP-REPORT.md` | 上述收尾執行的盤點、備份路徑/manifest、清理清單、PATH 前後與新 session 解析結果、C: free 前後、allowlist/保留項目、回溯方式（不含敏感內容）。 |
 | `deploy-app.ps1` | 把原始碼封存檔（zip／tar／tar.gz／tgz）或目錄安全部署到 `<tela-root>\app`：解壓到 `<tela-root>\temp\deploy-app-*`、驗證（`backend\pyproject.toml` marker、無路徑穿越）、保留 `.venv` 更新 `app`、寫 `app\deploy.json`；參數見 `README-deploy.md`（`-Source`、`-Target`、`-Root`、`-CommitSha`、`-Branch`、`-Preserve`、`-WhatIf` 等）。 |
 | `README-deploy.md` | `deploy-app.ps1` 的部署說明、封存檔格式與部署後驗證步驟。 |
+| `backup-tela-workbench.ps1` | 每日備份 `<tela-root>` 關鍵資料到 `<backup-root>\<tela-root>\<yyyyMMdd-HHmmss>\`（`studio.db` SQLite 在線快照、`config`／`secrets`／`skills`／`app\deploy.json`／模型 manifest；**不抄** models 權重／tools／cache／logs）：每日一次（`-Force` 可強制）、保留天數 `-RetentionDays`（預設 14，`TELA_BACKUP_RETENTION_DAYS`）＋keep-min `-KeepMin`（預設 3，`TELA_BACKUP_KEEP_MIN`）、總量上限 `-MaxTotalBytes`（預設 2 GiB，`TELA_BACKUP_MAX_TOTAL_BYTES`）、單實例鎖、BackupRoot 防呆（拒盤根／源根及其祖先／子路徑）、ACL 收緊（精確 user／SYSTEM／Administrators）、還原驗證（原地 SHA 比對、只把 studio.db 複製到 3-principal temp 跑 `PRAGMA integrity_check`／quick_check、清理失敗記錄）、回執寫 `logs\backups\backup-<stamp>.json`；`-VerifyOnly` 可只驗證既有備份；B: 不存在回退同卷 `<tela-root>\backups` 並標記 `completed_degraded`（除非 `-AllowLocalFallback`）；`-BackupRoot`／`TELA_BACKUP_ROOT` 可覆寫。排程與還原步驟見 `OPS-BACKUP-GPU-LOGS-REPORT.md`／`docs/OPERATIONS-P-WORKBENCH.md` §9.1。 |
 | `DEPLOY-VERIFY-W2.md`／`DEPLOY-VERIFY-FINAL.md` | 各次部署到 gpu-host 後的實際驗證紀錄（ruff／pytest／Job Object smoke／uvicorn smoke／前端 build／C: 掃描）；`DEPLOY-VERIFY-FINAL.md` 以最新節為準。 |
 | `REAL-SMOKE-REPORT.md` | W4 真機 smoke：真實 tela 首幀／短片、Ollama `qwen3-vl:8b` chat/vision、Whisper／cancel 修正與主機數字。 |
 | `TELA-0.5.20-PROBE.md` | tela 0.5.20 能力探測結果（CLI／doctor／serve 端點／環境變數／模型與 adapter 對齊結論）。 |
+| `OPS-BACKUP-GPU-LOGS-REPORT.md` | 本分支 Ops 三件（`GET /system/gpu` 即時指標、每日備份＋還原驗證腳本、backend／engine log rotation）的實作、env、排程、保留策略、還原步驟與 gpu-host 真機冒煙結果。 |
 
 > 註：`apply-owner-m0-decisions.ps1`（item 5）、`apply-owner-m0-final.ps1`（item 6）與 `apply-owner-m0-cleanup.ps1`（item 17 最終收尾）依 owner 授權，是會移除 C: 舊資料（先備份驗證才刪除）／停用舊背景排程／更新 Machine+User PATH 的例外（其餘 M0 腳本仍只唯讀 C:）；詳細結果與回溯見 `M0-DECISIONS-REPORT.md`、`M0-FINAL-REPORT.md`、`M0-CLEANUP-REPORT.md`。
 

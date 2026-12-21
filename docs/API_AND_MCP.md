@@ -2,7 +2,7 @@
 
 本文件以**實際程式碼**為準（`backend/app/main.py` 實際掛載的 routers 與各 `router.py`／`routes_*.py` 的路由定義），整理 REST `/api/v1` 端點、認證與 scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（`tela-studio`）與前端 live 模式。設計規格見 [`tela-h3-development-plan.md`](tela-h3-development-plan.md)；完成度與仍 mock 的範圍見 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md)。
 
-> 文件掃描基準：`origin/main` @ `e09a51e`（PR #49 驗收報告合併；**產品碼與部署提交仍為 `e682e0e`（PR #45）**；`e682e0e` 已含 PR #40–#45：M0 final、W4 consistency、W4 real smoke、deploy verify、W5 real adapters、M0 cleanup，以及 PR #32–#39；`e682e0e..main` 其後僅 docs 變更）。實際路由統計：166 個 (method, path)、133 個 OpenAPI paths（含重複掛載／別名；`/openapi.json` 在 `e682e0e` 部署驗證（`DEPLOY-VERIFY-FINAL.md` §W5）與 2026-12-20 驗收 Windows 重跑均實測 133 paths／166 個 method-path pairs）。本分支新增 tela serve 與報錯目錄 7 個端點後，`create_app().openapi()` 實測 **140 paths**（見 [`TELA_SERVE_AND_ERRORS.md`](TELA_SERVE_AND_ERRORS.md)）。若之後新增路由，以 `backend/app/**` 與 `/openapi.json` 為準。
+> 文件掃描基準：`origin/main` @ `e09a51e`（PR #49 驗收報告合併；**產品碼與部署提交仍為 `e682e0e`（PR #45）**；`e682e0e` 已含 PR #40–#45：M0 final、W4 consistency、W4 real smoke、deploy verify、W5 real adapters、M0 cleanup，以及 PR #32–#39；`e682e0e..main` 其後僅 docs 變更）。實際路由統計：166 個 (method, path)、133 個 OpenAPI paths（含重複掛載／別名；`/openapi.json` 在 `e682e0e` 部署驗證（`DEPLOY-VERIFY-FINAL.md` §W5）與 2026-12-20 驗收 Windows 重跑均實測 133 paths／166 個 method-path pairs）。本分支新增 tela serve 與報錯目錄 7 個端點後，`create_app().openapi()` 實測 **140 paths**（見 [`TELA_SERVE_AND_ERRORS.md`](TELA_SERVE_AND_ERRORS.md)）；Ops 分支再新增 `GET /system/gpu`（本機 `create_app().openapi()` 實測 143 paths）。若之後新增路由，以 `backend/app/**` 與 `/openapi.json` 為準。
 
 ## 1. 基本資訊
 
@@ -344,12 +344,13 @@
 | POST | `/assets/{asset_id}/license` | produce\|admin | 同上（別名路由） |
 | GET | `/system/disk` | read\|admin | 磁碟用量（`shutil.disk_usage`；`low_space` 門檻 `TELA_DISK_MIN_FREE_BYTES` 預設 5 GiB；失敗 503） |
 | GET | `/system/c-scan` | read\|admin | C: 掃描 baseline 摘要（只讀 `data_root` 下候選 JSON；找不到回 `status:"unknown"`、`scan_executed:false`；**永不執行掃描**） |
-| GET | `/system/backups` | read\|admin | 備份摘要（只掃 `data_root/logs` 深度 ≤2 的 `*backup*.json`；無則 `status:"none"`） |
+| GET | `/system/backups` | read\|admin | 備份摘要（只掃 `data_root/logs` 深度 ≤2 的 `*backup*.json`；無則 `status:"none"`；`scripts/windows/backup-tela-workbench.ps1` 的回執寫到 `logs/backups/backup-<stamp>.json` 會出現在此） |
+| GET | `/system/gpu` | read\|admin | GPU 即時使用率／顯存／溫度（唯讀 `nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits`；固定參數、`shell=False`、timeout（`TELA_GPU_METRICS_TIMEOUT` 預設 5s，clamp 0.5–30s）；1.5s TTL 快取＋全域鎖 singleflight（`TELA_GPU_METRICS_TTL` 預設 1.5s，0 停用）；找不到執行檔／macOS／逾時／非零退出／空輸出／解析錯誤皆回 `status:"unknown"`＋`reason`＋`gpus:[]` 不偽造；`TELA_NVIDIA_SMI` 可指定執行檔、`TELA_GPU_METRICS=off` 停用；回應含 `read_only:true`、`count`、`checked_at`；每卡 `index/name/utilization_percent/memory_used_mb/memory_total_mb/memory_used_percent/temperature_c`，`N/A` 轉 `null`） |
 | GET | `/gpu/leases` | read\|admin | GPU 租約列表（`state`／`job_type`／`active`／`limit`；`expired` 由時間推算；token 只回 `lease_token_present`） |
 
 > `GET /library/assets/{id}/thumb`／`content` 與 `GET /assets/...` 皆需 Bearer；檔名／路徑皆限制在 `data_root` 內並回 `X-Content-Type-Options: nosniff`。Library 上傳與模型註冊的 `path` 僅接受 `data_root` 內相對路徑（越界 422 `invalid_path`）。
 >
-> 作業系統層（M0 final／cleanup）已把 C: 掃描 baseline（`<tela-root>\config\zero-c-scan-baseline.json`，2026-12-20T09:14:53）、`config\c-write-allowlist.json`（28 entries）與 `logs\m0-final\`、`logs\m0-cleanup\` 產生在主機；API 仍只讀摘要、不執行掃描或備份（`GET /system/c-scan` 的 `scan_executed` 仍為 false）。
+> 作業系統層（M0 final／cleanup）已把 C: 掃描 baseline（`<tela-root>\config\zero-c-scan-baseline.json`，2026-12-20T09:14:53）、`config\c-write-allowlist.json`（28 entries）與 `logs\m0-final\`、`logs\m0-cleanup\` 產生在主機；API 仍只讀摘要、不執行掃描或備份（`GET /system/c-scan` 的 `scan_executed` 仍為 false；每日備份／還原驗證由 PowerShell 腳本 `scripts/windows/backup-tela-workbench.ps1` 執行，不是 HTTP 端點；`GET /system/gpu` 是唯讀即時硬體查詢，不經 DB、不寫檔）。
 
 ### 4.10 Admin：API keys／Agent 連線／Assets／Audit（`backend/app/admin_api/**`）
 
@@ -404,6 +405,9 @@
 | `TELA_WHISPER_CMD`／`TELA_WHISPER_TIMEOUT` | 無 | 外部 Whisper 相容 CLI；未設時字幕／台詞核對不偽造 transcript |
 | `TELA_FFMPEG`／`TELA_FFPROBE` | 無 | ffmpeg／ffprobe 路徑覆寫（搜尋順序：env → PATH → P: 工具目錄） |
 | `TELA_DISK_MIN_FREE_BYTES` | `5 GiB` | `GET /system/disk` 的 `low_space` 門檻 |
+| `TELA_GPU_METRICS`／`TELA_NVIDIA_SMI`／`TELA_GPU_METRICS_TIMEOUT`／`TELA_GPU_METRICS_TTL` | on／無／`5`／`1.5` | `GET /system/gpu`：是否啟用（`off`／`0`／`false` 停用）、`nvidia-smi` 執行檔覆寫、查詢逾時秒數（clamp 0.5–30s）、TTL 快取秒數（clamp 0–60s，0 停用） |
+| `TELA_LOG_ENABLED`／`TELA_LOG_DIR`／`TELA_LOG_LEVEL` | on／`<data_root>/logs`／`INFO` | 後端／引擎 rotating file logging：是否寫檔、日誌根目錄（後端 `backend\app.log`、引擎 `engine\tela-serve.log`）、級別 |
+| `TELA_LOG_ROTATION`／`TELA_LOG_MAX_BYTES`／`TELA_LOG_BACKUP_COUNT`／`TELA_LOG_RETENTION_DAYS` | `size`／`10485760`（10 MiB）／`5`／`14` | 輪替模式（`size` 或 `time` 每日午夜）；單檔大小門檻、保留輪替份數（1–100）、輪替檔最長保留天數（1–365，輪替時清理） |
 | `TELA_LIBRARY_UPLOAD_MAX_BYTES` | `25 MiB` | `POST /library/uploads` 大小上限（超過 413） |
 | `TELA_LIBRARY_MODEL_HASH_MAX_BYTES` | `32 MiB` | 模型註冊自動算 sha256 的檔案大小上限 |
 | `TELA_STUDIO_API_URL`（別名 `TELA_STUDIO_BASE_URL`）／`TELA_STUDIO_TOKEN`／`TELA_STUDIO_TIMEOUT` | `http://127.0.0.1:8000/api/v1`／無／`10` | **MCP server** 的後端 base URL（預設對齊 `Settings.port` 8000）／agent token／逾時（見 §6） |
@@ -501,7 +505,7 @@ tela-studio-mcp --transport stdio        # pyproject console script（安裝後�
 - **Vite dev proxy**（`frontend/vite.config.ts`）：`/api` 轉到 `VITE_BACKEND_TARGET` → `TELA_BACKEND_URL` → `http://127.0.0.1:${TELA_PORT || 8000}`；dev 同源免 CORS。
 - **CORS**：後端 `CORSMiddleware` allowlist 由 `TELA_CORS_ORIGINS` 解析（預設只允許 `http://localhost:5173` 與 `http://127.0.0.1:5173`）；`allow_headers`：`Authorization`、`Content-Type`、`Idempotency-Key`；`expose_headers`：僅 `X-Request-ID`（跨來源讀不到分頁 header，見 §3.5）。`admin` 端點經本機 proxy 可行，直接從其他主機連會 403。
 - **認證標頭**：所有 live 請求帶 `Authorization: Bearer <token>` 與自動產生的 `Idempotency-Key`；SSE 以 fetch stream（`streamTelaEvents()`，`since`、`timeout=25`、自動重連）實作，因 `EventSource` 不能帶 `Authorization`。
-- **live 未接／仍 mock 區塊**：參考 `frontend/README.md`「仍為 mock／後端待接」清單（例如多語言翻譯配音、A/B 盲審提交端點、備份執行／C: 掃描執行／GPU 即時使用率與租約申請、Webhook 等）。W5 後端真實 adapter 為可配置（預設 mock）：UI 依 `metadata.placeholder`／`trainer_adapter`／`evaluator.name` 等顯示 fake 徽章；若後端改用 http／command adapter 且回傳真實音檔／artifact（`placeholder=false`），UI 會顯示真實結果，無需改前端程式碼。
+- **live 未接／仍 mock 區塊**：參考 `frontend/README.md`「仍為 mock／後端待接」清單（例如多語言翻譯配音、A/B 盲審提交端點、備份執行 HTTP／C: 掃描執行／GPU 租約申請、Webhook 等；GPU 即時使用率已有後端 `GET /system/gpu`，前端頁面尚未接）。W5 後端真實 adapter 為可配置（預設 mock）：UI 依 `metadata.placeholder`／`trainer_adapter`／`evaluator.name` 等顯示 fake 徽章；若後端改用 http／command adapter 且回傳真實音檔／artifact（`placeholder=false`），UI 會顯示真實結果，無需改前端程式碼。
 
 ## 8. 安全注意事項
 

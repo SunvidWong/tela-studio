@@ -62,6 +62,7 @@ from app.core.paths import (
 from .tela_messages import TelaExplanation, error_detail, explain, explain_tail
 
 logger = logging.getLogger(__name__)
+engine_logger = logging.getLogger("tela.engine.serve")
 
 __all__ = [
     "DEFAULT_PORT",
@@ -1045,9 +1046,15 @@ def strip_ansi(text: str) -> str:
 class LogRing:
     """Bounded ring buffer for process output (ANSI-stripped, line-split)."""
 
-    def __init__(self, capacity: int = MAX_LOG_LINES, max_line_chars: int = MAX_LOG_LINE_CHARS) -> None:
+    def __init__(
+        self,
+        capacity: int = MAX_LOG_LINES,
+        max_line_chars: int = MAX_LOG_LINE_CHARS,
+        sink: Callable[[str], None] | None = None,
+    ) -> None:
         self.capacity = max(1, int(capacity))
         self.max_line_chars = max(1, int(max_line_chars))
+        self._sink = sink
         self._lines: deque[str] = deque(maxlen=self.capacity)
         self._partial = ""
         self._partial_truncated = False
@@ -1063,6 +1070,15 @@ class LogRing:
         if len(cleaned) > self.max_line_chars:
             cleaned = cleaned[: self.max_line_chars - 3] + "..."
         return cleaned
+
+    def _emit(self, lines: list[str]) -> None:
+        if self._sink is None:
+            return
+        for line in lines:
+            try:
+                self._sink(line)
+            except Exception:  # pragma: no cover - logging must never break serve
+                pass
 
     def feed(self, data: str | bytes) -> list[str]:
         if isinstance(data, bytes):
@@ -1089,22 +1105,26 @@ class LogRing:
                 self._appended += 1
                 fresh.append(line)
             self._partial_truncated = partial_truncated
-            return fresh
+        self._emit(fresh)
+        return fresh
 
     def flush(self) -> list[str]:
+        line: str | None = None
         with self._lock:
             rest, self._partial = self._partial, ""
-            if not rest.strip():
-                return []
-            if self._partial_truncated:
-                rest += "x"
-            self._partial_truncated = False
-            line = self._clean(rest)
-            if not line:
-                return []
-            self._lines.append(line)
-            self._appended += 1
-            return [line]
+            if rest.strip():
+                if self._partial_truncated:
+                    rest += "x"
+                self._partial_truncated = False
+                cleaned = self._clean(rest)
+                if cleaned:
+                    self._lines.append(cleaned)
+                    self._appended += 1
+                    line = cleaned
+        if line is None:
+            return []
+        self._emit([line])
+        return [line]
 
     def append_line(self, line: str) -> None:
         self.feed(f"{line}\n")
@@ -1463,6 +1483,7 @@ class TelaServeManager:
         data_root: str | os.PathLike[str] | None = None,
         anchor_root: str | os.PathLike[str] | None = None,
         preflight: Callable[[TelaServeProfile], Any] | None = None,
+        log_sink: Callable[[str], None] | None = None,
     ) -> None:
         self.executable = str(executable).strip() if executable else default_serve_executable()
         if default_profile is None:
@@ -1500,7 +1521,8 @@ class TelaServeManager:
         self._last_launch_argv: list[str] = []
         self._preflight = preflight
         self._notified_base_url: str | None = None
-        self._logs = LogRing(log_capacity)
+        self._log_sink = log_sink or self._persist_engine_log
+        self._logs = LogRing(log_capacity, sink=self._log_sink)
         self._state = ServeState.STOPPED
         self._proc: Any = None
         self._job_object: Any = None
@@ -1527,6 +1549,11 @@ class TelaServeManager:
         self._restarts = 0
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _persist_engine_log(self, line: str) -> None:
+        """Mirror redacted serve output into the rotating engine log file."""
+
+        engine_logger.info("%s", redact_text(line, self._secrets))
 
     def _diagnostics_ops(self) -> PathOps:
         if self._path_ops is not None:

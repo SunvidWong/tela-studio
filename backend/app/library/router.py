@@ -658,6 +658,11 @@ def system_backups(request: Request, user: OpsReader):
     return ops.backups_status(_data_root(request))
 
 
+@router.get("/system/gpu")
+def system_gpu(request: Request, user: OpsReader):
+    return ops.gpu_metrics(state=request.app.state)
+
+
 @router.get("/gpu/leases")
 def gpu_leases(
     request: Request,
