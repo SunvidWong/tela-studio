@@ -14,6 +14,7 @@ from .core.config import Settings, load_settings
 from .core.db import Database
 from .core.errors import install
 from .core.guards import build_env
+from .core.logging_config import configure_file_logging
 from .delivery import include_delivery_router
 from .generation import GenerationRuntime, generation_router
 from .library import include_library_router
@@ -92,6 +93,10 @@ def create_app(settings: Settings | None = None):
     @asynccontextmanager
     async def lifespan(app):
         build_env(settings.data_root, {})
+        logging_state = configure_file_logging(settings.data_root)
+        app.state.logging_state = logging_state
+        if logging_state.error:
+            logger.warning("file logging disabled: %s", logging_state.error)
         app.state.db.init()
         generation = app.state.generation
         generation.init()
@@ -128,6 +133,7 @@ def create_app(settings: Settings | None = None):
                     await task
                 app.state.event_cleanup_task = None
             await generation.shutdown()
+            logging_state.close()
 
     app = FastAPI(title="Tela Studio", lifespan=lifespan)
     app.state.settings = settings

@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,6 +48,23 @@ ALLOWLIST_KEYS = (
     "exclusions",
 )
 LATEST_TIME_KEYS = ("scanned_at", "created_at", "timestamp", "generated_at", "updated_at")
+
+GPU_QUERY_FIELDS = (
+    "index",
+    "name",
+    "utilization.gpu",
+    "memory.used",
+    "memory.total",
+    "temperature.gpu",
+)
+GPU_CSV_FORMAT = "csv,noheader,nounits"
+DEFAULT_GPU_METRICS_TIMEOUT = 5.0
+MIN_GPU_METRICS_TIMEOUT = 0.5
+MAX_GPU_METRICS_TIMEOUT = 30.0
+MAX_GPU_DETAIL_CHARS = 240
+NVIDIA_SMI_ENV = "TELA_NVIDIA_SMI"
+GPU_METRICS_TIMEOUT_ENV = "TELA_GPU_METRICS_TIMEOUT"
+GPU_METRICS_ENABLED_ENV = "TELA_GPU_METRICS"
 
 
 def _iso_from_epoch(value: float) -> str:
@@ -403,3 +422,198 @@ def gpu_leases(
         "active_count": counts["active"],
         "checked_at": now_iso(),
     }
+
+
+def _gpu_metrics_enabled() -> bool:
+    raw = os.getenv(GPU_METRICS_ENABLED_ENV)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("0", "false", "no", "off", "disabled")
+
+
+def _gpu_metrics_timeout(state=None) -> float:
+    override = getattr(state, "gpu_metrics_timeout", None)
+    if override is not None:
+        try:
+            value = float(override)
+        except (TypeError, ValueError):
+            value = None
+        if value is not None and value == value:
+            return min(MAX_GPU_METRICS_TIMEOUT, max(MIN_GPU_METRICS_TIMEOUT, value))
+    raw = os.getenv(GPU_METRICS_TIMEOUT_ENV)
+    if raw:
+        try:
+            value = float(raw.strip())
+        except ValueError:
+            value = None
+        if value is not None and value == value and value not in (float("inf"), float("-inf")):
+            return min(MAX_GPU_METRICS_TIMEOUT, max(MIN_GPU_METRICS_TIMEOUT, value))
+    return DEFAULT_GPU_METRICS_TIMEOUT
+
+
+def _find_nvidia_smi() -> str | None:
+    override = (os.getenv(NVIDIA_SMI_ENV) or "").strip()
+    if override:
+        return override
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    if os.name == "nt":
+        system_root = os.getenv("SystemRoot") or r"C:\Windows"
+        candidate = Path(system_root) / "System32" / "nvidia-smi.exe"
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            return None
+    return None
+
+
+def _parse_optional_number(raw: str) -> float | None:
+    text = raw.strip()
+    if not text or text.upper() in {"N/A", "[N/A]", "NA", "[NA]", "UNKNOWN", "[UNKNOWN]", "NOT SUPPORTED", "[NOT SUPPORTED]"}:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    return value
+
+
+def _first_line(text: str, limit: int = MAX_GPU_DETAIL_CHARS) -> str | None:
+    for line in text.splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            return cleaned[:limit]
+    return None
+
+
+def parse_gpu_csv(stdout: str) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Parse ``nvidia-smi --format=csv,noheader,nounits`` output.
+
+    Returns ``(gpus, error)``. Any malformed line fails the whole parse so we
+    never report partially fabricated GPU readings.
+    """
+
+    gpus: list[dict[str, Any]] = []
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    for line in lines:
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) != len(GPU_QUERY_FIELDS):
+            return None, f"expected {len(GPU_QUERY_FIELDS)} columns, got {len(parts)}"
+        try:
+            index = int(parts[0])
+        except ValueError:
+            return None, "invalid index"
+        name = parts[1]
+        if not name:
+            return None, "missing gpu name"
+        utilization = _parse_optional_number(parts[2])
+        memory_used = _parse_optional_number(parts[3])
+        memory_total = _parse_optional_number(parts[4])
+        temperature = _parse_optional_number(parts[5])
+        memory_percent: float | None = None
+        if memory_used is not None and memory_total is not None and memory_total > 0:
+            memory_percent = round((memory_used / memory_total) * 100, 2)
+        gpus.append(
+            {
+                "index": index,
+                "name": name,
+                "utilization_percent": utilization,
+                "memory_used_mb": memory_used,
+                "memory_total_mb": memory_total,
+                "memory_used_percent": memory_percent,
+                "temperature_c": temperature,
+            }
+        )
+    if not gpus:
+        return None, "no output"
+    return gpus, None
+
+
+def gpu_metrics(state=None) -> dict[str, Any]:
+    """Read-only live GPU utilization/memory via ``nvidia-smi``.
+
+    Never fabricates readings: missing binary, unsupported platform, timeout,
+    non-zero exit, empty output or unparseable output all return
+    ``status="unknown"`` with a reason and an empty ``gpus`` list.
+    """
+
+    result: dict[str, Any] = {
+        "status": "unknown",
+        "source": "nvidia-smi",
+        "read_only": True,
+        "gpus": [],
+        "count": 0,
+        "reason": None,
+        "detail": None,
+        "checked_at": now_iso(),
+    }
+    if not _gpu_metrics_enabled():
+        result["reason"] = "disabled"
+        return result
+    executable = _find_nvidia_smi()
+    if executable is None:
+        result["reason"] = (
+            "unsupported_platform" if sys.platform == "darwin" else "nvidia_smi_not_found"
+        )
+        return result
+    argv = [
+        executable,
+        "--query-gpu=" + ",".join(GPU_QUERY_FIELDS),
+        "--format=" + GPU_CSV_FORMAT,
+    ]
+    timeout = _gpu_metrics_timeout(state)
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "check": False,
+        "shell": False,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(argv, **kwargs)
+    except subprocess.TimeoutExpired:
+        result["reason"] = "nvidia_smi_timeout"
+        result["detail"] = f"timed out after {timeout:g}s"
+        return result
+    except FileNotFoundError:
+        result["reason"] = "nvidia_smi_not_found"
+        return result
+    except (PermissionError, OSError) as exc:
+        result["reason"] = "nvidia_smi_unavailable"
+        result["detail"] = f"{type(exc).__name__}: {exc}"[:MAX_GPU_DETAIL_CHARS]
+        return result
+    returncode = getattr(proc, "returncode", None)
+    stdout = getattr(proc, "stdout", "") or ""
+    stderr = getattr(proc, "stderr", "") or ""
+    if returncode != 0:
+        result["reason"] = "nvidia_smi_failed"
+        result["returncode"] = returncode
+        detail = _first_line(stderr) or _first_line(stdout)
+        if detail is None and returncode is not None:
+            detail = f"exit code {returncode}"
+        result["detail"] = detail
+        return result
+    if not stdout.strip():
+        if stderr.strip():
+            result["reason"] = "nvidia_smi_failed"
+            result["detail"] = _first_line(stderr)
+        else:
+            result["reason"] = "no_gpus"
+        return result
+    gpus, error = parse_gpu_csv(stdout)
+    if gpus is None:
+        result["reason"] = "invalid_output"
+        result["detail"] = error
+        return result
+    result["status"] = "available"
+    result["gpus"] = gpus
+    result["count"] = len(gpus)
+    return result
