@@ -511,7 +511,12 @@ def test_bake_fake_adapter_only_after_promotion(ctx):
     assert bake["path"].startswith("models/loras/baked/")
     assert bake["checkpoint_path"] == bake["path"]
     assert bake["baked_checkpoint"] == bake["path"]
-    assert bake["command"][:4] == ["tela", "quantize", "--lora", "Bake Skill:int4"]
+    assert bake["command"][:2] == ["tela", "quantize"]
+    assert bake["command"][2:4] == ["--in", "h3-int4-v1.3.safetensors"]
+    assert bake["command"][4] == "-o"
+    assert bake["command"][6:8] == ["--format", "int4"]
+    assert bake["command"][8] == "--lora"
+    assert bake["command"][9].endswith(":1:fold")
     assert bake["metadata"]["real_model_modified"] is False
 
     replay = ctx.client.post(
@@ -523,11 +528,17 @@ def test_bake_fake_adapter_only_after_promotion(ctx):
     assert replay.json() == bake
     conflict = ctx.client.post(
         BASE + f"/training/skills/{skill_id}/bake",
-        json={"quant": "int8"},
+        json={"quant": "nvfp4"},
         headers=headers(ctx, "trainer", "bake-1"),
     )
     assert conflict.status_code == 409
     assert conflict.json()["code"] == "idempotency_conflict"
+    invalid_quant = ctx.client.post(
+        BASE + f"/training/skills/{skill_id}/bake",
+        json={"quant": "int8"},
+        headers=headers(ctx, "trainer", "bake-invalid-quant"),
+    )
+    assert invalid_quant.status_code == 422
 
     fetched = ctx.client.get(
         BASE + f"/training/skills/{skill_id}", headers=auth(ctx, "trainer")

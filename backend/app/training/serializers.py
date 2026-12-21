@@ -223,12 +223,23 @@ def serialize_eval(row: Any) -> dict[str, Any]:
             evaluator = parsed
         elif raw_evaluator:
             evaluator = {"name": str(raw_evaluator)}
+    evaluator_extra = {
+        key: evaluator[key]
+        for key in (
+            "evaluation_grade",
+            "quality_judgement",
+            "structural_only",
+            "structural_promote_override",
+        )
+        if key in evaluator
+    }
     evaluator = {
         "name": evaluator.get("name") or "fake-independent-evaluator",
         "version": evaluator.get("version") or "0.1.0-fake",
         "independent": bool(evaluator.get("independent", True)),
         "self_evaluated": bool(evaluator.get("self_evaluated", False)),
         "command": bool(evaluator.get("command", False)),
+        **evaluator_extra,
     }
     eval_set = load_json(data.get("eval_set_json"), [])
     if not isinstance(eval_set, list):
@@ -237,6 +248,18 @@ def serialize_eval(row: Any) -> dict[str, Any]:
         isinstance(metrics.get(key), (int, float)) and float(metrics.get(key, 0)) >= float(value)
         for key, value in (thresholds or {}).items()
     )
+    evaluation_grade = str(
+        metrics.get("evaluation_grade")
+        or evaluator.get("evaluation_grade")
+        or doc.get("evaluation_grade")
+        or "quality"
+    ).strip().lower()
+    structural_promote_override = bool(
+        metrics.get("structural_promote_override")
+        or evaluator.get("structural_promote_override")
+    )
+    if evaluation_grade == "structural" and not structural_promote_override:
+        thresholds_met = False
     if thresholds_met and isinstance(baseline_cmp, dict):
         for key in ("style_consistency", "character_consistency", "qa_pass_rate"):
             entry = baseline_cmp.get(key)
@@ -265,6 +288,9 @@ def serialize_eval(row: Any) -> dict[str, Any]:
         "ab_blind_review_required": bool(ab.get("required", True)),
         "ab_blind_review_completed": bool(ab.get("completed", False)),
         "evaluator": evaluator,
+        "evaluation_grade": evaluation_grade,
+        "structural_only": evaluation_grade == "structural",
+        "structural_promote_override": structural_promote_override,
         "self_evaluated": False,
         "baseline_metrics": baseline if isinstance(baseline, dict) else None,
         "baseline_comparison": baseline_cmp if isinstance(baseline_cmp, dict) else None,

@@ -161,7 +161,17 @@ def _evaluator_info(adapters, raw: Any) -> dict[str, Any]:
     evaluator = getattr(adapters, "evaluator", None)
     info = {"name": "fake-independent-evaluator", "version": "0.1.0-fake"}
     if isinstance(raw, Mapping):
-        for key in ("name", "version", "independent", "self_evaluated", "command"):
+        for key in (
+            "name",
+            "version",
+            "independent",
+            "self_evaluated",
+            "command",
+            "evaluation_grade",
+            "quality_judgement",
+            "structural_only",
+            "structural_promote_override",
+        ):
             if key in raw:
                 info[key] = raw[key]
     info["name"] = str(
@@ -198,6 +208,27 @@ def _normalize_eval_payload(raw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
         value = data.get(key, source.get(key))
         if value is not None:
             metrics[key] = value
+    for key in (
+        "evaluation_grade",
+        "quality_judgement",
+        "structural_only",
+        "structural_promote_override",
+    ):
+        value = data.get(key, source.get(key))
+        if value is not None:
+            metrics[key] = value
+    structural_raw = data.get("structural_metrics", source.get("structural_metrics"))
+    if isinstance(structural_raw, Mapping):
+        structural_metrics: dict[str, float] = {}
+        for key, value in structural_raw.items():
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if number == number and number not in (float("inf"), float("-inf")):
+                structural_metrics[str(key)] = number
+        if structural_metrics:
+            metrics["structural_metrics"] = structural_metrics
     metrics["ab_blind_review_required"] = bool(
         source.get("ab_blind_review_required", True)
     )
@@ -245,6 +276,9 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
         "eval_set_hash": eval_set_hash,
         "baseline_metrics": body.baseline_metrics,
         "skill_id": body.skill_id,
+        "trigger_word": (
+            skill_row["trigger_word"] if skill_row is not None else None
+        ),
     }
     job_view = dict(job_row)
     try:
@@ -266,6 +300,26 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
     evaluator_info = _evaluator_info(adapters, evaluator_raw)
     if evaluator_info["name"] == str(job_row["trainer_adapter"] or ""):
         raise Error("self_evaluation_forbidden", 409, job_id=job_id)
+    evaluation_grade = str(
+        metrics.get("evaluation_grade")
+        or evaluator_info.get("evaluation_grade")
+        or "quality"
+    ).strip().lower()
+    structural_promote_override = bool(
+        metrics.get("structural_promote_override")
+        or evaluator_info.get("structural_promote_override")
+    )
+    metrics["evaluation_grade"] = evaluation_grade
+    metrics["quality_judgement"] = bool(
+        metrics.get("quality_judgement", evaluation_grade != "structural")
+    )
+    metrics["structural_only"] = evaluation_grade == "structural"
+    if evaluation_grade == "structural":
+        metrics["structural_promote_override"] = structural_promote_override
+    evaluator_info["evaluation_grade"] = evaluation_grade
+    evaluator_info["quality_judgement"] = metrics["quality_judgement"]
+    evaluator_info["structural_only"] = metrics["structural_only"]
+    evaluator_info["structural_promote_override"] = structural_promote_override
 
     thresholds = {
         str(key): float(value)
@@ -290,9 +344,13 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
             }
             if key in ("style_consistency", "character_consistency", "qa_pass_rate") and not beats:
                 baseline_ok = False
-    thresholds_met = baseline_ok and all(
+    numeric_thresholds_met = baseline_ok and all(
         float(metrics.get(key, 0.0)) >= value for key, value in thresholds.items()
     )
+    grade_allows_pass = (
+        evaluation_grade != "structural" or structural_promote_override
+    )
+    thresholds_met = numeric_thresholds_met and grade_allows_pass
     ab = {
         "required": bool(body.blind_review),
         "blind": True,
@@ -300,7 +358,10 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
         "flag": True,
         "reviewer": body.reviewer,
     }
-    verdict = "pass" if thresholds_met else "fail"
+    if evaluation_grade == "structural" and not structural_promote_override:
+        verdict = "structural_only"
+    else:
+        verdict = "pass" if thresholds_met else "fail"
     eval_id = "trev_" + uuid4().hex
     now = now_iso()
     sample_path = None
@@ -331,6 +392,7 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
         "thresholds": thresholds,
         "ab_blind_review": ab,
         "evaluator": evaluator_info,
+        "evaluation_grade": evaluation_grade,
         "baseline_metrics": body.baseline_metrics,
         "baseline_comparison": baseline_cmp,
     }
@@ -385,6 +447,8 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
             "sample_count": len(eval_set),
             "verdict": verdict,
             "thresholds_met": thresholds_met,
+            "evaluation_grade": evaluation_grade,
+            "structural_promote_override": structural_promote_override,
             "metrics": metrics,
             "evaluator": evaluator_info,
             "evaluated_by": user.agent,
@@ -657,6 +721,29 @@ def promote(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]
             detail="promote requires a completed holdout evaluation",
         )
     eval_view = serialize_eval(eval_row)
+    eval_metrics = eval_view.get("metrics") or {}
+    eval_grade = str(
+        eval_view.get("evaluation_grade")
+        or eval_metrics.get("evaluation_grade")
+        or (eval_view.get("evaluator") or {}).get("evaluation_grade")
+        or "quality"
+    ).strip().lower()
+    structural_override = bool(
+        eval_view.get("structural_promote_override")
+        or eval_metrics.get("structural_promote_override")
+    )
+    if eval_grade == "structural" and not structural_override:
+        raise Error(
+            "evaluation_structural_only",
+            409,
+            eval_id=eval_row["id"],
+            evaluation_grade="structural",
+            detail=(
+                "structural evaluator output cannot satisfy the quality promotion gate; "
+                "run a quality evaluator or explicitly set "
+                "TELA_EVALUATOR_ALLOW_STRUCTURAL_PROMOTE=1 for smoke runs"
+            ),
+        )
     if not eval_view["thresholds_met"] or eval_view["verdict"] != "pass":
         raise Error(
             "evaluation_below_threshold",
@@ -771,12 +858,28 @@ def bake(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]:
         raise Error("baker_unavailable", 503)
     quant = body.quant if body is not None else "int4"
     base_checkpoint = body.base_checkpoint if body is not None else None
+    lora_artifact: dict[str, Any] = {}
+    if skill["training_job_id"]:
+        job_row = db.execute(
+            "SELECT artifact_json FROM training_job WHERE id=?",
+            (skill["training_job_id"],),
+        ).fetchone()
+        if job_row is not None:
+            parsed = load_json(job_row["artifact_json"], {})
+            if isinstance(parsed, Mapping):
+                lora_artifact = dict(parsed)
+    lora_path = str(lora_artifact.get("path") or "")
     context = {
         "quant": quant,
         "base_checkpoint": base_checkpoint or skill["base_model"],
+        "lora_path": lora_path,
+        "lora_artifact": lora_artifact,
+        "lora_sha256": lora_artifact.get("model_sha256") or skill["model_sha256"],
         "skill_id": skill_id,
     }
     skill_view = dict(skill)
+    skill_view["lora_path"] = lora_path
+    skill_view["artifact"] = lora_artifact
     try:
         if callable(baker) and not hasattr(baker, "bake"):
             raw_result = jobs._maybe_await(baker(skill_view, context))
@@ -806,15 +909,18 @@ def bake(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]:
         or data.get("path")
         or f"models/loras/baked/{skill_id}/{quant}.safetensors"
     )
+    lora_arg = lora_path or f"{skill['id']}"
     command = data.get("command") if isinstance(data.get("command"), list) else [
         "tela",
         "quantize",
-        "--lora",
-        f"{skill['name']}:{quant}",
-        "--base",
+        "--in",
         base,
-        "--output",
+        "-o",
         path,
+        "--format",
+        quant,
+        "--lora",
+        f"{lora_arg}:1:fold",
     ]
     metadata = data.get("metadata") if isinstance(data.get("metadata"), Mapping) else {}
     bake_id = "bake_" + uuid4().hex

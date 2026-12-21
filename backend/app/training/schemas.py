@@ -481,8 +481,8 @@ class BakeRequest(BaseModel):
         if value is None:
             return "int4"
         text = str(value).strip().lower()
-        if text not in ("int4", "int8", "w4a8", "w4a4"):
-            raise ValueError("quant must be int4, int8, w4a4 or w4a8")
+        if text not in ("int4", "nvfp4"):
+            raise ValueError("quant must be int4 or nvfp4")
         return text
 
 
