@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
+from test_training_support import same_path
 
 from app.core.config import Settings
 from app.core.gpu_lease import GpuLeaseManager
@@ -43,6 +44,19 @@ def proc(
         timed_out=timed_out,
         cancelled=cancelled,
     )
+
+
+def _assert_baker_argv(argv: list[str], *, base: Path, output: Path, lora: Path) -> None:
+    assert argv[:3] == ["tela", "quantize", "--in"]
+    assert same_path(argv[3], base)
+    assert argv[4] == "-o"
+    assert same_path(argv[5], output)
+    assert argv[6:8] == ["--format", "int4"]
+    assert argv[8] == "--lora"
+    lora_arg, strength, mode = argv[9].rsplit(":", 2)
+    assert same_path(lora_arg, lora)
+    assert (strength, mode) == ("1", "fold")
+    assert len(argv) == 10
 
 
 class RecordingRunner:
@@ -574,18 +588,6 @@ def test_command_baker_dry_run_execute_argv_and_failures(tmp_path, monkeypatch):
     expected_output = (
         tmp_path / "models" / "loras" / "baked" / "skl_bake" / "int4.safetensors"
     ).resolve()
-    expected_argv = [
-        "tela",
-        "quantize",
-        "--in",
-        str(base_file.resolve()),
-        "-o",
-        str(expected_output),
-        "--format",
-        "int4",
-        "--lora",
-        f"{lora_file.resolve()}:1:fold",
-    ]
 
     runner = RecordingRunner(lambda call: (_ for _ in ()).throw(AssertionError("not called")))
     dry = CommandBakerAdapter(
@@ -596,7 +598,12 @@ def test_command_baker_dry_run_execute_argv_and_failures(tmp_path, monkeypatch):
     assert plan["planned"] is True and plan["placeholder"] is False
     assert plan["model_sha256"] is None
     assert plan["path"] == "models/loras/baked/skl_bake/int4.safetensors"
-    assert plan["command"] == expected_argv
+    _assert_baker_argv(
+        plan["command"],
+        base=base_file.resolve(),
+        output=expected_output,
+        lora=lora_file.resolve(),
+    )
     assert plan["metadata"]["dry_run"] is True
     assert plan["metadata"]["real_model_modified"] is False
     assert not expected_output.exists()
@@ -617,10 +624,20 @@ def test_command_baker_dry_run_execute_argv_and_failures(tmp_path, monkeypatch):
     assert baked["planned"] is False and baked["placeholder"] is False
     assert baked["model_sha256"] == hashlib.sha256(b"baked-weights").hexdigest()
     assert baked["size_bytes"] == len(b"baked-weights")
-    assert baked["command"] == expected_argv
+    _assert_baker_argv(
+        baked["command"],
+        base=base_file.resolve(),
+        output=expected_output,
+        lora=lora_file.resolve(),
+    )
     assert baked["metadata"]["real_model_modified"] is True
     assert expected_output.read_bytes() == b"baked-weights"
-    assert execute_runner.calls[0]["argv"] == expected_argv
+    _assert_baker_argv(
+        execute_runner.calls[0]["argv"],
+        base=base_file.resolve(),
+        output=expected_output,
+        lora=lora_file.resolve(),
+    )
     assert execute_runner.calls[0]["env"]["TMP"] == str((tmp_path / "temp").resolve())
     assert execute_runner.calls[0]["env"]["TELA_BAKER_QUANT"] == "int4"
     assert execute_runner.calls[0]["env"]["TELA_BAKER_FORMAT"] == "int4"
@@ -711,8 +728,9 @@ def test_command_baker_dry_run_execute_argv_and_failures(tmp_path, monkeypatch):
     )
     models_plan = models_ok.bake(skill, request)
     models_flag = models_plan["command"].index("--models")
-    assert models_plan["command"][models_flag + 1] == str(
-        (tmp_path / "models" / "h3").resolve()
+    assert same_path(
+        models_plan["command"][models_flag + 1],
+        (tmp_path / "models" / "h3").resolve(),
     )
 
     qwen_skill = dict(skill, base_model="Qwen-Image-2.1")

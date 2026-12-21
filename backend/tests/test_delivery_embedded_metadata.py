@@ -352,13 +352,13 @@ def test_mp4_and_ffprobe_command_builders():
         ffmpeg_bin="/opt/ffmpeg",
     )
     assert argv[0] == "/opt/ffmpeg"
-    assert argv[argv.index("-i") + 1] == "/tmp/src.mp4"
+    assert Path(argv[argv.index("-i") + 1]) == Path("/tmp/src.mp4")
     assert argv[argv.index("-map") + 1] == "0"
     assert argv[argv.index("-map_metadata") + 1] == "0"
     assert argv[argv.index("-c") + 1] == "copy"
     assert argv[argv.index("-movflags") + 1] == "+faststart"
     assert argv[argv.index("-metadata") + 1] == 'comment={"schema":"x"}'
-    assert argv[-1] == "/tmp/dst.mp4"
+    assert Path(argv[-1]) == Path("/tmp/dst.mp4")
     assert argv.count("-i") == 1
     assert not any(token in {"|", "&&", ";"} for token in argv)
 
@@ -373,7 +373,7 @@ def test_mp4_and_ffprobe_command_builders():
     assert probe[0] == "/opt/ffprobe"
     assert probe[probe.index("-show_entries") + 1] == "format_tags=comment"
     assert probe[probe.index("-of") + 1] == "json"
-    assert probe[-1] == "/tmp/a.mp4"
+    assert Path(probe[-1]) == Path("/tmp/a.mp4")
 
 
 def test_mp4_helpers_structured_errors_without_ffmpeg(tmp_path):

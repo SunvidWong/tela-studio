@@ -62,6 +62,9 @@ _SAVED_RE = re.compile(r"Saved checkpoint to\s+(.+?\.safetensors)", re.IGNORECAS
 # the match bounded so a job id ending in a timestamp is not read as a step.
 _STEP_FILE_RE = re.compile(r"_(\d{4,9})\.safetensors$", re.IGNORECASE)
 _SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+# Shared-host HF cache default on Windows (the gpu-host layout). Kept as a
+# module constant so tests can make the fallback environment-independent.
+_WINDOWS_HF_CANDIDATES: tuple[Path, ...] = (Path(r"D:\hf"),)
 
 
 class BridgeError(Exception):
@@ -445,9 +448,10 @@ def _child_env(
             cache_base = root / ".tela-cache"
     hf_home = env.get("TELA_AI_TOOLKIT_HF_HOME")
     if not hf_home and os.name == "nt":
-        candidate = Path(r"D:\hf")
-        if (candidate / "hub").is_dir():
-            hf_home = str(candidate)
+        for candidate in _WINDOWS_HF_CANDIDATES:
+            if (candidate / "hub").is_dir():
+                hf_home = str(candidate)
+                break
     if not hf_home:
         # Never leave HF_HOME unset (it would fall back to the C: user profile).
         hf_home = str(cache_base / "hf")

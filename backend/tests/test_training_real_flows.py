@@ -16,6 +16,7 @@ from test_training_support import (  # noqa: F401
     headers,
     make_frozen_dataset,
     make_succeeded_job,
+    same_path,
 )
 
 from app.jobs.subprocess_runner import ProcessResult
@@ -353,14 +354,19 @@ def test_command_baker_api_dry_run_and_missing_base_structured_error(ctx):
     assert bake["model_sha256"] is None
     assert bake["command"][:2] == ["tela", "quantize"]
     assert bake["command"][2] == "--in"
-    assert bake["command"][3] == str((base_dir / "h3-int4-v1.3.safetensors").resolve())
+    assert same_path(
+        bake["command"][3], (base_dir / "h3-int4-v1.3.safetensors").resolve()
+    )
     assert bake["command"][4] == "-o"
-    assert bake["command"][5] == str(
-        (ctx.tmp_path / "models/loras/baked" / skill_id / "int4.safetensors").resolve()
+    assert same_path(
+        bake["command"][5],
+        (ctx.tmp_path / "models/loras/baked" / skill_id / "int4.safetensors").resolve(),
     )
     assert bake["command"][6:8] == ["--format", "int4"]
     assert bake["command"][8] == "--lora"
-    assert bake["command"][9] == f"{lora_path.resolve()}:1:fold"
+    lora_arg, strength, mode = bake["command"][9].rsplit(":", 2)
+    assert same_path(lora_arg, lora_path.resolve())
+    assert (strength, mode) == ("1", "fold")
     assert bake["lora_sha256"] == lora_sha
     assert bake["metadata"]["dry_run"] is True
     assert bake["metadata"]["real_model_modified"] is False

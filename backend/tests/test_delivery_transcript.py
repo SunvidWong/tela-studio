@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -27,6 +29,19 @@ def dclient(tmp_path):
 
 LONG_LINE = (
     "Hello Ollie, today we are going to count the shiny shells on the sunny beach together."
+)
+
+_ISOLATED_HOST_ENV_VARS = (
+    "TELA_WHISPER_CMD",
+    "TELA_WHISPER_TIMEOUT",
+    "TELA_VOICE_CLONE_ADAPTER_MODE",
+    "TELA_VOICE_CLONE_CMD",
+    "TELA_QWEN_TTS_CLONE_LANGUAGE",
+    "TELA_QWEN_TTS_CLONE_X_VECTOR_ONLY",
+    "TELA_QWEN_TTS_CLONE_MODEL_DIR",
+    "TELA_QWEN_TTS_CLONE_CMD",
+    "TELA_TTS_CMD",
+    "TELA_VOICE_DESIGN_CMD",
 )
 
 
@@ -307,3 +322,47 @@ def test_subtitles_audio_path_defaults_to_latest_assembled_render(dclient):
     assert whisper["audio_path"].endswith("final_mix.wav")
     assert Path(whisper["audio_path"]).is_relative_to(dclient.tmp_path.resolve())
     assert whisper["audio_exists"] is False
+
+
+def test_host_feature_env_is_cleared_by_conftest():
+    leaked = [name for name in _ISOLATED_HOST_ENV_VARS if name in os.environ]
+    assert leaked == []
+
+
+def test_conftest_isolates_host_whisper_env_from_delivery_tests():
+    """A host env.ps1 export of capability env must not leak into tests."""
+
+    env = dict(os.environ)
+    env["TELA_WHISPER_CMD"] = (
+        f'"{sys.executable}" -c "import sys; sys.exit(1)" --audio {{audio}}'
+    )
+    env["TELA_WHISPER_TIMEOUT"] = "5"
+    env["TELA_VOICE_CLONE_ADAPTER_MODE"] = "command"
+    env["TELA_VOICE_CLONE_CMD"] = "no-such-clone --out-path {out_path}"
+    env["TELA_QWEN_TTS_CLONE_LANGUAGE"] = "English"
+    env["TELA_QWEN_TTS_CLONE_X_VECTOR_ONLY"] = "1"
+    env["TELA_QWEN_TTS_CLONE_MODEL_DIR"] = "D:/fake-base"
+    env["TELA_QWEN_TTS_CLONE_CMD"] = "no-such-qwen-clone"
+    env["TELA_TTS_CMD"] = "no-such-tts"
+    env["TELA_VOICE_DESIGN_CMD"] = "no-such-voice-design"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "tests/test_delivery_transcript.py"
+            "::test_host_feature_env_is_cleared_by_conftest",
+            "tests/test_delivery_transcript.py"
+            "::test_subtitles_wrap_long_lines_and_render_chinese_gloss",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
