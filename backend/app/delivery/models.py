@@ -59,6 +59,8 @@ class ClipEdit(BaseModel):
     has_audio: bool | None = None
     volume_db: float = Field(default=0.0, ge=-60.0, le=24.0)
     total_frames: int | None = Field(default=None, ge=1)
+    speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    preserve_pitch: bool = True
 
     @field_validator("render_id", mode="before")
     @classmethod
@@ -82,6 +84,51 @@ class BookendInput(BaseModel):
     fade_out_sec: float = Field(default=0.0, ge=0)
 
 
+class TransitionInput(BaseModel):
+    """Transition on the boundary after clip N (aligned with ``transitions``)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    type: str = Field(default="fade", min_length=1, max_length=32)
+    duration_frames: int = Field(default=12, ge=0, le=10000)
+
+    def to_timeline_dict(self) -> dict[str, Any]:
+        return {"type": self.type.strip().lower(), "duration_frames": self.duration_frames}
+
+
+class OverlayInput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    kind: Literal["watermark", "pip"] = "watermark"
+    path: str = Field(min_length=1, max_length=1024)
+    position: Literal[
+        "top_left", "top_right", "bottom_left", "bottom_right", "center"
+    ] = "top_right"
+    width_pct: float = Field(default=0.12, ge=0.01, le=1.0)
+    margin_px: int = Field(default=24, ge=0, le=4096)
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    start_sec: float = Field(default=0.0, ge=0.0)
+    end_sec: float | None = Field(default=None, gt=0.0)
+    x_px: int | None = Field(default=None, ge=0)
+    y_px: int | None = Field(default=None, ge=0)
+
+    def to_timeline_dict(self) -> dict[str, Any]:
+        return self.model_dump(exclude_none=True)
+
+
+class VideoEffectsInput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    sharpen: float = Field(default=0.0, ge=0.0, le=1.5)
+    brightness: float = Field(default=0.0, ge=-1.0, le=1.0)
+    contrast: float = Field(default=1.0, ge=0.1, le=3.0)
+    saturation: float = Field(default=1.0, ge=0.0, le=3.0)
+    gamma: float = Field(default=1.0, ge=0.1, le=10.0)
+
+    def to_timeline_dict(self) -> dict[str, Any]:
+        return self.model_dump()
+
+
 class CutCreateRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -91,6 +138,9 @@ class CutCreateRequest(BaseModel):
     trim: list[ClipEdit] | None = None
     intro: BookendInput | None = None
     outro: BookendInput | None = None
+    transitions: list[TransitionInput] | None = None
+    overlays: list[OverlayInput] | None = None
+    video_effects: VideoEffectsInput | None = None
     note: str | None = None
 
 
@@ -104,6 +154,9 @@ class CutPatchRequest(BaseModel):
     trim: list[ClipEdit] | None = None
     intro: BookendInput | None = None
     outro: BookendInput | None = None
+    transitions: list[TransitionInput] | None = None
+    overlays: list[OverlayInput] | None = None
+    video_effects: VideoEffectsInput | None = None
     note: str | None = None
 
 
@@ -202,3 +255,11 @@ class DeliverRequest(BaseModel):
     force_reassemble: bool = False
     burn_in: bool = True
     include_stems: bool = True
+    # Delivery/export format template (``default``/``1080p``/``4k``/``9:16``
+    # or aliases).  ``None`` keeps the source/series resolution unchanged.
+    template: str | None = Field(default=None, max_length=64)
+    # Optional output fps override applied with the template transform.
+    fps: float | None = Field(default=None, gt=0, le=240)
+    # Optional fit override (``auto`` aspect-aware / ``pad`` letterbox /
+    # ``crop`` fill / ``stretch``).
+    fit: Literal["auto", "pad", "crop", "stretch"] | None = None

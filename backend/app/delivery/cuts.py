@@ -50,6 +50,15 @@ def _create_timeline_config(body, render_ids: list[str]) -> dict[str, Any]:
         timeline["intro"] = body.intro.model_dump()
     if getattr(body, "outro", None) is not None:
         timeline["outro"] = body.outro.model_dump()
+    transitions = getattr(body, "transitions", None)
+    if transitions:
+        timeline["transitions"] = [item.to_timeline_dict() for item in transitions]
+    overlays = getattr(body, "overlays", None)
+    if overlays:
+        timeline["overlays"] = [item.to_timeline_dict() for item in overlays]
+    effects = getattr(body, "video_effects", None)
+    if effects is not None:
+        timeline["video_effects"] = effects.to_timeline_dict()
     return timeline
 
 
@@ -71,6 +80,24 @@ def _patch_timeline_config(body, render_ids: list[str], existing: dict[str, Any]
                 timeline.pop(kind, None)
             else:
                 timeline[kind] = value.model_dump()
+    if "transitions" in fields:
+        value = body.transitions
+        if value is None:
+            timeline.pop("transitions", None)
+        else:
+            timeline["transitions"] = [item.to_timeline_dict() for item in value]
+    if "overlays" in fields:
+        value = body.overlays
+        if value is None:
+            timeline.pop("overlays", None)
+        else:
+            timeline["overlays"] = [item.to_timeline_dict() for item in value]
+    if "video_effects" in fields:
+        value = body.video_effects
+        if value is None:
+            timeline.pop("video_effects", None)
+        else:
+            timeline["video_effects"] = value.to_timeline_dict()
     return timeline
 
 

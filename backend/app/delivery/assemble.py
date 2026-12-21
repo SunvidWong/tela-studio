@@ -66,6 +66,27 @@ FRAME_TOLERANCE = 2
 DURATION_TOLERANCE_SEC = 0.35
 
 
+def _effects_summary(timeline) -> dict[str, Any]:
+    return {
+        "transitions": [
+            {**transition.to_dict(), "duration_sec": round(transition.duration_sec(timeline.fps), 6)}
+            for transition in timeline.transitions
+        ],
+        "overlays": [overlay.to_dict() for overlay in timeline.overlays],
+        "video_effects": (
+            timeline.video_effects.to_dict() if timeline.video_effects else None
+        ),
+        "clip_speeds": {
+            clip.render_id: {
+                "speed": clip.speed,
+                "preserve_pitch": clip.preserve_pitch,
+            }
+            for clip in timeline.clips
+            if clip.speed != 1.0 or not clip.preserve_pitch
+        },
+    }
+
+
 def resolve_episode_cut(
     db, ep_row, cut_id: str | None, *, require_frozen: bool = False, user=None
 ):
@@ -197,6 +218,7 @@ def _preflight_media(
     runner,
     clip_infos: list[dict[str, Any]],
     resolved_tracks: list[dict[str, Any]],
+    overlays: list[Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Check every input file; returns (issues, probe map).
 
@@ -208,7 +230,7 @@ def _preflight_media(
     """
 
     issues: list[dict[str, Any]] = []
-    probes: dict[str, Any] = {"clips": [], "tracks": []}
+    probes: dict[str, Any] = {"clips": [], "tracks": [], "overlays": []}
     for info in clip_infos:
         path = info.get("path", "")
         if runner is None:
@@ -285,6 +307,33 @@ def _preflight_media(
                         "probe_skipped": probe.get("probe_skipped"),
                     }
                 )
+    for index, overlay in enumerate(overlays or []):
+        path = overlay.path
+        if runner is None:
+            probe = _existence_only_probe(path, reason="ffmpeg_unavailable")
+        else:
+            probe = verify_clip(runner, path, require_video=True)
+        probes["overlays"].append(
+            {
+                "index": index,
+                "kind": overlay.kind,
+                "path": path,
+                **probe,
+            }
+        )
+        if not probe["decodable"] and (not probe.get("exists", False) or runner is not None):
+            missing = not probe.get("exists", False)
+            issues.append(
+                {
+                    "code": "overlay_missing" if missing else "overlay_not_decodable",
+                    "index": index,
+                    "kind": overlay.kind,
+                    "path": path,
+                    "reasons": probe.get("reasons")
+                    or (["file_missing"] if missing else ["not_decodable"]),
+                    "probe_skipped": probe.get("probe_skipped"),
+                }
+            )
     return issues, probes
 
 
@@ -535,7 +584,9 @@ def create_assemble_plan(
     if execute_requested:
         issues: list[dict[str, Any]] = []
         # 1) media existence + decodability (existence never depends on ffmpeg)
-        media_issues, probes = _preflight_media(runner, clip_infos, resolved_tracks)
+        media_issues, probes = _preflight_media(
+            runner, clip_infos, resolved_tracks, list(timeline.overlays)
+        )
         execution["probes"] = probes
         issues.extend(media_issues)
         # 2) ffmpeg/ffprobe availability comes after media problems so the first
@@ -709,6 +760,7 @@ def create_assemble_plan(
         "job_status": job_status,
         "ffmpeg": commands,
         "timeline": timeline.to_dict(),
+        "effects": _effects_summary(timeline),
         "tracks": resolved_tracks,
         "warnings": warnings,
         "execution": execution,
@@ -745,6 +797,7 @@ def create_assemble_plan(
             "job_id": job_id,
             "audio_policy": policy,
             "timeline": timeline.to_dict(),
+            "effects": _effects_summary(timeline),
             "placements": [placement.to_dict() for placement in timeline.placements()],
             "clips": clip_infos,
             "tracks": resolved_tracks,
@@ -911,6 +964,7 @@ def create_assemble_plan(
         "tracks_fingerprint": tracks.fingerprint(),
         "empty_tracks": len(tracks) == 0,
         "timeline": timeline.to_dict(),
+        "effects": _effects_summary(timeline),
         "placements": [placement.to_dict() for placement in timeline.placements()],
         "clips": clip_infos,
         "output": {

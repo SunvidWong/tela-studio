@@ -133,6 +133,131 @@ def render_ass(cues: Sequence[SubtitleCue], config: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def adapt_ass_for_template(
+    ass_text: str,
+    *,
+    source_width: int,
+    source_height: int,
+    target_width: int,
+    target_height: int,
+    fit: str = "pad",
+) -> str:
+    """Rewrite PlayRes and scale styles so ASS matches a delivery template.
+
+    Subtitles are rendered in the template pass *after* scale/crop, so the ASS
+    PlayRes must match the target frame size.  Font sizes / outline / margins
+    are scaled by the picture scale factor (``min`` for pad/stretch, ``max``
+    for crop) with a font-size cap relative to the target's short side to
+    avoid overflow.
+    """
+
+    sw, sh = int(source_width), int(source_height)
+    tw, th = int(target_width), int(target_height)
+    if min(sw, sh, tw, th) <= 0:
+        raise Error("invalid_input", 422, fields=["play_res"], message="dimensions must be positive")
+    scale_x = tw / sw
+    scale_y = th / sh
+    factor = max(scale_x, scale_y) if fit == "crop" else min(scale_x, scale_y)
+    factor = max(0.01, min(factor, 20.0))
+    lines = ass_text.splitlines()
+    output: list[str] = []
+    section = ""
+    style_fields: list[str] | None = None
+    style_defaults = [
+        "Name",
+        "Fontname",
+        "Fontsize",
+        "PrimaryColour",
+        "SecondaryColour",
+        "OutlineColour",
+        "BackColour",
+        "Bold",
+        "Italic",
+        "Underline",
+        "StrikeOut",
+        "ScaleX",
+        "ScaleY",
+        "Spacing",
+        "Angle",
+        "BorderStyle",
+        "Outline",
+        "Shadow",
+        "Alignment",
+        "MarginL",
+        "MarginR",
+        "MarginV",
+        "Encoding",
+    ]
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped
+            output.append(raw_line)
+            continue
+        if stripped.startswith("PlayResX:"):
+            output.append(f"PlayResX: {tw}")
+            continue
+        if stripped.startswith("PlayResY:"):
+            output.append(f"PlayResY: {th}")
+            continue
+        if section == "[V4+ Styles]":
+            if stripped.startswith("Format:"):
+                style_fields = [
+                    part.strip() for part in raw_line.split(":", 1)[1].split(",")
+                ]
+                output.append(raw_line)
+                continue
+            if stripped.startswith("Style:"):
+                prefix, body = raw_line.split(":", 1)
+                values = [part.strip() for part in body.lstrip().split(",")]
+                fields = style_fields or style_defaults
+                if len(values) == len(fields):
+                    index = {name: pos for pos, name in enumerate(fields)}
+
+                    def _number(
+                        name: str,
+                        default: float,
+                        *,
+                        _index=index,
+                        _values=values,
+                    ) -> float:
+                        pos = _index.get(name)
+                        if pos is None or pos >= len(_values):
+                            return default
+                        try:
+                            return float(_values[pos])
+                        except ValueError:
+                            return default
+
+                    original_font = _number("Fontsize", 42.0)
+                    new_font = max(8, round(original_font * factor))
+                    font_cap = max(8, round(min(tw, th) * 0.08))
+                    new_font = min(new_font, font_cap)
+                    font_ratio = new_font / original_font if original_font > 0 else 1.0
+                    for name in ("Fontsize", "MarginL", "MarginR", "MarginV"):
+                        pos = index.get(name)
+                        if pos is None or pos >= len(values):
+                            continue
+                        current = _number(name, 0.0)
+                        if name == "Fontsize":
+                            values[pos] = str(int(new_font))
+                        else:
+                            values[pos] = str(max(0, round(current * factor)))
+                    for name in ("Outline", "Shadow"):
+                        pos = index.get(name)
+                        if pos is None or pos >= len(values):
+                            continue
+                        current = _number(name, 0.0)
+                        values[pos] = str(max(0, round(current * font_ratio, 2)))
+                output.append(f"{prefix}: {','.join(values)}")
+                continue
+        output.append(raw_line)
+    text = "\n".join(output)
+    if ass_text.endswith("\n"):
+        text += "\n"
+    return text
+
+
 _SRT_TIME_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2}),(\d{3})$")
 _ASS_TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})\.(\d{2})$")
 

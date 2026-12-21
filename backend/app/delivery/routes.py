@@ -52,6 +52,7 @@ from .repo import (
 )
 from .resolve_export import resolve_export
 from .subtitles import generate_subtitles
+from .templates import list_templates
 
 router = APIRouter(
     prefix="/api/v1", responses={409: {"model": ApiError}, 422: {"model": ApiError}}
@@ -105,6 +106,18 @@ def _write(request: Request, user, key: str | None, body, action):
 # ---------------------------------------------------------------------------
 # Cuts / tracks
 # ---------------------------------------------------------------------------
+
+
+@router.get("/delivery-templates")
+def delivery_templates_route(request: Request, user: Reader):
+    del user
+    templates = list_templates()
+    configured = getattr(_settings(request), "delivery_template", None)
+    return {
+        "count": len(templates),
+        "templates": templates,
+        "configured_default": configured,
+    }
 
 
 @router.get("/episodes/{ep}/cuts")

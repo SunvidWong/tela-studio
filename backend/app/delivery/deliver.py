@@ -35,7 +35,13 @@ from .assemble import create_assemble_plan
 from .audit import build_episode_audit, verify_delivered_checksums
 from .ffmpeg_runner import resolve_runner
 from .licensing import evaluate_license_gate, strict_audio_license_violations
-from .media_ops import burn_subtitles, extract_audio, media_summary
+from .media_ops import (
+    burn_subtitles,
+    extract_audio,
+    media_summary,
+    template_burn_subtitles,
+    transform_to_template,
+)
 from .metadata_flow import (
     embed_artifact_metadata,
     metadata_embedding_enabled,
@@ -70,7 +76,12 @@ from .storage import (
     sha256_file,
     sha256_text,
 )
-from .subtitles import generate_subtitles
+from .subtitles import adapt_ass_for_template, generate_subtitles
+from .templates import (
+    TemplateError,
+    resolve_delivery_template,
+    resolve_template_fit,
+)
 from .timeline_build import resolve_track_path
 
 HARD_MEDIA_CODES = {
@@ -84,6 +95,8 @@ HARD_MEDIA_CODES = {
     "track_version_mismatch",
     "assembled_checksum_drift",
     "assemble_failed_verification",
+    "overlay_missing",
+    "overlay_not_decodable",
 }
 
 
@@ -212,7 +225,7 @@ def _check(checks: list, name: str, passed: bool, detail: dict[str, Any] | None 
     checks.append({"check": name, "passed": bool(passed), "detail": detail or {}})
 
 
-def _request_params(body) -> dict[str, Any]:
+def _request_params(body, template_id: str | None) -> dict[str, Any]:
     """Delivery request options that affect the receipt/deliverables."""
 
     return {
@@ -221,6 +234,9 @@ def _request_params(body) -> dict[str, Any]:
         "include_stems": bool(body.include_stems),
         "force_reassemble": bool(body.force_reassemble),
         "note": body.note,
+        "template": template_id,
+        "fps": body.fps,
+        "fit": body.fit,
     }
 
 
@@ -524,11 +540,35 @@ def deliver_episode(
     request_id: str | None = None,
 ) -> dict[str, Any]:
     body = body or DeliverRequest()
-    request_params = _request_params(body)
+    configured_template = getattr(settings, "delivery_template", None)
+    template_name = body.template if body.template is not None else configured_template
+    if (body.fps is not None or body.fit is not None) and template_name is None:
+        raise Error(
+            "invalid_input",
+            422,
+            fields=["template"],
+            message="template is required when fps or fit is specified",
+        )
+    try:
+        template = resolve_delivery_template(
+            template_name, fps=body.fps, fit=body.fit
+        )
+    except TemplateError as exc:
+        raise Error(
+            "invalid_input", 422, fields=["template"], message=str(exc)
+        ) from exc
+    request_params = _request_params(body, template.id if template else None)
     episode_id = ep_row["id"]
     series_id = ep_row["series_id"]
     series = series_row(db, series_id)
     policy = col(series, "audio_policy", "native") or "native"
+    source_width = int(col(series, "width", 1376) or 1376)
+    source_height = int(col(series, "height", 768) or 768)
+    effective_fit = (
+        resolve_template_fit(template, source_width, source_height)
+        if template is not None
+        else None
+    )
 
     cut_row = None
     if body.cut_id:
@@ -707,13 +747,28 @@ def deliver_episode(
                 existing_delivery_id=response.get("delivery_id"),
             )
         stored_params = _stored_request_params(response)
-        mismatches = {
-            key: {"receipt": stored_params[key], "requested": request_params[key]}
-            for key in request_params
-            if key in stored_params
-            and stored_params[key] is not None
-            and stored_params[key] != request_params[key]
-        }
+        # ``request_params.template`` stores the *effective* template (request
+        # value or ``Settings.delivery_template`` default).  Changing the
+        # server default therefore intentionally makes an older receipt report
+        # ``delivery_params_mismatch`` on replay; pass an explicit ``template``
+        # or use a new cut version to avoid relying on the mutable default.
+        mismatches: dict[str, dict[str, Any]] = {}
+        for key, requested in request_params.items():
+            if key not in stored_params:
+                # Legacy receipts predate template/fps/fit; only treat a new
+                # non-null request value as a mismatch against a missing key.
+                if key in ("template", "fps", "fit") and requested is not None:
+                    mismatches[key] = {"receipt": None, "requested": requested}
+                continue
+            receipt_value = stored_params[key]
+            if receipt_value is not None and receipt_value != requested:
+                mismatches[key] = {"receipt": receipt_value, "requested": requested}
+            elif receipt_value is None and requested is not None and key in (
+                "template",
+                "fps",
+                "fit",
+            ):
+                mismatches[key] = {"receipt": receipt_value, "requested": requested}
         if mismatches:
             raise Error(
                 "delivery_params_mismatch",
@@ -883,6 +938,18 @@ def deliver_episode(
         "burned_in": False,
         "degraded_reasons": material_reasons if degraded else [],
     }
+    template_info: dict[str, Any] = {
+        "requested": template.id if template is not None else None,
+        "applied": False,
+        "fps": template.fps if template is not None else None,
+        "fit": template.fit if template is not None else None,
+        "effective_fit": effective_fit,
+        "width": template.width if template is not None else None,
+        "height": template.height if template is not None else None,
+        "audio": "copy" if template is not None else None,
+    }
+    template_failure: dict[str, Any] | None = None
+    video_info["template"] = template_info
     delivery_warnings: list[str] = []
     burn_info: dict[str, Any] = dict(materialization.get("burn_in") or {})
     assembled_path = materialization.get("assembled_path")
@@ -903,6 +970,8 @@ def deliver_episode(
         video_info["note"] = (
             "degraded placeholder: real MP4 bytes could not be produced"
         )
+        if template is not None:
+            template_info["reason"] = "degraded_placeholder"
         video_info["embedded_metadata"] = {
             "full_subs": {
                 "enabled": metadata_embedding_enabled(),
@@ -925,11 +994,48 @@ def deliver_episode(
         }
     else:
         assembled = Path(assembled_path)
-        shutil.copyfile(assembled, nosubs_path)
+        allowed_roots = (str(Path(settings.data_root).resolve()),)
+
+        def _produce_variant(source: Path, target: Path) -> dict[str, Any]:
+            if template is None:
+                shutil.copyfile(source, target)
+                return {"ok": True, "applied": False}
+            if runner is None:
+                return {
+                    "ok": False,
+                    "applied": False,
+                    "reason": "ffmpeg_unavailable",
+                    "message": "ffmpeg runner is unavailable",
+                    "command": None,
+                    "result": None,
+                }
+            result = transform_to_template(
+                runner,
+                source,
+                target,
+                template,
+                source_width=source_width,
+                source_height=source_height,
+                fit=effective_fit,
+                allowed_roots=allowed_roots,
+            )
+            ok = bool(result.get("ok")) and target.is_file()
+            return {
+                "ok": ok,
+                "applied": ok,
+                "reason": None if ok else (result.get("reason") or "template_transform_failed"),
+                "message": result.get("message"),
+                "command": result.get("command"),
+                "result": result.get("result"),
+            }
+
         burned = False
-        if body.burn_in and burn_info.get("ass_path") and runner is not None:
+        adapted_ass_path = (delivery_dir / f".{ep_name}_template.ass").resolve()
+        burn_result: dict[str, Any] | None = None
+        if template is None and body.burn_in and burn_info.get("ass_path") and runner is not None:
+            burn_target = full_subs_path
             burn_result = burn_subtitles(
-                runner, assembled, burn_info["ass_path"], full_subs_path
+                runner, assembled, burn_info["ass_path"], burn_target
             )
             burn_info.update(
                 {
@@ -939,7 +1045,7 @@ def deliver_episode(
                     "message": burn_result.get("message"),
                 }
             )
-            if burn_result.get("ok") and full_subs_path.is_file():
+            if burn_result.get("ok") and burn_target.is_file():
                 burned = True
                 burn_info["burned_in"] = True
             else:
@@ -948,8 +1054,122 @@ def deliver_episode(
                     "reason",
                     burn_result.get("reason") or "burn_in_failed",
                 )
+        if template is None:
+            if not burned:
+                shutil.copyfile(assembled, full_subs_path)
+                burn_info["burned_in"] = False
+                if body.burn_in and not burn_info.get("reason"):
+                    burn_info["reason"] = "burn_in_skipped"
+            shutil.copyfile(assembled, nosubs_path)
+        else:
+            # Subtitles are burned AFTER the template scale/crop in one ffmpeg
+            # pass, with the ASS PlayRes/styles adapted to the target frame.
+            if body.burn_in and burn_info.get("ass_path") and runner is not None:
+                adapted_text = adapt_ass_for_template(
+                    ass_text,
+                    source_width=source_width,
+                    source_height=source_height,
+                    target_width=template.width,
+                    target_height=template.height,
+                    fit=effective_fit or "pad",
+                )
+                atomic_write_text(adapted_ass_path, adapted_text)
+                burn_info["template_adapted_ass"] = {
+                    "enabled": True,
+                    "source_play_res": {"width": source_width, "height": source_height},
+                    "target_play_res": {
+                        "width": template.width,
+                        "height": template.height,
+                    },
+                    "fit": effective_fit,
+                    "sha256": sha256_text(adapted_text),
+                    "size_bytes": len(adapted_text.encode("utf8")),
+                    "single_pass_with_template": True,
+                }
+                burn_result = template_burn_subtitles(
+                    runner,
+                    assembled,
+                    adapted_ass_path,
+                    full_subs_path,
+                    template,
+                    fps=template.fps,
+                    source_width=source_width,
+                    source_height=source_height,
+                    fit=effective_fit,
+                    allowed_roots=allowed_roots,
+                )
+                burn_info.update(
+                    {
+                        "executed": burn_result.get("executed"),
+                        "ok": burn_result.get("ok"),
+                        "reason": burn_result.get("reason"),
+                        "message": burn_result.get("message"),
+                    }
+                )
+                if burn_result.get("ok") and full_subs_path.is_file():
+                    burned = True
+                    burn_info["burned_in"] = True
+                else:
+                    burn_info["burned_in"] = False
+                    burn_info.setdefault(
+                        "reason",
+                        burn_result.get("reason") or "template_burn_in_failed",
+                    )
+                if adapted_ass_path.is_file():
+                    adapted_ass_path.unlink()
+            if burned:
+                subs_result = {
+                    "ok": True,
+                    "applied": True,
+                    "burned_in": True,
+                    "single_pass": True,
+                    "command": (burn_result or {}).get("command"),
+                }
+            else:
+                if full_subs_path.is_file():
+                    full_subs_path.unlink()
+                subs_result = _produce_variant(assembled, full_subs_path)
+                if body.burn_in and burn_info.get("reason"):
+                    subs_result["burn_in_reason"] = burn_info.get("reason")
+            nosubs_result = _produce_variant(assembled, nosubs_path)
+            template_info["variants"] = {
+                "full_subs": {
+                    key: value
+                    for key, value in subs_result.items()
+                    if key not in ("command", "result")
+                },
+                "full_nosubs": {
+                    key: value
+                    for key, value in nosubs_result.items()
+                    if key not in ("command", "result")
+                },
+            }
+            template_info["commands"] = {
+                "full_subs": subs_result.get("command"),
+                "full_nosubs": nosubs_result.get("command"),
+            }
+            if not subs_result.get("ok") or not nosubs_result.get("ok"):
+                failed_variant = (
+                    "full_subs" if not subs_result.get("ok") else "full_nosubs"
+                )
+                failed = (
+                    subs_result if not subs_result.get("ok") else nosubs_result
+                )
+                template_failure = {
+                    "variant": failed_variant,
+                    "reason": failed.get("reason") or "template_transform_failed",
+                    "message": failed.get("message"),
+                    "result": failed.get("result"),
+                }
+            else:
+                template_info["applied"] = True
+            if adapted_ass_path.is_file():
+                adapted_ass_path.unlink()
+            if template_failure is not None:
+                for partial in (full_subs_path, nosubs_path):
+                    if partial.is_file():
+                        partial.unlink()
         if not burned:
-            shutil.copyfile(assembled, full_subs_path)
             burn_info["burned_in"] = False
             if body.burn_in and not burn_info.get("reason"):
                 burn_info["reason"] = "burn_in_skipped"
@@ -1012,12 +1232,168 @@ def deliver_episode(
                     f"{embedded.get('reason') or 'unknown'}"
                 )
         video_info["embedded_metadata"] = embedded_results
-        if runner is not None and full_subs_path.is_file():
-            full_probe = media_summary(runner, full_subs_path)
-            video_info["full_subs"] = {
-                key: full_probe.get(key)
-                for key in ("decodable", "duration_sec", "frame_count", "has_video", "has_audio")
+        if runner is not None:
+            probed_outputs: dict[str, dict[str, Any]] = {}
+            for output_key, output_path in (
+                ("full_subs", full_subs_path),
+                ("full_nosubs", nosubs_path),
+            ):
+                if not output_path.is_file():
+                    continue
+                summary = media_summary(runner, output_path)
+                probed_video = summary.get("video") or {}
+                probed_outputs[output_key] = {
+                    "path": str(output_path),
+                    "decodable": summary.get("decodable"),
+                    "duration_sec": summary.get("duration_sec"),
+                    "frame_count": summary.get("frame_count"),
+                    "has_video": summary.get("has_video"),
+                    "has_audio": summary.get("has_audio"),
+                    "width": probed_video.get("width"),
+                    "height": probed_video.get("height"),
+                    "fps": probed_video.get("fps"),
+                }
+                if output_key == "full_subs":
+                    video_info["full_subs"] = {
+                        key: summary.get(key)
+                        for key in (
+                            "decodable",
+                            "duration_sec",
+                            "frame_count",
+                            "has_video",
+                            "has_audio",
+                        )
+                    }
+            if template is not None and probed_outputs:
+                output_checks: dict[str, Any] = {}
+                for output_key, item in probed_outputs.items():
+                    width = item.get("width")
+                    height = item.get("height")
+                    verified = (
+                        None
+                        if width is None or height is None
+                        else (
+                            int(width) == template.width
+                            and int(height) == template.height
+                        )
+                    )
+                    output_checks[output_key] = {
+                        "width": width,
+                        "height": height,
+                        "fps": item.get("fps"),
+                        "verified": verified,
+                    }
+                template_info["outputs"] = output_checks
+                primary = output_checks.get("full_subs") or next(
+                    iter(output_checks.values())
+                )
+                template_info["actual"] = {
+                    "width": primary.get("width"),
+                    "height": primary.get("height"),
+                    "fps": primary.get("fps"),
+                }
+                known = [
+                    bool(item["verified"])
+                    for item in output_checks.values()
+                    if item["verified"] is not None
+                ]
+                template_info["verified"] = (
+                    all(known) if known else None
+                )
+                if template_info["verified"] is False:
+                    mismatches = [
+                        f"{key}:{item['width']}x{item['height']}"
+                        for key, item in output_checks.items()
+                        if item["verified"] is False
+                    ]
+                    delivery_warnings.append(
+                        "template_output_dimensions_mismatch:"
+                        + ",".join(mismatches)
+                        + f"!={template.width}x{template.height}"
+                    )
+    if template_failure is not None and template is not None:
+        _check(checks, "template", False, template_failure)
+        reasons.append(
+            {
+                "gate": "materialization",
+                "code": "template_transform_failed",
+                "message": template_failure.get("message")
+                or (
+                    f"delivery template {template.id!r} conversion failed "
+                    f"({template_failure.get('reason')})"
+                ),
+                "phase": "template",
+                "template": template.id,
+                "variant": template_failure.get("variant"),
+                "details": template_failure.get("result"),
             }
+        )
+        raise Error(
+            "delivery_gate_failed",
+            409,
+            gates=gates,
+            checks=checks,
+            reasons=reasons,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            mode=body.mode,
+        )
+    if (
+        template is not None
+        and template_info.get("verified") is False
+        and strict
+    ):
+        _check(
+            checks,
+            "template",
+            False,
+            {
+                "template": template.id,
+                "verified": False,
+                "outputs": template_info.get("outputs"),
+            },
+        )
+        reasons.append(
+            {
+                "gate": "materialization",
+                "code": "template_output_dimensions_mismatch",
+                "message": (
+                    f"delivery template {template.id!r} output dimensions do not "
+                    f"match {template.width}x{template.height}"
+                ),
+                "phase": "template",
+                "template": template.id,
+                "outputs": template_info.get("outputs"),
+            }
+        )
+        raise Error(
+            "delivery_gate_failed",
+            409,
+            gates=gates,
+            checks=checks,
+            reasons=reasons,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            mode=body.mode,
+        )
+    if template is not None:
+        _check(
+            checks,
+            "template",
+            (bool(template_info.get("applied")) or degraded)
+            and template_info.get("verified") is not False,
+            {
+                "template": template.id,
+                "applied": bool(template_info.get("applied")),
+                "verified": template_info.get("verified"),
+                "width": template.width,
+                "height": template.height,
+                "fps": template.fps,
+                "fit": template.fit,
+                "effective_fit": effective_fit,
+                "audio": "copy",
+            },
+        )
     burn_failed = bool(body.burn_in and not video_info["burned_in"])
     burn_blocking = bool(strict and burn_failed)
     _check(
@@ -1259,6 +1635,7 @@ def deliver_episode(
         "include_stems": bool(body.include_stems),
         "note": body.note,
         "request_params": copy.deepcopy(request_params),
+        "template": copy.deepcopy(template_info),
     }
     audit_report["materialization"] = {
         key: materialization.get(key)
@@ -1267,6 +1644,7 @@ def deliver_episode(
     audit_report["materialization"]["burn_in"] = copy.deepcopy(burn_info)
     audit_report["materialization"]["reasons"] = material_reasons
     audit_report["video"] = video_info
+    audit_report["delivery_template"] = copy.deepcopy(template_info)
     audit_report["embedded_metadata"] = video_info.get("embedded_metadata")
     audit_report["warnings"] = list(delivery_warnings)
     audit_report["renders"] = audit_report.get("renders") or []
@@ -1392,6 +1770,7 @@ def deliver_episode(
         "include_stems": bool(body.include_stems),
         "note": body.note,
         "request_params": copy.deepcopy(request_params),
+        "delivery_template": copy.deepcopy(template_info),
         "cut": cut_summary(cut),
         "gates": gates,
         "checks": checks,
@@ -1524,6 +1903,7 @@ def deliver_episode(
             "burned_in": video_info["burned_in"],
             "include_stems": bool(body.include_stems),
             "note": body.note,
+            "template": template.id if template is not None else None,
             "manifest_path": str(manifest_path),
             "audit_report_path": str(audit_path),
             "checksums": checksum_files,
@@ -1554,6 +1934,7 @@ def deliver_episode(
         "include_stems": bool(body.include_stems),
         "note": body.note,
         "request_params": copy.deepcopy(request_params),
+        "delivery_template": copy.deepcopy(template_info),
         "cut": cut_summary(cut),
         "gates": gates,
         "checks": checks,

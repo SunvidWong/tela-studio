@@ -10,8 +10,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..audio.timeline import ensure_output_path, validate_binary, validate_path_arg
 from .ffmpeg_runner import ProbeResult, RunResult
 from .storage import file_info
+from .templates import (
+    DeliveryTemplate,
+    build_template_command,
+    template_video_filter,
+)
 
 
 def probe_media(runner, path: str | Path) -> dict[str, Any]:
@@ -229,4 +235,200 @@ def extract_audio(runner, source: str | Path, output: str | Path) -> dict[str, A
         "result": payload,
         "command": command,
         "reason": None if payload.get("ok") else "audio_extract_failed",
+    }
+
+
+def transform_to_template(
+    runner,
+    source: str | Path,
+    output: str | Path,
+    template: DeliveryTemplate,
+    *,
+    fps: float | None = None,
+    source_width: int | float | None = None,
+    source_height: int | float | None = None,
+    fit: str | None = None,
+    allowed_roots: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Scale/letterbox/crop a video into a delivery template format.
+
+    Audio is stream-copied so the loudness-mastered mix stays bit-exact.
+    """
+
+    capability: dict[str, Any] = {}
+    if hasattr(runner, "capabilities"):
+        try:
+            capability = runner.capabilities() or {}
+        except Exception:  # pragma: no cover - injected fake
+            capability = {}
+    if capability.get("has_libx264") is False:
+        return {
+            "ok": False,
+            "executed": False,
+            "reason": "template_encoder_unavailable",
+            "message": "ffmpeg build has no libx264 encoder for template conversion",
+            "capabilities": {
+                key: capability.get(key)
+                for key in ("available", "encoders_known", "has_libx264", "version")
+            },
+        }
+    binary = getattr(runner, "ffmpeg_path", None) or "ffmpeg"
+    command = build_template_command(
+        binary,
+        str(source),
+        str(output),
+        template,
+        allowed_roots=allowed_roots,
+        fps=fps,
+        source_width=source_width,
+        source_height=source_height,
+        fit=fit,
+    )
+    result = runner.run(command)
+    payload = result.to_dict() if isinstance(result, RunResult) else dict(result)
+    return {
+        "ok": bool(payload.get("ok")),
+        "executed": True,
+        "reason": None if payload.get("ok") else "template_transform_failed",
+        "result": payload,
+        "command": command,
+        "template": template.id,
+    }
+
+
+def template_burn_command(
+    ffmpeg: str,
+    source: str,
+    ass_path: str,
+    output: str,
+    template: DeliveryTemplate,
+    *,
+    fps: float | None = None,
+    source_width: int | float | None = None,
+    source_height: int | float | None = None,
+    fit: str | None = None,
+    allowed_roots: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """One-pass argv: scale/crop to the template, then burn ASS subtitles."""
+
+    from .subtitles import _ffmpeg_filter_path
+
+    binary = validate_binary(ffmpeg)
+    src = validate_path_arg(source, field_name="template_burn source")
+    target = ensure_output_path(output, allowed_roots)
+    template_filter = template_video_filter(
+        template,
+        fps=fps if fps is not None else template.fps,
+        source_width=source_width,
+        source_height=source_height,
+        fit=fit,
+    )
+    full_filter = f"{template_filter},ass='{_ffmpeg_filter_path(ass_path)}'"
+    argv: list[str] = [
+        binary,
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-i",
+        src,
+        "-vf",
+        full_filter,
+        "-c:v",
+        template.video_codec,
+        "-preset",
+        template.preset,
+    ]
+    if template.video_bitrate:
+        argv.extend(["-b:v", template.video_bitrate])
+        if template.maxrate:
+            argv.extend(["-maxrate", template.maxrate])
+        if template.bufsize:
+            argv.extend(["-bufsize", template.bufsize])
+    else:
+        argv.extend(["-crf", str(template.crf)])
+    argv.extend(
+        [
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            template.audio_codec,
+            "-movflags",
+            "+faststart",
+            target,
+        ]
+    )
+    return argv
+
+
+def template_burn_subtitles(
+    runner,
+    source: str | Path,
+    ass_path: str | Path,
+    output: str | Path,
+    template: DeliveryTemplate,
+    *,
+    fps: float | None = None,
+    source_width: int | float | None = None,
+    source_height: int | float | None = None,
+    fit: str | None = None,
+    allowed_roots: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Single-pass template conversion + ASS burn-in (libass required)."""
+
+    capability: dict[str, Any] = {}
+    if hasattr(runner, "capabilities"):
+        try:
+            capability = runner.capabilities() or {}
+        except Exception:  # pragma: no cover - injected fake
+            capability = {}
+    supports_ass = capability.get("has_ass")
+    if supports_ass is None and hasattr(runner, "supports_filter"):
+        supports_ass = runner.supports_filter("ass")
+    if not supports_ass:
+        return {
+            "ok": False,
+            "executed": False,
+            "reason": "subtitle_burn_in_unsupported",
+            "message": (
+                "ffmpeg build has no libass/`ass` filter; subtitles are delivered "
+                "as SRT/ASS sidecar files and full_subs is the unsubtitled template video"
+            ),
+            "capabilities": {
+                key: capability.get(key)
+                for key in ("available", "filters_known", "has_ass", "version")
+            },
+        }
+    if capability.get("has_libx264") is False:
+        return {
+            "ok": False,
+            "executed": False,
+            "reason": "template_encoder_unavailable",
+            "message": "ffmpeg build has no libx264 encoder for template burn-in",
+            "capabilities": {
+                key: capability.get(key)
+                for key in ("available", "encoders_known", "has_libx264", "version")
+            },
+        }
+    binary = getattr(runner, "ffmpeg_path", None) or "ffmpeg"
+    command = template_burn_command(
+        binary,
+        str(source),
+        str(ass_path),
+        str(output),
+        template,
+        fps=fps,
+        source_width=source_width,
+        source_height=source_height,
+        fit=fit,
+        allowed_roots=allowed_roots,
+    )
+    result = runner.run(command)
+    payload = result.to_dict() if isinstance(result, RunResult) else dict(result)
+    return {
+        "ok": bool(payload.get("ok")),
+        "executed": True,
+        "reason": None if payload.get("ok") else "template_burn_in_failed",
+        "result": payload,
+        "command": command,
+        "template": template.id,
     }

@@ -83,6 +83,19 @@ def build_export_context(db, settings, ep_row, cut_row) -> dict[str, Any]:
     tracks, resolved_tracks = resolve_cut_tracks(db, settings, ep_row, cut_row)
     fps = float(timeline.fps)
     entries: list[dict[str, Any]] = []
+    effects_not_exported: list[str] = []
+    if any(abs(clip.speed - 1.0) > 1e-9 for clip in timeline.clips):
+        effects_not_exported.append("speed")
+    if any(transition.type != "cut" for transition in timeline.transitions):
+        effects_not_exported.append("transitions")
+    if timeline.overlays:
+        effects_not_exported.append("overlays")
+    if timeline.video_effects is not None and not timeline.video_effects.is_noop:
+        effects_not_exported.append("video_effects")
+    # FCPXML/EDL export intentionally stays on an approximate hard-cut 1x
+    # layout: sequential offsets and source effective frames.  Speed changes,
+    # xfade transitions, overlays and finishing effects are NOT represented in
+    # the NLE export; consumers get an explicit ``effects_not_exported`` list.
     cursor = 0
     if timeline.intro is not None:
         intro_frames = round(timeline.intro.duration_sec * fps)
@@ -102,19 +115,21 @@ def build_export_context(db, settings, ep_row, cut_row) -> dict[str, Any]:
         )
         cursor += intro_frames
     for clip in timeline.clips:
-        entries.append(
-            {
-                "kind": "clip",
-                "name": clip.render_id,
-                "render_id": clip.render_id,
-                "path": clip.path,
-                "start_frames": clip.source_start_frame,
-                "source_duration_frames": clip.total_frames,
-                "effective_frames": clip.effective_frames,
-                "offset_frames": cursor,
-                "has_audio": clip.has_audio,
-            }
-        )
+        entry = {
+            "kind": "clip",
+            "name": clip.render_id,
+            "render_id": clip.render_id,
+            "path": clip.path,
+            "start_frames": clip.source_start_frame,
+            "source_duration_frames": clip.total_frames,
+            "effective_frames": clip.effective_frames,
+            "offset_frames": cursor,
+            "has_audio": clip.has_audio,
+        }
+        if clip.speed != 1.0:
+            entry["configured_speed"] = clip.speed
+            entry["exported_speed"] = 1.0
+        entries.append(entry)
         cursor += clip.effective_frames
     if timeline.outro is not None:
         outro_frames = round(timeline.outro.duration_sec * fps)
@@ -145,6 +160,10 @@ def build_export_context(db, settings, ep_row, cut_row) -> dict[str, Any]:
         "fps": fps,
         "total_frames": total_frames,
         "total_duration_sec": total_frames / fps if fps else 0.0,
+        "effects_not_exported": effects_not_exported,
+        "export_layout": (
+            "approximate_hard_cut_1x" if effects_not_exported else "source_hard_cut"
+        ),
         "width": width,
         "height": height,
         "series": series,
@@ -666,6 +685,15 @@ def resolve_export(
             "size_bytes": cached.get("size_bytes"),
             "content": text,
             "validation": validation,
+            "export_layout": ctx["export_layout"],
+            "effects_not_exported": list(ctx["effects_not_exported"]),
+            "warning": (
+                "effects not represented in this FCPXML/EDL export: "
+                + ", ".join(ctx["effects_not_exported"])
+                + "; layout is approximate hard-cut 1x (see effects_not_exported)"
+                if ctx["effects_not_exported"]
+                else None
+            ),
             "relink": {
                 "artifact_id": relink_artifact["id"] if relink_artifact else None,
                 "url": artifact_url(episode_id, relink_artifact["id"]) if relink_artifact else None,
@@ -686,6 +714,8 @@ def resolve_export(
                 "fps": ctx["fps"],
                 "total_frames": ctx["total_frames"],
                 "total_duration_sec": ctx["total_duration_sec"],
+                "export_layout": ctx["export_layout"],
+                "effects_not_exported": list(ctx["effects_not_exported"]),
                 "clips": [
                     {
                         "name": entry["name"],
@@ -752,6 +782,8 @@ def resolve_export(
         "media": media,
         "missing": missing,
         "count": len(media),
+        "export_layout": ctx["export_layout"],
+        "effects_not_exported": list(ctx["effects_not_exported"]),
         "note": "relink list for DaVinci Resolve; missing media must be relinked manually",
     }
     relink_text = json.dumps(relink_manifest, ensure_ascii=False, indent=2, sort_keys=True)
@@ -800,6 +832,8 @@ def resolve_export(
             "fps": ctx["fps"],
             "media_count": len(media),
             "missing_media": missing,
+            "export_layout": ctx["export_layout"],
+            "effects_not_exported": list(ctx["effects_not_exported"]),
             "validation_passed": True,
             "resolve_bridge": bridge["status"],
             "generated_at": stamp,
@@ -868,6 +902,15 @@ def resolve_export(
         "size_bytes": export_info["size_bytes"],
         "content": readback_text,
         "validation": validation,
+        "export_layout": ctx["export_layout"],
+        "effects_not_exported": list(ctx["effects_not_exported"]),
+        "warning": (
+            "effects not represented in this FCPXML/EDL export: "
+            + ", ".join(ctx["effects_not_exported"])
+            + "; layout is approximate hard-cut 1x (see effects_not_exported)"
+            if ctx["effects_not_exported"]
+            else None
+        ),
         "relink": {
             "artifact_id": relink_artifact["id"],
             "url": artifact_url(episode_id, relink_artifact["id"]),
@@ -888,6 +931,8 @@ def resolve_export(
             "fps": ctx["fps"],
             "total_frames": ctx["total_frames"],
             "total_duration_sec": ctx["total_duration_sec"],
+            "export_layout": ctx["export_layout"],
+            "effects_not_exported": list(ctx["effects_not_exported"]),
             "clips": [
                 {
                     "name": entry["name"],

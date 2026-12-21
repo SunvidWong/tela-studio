@@ -98,6 +98,9 @@ def create_cut(
     trim=None,
     intro=None,
     outro=None,
+    transitions=None,
+    overlays=None,
+    video_effects=None,
     note=None,
     ep=EP,
     headers=None,
@@ -113,6 +116,12 @@ def create_cut(
         payload["intro"] = intro
     if outro is not None:
         payload["outro"] = outro
+    if transitions is not None:
+        payload["transitions"] = transitions
+    if overlays is not None:
+        payload["overlays"] = overlays
+    if video_effects is not None:
+        payload["video_effects"] = video_effects
     if note is not None:
         payload["note"] = note
     response = client.post(

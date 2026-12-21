@@ -7,6 +7,7 @@ import yaml
 from pydantic import BaseModel, Field, field_validator
 
 from .models import AudioPolicy
+from .template_names import normalize_template_name
 
 
 class Settings(BaseModel):
@@ -18,6 +19,10 @@ class Settings(BaseModel):
     provider: str = "ollama"
     model: str = "qwen4:35b-a3b"
     audio_policy: AudioPolicy = AudioPolicy.NATIVE
+    # Default delivery/export template (``default``/``1080p``/``4k``/``9:16``)
+    # used when ``POST /episodes/{ep}/deliver`` omits ``template``.  ``None``
+    # keeps the source/series resolution unchanged.
+    delivery_template: str | None = None
     # Optional adapter switches (env ``TELA_AUDIO_ADAPTER_MODE`` /
     # ``TELA_TRAINING_ADAPTER`` etc. still work when these stay ``None``).
     audio_adapter_mode: str | None = None
@@ -42,6 +47,15 @@ class Settings(BaseModel):
         if path.drive.upper() == "C:":
             raise ValueError("Choose a non-system data drive")
         return path
+
+    @field_validator("delivery_template")
+    @classmethod
+    def valid_delivery_template(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        return normalize_template_name(value)
 
     @property
     def db_path(self):

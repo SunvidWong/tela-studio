@@ -654,6 +654,9 @@ def test_deliver_include_stems_false_omits_stems_and_persists_note(dclient):
         "include_stems": False,
         "force_reassemble": False,
         "note": "video only",
+        "template": None,
+        "fps": None,
+        "fit": None,
     }
     license_info = body["license"]
     assert license_info["passed"] is True

@@ -609,6 +609,9 @@ def test_deliver_success_manifest_audit_checksums_event_replay(dclient):
         "include_stems": True,
         "force_reassemble": False,
         "note": "ship it",
+        "template": None,
+        "fps": None,
+        "fit": None,
     }
     assert manifest_file["review"]["q3"]["passed"] is True
     assert manifest_file["license"]["passed"] is True

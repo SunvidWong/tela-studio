@@ -315,6 +315,63 @@ def test_resolve_export_gates_and_invalid_format(dclient):
     assert explicit.status_code == 404
 
 
+def test_resolve_export_with_effects_falls_back_to_sequential_1x_and_warns(dclient):
+    r1 = make_file(dclient, "clips/r1.mp4", "r1-bytes")
+    r2 = make_file(dclient, "clips/r2.mp4", "r2-bytes")
+    seed_render(dclient, "r1", path=r1)
+    seed_render(dclient, "r2", path=r2)
+    create_approved_cut(
+        dclient,
+        ("r1", "r2"),
+        tracks=[],
+        clips=[
+            {"render_id": "r1", "total_frames": 96, "speed": 2.0},
+            {"render_id": "r2", "total_frames": 96, "trim_head_frames": 12},
+        ],
+        transitions=[{"type": "fade", "duration_frames": 12}],
+    )
+    fcpxml = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "fcpxml"}
+    )
+    assert fcpxml.status_code == 200, fcpxml.text
+    body = fcpxml.json()
+    assert body["export_layout"] == "approximate_hard_cut_1x"
+    assert body["effects_not_exported"] == ["speed", "transitions"]
+    assert "speed" in body["warning"] and "transitions" in body["warning"]
+    # Approximate hard-cut 1x layout: source ranges & sequential offsets.
+    assert body["timeline"]["total_frames"] == 96 + 84
+    assert body["timeline"]["export_layout"] == "approximate_hard_cut_1x"
+    clips = body["timeline"]["clips"]
+    assert [item["offset_frames"] for item in clips] == [0, 96]
+    assert [item["effective_frames"] for item in clips] == [96, 84]
+    root = ET.fromstring(body["content"])
+    spine = root.find("./library/event/project/sequence/spine")
+    main_clips = spine.findall("asset-clip")
+    assert [clip.get("offset") for clip in main_clips] == ["0s", "96/24s"]
+    assert [clip.get("duration") for clip in main_clips] == ["96/24s", "84/24s"]
+    assert main_clips[1].get("start") == "12/24s"
+    assert body["validation"]["passed"] is True
+
+    edl = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "edl"}
+    )
+    assert edl.status_code == 200, edl.text
+    edl_body = edl.json()
+    assert edl_body["timeline"]["total_frames"] == 180
+    assert edl_body["effects_not_exported"] == ["speed", "transitions"]
+    assert "* TELA TOTAL FRAMES: 180" in edl_body["content"]
+    event_lines = [
+        line
+        for line in edl_body["content"].splitlines()
+        if re.match(r"^\d{3}\s+\S+\s+[VA]\S*\s+C\s+", line)
+    ]
+    assert len(event_lines) == 2
+    assert edl_body["validation"]["passed"] is True
+    relink = json.loads(Path(edl_body["relink"]["path"]).read_text(encoding="utf8"))
+    assert relink["effects_not_exported"] == ["speed", "transitions"]
+    assert relink["export_layout"] == "approximate_hard_cut_1x"
+
+
 def test_validation_functions_reject_malformed_text():
     minimal_ctx = {
         "fps": 24.0,
