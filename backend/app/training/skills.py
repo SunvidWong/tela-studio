@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,8 @@ from . import approvals, datasets, jobs
 from .adapters import (
     DEFAULT_EVAL_SEED,
     DEFAULT_HOLDOUT_PROMPTS,
+    FakeEvaluator,
+    FakeTrainer,
     TrainingCancelled,
     TrainingFailed,
 )
@@ -28,6 +31,11 @@ from .common import (
     load_json,
     now_iso,
     redact,
+)
+from .quality import (
+    QUALITY_COUNT_KEYS,
+    has_quality_metrics,
+    quality_thresholds,
 )
 from .schemas import JobStatus, SkillStatus
 from .serializers import (
@@ -171,6 +179,12 @@ def _evaluator_info(adapters, raw: Any) -> dict[str, Any]:
             "quality_judgement",
             "structural_only",
             "structural_promote_override",
+            "vlm_judge",
+            "method",
+            "paired_comparison",
+            "minimum_samples",
+            "legacy_promote_override",
+            "sample_provenance",
         ):
             if key in raw:
                 info[key] = raw[key]
@@ -213,6 +227,7 @@ def _normalize_eval_payload(raw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
         "quality_judgement",
         "structural_only",
         "structural_promote_override",
+        "legacy_promote_override",
     ):
         value = data.get(key, source.get(key))
         if value is not None:
@@ -229,6 +244,44 @@ def _normalize_eval_payload(raw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
                 structural_metrics[str(key)] = number
         if structural_metrics:
             metrics["structural_metrics"] = structural_metrics
+    for key, value in source.items():
+        name = str(key)
+        if (
+            not name.startswith("quality_")
+            or name == "quality_judgement"
+            or isinstance(value, bool)
+        ):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number != number or number in (float("inf"), float("-inf")):
+            continue
+        if name in QUALITY_COUNT_KEYS and number.is_integer():
+            metrics[name] = int(number)
+        else:
+            metrics[name] = number
+    paired = data.get("paired_comparison", source.get("paired_comparison"))
+    if isinstance(paired, bool):
+        metrics["paired_comparison"] = paired
+    for meta_key in (
+        "quality_sample_provenance",
+        "quality_samples_manifest_sha256",
+    ):
+        if meta_key not in source and meta_key not in data:
+            continue
+        value = source.get(meta_key, data.get(meta_key))
+        if value is None or isinstance(value, str):
+            metrics[meta_key] = value
+    image_shas = source.get("quality_image_sha256s", data.get("quality_image_sha256s"))
+    if isinstance(image_shas, list):
+        metrics["quality_image_sha256s"] = image_shas
+    legacy_override = data.get(
+        "legacy_promote_override", source.get("legacy_promote_override")
+    )
+    if isinstance(legacy_override, bool):
+        metrics["legacy_promote_override"] = legacy_override
     metrics["ab_blind_review_required"] = bool(
         source.get("ab_blind_review_required", True)
     )
@@ -268,6 +321,13 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
                 skill_job_id=skill_row["training_job_id"],
                 job_id=job_id,
             )
+    sample_pairs_raw = getattr(body, "sample_pairs", None)
+    sample_pairs: list[dict[str, Any]] | None = None
+    if sample_pairs_raw:
+        sample_pairs = [
+            pair.model_dump(mode="json") if hasattr(pair, "model_dump") else dict(pair)
+            for pair in sample_pairs_raw
+        ]
     context = {
         "job_id": job_id,
         "eval_set": eval_set,
@@ -279,6 +339,8 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
         "trigger_word": (
             skill_row["trigger_word"] if skill_row is not None else None
         ),
+        "sample_pairs": sample_pairs,
+        "samples_manifest": getattr(body, "samples_manifest", None),
     }
     job_view = dict(job_row)
     try:
@@ -295,44 +357,109 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
         raise Error(exc.code, status, detail=exc.detail[:300]) from exc
     metrics, evaluator_raw = _normalize_eval_payload(raw_result)
     metrics["seed"] = seed
-    metrics["sample_count"] = len(eval_set)
+    quality_mode = has_quality_metrics(metrics)
+    if quality_mode and isinstance(metrics.get("quality_sample_count"), int):
+        metrics["sample_count"] = metrics["quality_sample_count"]
+    elif quality_mode and isinstance(metrics.get("quality_sample_count"), float):
+        metrics["sample_count"] = int(metrics["quality_sample_count"])
+    else:
+        metrics["sample_count"] = len(eval_set)
     metrics["eval_set_hash"] = eval_set_hash
     evaluator_info = _evaluator_info(adapters, evaluator_raw)
     if evaluator_info["name"] == str(job_row["trainer_adapter"] or ""):
         raise Error("self_evaluation_forbidden", 409, job_id=job_id)
-    evaluation_grade = str(
+    explicit_grade = str(
         metrics.get("evaluation_grade")
         or evaluator_info.get("evaluation_grade")
-        or "quality"
+        or ""
     ).strip().lower()
+    if explicit_grade:
+        evaluation_grade = explicit_grade
+    else:
+        evaluation_grade = "quality" if quality_mode else "legacy"
+    if evaluation_grade == "quality" and not quality_mode:
+        raise Error(
+            "evaluator_invalid_output",
+            502,
+            detail=(
+                "evaluation_grade=quality requires quality_* metrics and paired "
+                "comparison evidence"
+            ),
+        )
     structural_promote_override = bool(
         metrics.get("structural_promote_override")
         or evaluator_info.get("structural_promote_override")
     )
+    legacy_promote_override = bool(
+        metrics.get("legacy_promote_override")
+        or evaluator_info.get("legacy_promote_override")
+        or str(os.getenv("TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE") or "")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+    fake_promote_allowed = bool(
+        evaluation_grade == "fake"
+        and isinstance(adapters.trainer, FakeTrainer)
+        and isinstance(evaluator, FakeEvaluator)
+        and str(job_row["trainer_adapter"] or "").startswith("fake")
+    )
     metrics["evaluation_grade"] = evaluation_grade
     metrics["quality_judgement"] = bool(
-        metrics.get("quality_judgement", evaluation_grade != "structural")
+        metrics.get(
+            "quality_judgement",
+            evaluation_grade not in ("structural", "legacy", "fake"),
+        )
     )
     metrics["structural_only"] = evaluation_grade == "structural"
+    metrics["legacy_only"] = evaluation_grade == "legacy"
+    metrics["fake_only"] = evaluation_grade == "fake" and not fake_promote_allowed
+    metrics["fake_promote_allowed"] = fake_promote_allowed
     if evaluation_grade == "structural":
         metrics["structural_promote_override"] = structural_promote_override
+    if evaluation_grade == "legacy":
+        metrics["legacy_promote_override"] = legacy_promote_override
     evaluator_info["evaluation_grade"] = evaluation_grade
     evaluator_info["quality_judgement"] = metrics["quality_judgement"]
     evaluator_info["structural_only"] = metrics["structural_only"]
     evaluator_info["structural_promote_override"] = structural_promote_override
+    evaluator_info["legacy_only"] = metrics["legacy_only"]
+    evaluator_info["legacy_promote_override"] = legacy_promote_override
+    evaluator_info["fake_only"] = metrics["fake_only"]
+    evaluator_info["fake_promote_allowed"] = fake_promote_allowed
 
-    thresholds = {
-        str(key): float(value)
-        for key, value in (getattr(adapters, "thresholds", {}) or {}).items()
-        if key in SCORE_KEYS
-    }
+    if quality_mode:
+        try:
+            thresholds = quality_thresholds(adapters)
+        except ValueError as exc:
+            raise Error("quality_config_invalid", 500, detail=str(exc)) from exc
+    else:
+        thresholds = {
+            str(key): float(value)
+            for key, value in (getattr(adapters, "thresholds", {}) or {}).items()
+            if key in SCORE_KEYS
+        }
     baseline_cmp = None
     baseline_ok = True
     if body.baseline_metrics:
         baseline_cmp = {}
-        for key in SCORE_KEYS:
-            if key not in body.baseline_metrics:
-                continue
+        if quality_mode:
+            compare_keys = [
+                key
+                for key in body.baseline_metrics
+                if key in metrics and str(key).startswith("quality_")
+            ]
+            required_beat = ("quality_mean_score", "quality_win_rate")
+        else:
+            compare_keys = [
+                key for key in SCORE_KEYS if key in body.baseline_metrics
+            ]
+            required_beat = (
+                "style_consistency",
+                "character_consistency",
+                "qa_pass_rate",
+            )
+        for key in compare_keys:
             baseline = float(body.baseline_metrics[key])
             value = float(metrics.get(key, 0.0))
             beats = value > baseline
@@ -342,14 +469,19 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
                 "delta": round(value - baseline, 6),
                 "beats": beats,
             }
-            if key in ("style_consistency", "character_consistency", "qa_pass_rate") and not beats:
+            if key in required_beat and not beats:
                 baseline_ok = False
     numeric_thresholds_met = baseline_ok and all(
         float(metrics.get(key, 0.0)) >= value for key, value in thresholds.items()
     )
-    grade_allows_pass = (
-        evaluation_grade != "structural" or structural_promote_override
-    )
+    if evaluation_grade == "structural":
+        grade_allows_pass = structural_promote_override
+    elif evaluation_grade == "legacy":
+        grade_allows_pass = legacy_promote_override
+    elif evaluation_grade == "fake":
+        grade_allows_pass = fake_promote_allowed
+    else:
+        grade_allows_pass = True
     thresholds_met = numeric_thresholds_met and grade_allows_pass
     ab = {
         "required": bool(body.blind_review),
@@ -360,6 +492,10 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
     }
     if evaluation_grade == "structural" and not structural_promote_override:
         verdict = "structural_only"
+    elif evaluation_grade == "legacy" and not legacy_promote_override:
+        verdict = "legacy_only"
+    elif evaluation_grade == "fake" and not fake_promote_allowed:
+        verdict = "fake_only"
     else:
         verdict = "pass" if thresholds_met else "fail"
     eval_id = "trev_" + uuid4().hex
@@ -732,6 +868,14 @@ def promote(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]
         eval_view.get("structural_promote_override")
         or eval_metrics.get("structural_promote_override")
     )
+    legacy_override = bool(
+        eval_view.get("legacy_promote_override")
+        or eval_metrics.get("legacy_promote_override")
+    )
+    fake_promote_allowed = bool(
+        eval_view.get("fake_promote_allowed")
+        or eval_metrics.get("fake_promote_allowed")
+    )
     if eval_grade == "structural" and not structural_override:
         raise Error(
             "evaluation_structural_only",
@@ -742,6 +886,29 @@ def promote(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]
                 "structural evaluator output cannot satisfy the quality promotion gate; "
                 "run a quality evaluator or explicitly set "
                 "TELA_EVALUATOR_ALLOW_STRUCTURAL_PROMOTE=1 for smoke runs"
+            ),
+        )
+    if eval_grade == "legacy" and not legacy_override:
+        raise Error(
+            "evaluation_legacy_only",
+            409,
+            eval_id=eval_row["id"],
+            evaluation_grade="legacy",
+            detail=(
+                "legacy evaluator output without quality_* evidence cannot satisfy "
+                "the promotion gate; use the quality evaluator or explicitly set "
+                "TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE=1 for smoke runs"
+            ),
+        )
+    if eval_grade == "fake" and not fake_promote_allowed:
+        raise Error(
+            "evaluation_fake_only",
+            409,
+            eval_id=eval_row["id"],
+            evaluation_grade="fake",
+            detail=(
+                "FakeEvaluator output cannot satisfy the promotion gate for a "
+                "non-mock training job; configure a command quality evaluator"
             ),
         )
     if not eval_view["thresholds_met"] or eval_view["verdict"] != "pass":

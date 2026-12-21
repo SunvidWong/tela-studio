@@ -843,9 +843,15 @@ def test_training_factory_defaults_command_mix_and_evaluator_fallback(tmp_path, 
     assert isinstance(mixed.baker, CommandBakerAdapter)
 
     monkeypatch.setenv("TELA_EVALUATOR_ADAPTER", "command")
-    # Evaluator mode command without TELA_EVALUATOR_CMD falls back to FakeEvaluator.
+    # Evaluator mode command without TELA_EVALUATOR_CMD must NOT silently fall back
+    # to FakeEvaluator; evaluating fails with evaluator_not_configured.
     fallback = build_training_adapters(settings)
-    assert isinstance(fallback.evaluator, FakeEvaluator)
+    assert isinstance(fallback.evaluator, CommandEvaluatorAdapter)
+    with pytest.raises(TrainingFailed) as missing_eval:
+        fallback.evaluator.evaluate(
+            {"id": "trj_missing"}, {"eval_set": [], "seed": 1}
+        )
+    assert missing_eval.value.code == "evaluator_not_configured"
     monkeypatch.setenv("TELA_EVALUATOR_CMD", json.dumps(["eval.py"]))
     configured = build_training_adapters(settings)
     assert isinstance(configured.evaluator, CommandEvaluatorAdapter)

@@ -51,6 +51,13 @@ from .adapters import (
     TrainResult,
 )
 from .common import atomic_write_text, canonical_hash, now_iso, redact, safe_component
+from .quality import (
+    QUALITY_DIMENSION_KEYS,
+    QUALITY_REQUIRED_METRIC_KEYS,
+    QualitySamplesError,
+    load_quality_samples_for_validation,
+    quality_min_samples,
+)
 
 _SCORE_KEYS = (
     "style_consistency",
@@ -1268,6 +1275,9 @@ class CommandEvaluatorAdapter:
             "artifact_sha256": artifact.get("model_sha256") or artifact.get("sha256"),
             "data_root": data_root_str,
             "eval_set": list(request.get("eval_set") or []),
+            "sample_pairs": list(request.get("sample_pairs") or []),
+            "samples_manifest": request.get("samples_manifest")
+            or os.environ.get("TELA_EVALUATOR_SAMPLES_MANIFEST"),
             "sample_count": request.get("sample_count"),
             "seed": request.get("seed") or DEFAULT_EVAL_SEED,
             "eval_set_hash": request.get("eval_set_hash"),
@@ -1460,6 +1470,365 @@ class CommandEvaluatorAdapter:
                     "structural_promote_override": allow_override,
                 },
             }
+        quality_grade_required = (
+            grade_raw in ("quality", "quality_vlm", "quality_grade")
+            or method.startswith("quality_")
+        )
+        quality_scores: dict[str, float] = {}
+        quality_metadata: dict[str, Any] = {}
+        for key, value in source.items():
+            name = str(key)
+            if not name.startswith("quality_") or name == "quality_judgement":
+                continue
+            if name in (
+                "quality_sample_provenance",
+                "quality_samples_manifest_sha256",
+                "quality_image_sha256s",
+            ):
+                quality_metadata[name] = value
+                continue
+            quality_scores[name] = _finite_metric(name, value)
+        if quality_grade_required and not quality_scores:
+            raise TrainingFailed(
+                "evaluator_invalid_output",
+                detail=(
+                    "quality grade requires quality_* metrics and paired_comparison "
+                    "evidence (legacy score keys are not accepted for quality grade)"
+                ),
+            )
+        if quality_scores:
+            details_map = details if isinstance(details, Mapping) else {}
+            paired_flag = raw_output.get("paired_comparison")
+            paired_metric = quality_scores.get("quality_paired_comparison")
+            if paired_metric != 1.0:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail="quality evaluator requires paired_comparison=true",
+                )
+            if paired_flag is not True:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality evaluator requires paired_comparison=true "
+                        "(base vs candidate paired samples)"
+                    ),
+                )
+            if raw_output.get("quality_judgement") is False:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail="quality evaluator reported quality_judgement=false",
+                )
+            missing_quality = [
+                key
+                for key in QUALITY_REQUIRED_METRIC_KEYS
+                if key not in quality_scores
+            ]
+            if missing_quality:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality evaluator metrics missing required quality_* keys: "
+                        + ", ".join(missing_quality)
+                    ),
+                )
+            ratio_keys = (
+                "quality_mean_score",
+                "quality_base_mean_score",
+                "quality_min_dimension_score",
+                "quality_win_rate",
+                "quality_strict_win_rate",
+                "quality_order_consistency",
+                *QUALITY_DIMENSION_KEYS,
+            )
+            for key in ratio_keys:
+                if not 0.0 <= quality_scores[key] <= 1.0:
+                    raise TrainingFailed(
+                        "evaluator_invalid_output",
+                        detail=f"quality metric {key} must be between 0 and 1",
+                    )
+            if not -1.0 <= quality_scores["quality_score_delta"] <= 1.0:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail="quality metric quality_score_delta must be between -1 and 1",
+                )
+            for key in (
+                "quality_paired_comparison",
+                "quality_provenance_bound",
+                "quality_bidirectional",
+            ):
+                if quality_scores[key] not in (0.0, 1.0):
+                    raise TrainingFailed(
+                        "evaluator_invalid_output",
+                        detail=f"quality metric {key} must be 0 or 1",
+                    )
+            raw_sample_count = raw_output.get("sample_count")
+            if raw_sample_count is None:
+                raw_sample_count = source.get("sample_count")
+            if raw_sample_count is None:
+                raw_sample_count = quality_scores.get("quality_sample_count")
+            try:
+                sample_count = int(raw_sample_count)
+            except (TypeError, ValueError):
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail="quality evaluator sample_count must be an integer",
+                ) from None
+            metric_sample_count = quality_scores.get("quality_sample_count")
+            if metric_sample_count is not None and int(metric_sample_count) != sample_count:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality evaluator sample_count does not match "
+                        "quality_sample_count"
+                    ),
+                )
+            integer_keys = [
+                "quality_sample_count",
+                "quality_candidate_wins",
+                "quality_base_wins",
+                "quality_ties",
+                "quality_unique_image_count",
+                "quality_inconsistent_pairs",
+            ]
+            for key in integer_keys:
+                value = quality_scores[key]
+                if value < 0 or not float(value).is_integer():
+                    raise TrainingFailed(
+                        "evaluator_invalid_output",
+                        detail=f"quality metric {key} must be a non-negative integer",
+                    )
+            int_metrics = {key: int(quality_scores[key]) for key in integer_keys}
+            wins = int_metrics["quality_candidate_wins"]
+            losses = int_metrics["quality_base_wins"]
+            ties = int_metrics["quality_ties"]
+            if wins + losses + ties != sample_count:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality evaluator win/loss/tie counts do not add up to "
+                        "sample_count"
+                    ),
+                )
+            expected_win_rate = (wins + 0.5 * ties) / sample_count
+            if abs(quality_scores["quality_win_rate"] - expected_win_rate) > 1e-3:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail="quality_win_rate is inconsistent with win/loss/tie counts",
+                )
+            if (
+                abs(
+                    quality_scores["quality_strict_win_rate"]
+                    - wins / sample_count
+                )
+                > 1e-3
+            ):
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail="quality_strict_win_rate is inconsistent with winner counts",
+                )
+            if int_metrics["quality_unique_image_count"] != 2 * sample_count:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality_unique_image_count must equal 2 * sample_count "
+                        "(duplicate image content is not allowed)"
+                    ),
+                )
+            if int_metrics["quality_inconsistent_pairs"] > sample_count:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail="quality_inconsistent_pairs cannot exceed sample_count",
+                )
+            if (
+                abs(
+                    quality_scores["quality_score_delta"]
+                    - (
+                        quality_scores["quality_mean_score"]
+                        - quality_scores["quality_base_mean_score"]
+                    )
+                )
+                > 2e-3
+            ):
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail="quality_score_delta is inconsistent with mean scores",
+                )
+            try:
+                request_samples = load_quality_samples_for_validation(
+                    self.data_root,
+                    job.get("id"),
+                    request,
+                    artifact_sha256=job.get("model_sha256")
+                    or artifact.get("model_sha256")
+                    or artifact.get("sha256"),
+                    env=os.environ,
+                )
+            except QualitySamplesError as exc:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=f"quality samples invalid: {exc}",
+                ) from None
+            if len(request_samples["samples"]) != sample_count:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality evaluator sample_count does not match validated "
+                        "sample pairs"
+                    ),
+                )
+            provenance_doc = raw_output.get("quality_provenance")
+            if not isinstance(provenance_doc, Mapping):
+                provenance_doc = details_map.get("quality_provenance")
+            if not isinstance(provenance_doc, Mapping):
+                provenance_doc = {}
+            sample_provenance = provenance_doc.get("sample_provenance")
+            if not isinstance(sample_provenance, str):
+                sample_provenance = source.get(
+                    "quality_sample_provenance",
+                    quality_metadata.get("quality_sample_provenance"),
+                )
+            manifest_sha = provenance_doc.get("samples_manifest_sha256")
+            if manifest_sha is None:
+                manifest_sha = source.get(
+                    "quality_samples_manifest_sha256",
+                    quality_metadata.get("quality_samples_manifest_sha256"),
+                )
+            image_sha_list = provenance_doc.get("image_sha256s")
+            if not isinstance(image_sha_list, list):
+                image_sha_list = source.get(
+                    "quality_image_sha256s",
+                    quality_metadata.get("quality_image_sha256s"),
+                )
+            expected_provenance = request_samples["sample_provenance"]
+            expected_manifest_sha = request_samples["samples_manifest_sha256"]
+            expected_bound = (
+                1.0 if request_samples["server_manifest"] else 0.0
+            )
+            if quality_scores["quality_provenance_bound"] != expected_bound:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality provenance bound does not match server-validated "
+                        "sample provenance"
+                    ),
+                )
+            if sample_provenance != expected_provenance:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality sample provenance does not match server-validated "
+                        "sample source"
+                    ),
+                )
+            if manifest_sha != expected_manifest_sha:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality samples_manifest_sha256 does not match validated "
+                        "manifest"
+                    ),
+                )
+            expected_images = [
+                {
+                    "id": item["id"],
+                    "base_image_sha256": item["base_sha256"],
+                    "candidate_image_sha256": item["candidate_sha256"],
+                }
+                for item in request_samples["samples"]
+            ]
+            normalized_output_images: list[dict[str, str]] = []
+            if isinstance(image_sha_list, list):
+                for entry in image_sha_list:
+                    if not isinstance(entry, Mapping):
+                        raise TrainingFailed(
+                            "evaluator_invalid_output",
+                            detail="quality_image_sha256s entries must be objects",
+                        )
+                    normalized_output_images.append(
+                        {
+                            "id": str(entry.get("id") or ""),
+                            "base_image_sha256": str(
+                                entry.get("base_image_sha256") or ""
+                            ).lower(),
+                            "candidate_image_sha256": str(
+                                entry.get("candidate_image_sha256") or ""
+                            ).lower(),
+                        }
+                    )
+            if normalized_output_images != expected_images:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        "quality image sha256 evidence does not match validated "
+                        "sample pairs"
+                    ),
+                )
+            try:
+                minimum_samples = quality_min_samples()
+            except ValueError as exc:
+                raise TrainingFailed(
+                    "evaluator_not_configured", detail=str(exc)
+                ) from None
+            if sample_count < minimum_samples:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail=(
+                        f"quality evaluator requires at least {minimum_samples} paired "
+                        f"samples (got {sample_count}); set TELA_QUALITY_MIN_SAMPLES"
+                    ),
+                )
+            vlm_judge = raw_output.get("vlm_judge")
+            if not isinstance(vlm_judge, bool):
+                vlm_judge = bool(details_map.get("vlm_judge", True))
+            method = str(details_map.get("method") or "").strip()
+            metrics: dict[str, Any] = dict(quality_scores)
+            metrics.update(int_metrics)
+            metrics["quality_sample_provenance"] = sample_provenance
+            metrics["quality_samples_manifest_sha256"] = manifest_sha
+            metrics["quality_image_sha256s"] = normalized_output_images
+            return {
+                "metrics": metrics,
+                "evaluation_grade": "quality",
+                "quality_judgement": True,
+                "structural_only": False,
+                "structural_promote_override": False,
+                "paired_comparison": True,
+                "sample_count": sample_count,
+                "seed": request.get("seed"),
+                "eval_set_hash": request.get("eval_set_hash"),
+                "ab_blind_review_required": True,
+                "ab_blind_review_completed": False,
+                "self_evaluated": False,
+                "quality_provenance": {
+                    "sample_provenance": sample_provenance,
+                    "samples_manifest_sha256": manifest_sha,
+                    "samples_manifest_path": request_samples[
+                        "samples_manifest_path"
+                    ],
+                    "image_sha256s": normalized_output_images,
+                },
+                "evaluator": {
+                    "name": self.name,
+                    "version": self.version,
+                    "independent": True,
+                    "self_evaluated": False,
+                    "command": True,
+                    "evaluation_grade": "quality",
+                    "quality_judgement": True,
+                    "structural_only": False,
+                    "structural_promote_override": False,
+                    "vlm_judge": vlm_judge,
+                    "method": method or None,
+                    "paired_comparison": True,
+                    "minimum_samples": minimum_samples,
+                    "sample_provenance": sample_provenance,
+                },
+            }
+        if grade_raw not in ("", "legacy"):
+            raise TrainingFailed(
+                "evaluator_invalid_output",
+                detail=f"unsupported evaluation grade {grade_raw!r}",
+            )
         scores: dict[str, float] = {}
         for key in _SCORE_KEYS:
             if key not in source:
@@ -1470,15 +1839,14 @@ class CommandEvaluatorAdapter:
                 "evaluator_invalid_output",
                 detail="evaluator metrics missing required score keys",
             )
-        quality_judgement = raw_output.get("quality_judgement")
-        if not isinstance(quality_judgement, bool):
-            quality_judgement = True
+        legacy_override = _env_flag("TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE")
         return {
             "metrics": scores,
-            "evaluation_grade": grade_raw or "quality",
-            "quality_judgement": quality_judgement,
+            "evaluation_grade": "legacy",
+            "quality_judgement": False,
             "structural_only": False,
             "structural_promote_override": False,
+            "legacy_promote_override": legacy_override,
             "sample_count": request.get("sample_count"),
             "seed": request.get("seed"),
             "eval_set_hash": request.get("eval_set_hash"),
@@ -1491,9 +1859,10 @@ class CommandEvaluatorAdapter:
                 "independent": True,
                 "self_evaluated": False,
                 "command": True,
-                "evaluation_grade": grade_raw or "quality",
-                "quality_judgement": quality_judgement,
+                "evaluation_grade": "legacy",
+                "quality_judgement": False,
                 "structural_only": False,
+                "legacy_promote_override": legacy_override,
             },
         }
 
@@ -2074,7 +2443,7 @@ def build_training_adapters(
         )
     else:
         trainer = FakeTrainer()
-    if modes["evaluator"] == "command" and adapter_setting(settings, "TELA_EVALUATOR_CMD"):
+    if modes["evaluator"] == "command":
         evaluator: Any = CommandEvaluatorAdapter(
             settings=settings, runner=runner, cancel=cancel
         )

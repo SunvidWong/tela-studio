@@ -229,6 +229,7 @@ def test_command_trainer_unconfigured_job_fails_without_fake_success(ctx, monkey
 
 
 def test_command_evaluator_api_preserves_seed_holdout_and_ab_flags(ctx, monkeypatch):
+    monkeypatch.delenv("TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE", raising=False)
     _frozen, job = make_succeeded_job(ctx)
     seen: list[dict] = []
 
@@ -270,7 +271,8 @@ def test_command_evaluator_api_preserves_seed_holdout_and_ab_flags(ctx, monkeypa
     )
     assert response.status_code == 200, response.text
     view = response.json()
-    assert view["verdict"] == "pass" and view["thresholds_met"] is True
+    assert view["evaluation_grade"] == "legacy"
+    assert view["verdict"] == "legacy_only" and view["thresholds_met"] is False
     assert view["metrics"]["style_consistency"] == 0.92
     assert view["metrics"]["fail_recall"] == 0.79
     assert view["metrics"]["seed"] == view["seed"]
@@ -287,6 +289,21 @@ def test_command_evaluator_api_preserves_seed_holdout_and_ab_flags(ctx, monkeypa
     assert len(seen[0]["request"]["eval_set"]) == 12
     assert seen[0]["request"]["eval_set_hash"] == view["eval_set_hash"]
     assert seen[0]["env"]["TELA_EVALUATOR_SEED"] == str(view["seed"])
+
+    # Legacy command-evaluator scores only pass with explicit env opt-in.
+    monkeypatch.setenv("TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE", "1")
+    legacy_allowed = ctx.client.post(
+        BASE + f"/training/jobs/{job['id']}/eval",
+        json=None,
+        headers=headers(ctx, "trainer", "eval-cmd-legacy-ok"),
+    )
+    assert legacy_allowed.status_code == 200, legacy_allowed.text
+    allowed_view = legacy_allowed.json()
+    assert allowed_view["evaluation_grade"] == "legacy"
+    assert allowed_view["legacy_promote_override"] is True
+    assert allowed_view["verdict"] == "pass"
+    assert allowed_view["thresholds_met"] is True
+    assert len(seen) == 2
 
     monkeypatch.delenv("TELA_EVALUATOR_CMD", raising=False)
     _replace_adapters(ctx, evaluator=CommandEvaluatorAdapter(data_root=ctx.tmp_path))

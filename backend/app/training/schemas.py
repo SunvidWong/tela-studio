@@ -313,6 +313,15 @@ class JobRetryRequest(BaseModel):
     config: JobConfig | None = None
 
 
+class QualitySamplePair(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
+    prompt: Annotated[str, StringConstraints(strip_whitespace=True, max_length=4000)] | None = None
+    base_image: Text
+    candidate_image: Text
+
+
 class EvalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -322,6 +331,8 @@ class EvalRequest(BaseModel):
     baseline_metrics: dict[str, float] | None = None
     reviewer: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
     blind_review: bool = True
+    sample_pairs: list[QualitySamplePair] | None = None
+    samples_manifest: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = None
 
     @field_validator("eval_set")
     @classmethod
@@ -347,6 +358,18 @@ class EvalRequest(BaseModel):
                 raise ValueError("invalid baseline metric name")
             if not isinstance(number, (int, float)) or isinstance(number, bool):
                 raise ValueError("baseline metric values must be numbers")
+        return value
+
+    @field_validator("sample_pairs")
+    @classmethod
+    def _sample_pairs(cls, value):
+        if value is None:
+            return None
+        if len(value) > 64:
+            raise ValueError("sample_pairs supports at most 64 pairs")
+        ids = [pair.id for pair in value if pair.id]
+        if len(ids) != len(set(ids)):
+            raise ValueError("sample_pairs ids must be unique")
         return value
 
 

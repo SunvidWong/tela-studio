@@ -435,6 +435,8 @@ class FakeEvaluator:
             }
         return {
             **scores,
+            "evaluation_grade": "fake",
+            "quality_judgement": False,
             "sample_count": request.get("sample_count"),
             "seed": request.get("seed"),
             "eval_set_hash": request.get("eval_set_hash"),

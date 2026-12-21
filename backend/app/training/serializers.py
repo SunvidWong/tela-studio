@@ -230,6 +230,15 @@ def serialize_eval(row: Any) -> dict[str, Any]:
             "quality_judgement",
             "structural_only",
             "structural_promote_override",
+            "vlm_judge",
+            "method",
+            "paired_comparison",
+            "minimum_samples",
+            "legacy_promote_override",
+            "legacy_only",
+            "fake_promote_allowed",
+            "fake_only",
+            "sample_provenance",
         )
         if key in evaluator
     }
@@ -258,21 +267,47 @@ def serialize_eval(row: Any) -> dict[str, Any]:
         metrics.get("structural_promote_override")
         or evaluator.get("structural_promote_override")
     )
+    legacy_promote_override = bool(
+        metrics.get("legacy_promote_override")
+        or evaluator.get("legacy_promote_override")
+    )
+    fake_promote_allowed = bool(
+        metrics.get("fake_promote_allowed")
+        or evaluator.get("fake_promote_allowed")
+    )
     if evaluation_grade == "structural" and not structural_promote_override:
         thresholds_met = False
+    if evaluation_grade == "legacy" and not legacy_promote_override:
+        thresholds_met = False
+    if evaluation_grade == "fake" and not fake_promote_allowed:
+        thresholds_met = False
     if thresholds_met and isinstance(baseline_cmp, dict):
-        for key in ("style_consistency", "character_consistency", "qa_pass_rate"):
+        for key in (
+            "style_consistency",
+            "character_consistency",
+            "qa_pass_rate",
+            "quality_mean_score",
+            "quality_win_rate",
+        ):
             entry = baseline_cmp.get(key)
             if isinstance(entry, dict) and not entry.get("beats", True):
                 thresholds_met = False
     verdict = data.get("verdict") or ("pass" if thresholds_met else "fail")
+    sample_count_raw = metrics.get("sample_count")
+    if (
+        isinstance(sample_count_raw, (int, float))
+        and not isinstance(sample_count_raw, bool)
+    ):
+        sample_count = int(sample_count_raw)
+    else:
+        sample_count = len(eval_set)
     return {
         "id": data.get("id"),
         "job_id": data.get("job_id"),
         "skill_id": data.get("skill_id"),
         "eval_set": eval_set,
         "eval_set_hash": data.get("eval_set_hash"),
-        "sample_count": len(eval_set),
+        "sample_count": sample_count,
         "seed": data.get("seed"),
         "metrics": metrics,
         "thresholds": thresholds if isinstance(thresholds, dict) else {},
@@ -291,6 +326,10 @@ def serialize_eval(row: Any) -> dict[str, Any]:
         "evaluation_grade": evaluation_grade,
         "structural_only": evaluation_grade == "structural",
         "structural_promote_override": structural_promote_override,
+        "legacy_only": evaluation_grade == "legacy",
+        "legacy_promote_override": legacy_promote_override,
+        "fake_only": evaluation_grade == "fake" and not fake_promote_allowed,
+        "fake_promote_allowed": fake_promote_allowed,
         "self_evaluated": False,
         "baseline_metrics": baseline if isinstance(baseline, dict) else None,
         "baseline_comparison": baseline_cmp if isinstance(baseline_cmp, dict) else None,
