@@ -34,12 +34,19 @@ Command-adapter contract (see ``backend/app/audio_api/command_adapters.py``):
 * for ``voice_design``: speak ``--design-text`` (default
   ``TELA_QWEN_TTS_DESIGN_TEXT``) using ``request["description"]`` as the voice
   instruction;
-* for ``voice_clone``: load the Base checkpoint (``TELA_QWEN_TTS_BASE_MODEL_DIR``
-  or ``DEFAULT_BASE_MODEL_DIR``), clone ``request["ref_audio_path"]`` and speak
-  ``--clone-text`` / ``TELA_QWEN_TTS_CLONE_TEXT`` (default
-  ``DEFAULT_CLONE_TEXT``).  With ``--ref-text`` / ``TELA_QWEN_TTS_CLONE_REF_TEXT``
-  the clone runs in ICL mode (reference transcript + speech codes); without it
-  the voice-embedding-only mode (``x_vector_only_mode``) is used unless
+* for ``voice_clone``: load the Base checkpoint (``base_model_dir`` /
+  ``TELA_QWEN_TTS_BASE_MODEL_DIR`` / ``TELA_QWEN_TTS_CLONE_MODEL_DIR``, then
+  ``model_dir`` after verifying ``config.json`` is ``tts_model_type=base``,
+  then ``DEFAULT_BASE_MODEL_DIR``), clone ``request["ref_audio_path"]`` and
+  speak ``--clone-text`` / ``TELA_QWEN_TTS_CLONE_TEXT`` (default
+  ``DEFAULT_CLONE_TEXT``).  Only ``ref_text`` supplied **with the request**
+  (``request["ref_text"]`` / ``--ref-text``) — or the guarded manual-CLI pair
+  ``TELA_QWEN_TTS_CLONE_REF_AUDIO`` + ``TELA_QWEN_TTS_CLONE_REF_TEXT`` when the
+  audio path matches — selects ICL mode (reference transcript + speech codes).
+  A bare global ``TELA_QWEN_TTS_CLONE_REF_TEXT`` is ignored with a warning so
+  one voice's transcript can never be paired with another voice's reference
+  audio; without a matching transcript the speaker-embedding-only mode
+  (``x_vector_only_mode``) is used unless
   ``TELA_QWEN_TTS_CLONE_X_VECTOR_ONLY`` overrides it;
 * write WAV to ``--out-path`` and ``<out_path>.json`` sidecar with the measured
   duration, peak/RMS levels, seed, model dir, instruction and voice resolution;
@@ -56,7 +63,9 @@ Environment variables:
 ``TELA_QWEN_TTS_VOICE_MAP``     voice map JSON file or inline JSON (``TELA_TTS_VOICE_MAP`` alias)
 ``TELA_QWEN_TTS_DESIGN_TEXT``   reference text spoken for ``voice_design``
 ``TELA_QWEN_TTS_CLONE_TEXT``    sentence spoken for ``voice_clone``
-``TELA_QWEN_TTS_CLONE_REF_TEXT`` reference transcript for ICL clone mode (optional)
+``TELA_QWEN_TTS_CLONE_REF_TEXT`` manual-CLI reference transcript; ignored for requests unless
+                                ``TELA_QWEN_TTS_CLONE_REF_AUDIO`` matches ref_audio_path
+``TELA_QWEN_TTS_CLONE_REF_AUDIO`` reference audio path guard paired with the env transcript
 ``TELA_QWEN_TTS_CLONE_X_VECTOR_ONLY`` ``1``/``0`` override for clone mode selection
 ``TELA_QWEN_TTS_CLONE_LANGUAGE`` language for ``voice_clone`` (default Auto)
 ``TELA_QWEN_TTS_SEED``          fixed seed per voice (default 12345)
@@ -102,6 +111,7 @@ DEFAULT_DESIGN_TEXT = (
 DEFAULT_CLONE_TEXT = (
     "Hello! This is a voice clone preview. Let's tell a story together."
 )
+MIN_PEAK_DBFS = -60.0
 
 EXIT_OK = 0
 EXIT_REQUEST_ERROR = 2
@@ -183,6 +193,56 @@ def _env_int_checked(name: str, default: int) -> int:
         return int(raw.strip())
     except ValueError as exc:
         raise BridgeError(f"{name} must be an integer, got {raw!r}") from exc
+
+
+def _same_path(a: str, b: str) -> bool:
+    try:
+        pa = str(Path(a).resolve())
+        pb = str(Path(b).resolve())
+    except OSError:
+        pa, pb = str(Path(a)), str(Path(b))
+    return os.path.normcase(pa) == os.path.normcase(pb)
+
+
+def _validate_clone_model_dir(model_dir: Any) -> None:
+    path = Path(str(model_dir))
+    config_path = path / "config.json"
+    if not config_path.is_file():
+        return
+    try:
+        config = json.loads(config_path.read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(config, Mapping):
+        return
+    model_type = str(config.get("tts_model_type") or "").strip().lower()
+    if model_type and model_type != "base":
+        raise BridgeError(
+            "voice_clone requires a Base model (tts_model_type='base'), "
+            f"got tts_model_type={model_type!r} at {path}"
+        )
+
+
+def display_path(raw: Any) -> str | None:
+    """Metadata-safe path: relative to data_root when possible, else basename."""
+
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    path = Path(text)
+    if not path.is_absolute():
+        return path.as_posix()
+    for env_name in ("TELA_DATA_ROOT", "TELA_WORKBENCH_ROOT"):
+        root = _env(env_name)
+        if not root:
+            continue
+        try:
+            return path.resolve().relative_to(Path(root).resolve()).as_posix()
+        except (ValueError, OSError):
+            continue
+    return path.name or text
 
 
 def load_request(path: str | None, *, use_stdin: bool) -> dict[str, Any]:
@@ -367,6 +427,7 @@ def resolve_prompt(
         "x_vector_only_mode": None,
         "description": None,
         "style": None,
+        "clone_warning": None,
     }
     if capability == "voice_clone":
         ref_audio = str(request.get("ref_audio_path") or "").strip()
@@ -380,8 +441,24 @@ def resolve_prompt(
         effective_ref_text = (
             (ref_text or "").strip()
             or str(request.get("ref_text") or "").strip()
-            or (_env("TELA_QWEN_TTS_CLONE_REF_TEXT") or "").strip()
         ) or None
+        clone_warning: str | None = None
+        if effective_ref_text is None:
+            env_ref_text = (_env("TELA_QWEN_TTS_CLONE_REF_TEXT") or "").strip() or None
+            if env_ref_text:
+                env_ref_audio = _env("TELA_QWEN_TTS_CLONE_REF_AUDIO")
+                if env_ref_audio and _same_path(env_ref_audio, ref_audio):
+                    effective_ref_text = env_ref_text
+                    clone_warning = (
+                        "using TELA_QWEN_TTS_CLONE_REF_TEXT because "
+                        "TELA_QWEN_TTS_CLONE_REF_AUDIO matches ref_audio_path"
+                    )
+                else:
+                    clone_warning = (
+                        "ignored TELA_QWEN_TTS_CLONE_REF_TEXT: pass ref_text in the "
+                        "clone request, or set TELA_QWEN_TTS_CLONE_REF_AUDIO to the "
+                        "same reference audio path"
+                    )
         if x_vector_only_mode is None:
             env_flag = _env("TELA_QWEN_TTS_CLONE_X_VECTOR_ONLY")
             if env_flag is None:
@@ -390,8 +467,8 @@ def resolve_prompt(
                 x_vector_only_mode = env_flag.strip().lower() in ("1", "true", "yes", "on")
         if not x_vector_only_mode and not effective_ref_text:
             raise BridgeError(
-                "voice_clone ICL mode requires ref_text "
-                "(or enable x_vector_only_mode)"
+                "voice_clone ICL mode requires ref_text in the request "
+                "(--ref-text), or enable x_vector_only_mode"
             )
         instruction = " ".join(
             part
@@ -412,18 +489,20 @@ def resolve_prompt(
             else (request.get("language") or _env("TELA_QWEN_TTS_CLONE_LANGUAGE"))
         )
         resolved_model_dir = (
-            model_dir
-            or base_model_dir
+            base_model_dir
             or _env("TELA_QWEN_TTS_BASE_MODEL_DIR")
             or _env("TELA_QWEN_TTS_CLONE_MODEL_DIR")
+            or model_dir
             or DEFAULT_BASE_MODEL_DIR
         )
+        _validate_clone_model_dir(resolved_model_dir)
         clone_meta = {
             "ref_audio_path": ref_audio,
             "ref_text": effective_ref_text,
             "x_vector_only_mode": bool(x_vector_only_mode),
             "description": str(request.get("description") or "").strip() or None,
             "style": str(request.get("style") or "").strip() or None,
+            "clone_warning": clone_warning,
         }
         voice_meta = {
             "voice_id": str(request.get("voice_id") or "").strip() or None,
@@ -703,12 +782,13 @@ def build_sidecar(
     }
     if prompt["capability"] == "voice_clone":
         metadata["cloned"] = True
-        metadata["ref_audio_path"] = prompt.get("ref_audio_path")
+        metadata["ref_audio_path"] = display_path(prompt.get("ref_audio_path"))
         metadata["ref_text"] = prompt.get("ref_text")
         metadata["x_vector_only_mode"] = bool(prompt.get("x_vector_only_mode"))
         metadata["clone_mode"] = (
             "x_vector_only" if prompt.get("x_vector_only_mode") else "icl"
         )
+        metadata["clone_warning"] = prompt.get("clone_warning")
         metadata["description"] = prompt.get("description")
         metadata["style"] = prompt.get("style")
     return {
@@ -733,7 +813,7 @@ def run_bridge(
 ) -> dict[str, Any]:
     started = time.monotonic()
     prompt = resolve_prompt(request, capability=capability, **dict(prompt_options or {}))
-    warning = prompt.get("voice_warning")
+    warning = prompt.get("voice_warning") or prompt.get("clone_warning")
     if warning:
         print(f"qwen3_tts_local warning: {warning}", file=sys.stderr)
     if generator is None:
@@ -748,6 +828,16 @@ def run_bridge(
     if not duration or duration <= 0:
         raise OutputError("generated audio has zero duration")
     stats = waveform_stats(samples)
+    peak = stats.get("peak_dbfs")
+    if peak is None or float(peak) < MIN_PEAK_DBFS:
+        try:
+            out_path.unlink()
+        except OSError:
+            pass
+        raise OutputError(
+            f"generated audio is silent or near-silent "
+            f"(peak {peak} dBFS < {MIN_PEAK_DBFS} dBFS)"
+        )
     sidecar = build_sidecar(
         prompt,
         sample_rate=sample_rate,
@@ -777,8 +867,9 @@ def run_bridge(
         "voice_warning": warning,
         "peak_dbfs": stats.get("peak_dbfs"),
         "rms_dbfs": stats.get("rms_dbfs"),
-        "ref_audio_path": prompt.get("ref_audio_path"),
+        "ref_audio_path": display_path(prompt.get("ref_audio_path")),
         "x_vector_only_mode": prompt.get("x_vector_only_mode"),
+        "clone_warning": prompt.get("clone_warning"),
         "elapsed_sec": sidecar["metadata"]["elapsed_sec"],
     }
 

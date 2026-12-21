@@ -357,6 +357,7 @@ class VoiceCloneRequest:
     ref_audio_path: str | None = None
     description: str | None = None
     style: str | None = None
+    ref_text: str | None = None
     provider_hint: str | None = None
 
 

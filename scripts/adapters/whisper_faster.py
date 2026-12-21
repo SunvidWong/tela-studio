@@ -42,6 +42,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -78,6 +79,11 @@ MODEL_REPOS = {
     "base": "models--Systran--faster-whisper-base",
     "base.en": "models--Systran--faster-whisper-base.en",
 }
+
+ENGLISH_ONLY_RE = re.compile(
+    r"(?:^|[/\-])(?:tiny|base|small|medium|large(?:-v[0-9]+)?)\.en(?:$|[/.])",
+    re.IGNORECASE,
+)
 
 LANGUAGES = {
     "en": "en",
@@ -152,6 +158,8 @@ def language_code(raw: Any) -> str | None:
     lowered = text.lower()
     if lowered in ("auto", "none", "null"):
         return None
+    if lowered.startswith(("en-", "en_")):
+        return "en"
     return LANGUAGES.get(lowered, lowered)
 
 
@@ -213,6 +221,16 @@ def resolve_model_dir(
     return snapshot
 
 
+def model_is_english_only(model_dir: str | os.PathLike[str], model_name: str | None = None) -> bool:
+    """Return True when the selected CTranslate2 model is an English-only (.en)."""
+
+    for raw in (str(model_dir or ""), str(model_name or "")):
+        text = raw.replace("\\", "/").lower()
+        if ENGLISH_ONLY_RE.search(text):
+            return True
+    return False
+
+
 def resolve_prompt(
     *,
     audio: str,
@@ -230,6 +248,24 @@ def resolve_prompt(
     if not audio_path.is_file():
         raise BridgeError(f"audio file not found: {audio_path}")
     model_path = resolve_model_dir(model_dir=model_dir, model=model, hf_hub=hf_hub)
+    name_hint = (model or "").strip()
+    if not name_hint and not (model_dir or "").strip() and not _env("TELA_WHISPER_MODEL_DIR"):
+        name_hint = _env("TELA_WHISPER_MODEL") or ""
+    english_only = model_is_english_only(model_path, name_hint)
+    resolved_language = language_code(
+        language if language is not None else _env("TELA_WHISPER_LANGUAGE")
+    )
+    if english_only and resolved_language and resolved_language != "en":
+        label = (
+            (model or "").strip()
+            or _env("TELA_WHISPER_MODEL")
+            or model_path.name
+        )
+        raise BridgeError(
+            f"model {label!r} is English-only but language "
+            f"{resolved_language!r} was requested; use a multilingual model "
+            "(e.g. --model medium) or omit --language"
+        )
     resolved_device = (device or "").strip() or _env("TELA_WHISPER_DEVICE") or DEFAULT_DEVICE
     resolved_device = resolved_device.lower()
     if resolved_device not in ("cpu", "cuda", "auto"):
@@ -244,7 +280,8 @@ def resolve_prompt(
     return {
         "audio": str(audio_path),
         "model_dir": str(model_path),
-        "language": language_code(language if language is not None else _env("TELA_WHISPER_LANGUAGE")),
+        "language": resolved_language,
+        "english_only": english_only,
         "device": resolved_device,
         "compute_type": resolved_compute,
         "beam_size": int(beam_size),
@@ -322,16 +359,47 @@ def transcribe(prompt: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def write_output(out_dir: str | None, audio: str, payload: Mapping[str, Any]) -> Path | None:
+def _srt_timestamp(seconds: float) -> str:
+    total_ms = round(max(0.0, float(seconds)) * 1000)
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def write_output(
+    out_dir: str | None,
+    audio: str,
+    payload: Mapping[str, Any],
+    *,
+    output_format: str = "json",
+) -> Path | None:
+    fmt = str(output_format or "json").strip().lower()
+    if fmt not in ("json", "srt", "txt"):
+        raise BridgeError(f"unsupported output format {output_format!r} (json/srt/txt)")
     if not out_dir or not str(out_dir).strip():
         return None
     target_dir = Path(out_dir)
-    target = target_dir / f"{Path(audio).stem}.json"
+    target = target_dir / f"{Path(audio).stem}.{fmt}"
+    segments = [item for item in payload.get("segments") or [] if isinstance(item, Mapping)]
+    if fmt == "json":
+        content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    elif fmt == "srt":
+        blocks = []
+        for index, item in enumerate(segments, start=1):
+            text = item.get("text") or ""
+            blocks.append(
+                f"{index}\n"
+                f"{_srt_timestamp(float(item.get('start') or 0.0))} --> "
+                f"{_srt_timestamp(float(item.get('end') or 0.0))}\n"
+                f"{text}\n"
+            )
+        content = "\n".join(blocks)
+    else:
+        content = "\n".join(str(item.get("text") or "") for item in segments) + "\n"
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf8"
-        )
+        target.write_text(content, encoding="utf8")
     except OSError as exc:
         raise OutputError(f"could not write {target}: {exc}") from exc
     return target
@@ -347,7 +415,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-dir", default=None)
     parser.add_argument("--hf-hub", default=None)
     parser.add_argument("--language", default=None)
-    parser.add_argument("--out-dir", default=None)
+    parser.add_argument(
+        "-o",
+        "--out-dir",
+        "--output_dir",
+        "--output-dir",
+        dest="out_dir",
+        default=None,
+        help="Directory for optional <stem>.json/.srt/.txt output",
+    )
+    parser.add_argument(
+        "--output-format",
+        "--output_format",
+        dest="output_format",
+        default="json",
+        help="json (default), srt or txt; stdout is always segments JSON",
+    )
     parser.add_argument("--device", default=None)
     parser.add_argument("--compute-type", default=None)
     parser.add_argument("--beam-size", type=int, default=None)
@@ -371,7 +454,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             beam_size=args.beam_size,
         )
         payload = transcribe(prompt)
-        write_output(args.out_dir, prompt["audio"], payload)
+        write_output(
+            args.out_dir,
+            prompt["audio"],
+            payload,
+            output_format=args.output_format,
+        )
     except BridgeError as exc:
         print(f"whisper_faster error: {exc}", file=sys.stderr)
         return exc.exit_code

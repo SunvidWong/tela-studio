@@ -771,12 +771,14 @@ class CommandVoiceCloner(_CommandAudioBase):
             "ref_audio_path": str(ref_path),
             "description": request.description,
             "style": request.style,
+            "ref_text": request.ref_text,
         }
         substitutions = {
             "voice_id": request.voice_id,
             "ref_audio_path": str(ref_path),
             "description": request.description or "",
             "style": request.style or "",
+            "ref_text": request.ref_text or "",
         }
         outcome = self._run_command(payload, substitutions=substitutions)
         usage, cost = self._usage_and_cost(outcome)

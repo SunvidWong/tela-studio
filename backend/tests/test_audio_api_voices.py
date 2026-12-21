@@ -206,6 +206,7 @@ def test_clone_approval_flow_and_audit(ctx):
         "ref_audio_path": "library/voices/clone_ref.wav",
         "description": "cloned reference",
         "style": "energetic",
+        "ref_text": "reference transcript words",
     }
     clone = ctx.client.post(
         BASE + f"/voices/{voice['id']}/clone",
@@ -219,6 +220,7 @@ def test_clone_approval_flow_and_audit(ctx):
     assert data["approval"]["type"] == "voice_clone"
     assert data["approval"]["status"] == "pending"
     assert data["approval"]["payload"]["patch"]["ref_audio_path"] == body["ref_audio_path"]
+    assert data["approval"]["payload"]["patch"]["ref_text"] == "reference transcript words"
     # fake clone is not applied until the approval is decided
     assert data["voice"]["clone_status"] is None
     assert "approval.requested" in event_types(ctx)
@@ -463,3 +465,25 @@ def test_revoke_cascade_marks_jobs_and_assets_stale_and_blocks(ctx):
     )
     assert again.status_code == 200
     assert again.json()["revoked_at"] == data["revoked_at"]
+
+
+def test_clone_ref_text_validation_and_blank_normalization(ctx):
+    voice = create_voice(ctx)
+    too_long = ctx.client.post(
+        BASE + f"/voices/{voice['id']}/clone",
+        json={
+            "ref_audio_path": "library/voices/clone_ref.wav",
+            "ref_text": "x" * 2001,
+        },
+        headers=headers(ctx, "voicer", "clone-long-ref-text"),
+    )
+    assert too_long.status_code == 422
+    assert too_long.json()["code"] == "invalid_input"
+
+    blank = ctx.client.post(
+        BASE + f"/voices/{voice['id']}/clone",
+        json={"ref_audio_path": "library/voices/clone_ref.wav", "ref_text": "   "},
+        headers=headers(ctx, "voicer", "clone-blank-ref-text"),
+    )
+    assert blank.status_code == 202, blank.text
+    assert blank.json()["approval"]["payload"]["patch"]["ref_text"] is None

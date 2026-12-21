@@ -64,6 +64,7 @@ def _make_audio(tmp_path: Path, name: str = "final_mix.wav") -> Path:
 def test_language_code_mapping():
     assert whisper.language_code("en") == "en"
     assert whisper.language_code("English") == "en"
+    assert whisper.language_code("en-US") == "en"
     assert whisper.language_code("ZH") == "zh"
     assert whisper.language_code("ja") == "ja"
     assert whisper.language_code("") is None
@@ -101,6 +102,46 @@ def test_resolve_model_dir_explicit_and_named_hf_cache(tmp_path, monkeypatch):
     incomplete.mkdir()
     with pytest.raises(whisper.BridgeError):
         whisper.resolve_model_dir(model_dir=str(incomplete))
+
+
+def test_english_only_model_rejects_non_english_language(tmp_path):
+    audio = _make_audio(tmp_path)
+    hub = tmp_path / "hub"
+    small_en = _make_model_dir(
+        hub / "models--Systran--faster-whisper-small.en" / "snapshots" / "abc"
+    )
+    medium = _make_model_dir(
+        hub / "models--Systran--faster-whisper-medium" / "snapshots" / "def"
+    )
+    assert whisper.model_is_english_only(small_en, "small.en") is True
+    assert whisper.model_is_english_only(medium, "medium") is False
+
+    with pytest.raises(whisper.BridgeError) as excinfo:
+        whisper.resolve_prompt(
+            audio=str(audio),
+            model="small.en",
+            hf_hub=str(hub),
+            language="zh",
+        )
+    assert "English-only" in str(excinfo.value)
+    assert "medium" in str(excinfo.value)
+
+    prompt = whisper.resolve_prompt(
+        audio=str(audio), model="medium", hf_hub=str(hub), language="zh"
+    )
+    assert prompt["language"] == "zh" and prompt["english_only"] is False
+    prompt = whisper.resolve_prompt(
+        audio=str(audio), model="small.en", hf_hub=str(hub), language="en"
+    )
+    assert prompt["language"] == "en" and prompt["english_only"] is True
+    prompt = whisper.resolve_prompt(
+        audio=str(audio), model="small.en", hf_hub=str(hub)
+    )
+    assert prompt["language"] is None and prompt["english_only"] is True
+    with pytest.raises(whisper.BridgeError):
+        whisper.resolve_prompt(
+            audio=str(audio), model_dir=str(small_en), language="Chinese"
+        )
 
 
 def test_resolve_prompt_validates_audio_and_options(tmp_path, monkeypatch):
@@ -263,6 +304,53 @@ def test_main_prints_json_and_writes_out_dir(tmp_path, monkeypatch, capsys):
     written = out_dir / f"{audio.stem}.json"
     assert written.is_file()
     assert json.loads(written.read_text(encoding="utf8")) == payload
+
+    # Provider appends --output_dir/--output_format when argv[0] looks like whisper.
+    provider_out = tmp_path / "provider-out"
+    code = whisper.main(
+        [
+            "--audio",
+            str(audio),
+            "--model-dir",
+            str(model),
+            "--output_dir",
+            str(provider_out),
+            "--output_format",
+            "json",
+        ]
+    )
+    assert code == 0
+    capsys.readouterr()
+    assert json.loads((provider_out / f"{audio.stem}.json").read_text(encoding="utf8")) == payload
+    srt_out = tmp_path / "srt-out"
+    code = whisper.main(
+        [
+            "--audio",
+            str(audio),
+            "--model-dir",
+            str(model),
+            "--output-dir",
+            str(srt_out),
+            "--output-format",
+            "srt",
+        ]
+    )
+    assert code == 0
+    capsys.readouterr()
+    srt_text = (srt_out / f"{audio.stem}.srt").read_text(encoding="utf8")
+    assert "00:00:00,000 --> 00:00:01,000" in srt_text and "Hello!" in srt_text
+    code = whisper.main(
+        [
+            "--audio",
+            str(audio),
+            "--model-dir",
+            str(model),
+            "--output_format",
+            "docx",
+        ]
+    )
+    assert code == 2
+    assert "unsupported output format" in capsys.readouterr().err
 
     code = whisper.main(["--model-dir", str(model)])
     assert code == 2

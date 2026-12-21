@@ -645,6 +645,8 @@ def test_command_voice_design_and_clone(monkeypatch, tmp_path):
             "{ref_audio_path}",
             "--voice",
             "{voice_id}",
+            "--ref-text",
+            "{ref_text}",
             "--out",
             "{out_path}",
         ]
@@ -659,11 +661,13 @@ def test_command_voice_design_and_clone(monkeypatch, tmp_path):
             voice_id="voice_1",
             ref_audio_path="library/voices/ref.wav",
             description="clone",
+            ref_text="reference transcript words",
         )
     )
     assert clone.audio == audio and clone.metadata["cloned"] is True
     assert runner.calls[1]["argv"][2] == str(ref_path.resolve())
     assert runner.calls[1]["argv"][4] == "voice_1"
+    assert runner.calls[1]["argv"][5:7] == ["--ref-text", "reference transcript words"]
     with pytest.raises(AdapterError) as missing_ref:
         cloner.clone(VoiceCloneRequest(voice_id="voice_1", ref_audio_path=None))
     assert missing_ref.value.code == "reference_audio_required"

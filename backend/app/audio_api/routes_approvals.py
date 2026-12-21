@@ -188,6 +188,7 @@ def approve(
                 ref_audio_path=patch.get("ref_audio_path") or voice.get("ref_audio_path"),
                 description=patch.get("description"),
                 style=patch.get("style"),
+                ref_text=patch.get("ref_text") or None,
                 provider_hint=patch.get("provider"),
             )
             h = content_hash(

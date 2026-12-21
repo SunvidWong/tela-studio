@@ -42,8 +42,11 @@ PROMPT_ENV = (
     "TELA_QWEN_TTS_DESIGN_TEXT",
     "TELA_QWEN_TTS_CLONE_TEXT",
     "TELA_QWEN_TTS_CLONE_REF_TEXT",
+    "TELA_QWEN_TTS_CLONE_REF_AUDIO",
     "TELA_QWEN_TTS_CLONE_X_VECTOR_ONLY",
     "TELA_QWEN_TTS_CLONE_LANGUAGE",
+    "TELA_DATA_ROOT",
+    "TELA_WORKBENCH_ROOT",
     "TELA_QWEN_TTS_SEED",
     "TELA_QWEN_TTS_DEVICE",
     "TELA_QWEN_TTS_DTYPE",
@@ -771,10 +774,27 @@ def test_resolve_prompt_voice_clone_modes_and_model_dir(tmp_path, monkeypatch):
         {"ref_audio_path": str(ref_audio), "voice_id": "v2"}, capability="voice_clone"
     )
     assert prompt["text"] == "Env clone sentence."
-    assert prompt["ref_text"] == "Env ref text."
-    assert prompt["x_vector_only_mode"] is False
+    # A bare global REF_TEXT must not be paired with an arbitrary request ref audio.
+    assert prompt["ref_text"] is None
+    assert prompt["x_vector_only_mode"] is True
+    assert "ignored TELA_QWEN_TTS_CLONE_REF_TEXT" in prompt["clone_warning"]
     assert prompt["language"] == "Chinese"
     assert prompt["model_dir"] == r"D:\models\qwen-base"
+
+    monkeypatch.setenv("TELA_QWEN_TTS_CLONE_REF_AUDIO", str(tmp_path / "other.wav"))
+    prompt = qwen.resolve_prompt(
+        {"ref_audio_path": str(ref_audio)}, capability="voice_clone"
+    )
+    assert prompt["ref_text"] is None and prompt["x_vector_only_mode"] is True
+    assert "ignored TELA_QWEN_TTS_CLONE_REF_TEXT" in prompt["clone_warning"]
+
+    monkeypatch.setenv("TELA_QWEN_TTS_CLONE_REF_AUDIO", str(ref_audio))
+    prompt = qwen.resolve_prompt(
+        {"ref_audio_path": str(ref_audio)}, capability="voice_clone"
+    )
+    assert prompt["ref_text"] == "Env ref text."
+    assert prompt["x_vector_only_mode"] is False
+    assert "matches ref_audio_path" in prompt["clone_warning"]
 
     monkeypatch.setenv("TELA_QWEN_TTS_CLONE_X_VECTOR_ONLY", "1")
     prompt = qwen.resolve_prompt(
@@ -796,12 +816,52 @@ def test_resolve_prompt_voice_clone_modes_and_model_dir(tmp_path, monkeypatch):
     with pytest.raises(qwen.BridgeError):
         qwen.resolve_prompt({"voice_id": "v1"}, capability="voice_clone")
     monkeypatch.delenv("TELA_QWEN_TTS_CLONE_REF_TEXT")
+    monkeypatch.delenv("TELA_QWEN_TTS_CLONE_REF_AUDIO")
     with pytest.raises(qwen.BridgeError):
         qwen.resolve_prompt(
             {"ref_audio_path": str(ref_audio)},
             capability="voice_clone",
             x_vector_only_mode=False,
         )
+
+
+def test_voice_clone_model_precedence_and_base_config_validation(tmp_path, monkeypatch):
+    ref_audio = tmp_path / "ref.wav"
+    ref_audio.write_bytes(b"RIFF")
+    voice_design = tmp_path / "voicedesign"
+    voice_design.mkdir()
+    (voice_design / "config.json").write_text(
+        json.dumps({"tts_model_type": "voice_design"}), encoding="utf8"
+    )
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "config.json").write_text(
+        json.dumps({"tts_model_type": "base"}), encoding="utf8"
+    )
+
+    with pytest.raises(qwen.BridgeError) as excinfo:
+        qwen.resolve_prompt(
+            {"ref_audio_path": str(ref_audio)},
+            capability="voice_clone",
+            model_dir=str(voice_design),
+        )
+    assert "tts_model_type" in str(excinfo.value)
+
+    prompt = qwen.resolve_prompt(
+        {"ref_audio_path": str(ref_audio)},
+        capability="voice_clone",
+        model_dir=str(base),
+    )
+    assert prompt["model_dir"] == str(base)
+
+    # TELA_QWEN_TTS_BASE_MODEL_DIR wins over a reused --model-dir.
+    monkeypatch.setenv("TELA_QWEN_TTS_BASE_MODEL_DIR", str(base))
+    prompt = qwen.resolve_prompt(
+        {"ref_audio_path": str(ref_audio)},
+        capability="voice_clone",
+        model_dir=str(voice_design),
+    )
+    assert prompt["model_dir"] == str(base)
 
 
 def test_generate_audio_voice_clone_calls_base_model(tmp_path, monkeypatch):
@@ -866,9 +926,11 @@ def test_generate_audio_voice_clone_calls_base_model(tmp_path, monkeypatch):
     assert clone_kwargs["max_new_tokens"] == 2048
 
 
-def test_run_bridge_voice_clone_sidecar(tmp_path):
+def test_run_bridge_voice_clone_sidecar(tmp_path, monkeypatch):
+    monkeypatch.setenv("TELA_DATA_ROOT", str(tmp_path))
     samples, sample_rate = tone(1.5)
-    ref_audio = tmp_path / "ref.wav"
+    ref_audio = tmp_path / "library" / "voices" / "ref.wav"
+    ref_audio.parent.mkdir(parents=True)
     ref_audio.write_bytes(b"RIFF")
     seen = {}
 
@@ -892,8 +954,9 @@ def test_run_bridge_voice_clone_sidecar(tmp_path):
     )
     assert summary["ok"] is True
     assert summary["capability"] == "voice_clone"
-    assert summary["ref_audio_path"] == str(ref_audio)
+    assert summary["ref_audio_path"] == "library/voices/ref.wav"
     assert summary["x_vector_only_mode"] is True
+    assert summary["clone_warning"] is None
     assert seen["capability"] == "voice_clone"
     sidecar = json.loads(Path(str(out_path) + ".json").read_text(encoding="utf8"))
     assert sidecar["model_snapshot"] == "Qwen3-TTS-12Hz-1.7B-Base@local"
@@ -901,14 +964,34 @@ def test_run_bridge_voice_clone_sidecar(tmp_path):
     assert meta["capability"] == "voice_clone"
     assert meta["cloned"] is True
     assert meta["clone_mode"] == "x_vector_only"
-    assert meta["ref_audio_path"] == str(ref_audio)
+    assert meta["ref_audio_path"] == "library/voices/ref.wav"
     assert meta["ref_text"] is None
     assert meta["x_vector_only_mode"] is True
     assert meta["description"] == "Ollie reference"
     assert meta["text"] == qwen.DEFAULT_CLONE_TEXT
+    assert qwen.display_path(str(tmp_path / "library" / "voices" / "ref.wav")) == (
+        "library/voices/ref.wav"
+    )
+    assert qwen.display_path("/elsewhere/outside.wav") == "outside.wav"
+
+
+def test_run_bridge_rejects_silent_output(tmp_path):
+    out_path = tmp_path / "silent.wav"
+    with pytest.raises(qwen.OutputError) as excinfo:
+        qwen.run_bridge(
+            capability="tts",
+            out_path=out_path,
+            request={"text": "Hello."},
+            prompt_options={"model_dir": "M", "impl_dir": "I", "device": "cpu"},
+            generator=lambda prompt: ([0.0] * 24000, 24000),
+        )
+    assert excinfo.value.exit_code == 4
+    assert "silent" in str(excinfo.value)
+    assert not out_path.exists()
 
 
 def test_command_voice_cloner_with_qwen3_bridge(tmp_path, monkeypatch):
+    monkeypatch.setenv("TELA_DATA_ROOT", str(tmp_path))
     monkeypatch.setenv(
         "TELA_VOICE_CLONE_CMD",
         json.dumps(["shared-python", str(QWEN_PATH), "--out-path", "{out_path}"]),
@@ -933,6 +1016,7 @@ def test_command_voice_cloner_with_qwen3_bridge(tmp_path, monkeypatch):
             ref_audio_path="library/voices/ollie_ref.wav",
             description="Ollie reference voice",
             style="cheerful",
+            ref_text="Hello from the Ollie reference clip.",
         )
     )
     assert result.provider == "command-qwen3-tts-clone"
@@ -942,6 +1026,8 @@ def test_command_voice_cloner_with_qwen3_bridge(tmp_path, monkeypatch):
     assert seen["capability"] == "voice_clone"
     assert seen["ref_audio_path"] == str(ref_path.resolve())
     assert seen["voice_id"] == "voice_ollie"
+    assert seen["ref_text"] == "Hello from the Ollie reference clip."
+    assert seen["x_vector_only_mode"] is False
     meta = result.metadata
     assert meta["adapter_mode"] == "command"
     assert meta["placeholder"] is False and meta["real"] is True
@@ -950,11 +1036,14 @@ def test_command_voice_cloner_with_qwen3_bridge(tmp_path, monkeypatch):
     assert meta["cloned"] is True
     assert meta["voice_id"] == "voice_ollie"
     assert meta["reference"] == "library/voices/ollie_ref.wav"
-    assert meta["clone_mode"] == "x_vector_only"
+    assert meta["ref_audio_path"] == "library/voices/ollie_ref.wav"
+    assert meta["clone_mode"] == "icl"
+    assert meta["ref_text"] == "Hello from the Ollie reference clip."
     assert meta["description"] == "Ollie reference voice"
     run_dir = (tmp_path / meta["run_dir"]).resolve()
     request_json = json.loads((run_dir / "request.json").read_text(encoding="utf8"))
     assert request_json["ref_audio_path"] == str(ref_path.resolve())
+    assert request_json["ref_text"] == "Hello from the Ollie reference clip."
     assert request_json["capability"] == "voice_clone"
 
     with pytest.raises(Exception) as excinfo:

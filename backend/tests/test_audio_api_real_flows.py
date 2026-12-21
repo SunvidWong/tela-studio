@@ -332,10 +332,14 @@ def test_http_voice_clone_respects_consent_and_approval_gates(ctx, monkeypatch):
             "ref_audio_path": "library/voices/clone_ref.wav",
             "description": "cloned reference",
             "style": "energetic",
+            "ref_text": "reference transcript words",
         },
         headers=headers(ctx, "voicer", "clone-http"),
     )
     assert clone_request.status_code == 202, clone_request.text
+    assert clone_request.json()["approval"]["payload"]["patch"]["ref_text"] == (
+        "reference transcript words"
+    )
     approval_id = clone_request.json()["approval_id"]
     assert calls == []  # approval gate: adapter not invoked yet
 
@@ -353,6 +357,7 @@ def test_http_voice_clone_respects_consent_and_approval_gates(ctx, monkeypatch):
     assert cloned["consent_valid"]["clone"]["valid"] is True
     assert cloned["metadata"]["clone"]["cloned"] is True
     assert cloned["metadata"]["clone"]["adapter_mode"] == "http"
+    assert cloned["metadata"]["clone"]["ref_text"] == "reference transcript words"
     clone_audio = Path(cloned["metadata"]["clone"]["audio_path"])
     assert clone_audio.is_file() and clone_audio.is_relative_to(ctx.tmp_path)
     assert clone_audio.name.endswith("_clone.wav")
@@ -363,6 +368,7 @@ def test_http_voice_clone_respects_consent_and_approval_gates(ctx, monkeypatch):
     )
     assert len(calls) == 1
     assert calls[0]["ref_audio_path"] == "library/voices/clone_ref.wav"
+    assert calls[0]["ref_text"] == "reference transcript words"
 
 
 def test_unconfigured_command_and_egress_errors_are_structured_503_403(ctx, monkeypatch):
