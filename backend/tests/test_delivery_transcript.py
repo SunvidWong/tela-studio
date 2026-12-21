@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -307,3 +309,34 @@ def test_subtitles_audio_path_defaults_to_latest_assembled_render(dclient):
     assert whisper["audio_path"].endswith("final_mix.wav")
     assert Path(whisper["audio_path"]).is_relative_to(dclient.tmp_path.resolve())
     assert whisper["audio_exists"] is False
+
+
+def test_conftest_isolates_host_whisper_env_from_delivery_tests():
+    """A host env.ps1 export of TELA_WHISPER_CMD must not leak into tests."""
+
+    env = dict(os.environ)
+    env["TELA_WHISPER_CMD"] = (
+        f'"{sys.executable}" -c "import sys; sys.exit(1)" --audio {{audio}}'
+    )
+    env["TELA_WHISPER_TIMEOUT"] = "5"
+    env["TELA_VOICE_CLONE_ADAPTER_MODE"] = "command"
+    env["TELA_VOICE_CLONE_CMD"] = "no-such-clone --out-path {out_path}"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "tests/test_delivery_transcript.py"
+            "::test_subtitles_wrap_long_lines_and_render_chinese_gloss",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr

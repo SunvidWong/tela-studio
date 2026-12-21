@@ -86,7 +86,7 @@ import time
 import uuid
 import wave
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 DEFAULT_MODEL_DIR = (
@@ -233,6 +233,12 @@ def display_path(raw: Any) -> str | None:
         return None
     path = Path(text)
     if not path.is_absolute():
+        posix = PurePosixPath(text)
+        if posix.is_absolute():
+            # POSIX-style absolute path seen on a non-POSIX host (e.g.
+            # ``/elsewhere/outside.wav`` on Windows): it is external to the
+            # data root, so metadata only exposes the basename.
+            return posix.name or text
         return path.as_posix()
     for env_name in ("TELA_DATA_ROOT", "TELA_WORKBENCH_ROOT"):
         root = _env(env_name)

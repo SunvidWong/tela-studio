@@ -36,9 +36,17 @@ def test_guards_ascii_paths_opt_in_is_posix_noop_and_non_mutating(tmp_path):
     base = {"UNRELATED": "keep-me", "TMP": str(tmp_path / "暫存")}
     default_env = guards.build_env(root, dict(base))
     ascii_env = guards.build_env(root, dict(base), ascii_paths=True)
-    assert ascii_env == default_env
+    assert default_env["TMP"] == str(root / "temp")
+    if os.name == "nt" and not str(root).isascii():
+        # Windows aliases the non-ASCII data root through an ASCII junction.
+        assert ascii_env != default_env
+        assert ascii_env["TMP"] != default_env["TMP"]
+        assert ascii_env["TMP"].isascii()
+        assert Path(ascii_env["TMP"]).is_dir()
+        assert os.path.samefile(ascii_env["TMP"], root / "temp")
+    else:
+        assert ascii_env == default_env
     assert ascii_env["UNRELATED"] == "keep-me"
-    assert ascii_env["TMP"] == str(root / "temp")
 
     original = {"TMP": str(tmp_path / "暫存"), "OTHER": "x"}
     snapshot = dict(original)

@@ -17,6 +17,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import struct
 import sys
 import time
@@ -242,9 +243,26 @@ def test_ai_toolkit_prepare_dataset_materialises_media_and_captions(tmp_path):
 def _make_fake_ai_toolkit(root: Path) -> Path:
     """Create a fake ai-toolkit checkout that writes a tiny LoRA."""
 
-    python_dir = root / ".venv" / "bin"
-    python_dir.mkdir(parents=True)
-    (python_dir / "python").symlink_to(Path(sys.executable))
+    if os.name == "nt":
+        python_dir = root / ".venv" / "Scripts"
+        python_dir.mkdir(parents=True)
+        python_exe = python_dir / "python.exe"
+        try:
+            python_exe.symlink_to(Path(sys.executable))
+        except OSError:
+            shutil.copy2(sys.executable, python_exe)
+        # A Windows venv python (redirector) needs the sibling pyvenv.cfg to
+        # locate its base installation; without it the child exits 106.
+        (root / ".venv" / "pyvenv.cfg").write_text(
+            f"home = {Path(sys.base_prefix)}\n"
+            "include-system-site-packages = false\n"
+            f"version = {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\n",
+            encoding="utf8",
+        )
+    else:
+        python_dir = root / ".venv" / "bin"
+        python_dir.mkdir(parents=True)
+        (python_dir / "python").symlink_to(Path(sys.executable))
     (root / "run.py").write_text(
         "\n".join(
             [
@@ -446,6 +464,7 @@ def test_ai_toolkit_build_config_invalid_numbers_raise_request_error(tmp_path):
 def test_ai_toolkit_child_env_falls_back_to_data_root_hf_and_cache_dir(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(trainer_bridge, "_WINDOWS_HF_CANDIDATES", ())
     monkeypatch.delenv("TELA_AI_TOOLKIT_HF_HOME", raising=False)
     monkeypatch.delenv("TELA_AI_TOOLKIT_CACHE_DIR", raising=False)
     monkeypatch.delenv("TELA_AI_TOOLKIT_HF_ENDPOINT", raising=False)
@@ -458,12 +477,16 @@ def test_ai_toolkit_child_env_falls_back_to_data_root_hf_and_cache_dir(
         root=root,
         env={},
     )
-    expected_hf = tmp_path / "cache" / "hf"
+    if os.name == "nt" and not str(tmp_path).isascii():
+        expected_cache = root / ".tela-cache"
+    else:
+        expected_cache = tmp_path / "cache"
+    expected_hf = expected_cache / "hf"
     assert child["HF_HOME"] == str(expected_hf)
     assert expected_hf.is_dir()
     assert child["HF_HUB_CACHE"] == str(expected_hf / "hub")
-    assert child["TRITON_CACHE_DIR"] == str(tmp_path / "cache" / "triton")
-    assert child["TORCHINDUCTOR_CACHE_DIR"] == str(tmp_path / "cache" / "torchinductor")
+    assert child["TRITON_CACHE_DIR"] == str(expected_cache / "triton")
+    assert child["TORCHINDUCTOR_CACHE_DIR"] == str(expected_cache / "torchinductor")
 
     custom_cache = tmp_path / "ascii-cache"
     child2 = trainer_bridge._child_env(
