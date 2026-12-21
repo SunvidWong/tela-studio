@@ -260,8 +260,8 @@ Standalone CLIs implementing the Training command-adapter contract
 | --- | --- | --- |
 | `ai_toolkit_trainer.py` | `CommandTrainerAdapter` (`TELA_TRAINER_CMD`) | `ostris/ai-toolkit` (`run.py` + JSON config) for Qwen-Image-2.1 (`qwen_image_2`) and MiniMax-H3 (`minimax_h3` / `minimax_h3_ref2va`) LoRA training |
 | `training_eval.py` | `CommandEvaluatorAdapter` (`TELA_EVALUATOR_CMD`) | stdlib-only **structural** evaluator (`score_grade=structural`): safetensors header/tensor/rank-pair checks, artifact sha256 verification (mismatch/bad header/empty → exit 3), holdout prompt-set + trigger-word checks; emits `structural_*` scores, not the four quality keys (not a VLM/aesthetic judge) |
-| `training_eval_quality.py` | `CommandEvaluatorAdapter` (`TELA_EVALUATOR_CMD`) | stdlib-only **quality** evaluator (`score_grade=quality`, `quality_*` metrics): blinded paired A/B comparison of base vs candidate LoRA images through local HTTP VLM (Ollama `qwen3-vl:8b` `/api/chat`), 0–5 rubric (aesthetics / character_consistency / integrity / text_watermark / coherence), mean score + paired win rate/winners; enforces paired comparison and minimum sample count |
-| `training_ab_blind_review.py` | — (standalone review tool) | Builds a deterministic randomized A/B blind-review HTML page (votes in localStorage + `votes.json` export) from a manifest or two image directories, and aggregates votes into win rates (`--aggregate`) for human final sign-off |
+| `training_eval_quality.py` | `CommandEvaluatorAdapter` (`TELA_EVALUATOR_CMD`) | stdlib-only **quality** evaluator (`score_grade=quality`, `quality_*` metrics): blinded **bidirectional** paired A/B comparison of base vs candidate LoRA images through local HTTP VLM (Ollama `qwen3-vl:8b` `/api/chat`), 0–5 rubric (aesthetics / character_consistency / integrity / text_watermark / coherence), mean score + paired win rate/winners + order consistency + image/manifest sha256 provenance; enforces paired comparison, unique content and minimum sample count |
+| `training_ab_blind_review.py` | — (standalone review tool) | Builds a **secret-salted** randomized A/B blind-review HTML page (mapping only in organiser `review.json`, votes in localStorage + mapping-free `votes.json` export) from a manifest or two image directories, and aggregates votes into win rates (`--aggregate votes.json --review review.json`) for human final sign-off |
 
 Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
 `TELA_EVALUATOR_REQUEST_JSON` / stdin) and never go through a shell.
@@ -347,48 +347,96 @@ Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
   (`TELA_EVALUATOR_SAMPLES_MANIFEST`; relative path under `data_root` pointing
   to a JSON list / object with `sample_pairs`/`samples`). `eval_set[index]` is
   used as the prompt when a pair has no `prompt`.
+- **P0-1 sample provenance / anti-self-selection**:
+  - base vs candidate byte-identical images and duplicate image content across
+    pairs are rejected (exit 3); `quality_unique_image_count == 2 * pairs`.
+  - every sample records `base_image_sha256` / `candidate_image_sha256` and the
+    output carries `quality_provenance` (sample provenance + manifest sha256 +
+    per-pair image sha256 list). The eval record persists these metrics
+    (`quality_sample_provenance`, `quality_samples_manifest_sha256`,
+    `quality_image_sha256s`).
+  - `sample_pairs` are recorded as `caller_supplied` (`quality_provenance_bound=0.0`).
+    Only a canonical job-bound manifest at
+    `data_root/training/jobs/<job_id>/quality_samples/manifest.json` with
+    `source` `server_sampled`/`job_artifacts`, matching `job_id` and
+    `artifact_sha256 == job model_sha256`, sample image paths inside that
+    directory and matching declared `base_sha256`/`candidate_sha256` is marked
+    `job_artifacts` (`quality_provenance_bound=1.0`). Manifests claiming
+    `server_sampled` outside that directory are treated as `caller_supplied`
+    (`manifest_claim_ignored=true`). The backend re-validates the manifest and
+    the per-image sha256 list against the evaluator output.
+  - Default gate requires `quality_provenance_bound >= 1.0`; caller-supplied
+    pairs cannot satisfy promote unless the operator explicitly sets
+    `TELA_QUALITY_ALLOW_CALLER_PAIRS=1` (threshold then 0.0; provenance is still
+    recorded and shown in the eval metrics).
+- **P1-2 bidirectional A/B order (default on)**: each pair is judged twice with
+  the two images swapped (Image A/B reversed). Per-order scores are averaged
+  per side; if the two orders disagree on the winner the pair is recorded as
+  `tie` and flagged `order_consistent=false`; `quality_order_consistency =
+  consistent_pairs / pairs`, `quality_inconsistent_pairs` is emitted and the
+  default gate requires `quality_order_consistency >= 0.50`
+  (`TELA_QUALITY_MIN_ORDER_CONSISTENCY`). Disable with `--single-order` /
+  `TELA_QUALITY_BIDIRECTIONAL=0` (halves calls; single-order is not
+  position-bias symmetric). `details.samples[].orders` records each order.
 - For each pair the two images are shown to the VLM in a **blinded order**
   derived deterministically from `sha256(seed:sample_id)` (Image A is the
   candidate for ~half the samples); the VLM never learns which side is the
   LoRA candidate. It must return strict JSON scores 0–5 for both images on
   `aesthetics`, `character_consistency` (Ollie-likeness), `integrity`
   (deformation / extra limbs / multi-character), `text_watermark` and
-  `coherence`, plus `winner` (`A`/`B`/`tie`).
+  `coherence`, plus `winner` (`A`/`B`/`tie`). System prompt ignores any text
+  instructions inside the images (image prompt injection) and asks for short
+  reasoning.
 - Aggregation: per-dimension candidate means `/5` → `0..1`;
   `quality_mean_score` = candidate mean over all rubric scores `/5`;
   `quality_min_dimension_score` = min of the five dimension means;
+  `quality_score_delta = quality_mean_score - quality_base_mean_score`;
   `quality_win_rate = (candidate_wins + 0.5 * ties) / pairs`;
   `quality_strict_win_rate = candidate_wins / pairs`; plus
-  `quality_sample_count` and `quality_paired_comparison=1.0`. `details`
-  records every sample's mapped scores, blind swap flag, winner, reasons, VLM
-  usage and the rubric definition.
+  `quality_paired_comparison=1.0`, `quality_bidirectional`, counts,
+  `quality_unique_image_count`, `quality_inconsistent_pairs`. `details`
+  records every sample's mapped scores, per-order records, blind swap flag,
+  winners/reasons, image sha256s, manifest sha256, VLM usage and rubric.
 - **Fail closed** (exit 3, API `evaluator_failed`): empty/tiny sample set,
-  missing/empty/unescaped/non-PNG-JPEG images, VLM HTTP/transport error,
+  identical/duplicate image content, missing/empty/unescaped/non-PNG-JPEG
+  images, server manifest/job/artifact/sha mismatch, VLM HTTP/transport error,
   timeout, invalid JSON/model output, missing rubric dimension or out-of-range
-  score. Request/config errors (missing fields, bad env, bad URL, duplicate
-  ids) use exit 2.
+  score. Request/config errors (missing fields, bad env, non-loopback HTTP URL
+  without opt-in, duplicate ids) use exit 2.
 - Env: `TELA_QUALITY_VLM_URL` (fallback `TELA_OLLAMA_URL` / `OLLAMA_HOST`,
   default `http://127.0.0.1:11434`), `TELA_QUALITY_VLM_MODEL`
   (default `qwen3-vl:8b`), `TELA_QUALITY_VLM_TIMEOUT` (default 300s),
   `TELA_QUALITY_VLM_KEEP_ALIVE` (`5m`), `TELA_QUALITY_VLM_TEMPERATURE` (`0`),
-  `TELA_QUALITY_VLM_NUM_PREDICT` (default 4096; thinking models like
-  `qwen3-vl:8b` can spend 1000–3200 tokens reasoning before emitting JSON),
-  `TELA_QUALITY_VLM_RETRIES` (default 1; retries only empty/invalid JSON
-  responses, not transport errors/timeouts),
-  `TELA_QUALITY_MIN_SAMPLES` (default 4, 1–64). CLI flags `--vlm-url`,
-  `--model`, `--timeout`, `--min-samples`, `--num-predict`, `--retries`
-  override the env.
+  `TELA_QUALITY_VLM_NUM_PREDICT` (default 4096), `TELA_QUALITY_VLM_RETRIES`
+  (default 1; retries only empty/invalid JSON responses), `TELA_QUALITY_BIDIRECTIONAL`
+  (default on), `TELA_QUALITY_VLM_ALLOW_REMOTE` (default off; non-loopback
+  HTTP requires `=1`, https is allowed), `TELA_QUALITY_MIN_SAMPLES` (default 4,
+  1–64). CLI flags `--vlm-url`, `--model`, `--timeout`, `--min-samples`,
+  `--num-predict`, `--retries`, `--single-order` override the env.
 - The backend `CommandEvaluatorAdapter` / `skills.run_eval` quality gate
-  additionally requires `paired_comparison=true`, all `quality_*` core keys
-  and at least `TELA_QUALITY_MIN_SAMPLES` pairs, and applies configurable
-  thresholds: `TELA_QUALITY_MIN_SCORE` (default 0.70),
-  `TELA_QUALITY_MIN_WIN_RATE` (default 0.60),
-  `TELA_QUALITY_MIN_DIMENSION_SCORE` (default 0.60) plus
-  `quality_sample_count >= TELA_QUALITY_MIN_SAMPLES` and
-  `quality_paired_comparison >= 1.0`. `adapters.thresholds` entries starting
-  with `quality_` override the env defaults. Quality-grade evaluations can
-  pass `promote` when all thresholds are met; structural evaluations still
-  return 409 `evaluation_structural_only`.
+  requires explicit `quality_grade` inputs to carry all required `quality_*`
+  metrics + `paired_comparison=true` (quality grade with only legacy keys is
+  rejected: `evaluator_invalid_output`), verifies image/content uniqueness,
+  win/loss/tie sum and `quality_win_rate`, `quality_strict_win_rate`,
+  `quality_score_delta` consistency, min/max ranges and provenance/sha match.
+  Thresholds: `TELA_QUALITY_MIN_SCORE` 0.70, `TELA_QUALITY_MIN_WIN_RATE` 0.60,
+  `TELA_QUALITY_MIN_DIMENSION_SCORE` 0.60, `TELA_QUALITY_MIN_SCORE_DELTA` 0.0,
+  `TELA_QUALITY_MIN_ORDER_CONSISTENCY` 0.50, `quality_sample_count >=
+  TELA_QUALITY_MIN_SAMPLES`, `quality_paired_comparison >= 1.0` (fixed),
+  `quality_provenance_bound >= 1.0` (fixed unless `TELA_QUALITY_ALLOW_CALLER_PAIRS=1`).
+  `adapters.thresholds` `quality_*` overrides are bounded: paired/provenance
+  cannot be overridden; sample_count uses `max(env, override)`; other
+  thresholds must stay in `[0,1]` (delta in `[-1,1]`, out-of-range →
+  500 `quality_config_invalid`). Legacy command-evaluator output without a
+  quality grade is recorded as `evaluation_grade=legacy`, `verdict=legacy_only`,
+  not promotable unless `TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE=1`; structural
+  output still returns 409 `evaluation_structural_only`.
+- Timeout budgeting: with default bidirectional review each pair makes 2 VLM
+  calls (plus up to `TELA_QUALITY_VLM_RETRIES` retries); `qwen3-vl:8b` takes
+  roughly 8–30s per 2-image call (cold load ~50s). Set
+  `TELA_EVALUATOR_TIMEOUT >= pairs × orders × (expected_call_s × (1 + retries)) + overhead`
+  (e.g. 4 pairs bidirectional → 900–1200s; 64 pairs would exceed typical
+  timeouts, so batch smaller or raise timeout).
 
 ### `training_ab_blind_review.py`
 
@@ -398,11 +446,16 @@ Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
   mismatched sets or duplicate stems fail). Outputs
   `<out-dir>/blind_review.html`, opaque `images/item_NNN_a|b.*` copies (unless
   `--embed` inlines base64 data URIs) and organiser-only `review.json` with the
-  side mapping.
-- The page shows `Image A` / `Image B` per pair in deterministic randomized
-  order (`sha256(seed:pair_id)`, UI-blind), records votes (`A` better / `B`
-  better / tie / both bad / skip) in `localStorage`, shows progress, computes
-  paired win rates / preference score / conclusion and downloads `votes.json`.
-  `--aggregate votes.json [--summary-out summary.json]` recomputes the same
-  summary offline (candidate/base win rate, tie rate, both_bad, skips,
-  `preference_score = (candidate_wins + 0.5 * ties) / scored`, conclusion).
+  secret salt + side mapping + base/candidate paths.
+- **P1-1 mapping secrecy**: a random secret `salt` is generated per build
+  (`--salt` optional for deterministic runs); A/B order is
+  `sha256(salt:pair_id)`. The salt and `a_is_candidate` mapping exist **only**
+  in `review.json`; `blind_review.html`/JS contain neither, and the page
+  summary shows raw A/B counts only (no candidate/base win rate). The exported
+  `votes.json` is `{"title", "votes": [{"id", "vote"}]}` with no mapping.
+- `--aggregate votes.json --review review.json [--summary-out summary.json]`
+  (both required) reads the mapping only from the organiser's `review.json`;
+  votes must cover exactly the review ids; a conflicting `a_is_candidate` in
+  votes.json is rejected; recomputes candidate/base win rate, tie rate,
+  both_bad, skips, `preference_score = (candidate_wins + 0.5 * ties) / scored`
+  and conclusion.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -180,6 +181,8 @@ def _evaluator_info(adapters, raw: Any) -> dict[str, Any]:
             "method",
             "paired_comparison",
             "minimum_samples",
+            "legacy_promote_override",
+            "sample_provenance",
         ):
             if key in raw:
                 info[key] = raw[key]
@@ -222,6 +225,7 @@ def _normalize_eval_payload(raw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
         "quality_judgement",
         "structural_only",
         "structural_promote_override",
+        "legacy_promote_override",
     ):
         value = data.get(key, source.get(key))
         if value is not None:
@@ -259,6 +263,23 @@ def _normalize_eval_payload(raw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     paired = data.get("paired_comparison", source.get("paired_comparison"))
     if isinstance(paired, bool):
         metrics["paired_comparison"] = paired
+    for meta_key in (
+        "quality_sample_provenance",
+        "quality_samples_manifest_sha256",
+    ):
+        if meta_key not in source and meta_key not in data:
+            continue
+        value = source.get(meta_key, data.get(meta_key))
+        if value is None or isinstance(value, str):
+            metrics[meta_key] = value
+    image_shas = source.get("quality_image_sha256s", data.get("quality_image_sha256s"))
+    if isinstance(image_shas, list):
+        metrics["quality_image_sha256s"] = image_shas
+    legacy_override = data.get(
+        "legacy_promote_override", source.get("legacy_promote_override")
+    )
+    if isinstance(legacy_override, bool):
+        metrics["legacy_promote_override"] = legacy_override
     metrics["ab_blind_review_required"] = bool(
         source.get("ab_blind_review_required", True)
     )
@@ -354,17 +375,33 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
         metrics.get("structural_promote_override")
         or evaluator_info.get("structural_promote_override")
     )
+    legacy_promote_override = bool(
+        metrics.get("legacy_promote_override")
+        or evaluator_info.get("legacy_promote_override")
+        or str(os.getenv("TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE") or "")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
     metrics["evaluation_grade"] = evaluation_grade
     metrics["quality_judgement"] = bool(
-        metrics.get("quality_judgement", evaluation_grade != "structural")
+        metrics.get(
+            "quality_judgement",
+            evaluation_grade not in ("structural", "legacy"),
+        )
     )
     metrics["structural_only"] = evaluation_grade == "structural"
+    metrics["legacy_only"] = evaluation_grade == "legacy"
     if evaluation_grade == "structural":
         metrics["structural_promote_override"] = structural_promote_override
+    if evaluation_grade == "legacy":
+        metrics["legacy_promote_override"] = legacy_promote_override
     evaluator_info["evaluation_grade"] = evaluation_grade
     evaluator_info["quality_judgement"] = metrics["quality_judgement"]
     evaluator_info["structural_only"] = metrics["structural_only"]
     evaluator_info["structural_promote_override"] = structural_promote_override
+    evaluator_info["legacy_only"] = metrics["legacy_only"]
+    evaluator_info["legacy_promote_override"] = legacy_promote_override
 
     if quality_mode:
         try:
@@ -412,9 +449,12 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
     numeric_thresholds_met = baseline_ok and all(
         float(metrics.get(key, 0.0)) >= value for key, value in thresholds.items()
     )
-    grade_allows_pass = (
-        evaluation_grade != "structural" or structural_promote_override
-    )
+    if evaluation_grade == "structural":
+        grade_allows_pass = structural_promote_override
+    elif evaluation_grade == "legacy":
+        grade_allows_pass = legacy_promote_override
+    else:
+        grade_allows_pass = True
     thresholds_met = numeric_thresholds_met and grade_allows_pass
     ab = {
         "required": bool(body.blind_review),
@@ -425,6 +465,8 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
     }
     if evaluation_grade == "structural" and not structural_promote_override:
         verdict = "structural_only"
+    elif evaluation_grade == "legacy" and not legacy_promote_override:
+        verdict = "legacy_only"
     else:
         verdict = "pass" if thresholds_met else "fail"
     eval_id = "trev_" + uuid4().hex
@@ -797,6 +839,10 @@ def promote(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]
         eval_view.get("structural_promote_override")
         or eval_metrics.get("structural_promote_override")
     )
+    legacy_override = bool(
+        eval_view.get("legacy_promote_override")
+        or eval_metrics.get("legacy_promote_override")
+    )
     if eval_grade == "structural" and not structural_override:
         raise Error(
             "evaluation_structural_only",
@@ -807,6 +853,18 @@ def promote(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]
                 "structural evaluator output cannot satisfy the quality promotion gate; "
                 "run a quality evaluator or explicitly set "
                 "TELA_EVALUATOR_ALLOW_STRUCTURAL_PROMOTE=1 for smoke runs"
+            ),
+        )
+    if eval_grade == "legacy" and not legacy_override:
+        raise Error(
+            "evaluation_legacy_only",
+            409,
+            eval_id=eval_row["id"],
+            evaluation_grade="legacy",
+            detail=(
+                "legacy evaluator output without quality_* evidence cannot satisfy "
+                "the promotion gate; use the quality evaluator or explicitly set "
+                "TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE=1 for smoke runs"
             ),
         )
     if not eval_view["thresholds_met"] or eval_view["verdict"] != "pass":

@@ -66,19 +66,16 @@ def test_manifest_and_directory_pair_loading(tmp_path):
     directory_pairs = ab_review.load_directory_pairs(
         tmp_path / "base", tmp_path / "lora"
     )
-    # Matched by filename stem even when one extension is .jpg and the other .png.
     assert [pair["id"] for pair in directory_pairs] == ["01", "02"]
     assert directory_pairs[0]["base_path"] == base.resolve()
     assert directory_pairs[1]["candidate_path"] == cand2.resolve()
 
-    # Mismatched sets are rejected rather than silently dropped.
     only_base = tmp_path / "only-base"
     _png(only_base / "extra.png", "extra")
     with pytest.raises(ab_review.AbReviewError) as mismatch:
         ab_review.load_directory_pairs(only_base, tmp_path / "lora")
     assert "do not match" in str(mismatch.value)
 
-    # Duplicate stems in one directory are ambiguous.
     dup = tmp_path / "dup"
     _png(dup / "one.png", "a")
     _png(dup / "one.jpg", "b")
@@ -86,7 +83,6 @@ def test_manifest_and_directory_pair_loading(tmp_path):
         ab_review.load_directory_pairs(dup, tmp_path / "lora")
     assert "duplicate stem" in str(duplicate.value)
 
-    # Missing manifest fields / files fail clearly.
     bad_manifest = tmp_path / "bad.json"
     bad_manifest.write_text(
         json.dumps({"pairs": [{"id": "x", "base_image": "missing.png"}]}),
@@ -96,7 +92,7 @@ def test_manifest_and_directory_pair_loading(tmp_path):
         ab_review.load_manifest_pairs(bad_manifest)
 
 
-def test_blind_order_is_deterministic_and_page_has_no_visible_side_labels(tmp_path):
+def test_blind_order_secret_salt_and_html_hides_mapping(tmp_path):
     pairs = []
     for index in range(4):
         base = _png(tmp_path / "base" / f"s{index}.png", f"base-{index}")
@@ -109,19 +105,26 @@ def test_blind_order_is_deterministic_and_page_has_no_visible_side_labels(tmp_pa
                 "candidate_path": cand,
             }
         )
-    flags = [ab_review.candidate_is_a_for(f"s{index}", 42) for index in range(4)]
-    assert flags == [ab_review.candidate_is_a_for(f"s{index}", 42) for index in range(4)]
-    assert True in flags and False in flags
+    salt = "organiser-secret-salt"
+    flags = [ab_review.candidate_is_a_for(f"s{index}", salt) for index in range(4)]
+    assert flags == [
+        ab_review.candidate_is_a_for(f"s{index}", salt) for index in range(4)
+    ]
+    assert flags != [
+        ab_review.candidate_is_a_for(f"s{index}", "different-secret-salt")
+        for index in range(4)
+    ]
 
     out_dir = tmp_path / "blind"
     result = ab_review.write_review(
         pairs,
         out_dir=out_dir,
         title="Ollie A/B <blind>",
-        seed=42,
+        salt=salt,
         embed=False,
     )
     assert result["count"] == 4
+    assert "salt" not in result
     html_path = Path(result["html_path"])
     review_path = Path(result["review_json_path"])
     assert html_path.is_file() and review_path.is_file()
@@ -131,10 +134,19 @@ def test_blind_order_is_deterministic_and_page_has_no_visible_side_labels(tmp_pa
     assert "Image A 更好" in html_text and "两者都差" in html_text
     assert "localStorage" in html_text
     assert "function vote(" in html_text
-    assert "function computeSummary()" in html_text
+    assert "function computeCounts()" in html_text
     assert "downloadVotes" in html_text
-    # Prompt injection cannot close the script tag; side mapping is only in JSON.
+    # P1-1: mapping/salt are never embedded; summary is raw A/B counts only.
+    assert salt not in html_text
+    assert "aIsCandidate" not in html_text
+    assert "a_is_candidate" not in html_text
+    assert "candidate" not in html_text.lower()
+    assert "base_wins" not in html_text
+    assert "preference_score" not in html_text
+    # Prompt injection cannot close the script tag.
     assert "</script><script>alert(1)" not in html_text
+    assert "\\u003cscript" in html_text
+    # Opaque image filenames do not reveal base/candidate paths.
     assert "base/" not in html_text and "cand/" not in html_text
     assert "images/item_001_a.png" in html_text
     assert "images/item_001_b.png" in html_text
@@ -142,6 +154,7 @@ def test_blind_order_is_deterministic_and_page_has_no_visible_side_labels(tmp_pa
     assert len(list(images_dir.glob("*.png"))) == 8
     review_doc = json.loads(review_path.read_text(encoding="utf8"))
     assert review_doc["title"] == "Ollie A/B <blind>"
+    assert review_doc["salt"] == salt
     assert [item["id"] for item in review_doc["items"]] == ["s0", "s1", "s2", "s3"]
     assert [item["a_is_candidate"] for item in review_doc["items"]] == flags
     assert review_doc["items"][0]["base_image"] == str(pairs[0]["base_path"])
@@ -152,7 +165,7 @@ def test_blind_order_is_deterministic_and_page_has_no_visible_side_labels(tmp_pa
         pairs[:2],
         out_dir=embedded_dir,
         title="Embedded",
-        seed=7,
+        salt="embed-salt",
         embed=True,
     )
     assert embedded["images_dir"] is None
@@ -160,22 +173,48 @@ def test_blind_order_is_deterministic_and_page_has_no_visible_side_labels(tmp_pa
     assert "data:image/png;base64," in embedded_html
     assert len(list(embedded_dir.glob("images/*"))) == 0
 
+    # A random secret salt is generated when none is supplied and is only in review.json.
+    random_dir = tmp_path / "blind-random"
+    random_result = ab_review.write_review(
+        pairs[:1], out_dir=random_dir, title="Random salt"
+    )
+    random_review = json.loads(
+        Path(random_result["review_json_path"]).read_text(encoding="utf8")
+    )
+    assert isinstance(random_review["salt"], str) and len(random_review["salt"]) >= 32
+    assert random_review["salt"] not in Path(random_result["html_path"]).read_text(
+        encoding="utf8"
+    )
 
-def test_aggregate_votes_maps_blind_side_and_win_rate():
-    votes = {
+
+def test_aggregate_votes_uses_review_mapping_and_rejects_tampering():
+    review = {
         "title": "demo",
-        "seed": 42,
-        "votes": [
-            {"id": "v1", "vote": "a", "a_is_candidate": True},   # candidate win
-            {"id": "v2", "vote": "a", "a_is_candidate": False},  # base win
-            {"id": "v3", "vote": "b", "a_is_candidate": True},   # base win
-            {"id": "v4", "vote": "b", "a_is_candidate": False},  # candidate win
-            {"id": "v5", "vote": "tie", "a_is_candidate": True},
-            {"id": "v6", "vote": "both_bad", "a_is_candidate": False},
-            {"id": "v7", "vote": "skip", "a_is_candidate": True},
+        "salt": "secret-salt",
+        "items": [
+            {"id": "v1", "a_is_candidate": True},
+            {"id": "v2", "a_is_candidate": False},
+            {"id": "v3", "a_is_candidate": True},
+            {"id": "v4", "a_is_candidate": False},
+            {"id": "v5", "a_is_candidate": True},
+            {"id": "v6", "a_is_candidate": False},
+            {"id": "v7", "a_is_candidate": True},
         ],
     }
-    summary = ab_review.aggregate_votes(votes)
+    votes = {
+        "title": "demo",
+        "votes": [
+            {"id": "v1", "vote": "a"},  # candidate win
+            {"id": "v2", "vote": "a"},  # base win
+            {"id": "v3", "vote": "b"},  # base win
+            {"id": "v4", "vote": "b"},  # candidate win
+            {"id": "v5", "vote": "tie"},
+            {"id": "v6", "vote": "both_bad"},
+            {"id": "v7", "vote": "skip"},
+        ],
+    }
+    summary = ab_review.aggregate_votes(votes, review_document=review)
+    assert summary["mapping_source"] == "review.json"
     assert summary["total"] == 7
     assert summary["decided"] == 6
     assert summary["candidate_wins"] == 2
@@ -193,41 +232,85 @@ def test_aggregate_votes_maps_blind_side_and_win_rate():
 
     candidate_favoured = {
         "votes": [
-            {"id": "a", "vote": "a", "a_is_candidate": True},
-            {"id": "b", "vote": "b", "a_is_candidate": False},
-            {"id": "c", "vote": "tie", "a_is_candidate": True},
+            {"id": "v1", "vote": "a"},
+            {"id": "v2", "vote": "b"},
+            {"id": "v3", "vote": "tie"},
+            {"id": "v4", "vote": "skip"},
+            {"id": "v5", "vote": "skip"},
+            {"id": "v6", "vote": "skip"},
+            {"id": "v7", "vote": "skip"},
         ]
     }
-    summary2 = ab_review.aggregate_votes(candidate_favoured)
+    summary2 = ab_review.aggregate_votes(
+        candidate_favoured, review_document=review
+    )
     assert summary2["candidate_wins"] == 2
     assert summary2["ties"] == 1
     assert summary2["preference_score"] == 0.8333
     assert summary2["conclusion"] == "candidate"
 
-    # Mapping can also come from the item list when vote entries omit it.
-    summary3 = ab_review.aggregate_votes(
-        {"votes": [{"id": "x", "vote": "a"}]},
-        items=[{"id": "x", "candidate_is_a": True}],
-    )
-    assert summary3["candidate_wins"] == 1
-    assert summary3["conclusion"] == "candidate"
+    # A votes file cannot flip the mapping: conflicting a_is_candidate is rejected.
+    forged = {
+        "votes": [
+            {"id": "v1", "vote": "a", "a_is_candidate": False},
+            {"id": "v2", "vote": "skip"},
+            {"id": "v3", "vote": "skip"},
+            {"id": "v4", "vote": "skip"},
+            {"id": "v5", "vote": "skip"},
+            {"id": "v6", "vote": "skip"},
+            {"id": "v7", "vote": "skip"},
+        ]
+    }
+    with pytest.raises(ab_review.AbReviewError) as conflict:
+        ab_review.aggregate_votes(forged, review_document=review)
+    assert "conflicts with review.json" in str(conflict.value)
 
-    for bad in (
-        {"votes": [{"id": "x", "vote": "maybe", "a_is_candidate": True}]},
-        {"votes": [{"id": "x", "vote": "a"}]},
-        {"votes": []},
-    ):
+    # Matching extra mapping field is ignored (review.json remains authoritative).
+    matching = {
+        "votes": [
+            {"id": "v1", "vote": "a", "a_is_candidate": True},
+            {"id": "v2", "vote": "skip"},
+            {"id": "v3", "vote": "skip"},
+            {"id": "v4", "vote": "skip"},
+            {"id": "v5", "vote": "skip"},
+            {"id": "v6", "vote": "skip"},
+            {"id": "v7", "vote": "skip"},
+        ]
+    }
+    assert (
+        ab_review.aggregate_votes(matching, review_document=review)[
+            "candidate_wins"
+        ]
+        == 1
+    )
+
+    bad_cases = [
+        (
+            {"votes": [{"id": "v1", "vote": "maybe"}]},
+            review,
+        ),
+        (
+            {"votes": [{"id": "v1", "vote": "a"}, {"id": "v1", "vote": "b"}]},
+            review,
+        ),
+        (
+            {"votes": [{"id": "unknown", "vote": "a"}]},
+            review,
+        ),
+        (
+            {"votes": [{"id": "v1", "vote": "a"}]},
+            review,
+        ),
+        ({"votes": []}, review),
+        ({"votes": [{"id": "v1", "vote": "a"}]}, {"items": []}),
+        (
+            {"votes": [{"id": "v1", "vote": "a"}]},
+            {"items": [{"id": "v1"}]},
+        ),
+    ]
+    for votes_doc, review_doc in bad_cases:
         with pytest.raises(ab_review.AbReviewError):
-            ab_review.aggregate_votes(bad)
-    with pytest.raises(ab_review.AbReviewError):
-        ab_review.aggregate_votes(
-            {
-                "votes": [
-                    {"id": "x", "vote": "a", "a_is_candidate": True},
-                    {"id": "x", "vote": "b", "a_is_candidate": True},
-                ]
-            }
-        )
+            ab_review.aggregate_votes(votes_doc, review_document=review_doc)
 
 
 def test_ab_review_cli_build_and_aggregate(tmp_path):
@@ -247,8 +330,8 @@ def test_ab_review_cli_build_and_aggregate(tmp_path):
             str(cand_dir),
             "--out-dir",
             str(out_dir),
-            "--seed",
-            "42",
+            "--salt",
+            "cli-secret-salt",
             "--title",
             "CLI blind review",
         ],
@@ -263,21 +346,20 @@ def test_ab_review_cli_build_and_aggregate(tmp_path):
     assert Path(payload["html_path"]).is_file()
     review_doc = json.loads(Path(payload["review_json_path"]).read_text(encoding="utf8"))
     assert review_doc["total"] == 3
+    assert review_doc["salt"] == "cli-secret-salt"
+    assert "cli-secret-salt" not in Path(payload["html_path"]).read_text(encoding="utf8")
 
     votes = {
         "title": "CLI blind review",
-        "seed": "42",
         "votes": [
             {
                 "id": item["id"],
-                "index": index,
                 "vote": "a" if index % 2 == 0 else "b",
-                "a_is_candidate": item["a_is_candidate"],
             }
             for index, item in enumerate(review_doc["items"])
         ],
     }
-    expected = ab_review.aggregate_votes(votes)
+    expected = ab_review.aggregate_votes(votes, review_document=review_doc)
     votes_path = tmp_path / "votes.json"
     votes_path.write_text(json.dumps(votes), encoding="utf8")
     summary_path = tmp_path / "summary.json"
@@ -287,6 +369,8 @@ def test_ab_review_cli_build_and_aggregate(tmp_path):
             str(AB_SCRIPT),
             "--aggregate",
             str(votes_path),
+            "--review",
+            str(payload["review_json_path"]),
             "--summary-out",
             str(summary_path),
         ],
@@ -298,6 +382,16 @@ def test_ab_review_cli_build_and_aggregate(tmp_path):
     assert aggregated.returncode == 0, aggregated.stderr
     assert json.loads(aggregated.stdout.strip()) == expected
     assert json.loads(summary_path.read_text(encoding="utf8")) == expected
+
+    missing_review = subprocess.run(
+        [sys.executable, str(AB_SCRIPT), "--aggregate", str(votes_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert missing_review.returncode == 2
+    assert "--review" in missing_review.stderr
 
     missing_args = subprocess.run(
         [sys.executable, str(AB_SCRIPT)], capture_output=True, text=True, timeout=60

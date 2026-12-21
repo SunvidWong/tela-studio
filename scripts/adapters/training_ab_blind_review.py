@@ -5,34 +5,38 @@ The tool takes two batches of finished images (base model vs new LoRA, or any
 two candidate sets), pairs them by manifest or by matching filename stem, and
 writes a self-contained HTML review page:
 
-* every pair is shown as "Image A" / "Image B" in a **deterministic randomized
-  order** derived from ``seed`` + sample id (the reviewer does not see which
-  side is the candidate),
+* every pair is shown as "Image A" / "Image B" in a **secret-salted randomized
+  order** derived from ``sha256(salt:pair_id)``; the salt and the side mapping
+  are stored only in the organiser's ``review.json`` and are never embedded in
+  the HTML/JS,
 * the reviewer records votes (A better / B better / tie / both bad / skip)
-  in the browser (localStorage) with a progress counter,
-* when finished, the page computes the paired win rate and offers a
-  ``votes.json`` download; ``--aggregate votes.json`` recomputes the same
-  summary offline.
+  in the browser (localStorage) with a progress counter; the page summary only
+  shows raw A/B counts and never reveals which side is the candidate,
+* the exported ``votes.json`` contains only ``{"title", "votes": [{"id",
+  "vote"}]}`` (no mapping, no derived candidate/base win rates);
+* ``--aggregate votes.json --review review.json`` recomputes candidate/base
+  win rates offline using the organiser-only mapping; if a votes file carries
+  an ``a_is_candidate`` field that conflicts with ``review.json`` it fails.
 
 Usage (build a page from a manifest or two directories)::
 
     python scripts/adapters/training_ab_blind_review.py \\
-        --manifest pairs.json --out-dir out/blind --seed 42 \\
-        --title "Ollie LoRA A/B blind review"
+        --manifest pairs.json --out-dir out/blind --title "Ollie A/B" \\
+        --salt <organiser-secret>   # optional; random secret salt by default
 
     python scripts/adapters/training_ab_blind_review.py \\
         --base-dir base/ --candidate-dir lora/ --out-dir out/blind --embed
 
-Manifest format (paths relative to data/manifest directory are resolved
-relative to the manifest file)::
+    python scripts/adapters/training_ab_blind_review.py \\
+        --aggregate votes.json --review review.json --summary-out summary.json
+
+Manifest format (relative paths resolve against the manifest directory)::
 
     {"pairs": [
       {"id": "sample_01", "prompt": "...",
        "base_image": "base/01.png", "candidate_image": "lora/01.png"}
     ]}
 
-The mapping (which side is the candidate) is written to ``review.json`` in the
-output directory for the organiser only; do not hand it to the reviewer.
 Only the Python standard library is used.
 """
 
@@ -43,6 +47,7 @@ import base64
 import hashlib
 import html
 import json
+import secrets
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -190,18 +195,18 @@ def load_directory_pairs(
     return pairs
 
 
-def candidate_is_a_for(pair_id: str, seed: Any) -> bool:
-    """Deterministic blind order; True means Image A is the candidate."""
+def candidate_is_a_for(pair_id: str, salt: Any) -> bool:
+    """Deterministic secret-salted blind order; True means Image A is candidate."""
 
-    digest = hashlib.sha256(f"{seed}:{pair_id}".encode()).digest()
+    digest = hashlib.sha256(f"{salt}:{pair_id}".encode()).digest()
     return bool(digest[0] & 1)
 
 
-def prepare_items(pairs: Sequence[Mapping[str, Any]], seed: Any) -> list[dict[str, Any]]:
+def prepare_items(pairs: Sequence[Mapping[str, Any]], salt: Any) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for pair in pairs:
         pair_id = str(pair["id"])
-        candidate_is_a = candidate_is_a_for(pair_id, seed)
+        candidate_is_a = candidate_is_a_for(pair_id, salt)
         items.append(
             {
                 "id": pair_id,
@@ -228,7 +233,7 @@ def _data_uri(path: Path) -> str:
 
 
 def _script_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False).replace("</", "<\\/")
+    return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
 
 
 def _html_escape(value: Any) -> str:
@@ -279,17 +284,16 @@ _HTML_TEMPLATE = """<!doctype html>
 </head>
 <body>
 <h1>__TITLE__</h1>
-<p class="hint">盲评说明：每一对图片以随机顺序显示为 <strong>Image A</strong> / <strong>Image B</strong>（页面不显示哪一张是候选 LoRA）。
-请分别查看两张图，然后选择哪一张更好；可先投票，进度保存在本浏览器（localStorage）。完成后点击「查看汇总」并下载 votes.json 交给组织者。</p>
+<p class="hint">盲评说明：每一对图片以随机顺序显示为 <strong>Image A</strong> / <strong>Image B</strong>。请分别查看两张图并投票；进度保存在本浏览器（localStorage）。本页只汇总 A/B 的票数，不会显示图片身份映射；完成后下载 votes.json 交给组织者，由组织者用 review.json 汇总胜率。</p>
 <div class="bar">
   <strong id="progress">0 / __COUNT__</strong>
-  <button id="show-summary" class="primary" type="button">查看汇总</button>
+  <button id="show-summary" class="primary" type="button">查看票数</button>
   <button id="download-votes" type="button">下载 votes.json</button>
   <button id="reset" type="button">重置投票</button>
 </div>
 <main id="items"></main>
 <section id="summary" class="summary hidden">
-  <h2>盲评汇总</h2>
+  <h2>A / B 票数（不含身份映射）</h2>
   <div id="summary-body"></div>
   <pre id="summary-json"></pre>
 </section>
@@ -315,8 +319,7 @@ function saveState() {
 
 function votedCount() {
   return Object.keys(state).filter(function (key) {
-    const value = state[key];
-    return CHOICES.indexOf(value) >= 0;
+    return CHOICES.indexOf(state[key]) >= 0;
   }).length;
 }
 
@@ -403,48 +406,19 @@ function renderItems() {
   });
 }
 
-function computeSummary() {
+function computeCounts() {
   const counts = { a: 0, b: 0, tie: 0, both_bad: 0, skip: 0 };
-  let candidateWins = 0;
-  let baseWins = 0;
-  let ties = 0;
-  let bothBad = 0;
-  let skipped = 0;
-  ITEMS.forEach(function (item, index) {
+  ITEMS.forEach(function (_item, index) {
     const raw = state[String(index)] || "skip";
     const choice = CHOICES.indexOf(raw) >= 0 ? raw : "skip";
     counts[choice] += 1;
-    if (choice === "skip") { skipped += 1; return; }
-    if (choice === "both_bad") { bothBad += 1; return; }
-    if (choice === "tie") { ties += 1; return; }
-    const votedA = choice === "a";
-    const candidateWon = votedA === item.aIsCandidate;
-    if (candidateWon) candidateWins += 1; else baseWins += 1;
   });
-  const scored = candidateWins + baseWins + ties;
-  const preference = scored ? (candidateWins + 0.5 * ties) / scored : null;
-  let conclusion = "undecided";
-  if (preference !== null) {
-    conclusion = preference > 0.5 ? "candidate" : preference < 0.5 ? "base" : "tie";
-  }
+  const voted = ITEMS.length - counts.skip;
   return {
-    title: REVIEW.title,
-    seed: REVIEW.seed,
     total: ITEMS.length,
-    voted: votedCount(),
+    voted: voted,
     decided: decidedCount(),
-    counts: counts,
-    candidate_wins: candidateWins,
-    base_wins: baseWins,
-    ties: ties,
-    both_bad: bothBad,
-    skipped: skipped,
-    scored: scored,
-    candidate_win_rate: scored ? candidateWins / scored : null,
-    base_win_rate: scored ? baseWins / scored : null,
-    tie_rate: scored ? ties / scored : null,
-    preference_score: preference,
-    conclusion: conclusion
+    counts: counts
   };
 }
 
@@ -452,34 +426,23 @@ function buildVotesDocument() {
   const votes = ITEMS.map(function (item, index) {
     const raw = state[String(index)] || "skip";
     const vote = CHOICES.indexOf(raw) >= 0 ? raw : "skip";
-    return { id: item.id, index: index, vote: vote, a_is_candidate: item.aIsCandidate };
+    return { id: item.id, vote: vote };
   });
-  return {
-    title: REVIEW.title,
-    seed: REVIEW.seed,
-    total: ITEMS.length,
-    votes: votes,
-    summary: computeSummary()
-  };
+  return { title: REVIEW.title, votes: votes };
 }
 
 function renderSummary() {
-  const summary = computeSummary();
+  const summary = computeCounts();
   const body = document.getElementById("summary-body");
   const rows = [
     ["总样本数", summary.total],
-    ["已投票", summary.voted],
+    ["已投票（非跳过）", summary.voted],
     ["已判定（a/b/tie/both_bad）", summary.decided],
-    ["候选（LoRA）胜", summary.candidate_wins],
-    ["基线胜", summary.base_wins],
-    ["平手", summary.ties],
-    ["两者都差", summary.both_bad],
-    ["跳过", summary.skipped],
-    ["候选胜率（a/b/tie）", summary.candidate_win_rate === null ? "n/a" : (summary.candidate_win_rate * 100).toFixed(1) + "%"],
-    ["基线胜率", summary.base_win_rate === null ? "n/a" : (summary.base_win_rate * 100).toFixed(1) + "%"],
-    ["平手率", summary.tie_rate === null ? "n/a" : (summary.tie_rate * 100).toFixed(1) + "%"],
-    ["偏好分（胜 + 0.5×平）", summary.preference_score === null ? "n/a" : summary.preference_score.toFixed(3)],
-    ["结论", summary.conclusion]
+    ["Image A 更好", summary.counts.a],
+    ["Image B 更好", summary.counts.b],
+    ["平手", summary.counts.tie],
+    ["两者都差", summary.counts.both_bad],
+    ["跳过", summary.counts.skip]
   ];
   let table = "<table><tbody>";
   rows.forEach(function (row) {
@@ -529,7 +492,6 @@ def render_html(
     items: Sequence[Mapping[str, Any]],
     *,
     title: str,
-    seed: Any,
     refs: Sequence[Mapping[str, str]],
 ) -> str:
     js_items = []
@@ -540,16 +502,15 @@ def render_html(
                 "prompt": item["prompt"],
                 "aSrc": ref["a"],
                 "bSrc": ref["b"],
-                "aIsCandidate": bool(item["candidate_is_a"]),
             }
         )
     storage_key = (
         "tela_ab_blind_review:"
-        + hashlib.sha256(f"{title}:{seed}".encode()).hexdigest()[:16]
+        + hashlib.sha256(
+            (title + "|" + "|".join(str(item["id"]) for item in js_items)).encode()
+        ).hexdigest()[:16]
     )
-    review_json = _script_json(
-        {"title": title, "seed": seed, "total": len(js_items)}
-    )
+    review_json = _script_json({"title": title, "total": len(js_items)})
     items_json = _script_json(js_items)
     choices_json = _script_json(list(VOTE_CHOICES))
     storage_json = _script_json(storage_key)
@@ -568,14 +529,17 @@ def write_review(
     *,
     out_dir: str | Path,
     title: str,
-    seed: Any,
+    salt: str | None = None,
     embed: bool = False,
 ) -> dict[str, Any]:
     if not pairs:
         raise AbReviewError("no pairs to render")
+    resolved_salt = str(salt).strip() if salt is not None else ""
+    if not resolved_salt:
+        resolved_salt = secrets.token_hex(16)
     out_root = Path(out_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
-    items = prepare_items(pairs, seed)
+    items = prepare_items(pairs, resolved_salt)
     refs: list[dict[str, str]] = []
     image_dir = out_root / "images"
     if embed:
@@ -602,12 +566,12 @@ def write_review(
             (image_dir / a_name).write_bytes(a_source.read_bytes())
             (image_dir / b_name).write_bytes(b_source.read_bytes())
             refs.append({"a": f"images/{a_name}", "b": f"images/{b_name}"})
-    html_text = render_html(items, title=title, seed=seed, refs=refs)
+    html_text = render_html(items, title=title, refs=refs)
     html_path = out_root / "blind_review.html"
     html_path.write_text(html_text, encoding="utf8", newline="\n")
     review_doc = {
         "title": title,
-        "seed": seed,
+        "salt": resolved_salt,
         "total": len(items),
         "items": [
             {
@@ -633,31 +597,47 @@ def write_review(
         "review_json_path": str(review_path),
         "images_dir": str(image_dir) if not embed else None,
         "count": len(items),
-        "seed": seed,
         "title": title,
         "embed": bool(embed),
     }
 
 
+def _review_mapping(review_document: Any) -> tuple[dict[str, bool], str | None]:
+    if not isinstance(review_document, Mapping):
+        raise AbReviewError("review.json must be an object with an items list")
+    items = review_document.get("items")
+    if not isinstance(items, list) or not items:
+        raise AbReviewError("review.json must contain a non-empty items list")
+    mapping: dict[str, bool] = {}
+    for index, item in enumerate(items):
+        if not isinstance(item, Mapping):
+            raise AbReviewError(f"review.json item {index} must be an object")
+        pair_id = str(item.get("id") or "").strip()
+        if not pair_id:
+            raise AbReviewError(f"review.json item {index} has an empty id")
+        if pair_id in mapping:
+            raise AbReviewError(f"duplicate id in review.json: {pair_id!r}")
+        mapping_value = item.get("a_is_candidate")
+        if not isinstance(mapping_value, bool):
+            raise AbReviewError(
+                f"review.json item {pair_id!r} is missing boolean a_is_candidate"
+            )
+        mapping[pair_id] = mapping_value
+    title = review_document.get("title")
+    return mapping, str(title) if isinstance(title, str) else None
+
+
 def aggregate_votes(
     votes_document: Any,
     *,
-    items: Sequence[Mapping[str, Any]] | None = None,
+    review_document: Any,
 ) -> dict[str, Any]:
-    if isinstance(votes_document, Mapping):
-        votes_raw = votes_document.get("votes")
-        title = str(votes_document.get("title") or "")
-        seed = votes_document.get("seed")
-    else:
-        votes_raw = votes_document
-        title = ""
-        seed = None
+    if not isinstance(votes_document, Mapping):
+        raise AbReviewError("votes.json must be an object with a votes list")
+    votes_raw = votes_document.get("votes")
     if not isinstance(votes_raw, list) or not votes_raw:
         raise AbReviewError("votes.json must contain a non-empty votes list")
-    mapping_by_id: dict[str, bool] = {}
-    if items:
-        for item in items:
-            mapping_by_id[str(item["id"])] = bool(item.get("candidate_is_a"))
+    mapping, review_title = _review_mapping(review_document)
     counts = {"a": 0, "b": 0, "tie": 0, "both_bad": 0, "skip": 0}
     candidate_wins = 0
     base_wins = 0
@@ -669,10 +649,13 @@ def aggregate_votes(
         if not isinstance(entry, Mapping):
             raise AbReviewError(f"vote entry {index} must be an object")
         pair_id = str(entry.get("id") or "").strip()
-        if pair_id:
-            if pair_id in seen_ids:
-                raise AbReviewError(f"duplicate vote for id {pair_id!r}")
-            seen_ids.add(pair_id)
+        if not pair_id:
+            raise AbReviewError(f"vote entry {index} is missing id")
+        if pair_id in seen_ids:
+            raise AbReviewError(f"duplicate vote for id {pair_id!r}")
+        if pair_id not in mapping:
+            raise AbReviewError(f"vote id {pair_id!r} is not present in review.json")
+        seen_ids.add(pair_id)
         raw_vote = str(entry.get("vote") or "skip").strip().lower()
         if raw_vote not in VOTE_CHOICES:
             raise AbReviewError(f"invalid vote {raw_vote!r} for entry {index}")
@@ -683,27 +666,29 @@ def aggregate_votes(
         if raw_vote == "both_bad":
             both_bad += 1
             continue
-        mapping = entry.get("a_is_candidate")
-        if mapping is None and pair_id:
-            mapping = mapping_by_id.get(pair_id)
-        if not isinstance(mapping, bool):
-            raise AbReviewError(
-                f"vote entry {index} is missing a_is_candidate mapping"
-            )
+        if "a_is_candidate" in entry:
+            declared = entry.get("a_is_candidate")
+            if not isinstance(declared, bool) or declared != mapping[pair_id]:
+                raise AbReviewError(
+                    f"vote entry {pair_id!r} a_is_candidate conflicts with review.json"
+                )
         if raw_vote == "tie":
             ties += 1
             continue
         voted_a = raw_vote == "a"
-        if voted_a == mapping:
+        if voted_a == mapping[pair_id]:
             candidate_wins += 1
         else:
             base_wins += 1
+    missing = sorted(set(mapping) - seen_ids)
+    if missing:
+        raise AbReviewError(
+            f"votes.json is missing votes for review ids: {missing[:5]}"
+        )
     total = len(votes_raw)
     decided = total - skipped
     scored = candidate_wins + base_wins + ties
-    preference = (
-        (candidate_wins + 0.5 * ties) / scored if scored else None
-    )
+    preference = (candidate_wins + 0.5 * ties) / scored if scored else None
     if preference is None:
         conclusion = "undecided"
     elif preference > 0.5:
@@ -712,9 +697,9 @@ def aggregate_votes(
         conclusion = "base"
     else:
         conclusion = "tie"
+    title = votes_document.get("title")
     return {
-        "title": title,
-        "seed": seed,
+        "title": str(title) if isinstance(title, str) else (review_title or ""),
         "total": total,
         "voted": total,
         "decided": decided,
@@ -730,6 +715,7 @@ def aggregate_votes(
         "tie_rate": round(ties / scored, 4) if scored else None,
         "preference_score": round(preference, 4) if preference is not None else None,
         "conclusion": conclusion,
+        "mapping_source": "review.json",
     }
 
 
@@ -741,7 +727,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-dir", help="directory of base-batch images")
     parser.add_argument("--candidate-dir", help="directory of candidate-batch images")
     parser.add_argument("--out-dir", help="output directory for blind_review.html")
-    parser.add_argument("--seed", default="0", help="seed for deterministic A/B order")
+    parser.add_argument(
+        "--salt",
+        help="organiser secret salt for deterministic A/B order (random by default; stored only in review.json)",
+    )
     parser.add_argument(
         "--title", default="Tela training A/B blind review", help="page title"
     )
@@ -754,8 +743,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--aggregate",
         help="path to a votes.json file; print summary JSON instead of building a page",
     )
+    parser.add_argument(
+        "--review",
+        help="organiser review.json path (required with --aggregate; source of A/B mapping)",
+    )
     parser.add_argument("--summary-out", help="optional path to write the summary JSON")
     return parser
+
+
+def _load_json_file(path_raw: str, label: str) -> Any:
+    path = Path(path_raw).expanduser().resolve()
+    if not path.is_file():
+        raise AbReviewError(f"{label} does not exist: {path}")
+    try:
+        return json.loads(path.read_text(encoding="utf8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise AbReviewError(f"{label} is invalid JSON: {exc}") from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -763,14 +766,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.aggregate:
-            votes_path = Path(args.aggregate).expanduser().resolve()
-            if not votes_path.is_file():
-                raise AbReviewError(f"votes file does not exist: {votes_path}")
-            try:
-                document = json.loads(votes_path.read_text(encoding="utf8"))
-            except (OSError, UnicodeDecodeError, ValueError) as exc:
-                raise AbReviewError(f"votes JSON is invalid: {exc}") from None
-            summary = aggregate_votes(document)
+            if not args.review:
+                raise AbReviewError("--aggregate requires --review review.json")
+            votes_document = _load_json_file(args.aggregate, "votes file")
+            review_document = _load_json_file(args.review, "review file")
+            summary = aggregate_votes(
+                votes_document, review_document=review_document
+            )
             text = json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True)
             if args.summary_out:
                 target = Path(args.summary_out).expanduser()
@@ -792,7 +794,7 @@ def main(argv: list[str] | None = None) -> int:
             pairs,
             out_dir=args.out_dir,
             title=args.title,
-            seed=args.seed,
+            salt=args.salt,
             embed=bool(args.embed),
         )
         print(json.dumps(result, ensure_ascii=False, sort_keys=True), flush=True)

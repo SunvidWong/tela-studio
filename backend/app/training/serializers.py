@@ -234,6 +234,9 @@ def serialize_eval(row: Any) -> dict[str, Any]:
             "method",
             "paired_comparison",
             "minimum_samples",
+            "legacy_promote_override",
+            "legacy_only",
+            "sample_provenance",
         )
         if key in evaluator
     }
@@ -262,10 +265,22 @@ def serialize_eval(row: Any) -> dict[str, Any]:
         metrics.get("structural_promote_override")
         or evaluator.get("structural_promote_override")
     )
+    legacy_promote_override = bool(
+        metrics.get("legacy_promote_override")
+        or evaluator.get("legacy_promote_override")
+    )
     if evaluation_grade == "structural" and not structural_promote_override:
         thresholds_met = False
+    if evaluation_grade == "legacy" and not legacy_promote_override:
+        thresholds_met = False
     if thresholds_met and isinstance(baseline_cmp, dict):
-        for key in ("style_consistency", "character_consistency", "qa_pass_rate"):
+        for key in (
+            "style_consistency",
+            "character_consistency",
+            "qa_pass_rate",
+            "quality_mean_score",
+            "quality_win_rate",
+        ):
             entry = baseline_cmp.get(key)
             if isinstance(entry, dict) and not entry.get("beats", True):
                 thresholds_met = False
@@ -303,6 +318,8 @@ def serialize_eval(row: Any) -> dict[str, Any]:
         "evaluation_grade": evaluation_grade,
         "structural_only": evaluation_grade == "structural",
         "structural_promote_override": structural_promote_override,
+        "legacy_only": evaluation_grade == "legacy",
+        "legacy_promote_override": legacy_promote_override,
         "self_evaluated": False,
         "baseline_metrics": baseline if isinstance(baseline, dict) else None,
         "baseline_comparison": baseline_cmp if isinstance(baseline_cmp, dict) else None,

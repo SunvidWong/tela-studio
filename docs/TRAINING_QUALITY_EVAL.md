@@ -12,15 +12,26 @@
 
 | 項目 | 結果 |
 | --- | --- |
-| 品質級 evaluator | `scripts/adapters/training_eval_quality.py`（stdlib-only）：paired A/B 盲化順序、0–5 rubric、VLM JSON schema、mean score／win rate／A/B winners；輸出 `score_grade="quality"`＋`quality_*` 指標；空樣本／壞圖／逾時／壞 JSON 全部 fail closed（exit 2／3） |
+| 品質級 evaluator | `scripts/adapters/training_eval_quality.py`（stdlib-only）：paired A/B 盲化順序、**預設雙向各評一次**（P1-2）、0–5 rubric、VLM JSON schema、mean score／win rate／A/B winners／order consistency；輸出 `score_grade="quality"`＋完整 `quality_*` 指標；P0-1 重複／相同圖片拒絕、每張圖 sha256＋來源＋manifest sha256 落盤；空樣本／壞圖／逾時／壞 JSON 全部 fail closed（exit 2／3） |
 | Rubric（0–5，兩張圖各自評分） | `aesthetics`（好看度／光線構圖）、`character_consistency`（Ollie 像不像）、`integrity`（變形／多角色／肢體異常）、`text_watermark`（文字／水印）、`coherence`（提示詞貼合／連貫性） |
 | 盲化 | 每對樣本以 `sha256(seed:sample_id)` 決定哪張是 Image A；VLM 不知道哪邊是 LoRA candidate；輸出 winner 再映射回 base／candidate |
-| 後端契約／promote 門檻 | `CommandEvaluatorAdapter` 接受 `score_grade=quality`＋`quality_*`，要求 `paired_comparison=true`、全部核心維度鍵、最少 `TELA_QUALITY_MIN_SAMPLES`（預設 4）對；門檻可 env／`adapters.thresholds` 設定；達標時 `promote` 放行（仍受 approval gate），未達標 409 `evaluation_below_threshold`；結構級仍 409 `evaluation_structural_only` |
-| A/B 盲評工具 | `scripts/adapters/training_ab_blind_review.py`：manifest／兩個目錄 → `blind_review.html`（隨機 A/B、localStorage 投票、進度、下載 `votes.json`）＋ `review.json`（organizer 映射）＋ `--aggregate votes.json` 勝率匯總 |
+| 後端契約／promote 門檻 | `CommandEvaluatorAdapter` **只認 quality 契約**：顯式 `score_grade=quality` 或 `method` 以 `quality_` 開頭必須帶全部 required `quality_*` 鍵＋`paired_comparison=true`（舊四鍵 → 502 `evaluator_invalid_output`，P0-2）；核對計數／win rate／delta 一致性、範圍、最少 `TELA_QUALITY_MIN_SAMPLES`（預設 4）對、image/manifest sha 與 provenance；default 門檻要求 `quality_provenance_bound>=1.0`（caller_supplied pairs 預設不可 promote，需 `TELA_QUALITY_ALLOW_CALLER_PAIRS=1`，P0-1）、`quality_order_consistency>=0.50`、`quality_score_delta>=0.0`；`paired`/`provenance`/`min samples` 不可用 override 調鬆（P1-3）；無 grade 舊輸出記 legacy、預設不可 promote；結構級仍 409 `evaluation_structural_only`、legacy 級 409 `evaluation_legacy_only` |
+| A/B 盲評工具 | `scripts/adapters/training_ab_blind_review.py`：manifest／兩個目錄 → 隨機 **secret salt** A/B `blind_review.html`（localStorage 投票、進度、只顯示 raw A/B 票數、匯出**無映射** `votes.json`）＋ organiser-only `review.json`（salt＋映射）；`--aggregate votes.json --review review.json` 才可匯總勝率，映射只信 `review.json`、衝突即拒（P1-1） |
 | 真跑（gpu-host Ollama `qwen3-vl:8b`） | 4 對既有 Ollie clip01 幀（base vs LoRA，t=1/4/7/10s，同 prompt+seed）；成功：`score_grade=quality`、`quality_mean_score=0.90`、`quality_min_dimension_score=0.80`、`quality_win_rate=0.25`（candidate 1 勝／base 3 勝）、VLM 6 calls（2 次重試）、**117.612s**、usage prompt 14,912／eval 13,963；`CommandEvaluatorAdapter` 真子行程再跑一次成功（`evaluation_grade=quality`、`sample_count=4`、`mean=0.89`、`min_dim=0.70`、`win_rate=0.5`、2 勝 2 負） |
 | 防刷分驗證 | 真跑 `quality_win_rate=0.25`／adapter 真跑 `0.5` 均低於預設 0.60 → 此 dry demo 不會通過 promote（正確：既有 clip 幀非新訓 LoRA，且未贏過 base）；單元測試覆蓋 paired 缺失／樣本不足／門檻未達／閾值可配 |
 | 測試／lint | 新增 3 測試檔（quality evaluator 8、quality gate 3、A/B blind review 4）；`ruff check . ../scripts/adapters` 全過；完整 `pytest -q` 見 §7 |
 | 文件 | 本檔、`TRAINING_REAL_RUN.md` §4 交叉連結、`IMPLEMENTATION_STATUS.md` #17、`API_AND_MCP.md` §4.8、`OPERATIONS-P-WORKBENCH.md` §3.3.4、`scripts/adapters/README.md` |
+
+### 0.1 PR #89 复核修正（P0-1／P0-2／P1-1／P1-2／P1-3＋P2）
+
+| 复核项 | 改法 | 主要测试 |
+| --- | --- | --- |
+| **P0-1** 样本未绑定 / 可自选候选图 | ① base 与 candidate 字节相同（sha256 相同）或不同 pair 间重复图片内容一律拒绝（exit 3）；min_samples 只计去重后内容，输出 `quality_unique_image_count == 2*sample_count`；② 每张图 sha256、pair 来源（`caller_supplied`／`job_artifacts`）与 manifest sha256 落盘 eval metrics（`quality_image_sha256s`／`quality_sample_provenance`／`quality_samples_manifest_sha256`）；③ 默认门禁要求 `quality_provenance_bound >= 1.0`：只有后端重新验证通过的 canonical job manifest（`training/jobs/<job_id>/quality_samples/manifest.json`，`source=server_sampled`、`job_id`、`artifact_sha256==job model_sha256`、图片位于该目录且 `base_sha256`/`candidate_sha256` 相符）才算 `job_artifacts`；`sample_pairs` 一律 `caller_supplied`，默认不能 promote，需显式 `TELA_QUALITY_ALLOW_CALLER_PAIRS=1`；后端同时复核输出 image sha list 与请求文件实际 sha 一致 | script：`test_quality_eval_provenance_server_manifest_and_caller`、重复图测试；adapter：`test_command_evaluator_quality_contract_and_anti_gaming_gate`（dup/spoof/wrong sha/server manifest）；API：`test_quality_eval_api_promotes_with_job_bound_paired_vlm_grade`、`test_quality_eval_caller_supplied_blocked_by_default_and_allowed_by_env` |
+| **P0-2** quality grade 带旧键绕过 paired 契约 | 显式 `score_grade=quality` 或 `method` 以 `quality_` 开头但无 `quality_*` 指标 → `evaluator_invalid_output`（502）；无 grade 的旧四键输出记 `evaluation_grade=legacy`／`quality_judgement=false`／`verdict=legacy_only`，默认 `thresholds_met=false`、promote 409 `evaluation_legacy_only`，仅 `TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE=1` 可放行；未知 grade 也拒绝 | adapter + API：`test_quality_legacy_grade_blocked_by_default_and_env_override`、`test_command_evaluator_quality_contract_and_anti_gaming_gate`；旧流程测试更新 |
+| **P1-1** 盲评映射可伪造 / HTML 泄露映射 | salt 改为随机 secret（`--salt` 可选，仅存在于 `review.json`），顺序 `sha256(salt:pair_id)`；HTML/JS 不再嵌入 salt 或 `aIsCandidate`，页面汇总只显示 raw A/B 票数；`votes.json` 只含 `{id, vote}`；`--aggregate` 必须同时给 `--review review.json`，映射只从 review 读取，votes 内 `a_is_candidate` 与 review 冲突即报错，votes 必须覆盖 review 全部 id | `test_training_ab_blind_review.py` 全部 4 tests（含冲突/伪造、HTML 无映射、CLI 必须 `--review`） |
+| **P1-2** 单次顺序无位置偏差对冲 | 默认 bidirectional：每 pair 正反两个 A/B 顺序各评一次（8 calls/4 pairs），每侧分数取两顺序平均；winner 不一致记 tie 并标 `order_consistent=false`，输出 `quality_order_consistency`／`quality_inconsistent_pairs`／`quality_bidirectional`；`--single-order`／`TELA_QUALITY_BIDIRECTIONAL=0` 可关闭（非对称，仅省调用）；门禁默认 `quality_order_consistency >= 0.50`（`TELA_QUALITY_MIN_ORDER_CONSISTENCY`） | script：`test_quality_eval_bidirectional_order_check_default`（位置偏差 5/2 → 双向抵消为 0.7、全 tie、consistency 0；一致响应 consistency 1）、loopback CLI 8 calls |
+| **P1-3** thresholds override 可调松 | `quality_paired_comparison` 固定 1.0、`quality_provenance_bound` 由 env 决定，adapter thresholds 不能改；`quality_sample_count` 取 `max(env, override)`（env 下限 1）；其余 `quality_*` 阈值限制 `[0,1]`（delta `[-1,1]`）、`order_consistency [0,1]`，超界 500 `quality_config_invalid` | API：`test_quality_threshold_overrides_cannot_loosen_fixed_gates` |
+| **P2** | 非 loopback HTTP 需 `TELA_QUALITY_VLM_ALLOW_REMOTE=1` 或 https；system prompt 忽略图片内文字指令；adapter 复核 `wins+losses+ties==sample_count`、win_rate/strict/delta/unique 一致性；serializer baseline 复核 `quality_mean_score`/`quality_win_rate` beats；check `_script_json` 转义所有 `<` 为 `\u003c`；evaluator stdout summary 补 `paired_comparison`/`quality_provenance`；文档补 timeout 预算公式；未跑独立 golden 对抗集 | script URL 测试、adapter 计数/rate 一致性测试、AB injection/escape 测试 |
 
 ## 1. 背景與設計
 
@@ -83,6 +94,14 @@ VLM 呼叫（對齊 `reviews/vlm_runner.py` 的 Ollama 方式）：
 | `quality_candidate_wins`／`quality_base_wins`／`quality_ties` | A/B winner 映射回 base/candidate 的次數 |
 | `quality_sample_count` | 實際 pair 數 |
 | `quality_paired_comparison` | 固定 `1.0`（paired comparison 已執行） |
+| `quality_order_consistency` | 雙向兩順序 winner 一致比例（single-order 模式為 1.0） |
+| `quality_inconsistent_pairs` | 雙向 winner 不一致（最終記 tie）的 pair 數 |
+| `quality_bidirectional` | 是否雙向（1.0／0.0） |
+| `quality_provenance_bound` | `job_artifacts` = 1.0；`caller_supplied` = 0.0 |
+| `quality_unique_image_count` | 去重後唯一圖片數（必須 = 2 × sample_count） |
+| `quality_sample_provenance`（eval metrics metadata） | `caller_supplied`／`job_artifacts` |
+| `quality_samples_manifest_sha256`（metadata） | manifest 內容 sha256 或 null |
+| `quality_image_sha256s`（metadata） | `[{id, base_image_sha256, candidate_image_sha256}]` |
 
 `details` 另含：`method="quality_vlm_paired_ab_v1"`、rubric 定義、VLM base_url／model／
 model snapshot／timeout／temperature／num_predict／retries／calls／judged_samples／
@@ -116,13 +135,22 @@ transport／timeout／空 content／壞 JSON／分數越界）。Exit 3 → API 
   其他 legacy 四鍵保持 0.0（不套 legacy 門檻）；`thresholds` 寫入 eval doc，quality 模式
   baseline comparison 只比 `quality_*`（`quality_mean_score`／`quality_win_rate` 必須勝過
   baseline，如提供）。
-- 可配門檻（env 或 `adapters.thresholds` 的 `quality_*` 覆寫；非法 env → 500
-  `quality_config_invalid`）：
-  - `quality_mean_score >= TELA_QUALITY_MIN_SCORE`（預設 0.70）
-  - `quality_win_rate >= TELA_QUALITY_MIN_WIN_RATE`（預設 0.60）
-  - `quality_min_dimension_score >= TELA_QUALITY_MIN_DIMENSION_SCORE`（預設 0.60）
-  - `quality_sample_count >= TELA_QUALITY_MIN_SAMPLES`（預設 4）
-  - `quality_paired_comparison >= 1.0`
+- 可配門檻（env 或 `adapters.thresholds` 的 `quality_*` 覆寫；非法 env／超界 override → 500
+  `quality_config_invalid`；P1-3 修正後 override 有界）：
+  - `quality_mean_score >= TELA_QUALITY_MIN_SCORE`（預設 0.70，override 限 0–1）
+  - `quality_win_rate >= TELA_QUALITY_MIN_WIN_RATE`（預設 0.60，override 限 0–1）
+  - `quality_min_dimension_score >= TELA_QUALITY_MIN_DIMENSION_SCORE`（預設 0.60，override 限 0–1）
+  - `quality_score_delta >= TELA_QUALITY_MIN_SCORE_DELTA`（預設 0.0，override 限 -1–1）
+  - `quality_order_consistency >= TELA_QUALITY_MIN_ORDER_CONSISTENCY`（預設 0.50，override 限 0–1）
+  - `quality_sample_count >= TELA_QUALITY_MIN_SAMPLES`（預設 4；override 取 `max(env, override)`，不能降到 env 以下）
+  - `quality_paired_comparison >= 1.0`（固定，override 無效）
+  - `quality_provenance_bound >= 1.0`（固定；僅 `TELA_QUALITY_ALLOW_CALLER_PAIRS=1` 顯式降為 0.0）
+- P0-1/P0-2 的額外契約：明示 quality grade 必須帶完整 required `quality_*` 鍵與
+  `paired_comparison=true`（否則 502 `evaluator_invalid_output`）；必須通過 sample provenance／
+  image sha256 驗證；計數總和、`quality_win_rate`、`quality_strict_win_rate`、`quality_score_delta`、
+  `quality_unique_image_count` 必須自洽；無 grade 的舊四鍵輸出記 `evaluation_grade=legacy`、
+  `verdict=legacy_only`，非 `TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE=1` 不可 promote（409
+  `evaluation_legacy_only`）。
 - 因為 `quality_sample_count`／`quality_paired_comparison` 都是數值門檻，
   `serialize_eval` 的 `thresholds_met` 重算與 `promote` 的檢查天然涵蓋「最少樣本」與「必須
   paired comparison」；未達標 → eval `verdict=fail`、`thresholds_met=false`、skill 不升
@@ -152,8 +180,8 @@ transport／timeout／空 content／壞 JSON／分數越界）。Exit 3 → API 
   `candidate_wins`／`base_wins`／`ties`／`both_bad`／`skipped`／`scored`、
   `candidate_win_rate`／`base_win_rate`／`tie_rate`、
   `preference_score=(candidate_wins+0.5*ties)/scored`、`conclusion`。
-- 注意：這是 **UI-blind**（頁面不顯示映射；HTML 原始碼仍含 JS 映射），不是密碼學盲化；
-  正式盲評請把 `blind_review.html`＋`images/` 給評審、`review.json` 留給組織者。
+- **P1-1 秘密映射**：salt 隨機產生（或 `--salt` 指定），順序 `sha256(salt:pair_id)`；salt 與 `a_is_candidate` 只寫入 organisers 的 `review.json`，**不嵌入 HTML/JS**；頁面只顯示 raw A/B 票數（不再顯示候選/基線勝率）；匯出的 `votes.json` 只有 `{"title","votes":[{"id","vote"}]}`，沒有映射或結論。`--aggregate` 必須帶 `--review review.json`，映射只從 review 讀取（votes 內若帶衝突的 `a_is_candidate` 立即報錯），且 votes 必須覆蓋 review 全部 id。
+- 注意：離線投票仍由評審端持有 `votes.json`（沒有 server 上傳／簽章，評審可改自己的票）；但映射由組織者 `review.json` 決定，投票檔無法翻轉 A/B 身份。正式盲評請把 `blind_review.html`＋`images/` 給評審、`review.json` 留給組織者。
 
 ## 2. Env／CLI 參考
 
@@ -166,10 +194,16 @@ transport／timeout／空 content／壞 JSON／分數越界）。Exit 3 → API 
 | `TELA_QUALITY_VLM_TEMPERATURE` | `0` | 第一次呼叫 temperature（重試每次 +0.1，上限 1.0） |
 | `TELA_QUALITY_VLM_NUM_PREDICT` | `4096` | 每次呼叫最大生成 tokens（thinking model 思考＋JSON） |
 | `TELA_QUALITY_VLM_RETRIES` | `1` | 空／壞 JSON 輸出的重試次數（0–5）；transport／逾時不重試 |
-| `TELA_QUALITY_MIN_SAMPLES` | `4` | 最少 paired samples（1–64）；同時為後端門檻 |
+| `TELA_QUALITY_BIDIRECTIONAL` | `1`（on） | 每 pair 正反兩個 A/B 順序各評一次；`0` 或 CLI `--single-order` 關閉（非對稱、不建議） |
+| `TELA_QUALITY_VLM_ALLOW_REMOTE` | `0`（off） | 非 loopback HTTP VLM URL 需 `=1`；https 非 loopback 允許 |
+| `TELA_QUALITY_MIN_SAMPLES` | `4` | 最少 paired samples（1–64）；同時為後端門檻；override 只能提高 |
 | `TELA_QUALITY_MIN_SCORE` | `0.70` | `quality_mean_score` 門檻（0–1） |
 | `TELA_QUALITY_MIN_WIN_RATE` | `0.60` | `quality_win_rate` 門檻（0–1） |
 | `TELA_QUALITY_MIN_DIMENSION_SCORE` | `0.60` | `quality_min_dimension_score` 門檻（0–1） |
+| `TELA_QUALITY_MIN_SCORE_DELTA` | `0.0` | `quality_score_delta` 門檻（-1–1） |
+| `TELA_QUALITY_MIN_ORDER_CONSISTENCY` | `0.50` | `quality_order_consistency` 門檻（0–1） |
+| `TELA_QUALITY_ALLOW_CALLER_PAIRS` | `0`（off） | `=1` 才允許 `caller_supplied` pairs 過 provenance 門檻（仍記錄來源/sha；正式流程應使用 job-bound manifest） |
+| `TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE` | `0`（off） | `=1` 才允許舊四鍵 legacy 輸出 pass/promote（smoke 用） |
 | `TELA_EVALUATOR_SAMPLES_MANIFEST` | 無 | adapter 子行程也可以 env 指定 quality manifest（`data_root` 內） |
 
 CLI：`training_eval_quality.py --request R --out-path M [--vlm-url U] [--model M]
@@ -194,6 +228,8 @@ CLI：`training_eval_quality.py --request R --out-path M [--vlm-url U] [--model 
   **沒有**在 gpu-host 產生 GPU 推論、沒有改部署 app、沒有重啟 Ollama。
 
 ### 3.2 直接 CLI 真跑結果
+
+> 註：本節數字是 PR #89 初版（`--single-order` 等價、caller_supplied pairs）在 gpu-host 的 dry-run 證據；PR #89 复核修正後預設改為**雙向 2× 呼叫**、新增 provenance/order/unique 指標與 `quality_score_delta`／`quality_order_consistency` 門檻。該 dry-run 若在新版 API 門檻下會因 `caller_supplied`（provenance_bound=0）與 `win_rate=0.25` 被擋（即使設 `TELA_QUALITY_ALLOW_CALLER_PAIRS=1` 仍輸 win_rate 門檻）；新版行為由 §4 的單元／API 測試覆蓋。
 
 指令（SSH 埠轉發 `127.0.0.1:19434 → gpu-host:11434`，腳本用本機 Python 3.15）：
 
@@ -257,19 +293,21 @@ python3 scripts/adapters/training_eval_quality.py \
 
 ### 3.4 A/B 盲評頁（真實樣本）
 
-以同一 4 對幀＋`--seed 20261222` 產生：
+以同一 4 對幀＋ PR #89 复核後版本（隨機 secret salt；不傳 `--salt` 時自動產生）重新產生：
 
 ```bash
 python3 scripts/adapters/training_ab_blind_review.py \
   --manifest /tmp/tela-qeval-real/data/ab_manifest.json \
   --out-dir /tmp/tela-qeval-real/out/blind_review \
-  --seed 20261222 --title "Ollie clip01 base vs LoRA blind review (dry demo)"
+  --title "Ollie clip01 base vs LoRA blind review (dry demo)"
 ```
 
-- 產出：`blind_review.html`（4 對、2 對 Image A 為 candidate、localStorage 投票、下載
-  `votes.json`；內嵌 JS 已用 `node --check` 驗證語法）、`images/item_001..004_a|b.png`、
-  `review.json`（organizer 映射：`clip01_t01 False`、`clip01_t02 True`、`clip01_t03 False`、
-  `clip01_t04 True`）。人工投票可離線用 `--aggregate votes.json` 匯總勝率。
+- 產出：`blind_review.html`（4 對、localStorage 投票、頁面只顯示 raw A/B 票數、下載無映射
+  `votes.json`；HTML/JS 不含 salt 或 `aIsCandidate`；內嵌 JS 已用 `node --check` 驗證語法）、
+  `images/item_001..004_a|b.png`、`review.json`（organizer-only：32 字元 hex random salt＋映射；
+  本次映射 `clip01_t01 False`、`clip01_t02 True`、`clip01_t03 False`、`clip01_t04 False`）。
+- 人工投票後以 `--aggregate votes.json --review review.json` 匯總勝率（映射只信 review.json）。
+- 注意：PR #89 初版（`--seed`、HTML 內嵌映射）的舊頁已被此次重產覆蓋。
 
 ### 3.5 證據位置
 
@@ -282,48 +320,32 @@ python3 scripts/adapters/training_ab_blind_review.py \
 
 ## 4. 測試
 
-新增：
+新增 3 檔 **21 tests**：
 
-- `backend/tests/test_training_quality_eval.py`（8 tests）：
-  - fake VLM transport：檢查 `POST /api/chat` payload（model／stream／keep_alive／format
-    schema／images base64 與盲化 swap 對應、temperature/num_predict）、A/B winner 映射、
-    rubric 聚合（mean／min dimension／win rate／counts）、markdown fence／前後文字／大寫鍵
-    解析、deterministic blind order；
-  - 空樣本、樣本不足（`TELA_QUALITY_MIN_SAMPLES` 可調）、manifest 讀取與越界、缺欄位、
-    重複 id、壞 env／URL、圖片缺失／空／非 PNG-JPEG／路徑越界；
-  - VLM timeout／HTTP 500／transport error／error payload／空 content／壞 JSON／缺維度／
-    分數 6／非數值 winner 等 fail closed（exit 3）；
-  - retry：第一次空 content、第二次成功（驗證「Stop overthinking」提示＋temperature 0.1），
-    retries=0 立即失敗；
-  - loopback `http.server` 真子行程 CLI（4 pairs → exit 0、metrics.json、`/api/chat` 4 次、
-    payload images 2 張；空 request exit 3、壞 JSON exit 2）；
-  - `CommandEvaluatorAdapter` quality 契約：接受 quality_*／paired／sample_count 並回傳
-    `evaluation_grade=quality`、`vlm_judge`、`method`、`paired_comparison`、門檻旗標；
-    `paired_comparison=false`／缺維度／`quality_judgement=false`／樣本不足 → 502
-    `evaluator_invalid_output`（env 可調最低 2、非法 env 503 `evaluator_not_configured`）。
-- `backend/tests/test_training_quality_gate.py`（3 tests，TestClient 全 API 流程）：
-  - 合格 quality evaluator 經 `POST /training/jobs/{id}/eval` → `evaluation_grade=quality`、
-    `thresholds` 含 `quality_mean_score`/`quality_win_rate`/`quality_min_dimension_score`/
-    `quality_sample_count`/`quality_paired_comparison`、`thresholds_met=true`、`verdict=pass`、
-    `sample_count=4`（即使 eval_set 12 條）；skill 升 `evaluated`；`promote` 200 `promoted`；
-    確認 `sample_pairs`／`samples_manifest` 有傳進 evaluator request；
-  - 低分（mean/min/win_rate 0.5）→ `verdict=fail`、`thresholds_met=false`、skill 留在
-    `draft`、`promote` 409 `evaluation_below_threshold`；調低 env 門檻後 pass／promote 200；
-    `adapters.thresholds` 的 `quality_*` 覆寫也生效；
-  - `paired_comparison=false` → 502 `evaluator_invalid_output`；樣本數 2（預設最低 4）→ 502；
-    `TELA_QUALITY_MIN_SAMPLES=2` 後接受並把門檻記成 `quality_sample_count=2`；
-    缺 `quality_coherence` → 502。
+- `backend/tests/test_training_quality_eval.py`（10 tests）：
+  - fake VLM transport：檢查 `POST /api/chat` payload（model／stream／keep_alive／format schema／images base64 與盲化 swap 對應、temperature/num_predict、system 忽略圖片文字）、A/B winner 映射、rubric 聚合（mean／min dimension／win rate／counts）、markdown fence／前後文字／大寫鍵解析、deterministic blind order；
+  - **P1-2 雙向順序**：位置偏差回應（永遠 A=5/B=2→A 勝）下每 pair 兩次呼叫 images 對調、分數平均抵消、全記 tie、`quality_order_consistency=0`、`quality_inconsistent_pairs=4`；一致回應時 consistency=1、無 tie；`details.samples[].orders` 記錄兩順序；
+  - **P0-1**：base/candidate 相同 bytes、跨 pair 重複圖片內容 → exit 3；canonical server manifest（`training/jobs/<job_id>/quality_samples/manifest.json`，source/job/artifact sha/圖片 sha 相符）→ `quality_provenance_bound=1.0`、`sample_provenance=job_artifacts`、manifest sha 與 image sha 落盤；非 canonical 目錄的 server_sampled claim 被忽略成 caller_supplied（`manifest_claim_ignored`）；錯誤 artifact sha／圖片 sha／路徑越界 → exit 3；caller pairs 記 `caller_supplied`/bound 0.0；
+  - 空樣本、樣本不足（`TELA_QUALITY_MIN_SAMPLES` 可調）、manifest 讀取與越界、缺欄位、重複 id、壞 env／URL、非 loopback HTTP 被拒（`TELA_QUALITY_VLM_ALLOW_REMOTE=1` 或 https 才允許）、圖片缺失／空／非 PNG-JPEG／路徑越界；
+  - VLM timeout／HTTP 500／transport error／error payload／空 content／壞 JSON／缺維度／分數 6／非數值 winner 等 fail closed（exit 3）；
+  - retry：第一次空 content、第二次成功（「Stop overthinking」提示＋temperature 0.1），retries=0 立即失敗；
+  - loopback `http.server` 真子行程 CLI（預設雙向 8 calls → exit 0、metrics.json、stdout summary 含 `paired_comparison`/`quality_provenance`；空 request exit 3、壞 JSON exit 2）；
+  - `CommandEvaluatorAdapter` quality 契約：接受 quality_*／paired／sample_count／provenance/sha 並回傳 `evaluation_grade=quality`、`vlm_judge`、`method`、`paired_comparison`、`sample_provenance`；`paired_comparison=false`／缺任何 required 鍵／`quality_judgement=false`／樣本不足／重複或相同圖片／provenance spoof／image sha 不符／win-loss-tie 或不一致 win_rate／quality grade 帶舊四鍵（`score_grade=quality` 或 `method` `quality_*`）→ `evaluator_invalid_output`；無 grade 舊輸出 → `evaluation_grade=legacy`、`legacy_promote_override` 預設 false／env true；canonical server manifest 與匹配輸出被接受、caller-bound 冒充被拒；env 可調 min samples、非法 env → `evaluator_not_configured`。
+- `backend/tests/test_training_quality_gate.py`（7 tests，TestClient 全 API 流程）：
+  - 合格 quality evaluator（job-bound manifest）經 `POST /training/jobs/{id}/eval` → `evaluation_grade=quality`、`thresholds` 含全部 quality 門檻（mean／win_rate／min_dimension／score_delta／order_consistency／sample_count／paired_comparison=1.0／provenance_bound=1.0）、`thresholds_met=true`、`verdict=pass`、`sample_count=4`（即使 eval_set 12 條）、metrics 落盤 provenance/sha；skill 升 `evaluated`；`promote` 200 `promoted`；確認 `samples_manifest` 傳進 evaluator request；
+  - **P0-1 caller pairs 預設被擋**：`sample_pairs`（實際檔案）→ 200 `verdict=fail`、`thresholds_met=false`、thresholds provenance_bound=1.0、metrics provenance_bound=0.0、skill 留 `draft`、promote 409 `evaluation_below_threshold`；設 `TELA_QUALITY_ALLOW_CALLER_PAIRS=1` → thresholds provenance_bound=0.0、verdict pass、promote 200；
+  - baseline `baseline_metrics` 帶 `quality_mean_score`/`quality_win_rate`（高於輸出）→ `baseline_comparison.beats=false`、verdict fail、skill draft、promote 409（P2 baseline 复核）；
+  - 低分（mean/min/win_rate 0.5、delta 0、order 0.75）→ `verdict=fail`、skill draft、promote 409 `evaluation_below_threshold`；調低 env 門檻後 pass／promote 200；
+  - **P1-3 override 有界**：`adapters.thresholds` 把 paired/provenance/sample_count/mean/win/min/order/delta 全調鬆 → paired 仍 1.0、provenance 仍 1.0、sample_count 仍 4、其餘可設定值生效；超界 `quality_mean_score=1.5` → 500 `quality_config_invalid`；
+  - API 拒絕 `paired_comparison=false`／樣本 2（預設最低 4）／缺 `quality_coherence`／provenance spoof（均 502 `evaluator_invalid_output`）；`TELA_QUALITY_MIN_SAMPLES=2` 後接受並把門檻記成 2；
+  - **P0-2 API**：quality grade + 舊四鍵 → 502 `evaluator_invalid_output`；無 grade 舊四鍵 → `evaluation_grade=legacy`、`verdict=legacy_only`、skill draft、promote 409 `evaluation_legacy_only`；`TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE=1` 後 pass／promote 200。
 - `backend/tests/test_training_ab_blind_review.py`（4 tests）：
   - manifest（相對路徑）／兩個目錄配對（跨副檔名 stem）、缺配對／重複 stem 錯誤；
-  - blind order deterministic、HTML 內容（Image A/B、投票按鈕、localStorage、JS 函式）、
-    prompt injection 不會衝出 script、HTML/圖片不洩漏 base/candidate 檔名、`--embed` data URI、
-    `review.json` 映射；
-  - `aggregate_votes` 映射（swap 兩方向）、tie 半分、both_bad／skip、勝率／偏好分／結論、
-    重複 id／非法 vote／缺 mapping 錯誤；
-  - CLI build（`--base-dir`/`--candidate-dir`）與 `--aggregate --summary-out`、缺參數／
-    mismatched dirs exit 2。
+  - **P1-1**：secret salt deterministic、`review.json` 才存 salt＋映射、HTML 不含 salt／`aIsCandidate`／`candidate`／`base_wins`／`preference_score`、只顯示 raw A/B 票數；prompt injection 的 `<` 全轉成 `\u003c`；`--embed` data URI；無 `--salt` 時隨機 salt 只寫 review.json；
+  - `aggregate_votes` 只信 `review_document` 映射；votes 內 `a_is_candidate` 與 review 衝突 → 錯誤；一致則忽略；缺 vote／extra id／重複 id／非法 vote／缺 review items mapping 錯誤；tie 半分、both_bad／skip、勝率／偏好分／結論；
+  - CLI build 與 `--aggregate votes.json --review review.json --summary-out`、缺 `--review`／缺參數／mismatched dirs exit 2。
 
-既有測試全部保留（structural 不可 promote、legacy fake evaluator、command adapter 等）。
+既有測試保留（structural 不可 promote、legacy fake evaluator、command adapter；舊 `command evaluator` 測試更新為 legacy 預設不可 pass／顯式 env 可 pass）。
 
 ## 5. 使用範例（接線）
 
@@ -341,10 +363,19 @@ $env:TELA_QUALITY_VLM_MODEL = 'qwen3-vl:8b'
 $env:TELA_QUALITY_VLM_TIMEOUT = '300'
 $env:TELA_QUALITY_VLM_NUM_PREDICT = '4096'
 $env:TELA_QUALITY_VLM_RETRIES = '1'
+$env:TELA_QUALITY_BIDIRECTIONAL = '1'
 $env:TELA_QUALITY_MIN_SAMPLES = '4'
 $env:TELA_QUALITY_MIN_SCORE = '0.70'
 $env:TELA_QUALITY_MIN_WIN_RATE = '0.60'
 $env:TELA_QUALITY_MIN_DIMENSION_SCORE = '0.60'
+$env:TELA_QUALITY_MIN_SCORE_DELTA = '0.0'
+$env:TELA_QUALITY_MIN_ORDER_CONSISTENCY = '0.50'
+# 正式流程用 job-bound manifest（training/jobs/<job_id>/quality_samples/manifest.json）；
+# 若暫時用 caller 自選 pairs，需顯式設定（預設不允許過 provenance 門檻）：
+# $env:TELA_QUALITY_ALLOW_CALLER_PAIRS = '1'
+# 舊四鍵 legacy evaluator（smoke）才需：
+# $env:TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE = '1'
+# 雙向讓每次 pair 2 次 VLM 呼叫，evaluator timeout 建議 >= pairs*2*(單次秒數*(1+retries))+overhead
 ```
 
 `POST /api/v1/training/jobs/{job_id}/eval` body：
@@ -362,18 +393,20 @@ $env:TELA_QUALITY_MIN_DIMENSION_SCORE = '0.60'
 }
 ```
 
-（`samples_manifest` 可指向 `data_root` 內 JSON；`sample_pairs` 也可由 evaluator 自行產生/收件，
-API 只負責傳遞。）
+（`sample_pairs` 記為 `caller_supplied`，預設無法通過 provenance 門檻；正式流程應由服務端 sampler 產生
+`data_root/training/jobs/<job_id>/quality_samples/manifest.json`（`source=server_sampled`、`job_id`、`artifact_sha256==job model_sha256`、
+每項 `base_image`／`candidate_image` 在該目錄且含 `base_sha256`／`candidate_sha256`），API 以 `samples_manifest` 指向它；
+詳細格式見 §1.1／§8。）
 
 ### 5.2 人工盲評
 
 ```bash
 python3 scripts/adapters/training_ab_blind_review.py \
-  --manifest pairs.json --out-dir out/blind --seed 20261222 --embed \
+  --manifest pairs.json --out-dir out/blind --embed \
   --title "LoRA v1 vs base blind review"
-# 把 blind_review.html 給評審；投票後下載 votes.json
+# 組織者保留 review.json（salt＋A/B 映射）；把 blind_review.html 給評審，投票後下載 votes.json
 python3 scripts/adapters/training_ab_blind_review.py --aggregate votes.json \
-  --summary-out summary.json
+  --review out/blind/review.json --summary-out summary.json
 ```
 
 ## 6. 限制與遺留
@@ -391,9 +424,10 @@ python3 scripts/adapters/training_ab_blind_review.py --aggregate votes.json \
    重試）。已用 `num_predict=4096`、`retries=1`、重試追加停止提示＋temperature+0.1、規則
    「只判可見內容、不糾結提示詞」緩解；仍可能對模糊 prompt 反覆推理而失敗（fail closed，
    不會偽造 verdict），極端情況需調高 `TELA_QUALITY_VLM_NUM_PREDICT`／`_RETRIES` 或換模型。
-4. **UI-blind 非密碼學盲化**：`blind_review.html` 的 JS 內含每對 `aIsCandidate` 映射（供
-   前端計算勝率）；頁面不顯示，但可看原始碼。若要完全盲化，需由 server 端持映射（目前沒有
-   A/B 投票提交 API／DB 端點，votes 只存 browser localStorage＋下載 JSON）。
+4. **盲評映射改為 secret salt＋organiser-only**（P1-1 修正後）：`blind_review.html`/JS 不再含
+   salt 或 `aIsCandidate`，`votes.json` 只有 `{id, vote}`，`--aggregate` 只信 `review.json`；
+   但 votes 仍是離線檔案（沒有 server 端投票 API／簽章），評審可改自己的票（不能改映射）。
+   沒有 A/B 投票上傳端點／DB 記錄，`ab_blind_review_completed` 仍固定 false。
 5. **A/B 盲評頁未接前端／API**：工具是 standalone script（`scripts/adapters/`），沒有
    Training UI 頁面、沒有 votes 上傳端點；`ab_blind_review_completed` 仍固定 false（API
    介面不變）。
@@ -415,8 +449,8 @@ python3 scripts/adapters/training_ab_blind_review.py --aggregate votes.json \
 
 - `cd backend && python -m ruff check . ../scripts/adapters` → `All checks passed!`
 - `cd backend && python -m compileall -q app tests ../scripts/adapters` → OK
-- `cd backend && python -m pytest -q` → **1738 passed, 5 skipped**（本機 macOS Python 3.15.2
-  venv；rebase 到 `main` @ `58af919` 後基準 1723 passed / 5 skipped＋本 PR 新增 15 tests；
+- `cd backend && python -m pytest -q` → **1744 passed, 5 skipped**（本機 macOS Python 3.15.2
+  venv；rebase 到 `main` @ `58af919` 後基準 1723 passed / 5 skipped＋本 PR 新增 21 tests（PR #89 复核後）；
   CI 以 GitHub Actions 結果為準）。
 - PR：`SunvidWong/tela-studio` `SunvidWong/tela-qeval` → `main`（見 PR 描述；本檔 §0 摘要與
   真跑證據如上）。
