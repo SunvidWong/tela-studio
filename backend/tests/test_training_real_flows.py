@@ -320,9 +320,19 @@ def test_command_baker_api_dry_run_and_missing_base_structured_error(ctx):
     )
     assert promoted.status_code == 200, promoted.text
 
-    base_dir = ctx.tmp_path / "models" / "h3"
+    base_dir = ctx.tmp_path / "models" / "h3" / "diffusion_models"
     base_dir.mkdir(parents=True, exist_ok=True)
     (base_dir / "h3-int4-v1.3.safetensors").write_bytes(b"base-checkpoint")
+    lora_rel = str(job["artifact"]["path"])
+    lora_path = ctx.tmp_path / lora_rel
+    lora_path.parent.mkdir(parents=True, exist_ok=True)
+    lora_path.write_bytes(b"trained-lora-weights")
+    lora_sha = hashlib.sha256(b"trained-lora-weights").hexdigest()
+    with ctx.app.state.db.write() as db:
+        db.execute(
+            "UPDATE skill SET model_sha256=? WHERE id=?",
+            (lora_sha, skill_id),
+        )
     runner_calls: list[int] = []
     baker = CommandBakerAdapter(
         data_root=ctx.tmp_path,
@@ -341,9 +351,17 @@ def test_command_baker_api_dry_run_and_missing_base_structured_error(ctx):
     assert bake["kind"] == "bake_plan"
     assert bake["planned"] is True and bake["placeholder"] is False
     assert bake["model_sha256"] is None
-    assert bake["command"][:4] == ["tela", "quantize", "--lora", "Command Bake LoRA:int4"]
-    assert bake["command"][4] == "--base"
-    assert bake["command"][5] == str((base_dir / "h3-int4-v1.3.safetensors").resolve())
+    assert bake["command"][:2] == ["tela", "quantize"]
+    assert bake["command"][2] == "--in"
+    assert bake["command"][3] == str((base_dir / "h3-int4-v1.3.safetensors").resolve())
+    assert bake["command"][4] == "-o"
+    assert bake["command"][5] == str(
+        (ctx.tmp_path / "models/loras/baked" / skill_id / "int4.safetensors").resolve()
+    )
+    assert bake["command"][6:8] == ["--format", "int4"]
+    assert bake["command"][8] == "--lora"
+    assert bake["command"][9] == f"{lora_path.resolve()}:1:fold"
+    assert bake["lora_sha256"] == lora_sha
     assert bake["metadata"]["dry_run"] is True
     assert bake["metadata"]["real_model_modified"] is False
     assert runner_calls == []

@@ -1,6 +1,6 @@
-# Audio adapter CLI bridges (`TELA_<CAP>_CMD`)
+# Adapter CLI bridges (`TELA_<CAP>_CMD`, `TELA_*_CMD`)
 
-Two standalone CLIs that follow the Tela command-adapter contract
+Two audio CLIs that follow the Tela audio command-adapter contract
 (`backend/app/audio_api/command_adapters.py`) so the default-mock audio API can
 run real local models on gpu-host:
 
@@ -182,3 +182,75 @@ voices per character, configure a voice map:
   (~40s for 4s audio at 50 steps).
 - `/voices:design` output is not fed back into `TTSRequest`; use the voice map
   to keep voice cards and TTS instructions in sync.
+
+## Training adapter CLI bridges (`TELA_TRAINER_CMD`, `TELA_EVALUATOR_CMD`)
+
+Two standalone CLIs implementing the Training command-adapter contract
+(`backend/app/training/real_adapters.py`, see
+[`docs/TRAINING_REAL_RUN.md`](../../docs/TRAINING_REAL_RUN.md)):
+
+| Script | Adapter | Backing tool |
+| --- | --- | --- |
+| `ai_toolkit_trainer.py` | `CommandTrainerAdapter` (`TELA_TRAINER_CMD`) | `ostris/ai-toolkit` (`run.py` + JSON config) for Qwen-Image-2.1 (`qwen_image_2`) and MiniMax-H3 (`minimax_h3` / `minimax_h3_ref2va`) LoRA training |
+| `training_eval.py` | `CommandEvaluatorAdapter` (`TELA_EVALUATOR_CMD`) | stdlib-only structural evaluator: safetensors header/tensor/rank-pair checks, artifact sha256 verification, holdout prompt-set + trigger-word checks (not a VLM/aesthetic judge; `ab_blind_review_required` stays true) |
+
+Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
+`TELA_EVALUATOR_REQUEST_JSON` / stdin) and never go through a shell.
+
+### `ai_toolkit_trainer.py`
+
+- Reads the request JSON written by `CommandTrainerAdapter`
+  (`job_id/dataset_id/config/manifest_path/run_dir/output_dir/checkpoint_dir/data_root`)
+  and the frozen manifest snapshot (`manifest.json`).
+- Copies/hardlinks train-split items into `<run_dir>/dataset/NNNN.<ext>` with
+  `NNNN.txt` captions (trigger word prefixed when missing) and rejects missing
+  or unsupported media (exit 2).
+- Builds `<run_dir>/ai_toolkit_config.json` (ai-toolkit accepts JSON configs)
+  with rank/alpha/steps/lr/batch/seed from the job config, `disable_sampling`
+  unless sampling is opted in, and runs
+  `<TELA_AI_TOOLKIT_PYTHON> run.py <config.json>` with `cwd=<ai-toolkit root>`.
+- Streams JSONL `progress`/`checkpoint` events on stdout (only the training
+  progress bar whose prefix equals the config name; auxiliary text-embedding
+  tqdm bars are ignored), mirrors the full ai-toolkit log to stderr and
+  `<run_dir>/ai_toolkit.log`.
+- Copies the final LoRA to `<output_dir>/lora.safetensors`, verifies it is
+  non-empty, writes `result.json` (artifact path/sha256/metrics) and emits a
+  final `result` JSON line. Exit codes: 0 success, 2 request/config, 3
+  ai-toolkit/model failure.
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `TELA_AI_TOOLKIT_ROOT` | `D:\ai-toolkit` | Existing ai-toolkit checkout |
+| `TELA_AI_TOOLKIT_PYTHON` | `<root>\.venv\Scripts\python.exe` (or `.venv/bin/python`) | ai-toolkit interpreter |
+| `TELA_AI_TOOLKIT_ARCH` | `qwen_image_2` | `qwen_image_2`, `qwen_image`, `minimax_h3`, `minimax_h3_ref2va` |
+| `TELA_AI_TOOLKIT_BASE` | `Comfy-Org/Qwen-Image-2.1` | Model `name_or_path` (can be overridden per job via `base_model`) |
+| `TELA_AI_TOOLKIT_MODELS_PATH` | `<root>/models` | ai-toolkit `MODELS_PATH` (ComfyUI layout: `diffusion_models/`, `text_encoders/`, `vae/`) |
+| `TELA_AI_TOOLKIT_HF_HOME` | `D:\hf` on Windows when present | HF cache for configs/tokenizer/processor |
+| `TELA_AI_TOOLKIT_HF_ENDPOINT` | unset | e.g. `https://huggingface.co` (the machine-wide mirror can reject gated repos) |
+| `TELA_AI_TOOLKIT_OFFLINE` | off | `=1` sets `HF_HUB_OFFLINE=1`; Qwen-Image-2.1 currently needs online lookups for one processor config |
+| `TELA_AI_TOOLKIT_TRIGGER` | `config.trigger_word` → `skill_name` | Trigger word prefixed to captions and set as dataset `trigger_word` |
+| `TELA_AI_TOOLKIT_SAVE_EVERY` | `config.save_every` → total steps | Checkpoint cadence |
+| `TELA_AI_TOOLKIT_SAMPLING` | off | `=1` enables `sample` previews (slower) |
+| `TELA_AI_TOOLKIT_RESOLUTION` | `512,768,1024` | Dataset resolution buckets |
+| `TELA_AI_TOOLKIT_DIT_PATH` / `_TEXT_ENCODER_PATH` / `_VIDEO_VAE_PATH` / `_AUDIO_VAE_PATH` / `_PARTITION` | none | Explicit weight overrides written to `model.model_kwargs` (MiniMax-H3 uses `dit_<partition>_path`, `text_encoder_path`, `video_vae_path`, `audio_vae_path`) |
+| `TELA_AI_TOOLKIT_QTYPE` / `_QTYPE_TE` | `convrot8` / `nvfp4` (H3) | Quantization kept for pre-quantized H3 weights so a 33B DiT + 32B text encoder are not dequantized to full precision (OOM on 85 GB GPUs) |
+| `TELA_AI_TOOLKIT_TIMEOUT` | `0` | Optional child timeout in seconds |
+| `--dry-run` (CLI flag) | off | Prepare dataset + config only, emit a `plan` JSON line; useful before a long run |
+
+### `training_eval.py`
+
+- Resolves the LoRA artifact inside `data_root`, verifies its sha256 against
+  the job `model_sha256`/`artifact_sha256`, and parses the safetensors header
+  with the standard library only (`tensor_count`, `param_count`, dtypes,
+  down/up LoRA pair rank consistency, payload size sanity).
+- Checks the holdout prompt set (10–20 non-empty unique prompts) and
+  trigger-word coverage when `trigger_word` is present.
+- Writes `metrics.json` to `{out_path}` (and prints the score summary on
+  stdout) with the four required score keys plus a `details` block describing
+  every check and the exact score formula.
+
+> This evaluator is a **structural/smoke** evaluator: it proves the command
+> evaluator path runs on the real artifact and prompt set, but it is not a
+> visual quality judge. `ab_blind_review_required=true`,
+> `ab_blind_review_completed=false`, and the API still records
+> `self_evaluated=false`.

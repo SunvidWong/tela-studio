@@ -245,6 +245,9 @@ def run_eval(request, db, user: Principal, job_id: str, body) -> dict[str, Any]:
         "eval_set_hash": eval_set_hash,
         "baseline_metrics": body.baseline_metrics,
         "skill_id": body.skill_id,
+        "trigger_word": (
+            skill_row["trigger_word"] if skill_row is not None else None
+        ),
     }
     job_view = dict(job_row)
     try:
@@ -771,12 +774,28 @@ def bake(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]:
         raise Error("baker_unavailable", 503)
     quant = body.quant if body is not None else "int4"
     base_checkpoint = body.base_checkpoint if body is not None else None
+    lora_artifact: dict[str, Any] = {}
+    if skill["training_job_id"]:
+        job_row = db.execute(
+            "SELECT artifact_json FROM training_job WHERE id=?",
+            (skill["training_job_id"],),
+        ).fetchone()
+        if job_row is not None:
+            parsed = load_json(job_row["artifact_json"], {})
+            if isinstance(parsed, Mapping):
+                lora_artifact = dict(parsed)
+    lora_path = str(lora_artifact.get("path") or "")
     context = {
         "quant": quant,
         "base_checkpoint": base_checkpoint or skill["base_model"],
+        "lora_path": lora_path,
+        "lora_artifact": lora_artifact,
+        "lora_sha256": lora_artifact.get("model_sha256") or skill["model_sha256"],
         "skill_id": skill_id,
     }
     skill_view = dict(skill)
+    skill_view["lora_path"] = lora_path
+    skill_view["artifact"] = lora_artifact
     try:
         if callable(baker) and not hasattr(baker, "bake"):
             raw_result = jobs._maybe_await(baker(skill_view, context))
@@ -806,15 +825,19 @@ def bake(request, db, user: Principal, skill_id: str, body) -> dict[str, Any]:
         or data.get("path")
         or f"models/loras/baked/{skill_id}/{quant}.safetensors"
     )
+    quant_format = quant if quant in ("int4", "nvfp4") else "int4"
+    lora_arg = lora_path or f"{skill['id']}"
     command = data.get("command") if isinstance(data.get("command"), list) else [
         "tela",
         "quantize",
-        "--lora",
-        f"{skill['name']}:{quant}",
-        "--base",
+        "--in",
         base,
-        "--output",
+        "-o",
         path,
+        "--format",
+        quant_format,
+        "--lora",
+        f"{lora_arg}:1:fold",
     ]
     metadata = data.get("metadata") if isinstance(data.get("metadata"), Mapping) else {}
     bake_id = "bake_" + uuid4().hex

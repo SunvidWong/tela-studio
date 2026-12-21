@@ -36,6 +36,7 @@ from ..core.errors import Error
 from ..core.gpu_lease import GpuLeaseManager
 from ..core.guards import build_env
 from ..core.models import GpuLeaseRequest
+from ..core.paths import to_ascii_path_info
 from ..jobs.subprocess_runner import ProcessResult, run_process
 from .adapters import (
     DEFAULT_EVAL_SEED,
@@ -62,8 +63,27 @@ _STEP_RE = re.compile(r"\bstep\s*[=: ]\s*(\d+)(?:\s*/\s*(\d+))?", re.IGNORECASE)
 _LOSS_RE = re.compile(r"\bloss\s*[=: ]\s*([-+0-9.eE]+)", re.IGNORECASE)
 _TRAINING_MODES = ("mock", "command")
 _DEFAULT_TELA_BIN = r"<tela-root>\tools\tela\bin\tela.exe"
+_BAKER_QUANT_FORMATS = {"int4": "int4", "nvfp4": "nvfp4"}
+_BAKER_LORA_MODES = {"fold", "", "ref"}
 
 TrainingRunner = Callable[..., Any]
+
+
+def _job_artifact(job: Mapping[str, Any]) -> dict[str, Any]:
+    """Best-effort artifact dict from a job row or serialized job view."""
+
+    raw = job.get("artifact")
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    text = job.get("artifact_json")
+    if isinstance(text, str) and text.strip():
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return {}
+        if isinstance(parsed, Mapping):
+            return dict(parsed)
+    return {}
 
 
 def _tokenize_command(raw: str, *, code: str) -> list[str]:
@@ -846,6 +866,7 @@ class CommandTrainerAdapter:
             "config": config,
             "manifest_hash": prepared.get("manifest_hash") or job.get("manifest_hash"),
             "manifest_path": str(manifest_path),
+            "data_root": str(Path(self.data_root).expanduser().resolve()),
             "run_dir": str(run_dir),
             "output_dir": str(output_dir),
             "checkpoint_dir": str(checkpoint_dir),
@@ -892,6 +913,9 @@ class CommandTrainerAdapter:
                 "TELA_TRAINER_REQUEST_JSON": str(request_path),
                 "TELA_TRAINER_MANIFEST_PATH": str(manifest_path),
                 "TELA_TRAINER_ENV_LOCK_PATH": str(env_lock_path),
+                "TELA_TRAINER_DATA_ROOT": str(
+                    Path(self.data_root).expanduser().resolve()
+                ),
             }
         )
         if resume_from:
@@ -1190,17 +1214,26 @@ class CommandEvaluatorAdapter:
         run_dir.mkdir(parents=True, exist_ok=True)
         out_path = run_dir / "metrics.json"
         request_path = run_dir / "request.json"
+        artifact = _job_artifact(job)
+        data_root_str = str(Path(self.data_root).expanduser().resolve())
         eval_payload = {
             "job_id": job.get("id"),
             "skill_id": request.get("skill_id"),
             "model_sha256": job.get("model_sha256"),
             "skill_type": job.get("skill_type"),
             "base_model": job.get("base_model"),
+            "base_checkpoint": job.get("base_checkpoint"),
+            "dataset_id": job.get("dataset_id"),
+            "artifact": artifact or None,
+            "artifact_path": artifact.get("path"),
+            "artifact_sha256": artifact.get("model_sha256") or artifact.get("sha256"),
+            "data_root": data_root_str,
             "eval_set": list(request.get("eval_set") or []),
             "sample_count": request.get("sample_count"),
             "seed": request.get("seed") or DEFAULT_EVAL_SEED,
             "eval_set_hash": request.get("eval_set_hash"),
             "baseline_metrics": request.get("baseline_metrics"),
+            "trigger_word": request.get("trigger_word"),
             "out_path": str(out_path),
         }
         request_bytes = (
@@ -1213,6 +1246,9 @@ class CommandEvaluatorAdapter:
             "seed": eval_payload["seed"],
             "eval_set_hash": request.get("eval_set_hash") or "",
             "model_sha256": job.get("model_sha256") or "",
+            "artifact_path": artifact.get("path") or "",
+            "data_root": data_root_str,
+            "trigger_word": request.get("trigger_word") or "",
             "request_json": str(request_path),
             "out_path": str(out_path),
             "output_path": str(out_path),
@@ -1227,6 +1263,8 @@ class CommandEvaluatorAdapter:
                 "TELA_EVALUATOR_OUT_PATH": str(out_path),
                 "TELA_EVALUATOR_REQUEST_JSON": str(request_path),
                 "TELA_EVALUATOR_SEED": str(eval_payload["seed"]),
+                "TELA_EVALUATOR_DATA_ROOT": data_root_str,
+                "TELA_EVALUATOR_ARTIFACT_PATH": str(artifact.get("path") or ""),
             }
         )
         try:
@@ -1375,6 +1413,9 @@ class BakerCommandConfig:
     dry_run: bool
     name: str
     version: str
+    lora_strength: float = 1.0
+    lora_mode: str = "fold"
+    models_dir: str | None = None
 
 
 def load_baker_config(
@@ -1407,6 +1448,17 @@ def load_baker_config(
         or "command-tela-quantize",
         version=adapter_setting(settings, "TELA_TELA_VERSION", "0.5.20-command")
         or "0.5.20-command",
+        lora_strength=adapter_float(
+            settings,
+            "TELA_BAKER_LORA_STRENGTH",
+            1.0,
+            minimum=0.0,
+            maximum=10.0,
+        ),
+        lora_mode=(
+            adapter_setting(settings, "TELA_BAKER_LORA_MODE", "fold") or "fold"
+        ).strip().lower(),
+        models_dir=adapter_setting(settings, "TELA_BAKER_MODELS_DIR"),
     )
 
 
@@ -1421,6 +1473,9 @@ class CommandBakerAdapter:
         data_root: str | os.PathLike[str] | None = None,
         tela_bin: str | None = None,
         dry_run: bool | None = None,
+        lora_strength: float | None = None,
+        lora_mode: str | None = None,
+        models_dir: str | None = None,
         runner: TrainingRunner | None = None,
         cancel: Any = None,
     ):
@@ -1433,6 +1488,12 @@ class CommandBakerAdapter:
             overrides["dry_run"] = bool(dry_run)
         if data_root is not None:
             overrides["data_root"] = Path(data_root)
+        if lora_strength is not None:
+            overrides["lora_strength"] = float(lora_strength)
+        if lora_mode is not None:
+            overrides["lora_mode"] = str(lora_mode).strip().lower()
+        if models_dir is not None:
+            overrides["models_dir"] = models_dir
         if overrides:
             config = replace(config, **overrides)
         self.config = config
@@ -1462,9 +1523,11 @@ class CommandBakerAdapter:
                 )
             candidates = [
                 direct,
+                (root / "models" / "h3" / "diffusion_models" / candidate).resolve(),
                 (root / "models" / "h3" / candidate).resolve(),
                 (root / "models" / candidate).resolve(),
                 (root / "checkpoints" / candidate).resolve(),
+                (root / "models" / "checkpoints" / candidate).resolve(),
             ]
         for path in candidates:
             if path.is_file():
@@ -1474,6 +1537,77 @@ class CommandBakerAdapter:
             detail="base checkpoint file does not exist under data_root",
         )
 
+    def _resolve_lora_path(self, raw: str) -> Path:
+        root = Path(self.data_root).expanduser().resolve()
+        candidate = Path(raw).expanduser()
+        if candidate.is_absolute():
+            target = candidate.resolve()
+            if target.drive.upper() == "C:" or not target.is_relative_to(root):
+                raise TrainingFailed(
+                    "invalid_path",
+                    detail="lora_path must stay inside data_root",
+                )
+            candidates = [target]
+        else:
+            direct = (root / candidate).resolve()
+            if direct.drive.upper() == "C:" or not direct.is_relative_to(root):
+                raise TrainingFailed(
+                    "invalid_path",
+                    detail="lora_path must stay inside data_root",
+                )
+            candidates = [
+                direct,
+                (root / "models" / "loras" / candidate).resolve(),
+                (root / "models" / candidate).resolve(),
+                (root / "training" / candidate).resolve(),
+            ]
+        for path in candidates:
+            if path.is_file():
+                return path
+        raise TrainingFailed(
+            "lora_missing",
+            detail="LoRA artifact file does not exist under data_root",
+        )
+
+    def _alias_path(
+        self,
+        path: Path,
+        *,
+        is_dir: bool,
+        create_missing: bool = False,
+    ) -> tuple[str, dict[str, Any] | None]:
+        try:
+            info = to_ascii_path_info(
+                path,
+                is_dir=is_dir,
+                data_root=self.data_root,
+                create_missing=create_missing,
+            )
+        except Exception:  # pragma: no cover - defensive; alias layer never raises
+            return str(path), None
+        record = info.to_dict()
+        record.pop("source_abspath", None)
+        if not info.aliased and not info.reason:
+            return info.path, None
+        return info.path, record
+
+    def _models_dir_arg(self) -> tuple[str | None, dict[str, Any] | None]:
+        raw = self.config.models_dir
+        if not raw:
+            return None, None
+        try:
+            models_path = _resolve_under_root(
+                self.data_root, raw, field_name="TELA_BAKER_MODELS_DIR"
+            )
+        except TrainingFailed:
+            raise
+        if not models_path.is_dir():
+            raise TrainingFailed(
+                "models_dir_missing",
+                detail="TELA_BAKER_MODELS_DIR does not exist under data_root",
+            )
+        return self._alias_path(models_path, is_dir=True)
+
     def bail(self, code: str, detail: str) -> TrainingFailed:
         return TrainingFailed(code, detail=detail)
 
@@ -1481,12 +1615,51 @@ class CommandBakerAdapter:
         quant = str(request.get("quant") or "int4").strip().lower()
         if not re.fullmatch(r"[a-z0-9]{1,16}", quant):
             raise TrainingFailed("invalid_quant", detail="quant must be alphanumeric")
+        fmt = _BAKER_QUANT_FORMATS.get(quant)
+        if fmt is None:
+            raise TrainingFailed(
+                "invalid_quant",
+                detail="tela quantize --format supports only int4 or nvfp4",
+            )
         base_raw = str(
             request.get("base_checkpoint")
             or skill.get("base_model")
             or "unknown-base"
         )
         base_path = self._resolve_base_checkpoint(base_raw)
+        lora_raw = (
+            request.get("lora_path")
+            or skill.get("lora_path")
+            or skill.get("artifact_path")
+            or ""
+        )
+        if not str(lora_raw).strip():
+            raise TrainingFailed(
+                "lora_missing",
+                detail="skill has no LoRA artifact path; train a job first or pass lora_path",
+            )
+        lora_path = self._resolve_lora_path(str(lora_raw))
+        if lora_path.stat().st_size <= 0:
+            raise TrainingFailed(
+                "lora_empty",
+                detail="LoRA artifact file is empty",
+            )
+        lora_sha = _hash_file(lora_path)
+        expected_lora_sha = str(skill.get("model_sha256") or "").strip().lower()
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", expected_lora_sha)
+            and expected_lora_sha != lora_sha
+        ):
+            raise TrainingFailed(
+                "lora_sha_mismatch",
+                detail="skill model_sha256 does not match the LoRA file on disk",
+            )
+        lora_mode = self.config.lora_mode
+        if lora_mode not in _BAKER_LORA_MODES:
+            raise TrainingFailed(
+                "invalid_lora_mode",
+                detail="TELA_BAKER_LORA_MODE must be fold, ref or empty",
+            )
         skill_id = safe_component(skill.get("id"), "skill_id")
         output_root = _resolve_under_root(
             self.data_root, self.config.output_dir, field_name="TELA_BAKER_OUTPUT_DIR"
@@ -1499,17 +1672,39 @@ class CommandBakerAdapter:
             output_dir, f"{quant}.safetensors", field_name="bake output path"
         )
         relative_output = _relative_to_root(self.data_root, output_path)
-        lora_spec = f"{skill.get('name')}:{quant}"
+        alias_records: list[dict[str, Any]] = []
+        base_arg, base_alias = self._alias_path(base_path, is_dir=False)
+        if base_alias:
+            alias_records.append({"role": "base_checkpoint", **base_alias})
+        lora_arg_path, lora_alias = self._alias_path(lora_path, is_dir=False)
+        if lora_alias:
+            alias_records.append({"role": "lora", **lora_alias})
+        output_dir_arg, out_dir_alias = self._alias_path(
+            output_dir, is_dir=True, create_missing=True
+        )
+        if out_dir_alias:
+            alias_records.append({"role": "output_dir", **out_dir_alias})
+        out_arg = str(Path(output_dir_arg) / output_path.name)
+        lora_spec = f"{lora_arg_path}:{self.config.lora_strength:g}"
+        if lora_mode:
+            lora_spec += f":{lora_mode}"
+        models_arg, models_alias = self._models_dir_arg()
+        if models_alias:
+            alias_records.append({"role": "models_dir", **models_alias})
         argv = [
             self.config.tela_bin,
             "quantize",
+            "--in",
+            base_arg,
+            "-o",
+            out_arg,
+            "--format",
+            fmt,
             "--lora",
             lora_spec,
-            "--base",
-            str(base_path),
-            "--output",
-            str(output_path),
         ]
+        if models_arg:
+            argv.extend(["--models", models_arg])
         bake_id = "bake_" + uuid4().hex
         run_dir = _resolve_under_root(
             self.data_root,
@@ -1524,6 +1719,10 @@ class CommandBakerAdapter:
             "quant": quant,
             "base_checkpoint": base_raw,
             "base_checkpoint_path": _relative_to_root(self.data_root, base_path),
+            "lora_path": _relative_to_root(self.data_root, lora_path),
+            "lora_sha256": lora_sha,
+            "lora_strength": self.config.lora_strength,
+            "lora_mode": lora_mode,
             "output_path": relative_output,
             "command": argv,
             "dry_run": bool(self.config.dry_run),
@@ -1541,14 +1740,19 @@ class CommandBakerAdapter:
             "real_model_modified": False,
             "dry_run": bool(self.config.dry_run),
             "base_checkpoint_path": _relative_to_root(self.data_root, base_path),
+            "lora_path": _relative_to_root(self.data_root, lora_path),
+            "lora_sha256": lora_sha,
+            "format": fmt,
             "run_dir": _relative_to_root(self.data_root, run_dir),
         }
+        if alias_records:
+            metadata["path_aliasing"] = alias_records
         if self.config.dry_run:
             return {
                 "kind": "bake_plan",
                 "quant": quant,
                 "base_checkpoint": base_raw,
-                "lora_sha256": str(skill.get("model_sha256") or ""),
+                "lora_sha256": lora_sha,
                 "model_sha256": None,
                 "path": relative_output,
                 "checkpoint_path": relative_output,
@@ -1564,8 +1768,10 @@ class CommandBakerAdapter:
         env.update(
             {
                 "TELA_BAKER_QUANT": quant,
+                "TELA_BAKER_FORMAT": fmt,
                 "TELA_BAKER_SKILL_ID": skill_id,
                 "TELA_BAKER_BASE": str(base_path),
+                "TELA_BAKER_LORA": str(lora_path),
                 "TELA_BAKER_OUTPUT": str(output_path),
                 "TELA_BAKER_RUN_DIR": str(run_dir),
             }
@@ -1631,7 +1837,7 @@ class CommandBakerAdapter:
             "kind": "baked_checkpoint",
             "quant": quant,
             "base_checkpoint": base_raw,
-            "lora_sha256": str(skill.get("model_sha256") or ""),
+            "lora_sha256": lora_sha,
             "model_sha256": baked_sha,
             "path": relative_output,
             "checkpoint_path": relative_output,
