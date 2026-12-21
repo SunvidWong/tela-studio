@@ -15,6 +15,7 @@ from test_training_support import (  # noqa: F401
 
 from app.training import (
     DEFAULT_EVAL_SEED,
+    CommandTrainerAdapter,
     FakeEvaluator,
 )
 
@@ -550,3 +551,117 @@ def test_bake_fake_adapter_only_after_promotion(ctx):
     assert "skill.baked" in ctx.client.get(
         BASE + "/events?since=0", headers=auth(ctx, "reader_all")
     ).text
+
+
+def test_command_trainer_with_fake_evaluator_cannot_promote(ctx, monkeypatch):
+    monkeypatch.delenv("TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE", raising=False)
+    monkeypatch.delenv("TELA_QUALITY_ALLOW_CALLER_PAIRS", raising=False)
+    _frozen, job = make_succeeded_job(ctx)
+    skill = create_skill(
+        ctx,
+        name="Fake Evaluator Gate",
+        training_job_id=job["id"],
+        semver="1.0.0",
+        trigger_word="fake_eval_gate",
+    )
+    assert skill.status_code == 201, skill.text
+    skill_id = skill.json()["id"]
+    assert approve_approval(ctx, job["approval_id"]).status_code == 200
+    ctx.adapters.trainer = CommandTrainerAdapter(
+        data_root=ctx.tmp_path, command=["trainer.py"]
+    )
+    ctx.adapters.evaluator = FakeEvaluator()
+    evaluated = evaluate_job(ctx, job["id"], skill_id=skill_id)
+    assert evaluated.status_code == 200, evaluated.text
+    view = evaluated.json()
+    assert view["evaluation_grade"] == "fake"
+    assert view["verdict"] == "fake_only"
+    assert view["thresholds_met"] is False
+    assert view["metrics"]["fake_only"] is True
+    assert view["metrics"]["fake_promote_allowed"] is False
+    assert view["evaluator"]["evaluation_grade"] == "fake"
+    assert view["evaluator"]["fake_only"] is True
+    skill_after = ctx.client.get(
+        BASE + f"/training/skills/{skill_id}", headers=auth(ctx, "trainer")
+    ).json()
+    assert skill_after["status"] == "draft"
+    blocked = ctx.client.post(
+        BASE + f"/training/skills/{skill_id}/promote",
+        headers=headers(ctx, "trainer", "promote-fake-1"),
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["code"] == "evaluation_fake_only"
+    # Even the legacy opt-in cannot promote fake evaluator output.
+    monkeypatch.setenv("TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE", "1")
+    still_blocked = ctx.client.post(
+        BASE + f"/training/skills/{skill_id}/promote",
+        headers=headers(ctx, "trainer", "promote-fake-2"),
+    )
+    assert still_blocked.status_code == 409
+    assert still_blocked.json()["code"] == "evaluation_fake_only"
+
+
+def test_in_process_evaluator_without_grade_defaults_to_legacy(ctx, monkeypatch):
+    monkeypatch.delenv("TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE", raising=False)
+
+    class LegacyEvaluator:
+        name = "custom-legacy-evaluator"
+        version = "1.0.0"
+
+        def evaluate(self, job, request):
+            return {
+                "style_consistency": 0.91,
+                "character_consistency": 0.90,
+                "qa_pass_rate": 0.89,
+                "fail_recall": 0.88,
+            }
+
+    _frozen, job = make_succeeded_job(ctx)
+    skill = create_skill(
+        ctx,
+        name="Legacy In Process",
+        training_job_id=job["id"],
+        semver="1.0.0",
+        trigger_word="legacy_in_process",
+    )
+    assert skill.status_code == 201, skill.text
+    skill_id = skill.json()["id"]
+    assert approve_approval(ctx, job["approval_id"]).status_code == 200
+    ctx.adapters.evaluator = LegacyEvaluator()
+    evaluated = evaluate_job(ctx, job["id"], skill_id=skill_id)
+    assert evaluated.status_code == 200, evaluated.text
+    view = evaluated.json()
+    assert view["evaluation_grade"] == "legacy"
+    assert view["verdict"] == "legacy_only"
+    assert view["thresholds_met"] is False
+    assert view["metrics"]["legacy_only"] is True
+    assert view["metrics"]["legacy_promote_override"] is False
+    blocked = ctx.client.post(
+        BASE + f"/training/skills/{skill_id}/promote",
+        headers=headers(ctx, "trainer", "promote-legacy-inproc-1"),
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["code"] == "evaluation_legacy_only"
+
+
+def test_in_process_evaluator_quality_grade_without_quality_metrics_rejected(ctx):
+    class BadQualityEvaluator:
+        name = "bad-quality-evaluator"
+        version = "1.0.0"
+
+        def evaluate(self, job, request):
+            return {
+                "evaluation_grade": "quality",
+                "quality_judgement": True,
+                "style_consistency": 0.91,
+                "character_consistency": 0.90,
+                "qa_pass_rate": 0.89,
+                "fail_recall": 0.88,
+            }
+
+    _frozen, job = make_succeeded_job(ctx)
+    ctx.adapters.evaluator = BadQualityEvaluator()
+    evaluated = evaluate_job(ctx, job["id"])
+    assert evaluated.status_code == 502
+    assert evaluated.json()["code"] == "evaluator_invalid_output"
+    assert "quality_*" in evaluated.json()["details"]["detail"]

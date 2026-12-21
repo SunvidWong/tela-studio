@@ -2443,7 +2443,7 @@ def build_training_adapters(
         )
     else:
         trainer = FakeTrainer()
-    if modes["evaluator"] == "command" and adapter_setting(settings, "TELA_EVALUATOR_CMD"):
+    if modes["evaluator"] == "command":
         evaluator: Any = CommandEvaluatorAdapter(
             settings=settings, runner=runner, cancel=cancel
         )

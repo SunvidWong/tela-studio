@@ -128,6 +128,9 @@ def test_blind_order_secret_salt_and_html_hides_mapping(tmp_path):
     html_path = Path(result["html_path"])
     review_path = Path(result["review_json_path"])
     assert html_path.is_file() and review_path.is_file()
+    assert not review_path.is_relative_to(out_dir)
+    assert review_path.name == "review.json"
+    assert "private" in result["warning"]
     html_text = html_path.read_text(encoding="utf8")
     assert "Ollie A/B &lt;blind&gt;" in html_text
     assert "Image A" in html_text and "Image B" in html_text
@@ -313,6 +316,75 @@ def test_aggregate_votes_uses_review_mapping_and_rejects_tampering():
             ab_review.aggregate_votes(votes_doc, review_document=review_doc)
 
 
+def test_blind_review_keeps_review_json_outside_html_and_blocks_ext_leak(tmp_path):
+    base_png = _png(tmp_path / "base" / "one.png", "base-one")
+    cand_jpg = _png(tmp_path / "cand" / "one.jpg", "cand-one")
+    pairs = [
+        {
+            "id": "one",
+            "prompt": "Ollie",
+            "base_path": base_png,
+            "candidate_path": cand_jpg,
+        }
+    ]
+    out_dir = tmp_path / "safe-review"
+    result = ab_review.write_review(
+        pairs, out_dir=out_dir, title="Safe review", salt="safe-salt"
+    )
+    # Default embed mode avoids extension leaks and puts review.json elsewhere.
+    assert result["embed"] is True
+    assert result["images_dir"] is None
+    assert "data:image/png;base64," in Path(result["html_path"]).read_text(
+        encoding="utf8"
+    )
+    review_path = Path(result["review_json_path"])
+    assert review_path.parent != out_dir
+    assert not review_path.is_relative_to(out_dir)
+    assert "private" in result["warning"]
+
+    with pytest.raises(ab_review.AbReviewError) as ext_err:
+        ab_review.write_review(
+            pairs,
+            out_dir=tmp_path / "no-embed-ext",
+            title="Ext leak",
+            salt="s",
+            embed=False,
+        )
+    assert "extensions differ" in str(ext_err.value)
+
+    same_ext_pairs = [
+        {
+            "id": "one",
+            "prompt": "Ollie",
+            "base_path": base_png,
+            "candidate_path": _png(tmp_path / "cand" / "two.png", "cand-two"),
+        }
+    ]
+    with pytest.raises(ab_review.AbReviewError) as inside_err:
+        ab_review.write_review(
+            same_ext_pairs,
+            out_dir=tmp_path / "inside",
+            title="Inside",
+            salt="s",
+            embed=False,
+            review_out=tmp_path / "inside" / "review.json",
+        )
+    assert "must not be placed inside" in str(inside_err.value)
+
+    custom_review = tmp_path / "organizer" / "secret-review.json"
+    copied = ab_review.write_review(
+        same_ext_pairs,
+        out_dir=tmp_path / "copied",
+        title="Copied",
+        salt="s",
+        embed=False,
+        review_out=custom_review,
+    )
+    assert copied["images_dir"] is not None
+    assert custom_review.is_file()
+    assert Path(copied["review_json_path"]) == custom_review.resolve()
+
+
 def test_ab_review_cli_build_and_aggregate(tmp_path):
     base_dir = tmp_path / "base"
     cand_dir = tmp_path / "lora"
@@ -343,8 +415,11 @@ def test_ab_review_cli_build_and_aggregate(tmp_path):
     assert completed.returncode == 0, completed.stderr
     payload = json.loads(completed.stdout.strip())
     assert payload["count"] == 3
+    assert payload["embed"] is True
+    assert payload["images_dir"] is None
     assert Path(payload["html_path"]).is_file()
     review_doc = json.loads(Path(payload["review_json_path"]).read_text(encoding="utf8"))
+    assert not Path(payload["review_json_path"]).is_relative_to(out_dir)
     assert review_doc["total"] == 3
     assert review_doc["salt"] == "cli-secret-salt"
     assert "cli-secret-salt" not in Path(payload["html_path"]).read_text(encoding="utf8")

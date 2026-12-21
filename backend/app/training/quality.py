@@ -36,6 +36,10 @@ import hashlib
 import json
 import math
 import os
+import shutil
+import struct
+import subprocess
+import zlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -83,6 +87,7 @@ QUALITY_GATE_KEYS = (
     "quality_sample_count",
     "quality_paired_comparison",
     "quality_provenance_bound",
+    "quality_bidirectional",
 )
 QUALITY_PROVENANCE_JOB = "job_artifacts"
 QUALITY_PROVENANCE_CALLER = "caller_supplied"
@@ -100,6 +105,10 @@ MAX_QUALITY_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_QUALITY_SAMPLES_SCHEMA = 64
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
+PHASH_GRID = 16
+PHASH_MAX_DISTANCE = 1
+PHASH_MAX_MEAN_DIFF = 4
+PHASH_FFMPEG_TIMEOUT = 20
 
 
 class QualitySamplesError(ValueError):
@@ -226,6 +235,9 @@ def quality_thresholds(
         "quality_provenance_bound": 0.0
         if quality_allow_caller_pairs(source)
         else 1.0,
+        "quality_bidirectional": 0.0
+        if _env_flag(source, "TELA_QUALITY_ALLOW_SINGLE_ORDER", False)
+        else 1.0,
     }
     overrides = getattr(adapters, "thresholds", None) or {}
     if isinstance(overrides, Mapping):
@@ -233,7 +245,11 @@ def quality_thresholds(
             name = str(key)
             if not name.startswith("quality_"):
                 continue
-            if name in ("quality_paired_comparison", "quality_provenance_bound"):
+            if name in (
+                "quality_paired_comparison",
+                "quality_provenance_bound",
+                "quality_bidirectional",
+            ):
                 # Fixed by contract / env; adapters.thresholds cannot loosen them.
                 continue
             if isinstance(value, bool):
@@ -299,6 +315,188 @@ def _resolve_within_root(data_root: Path, raw: Any, label: str) -> Path:
     if not candidate.is_relative_to(data_root):
         raise QualitySamplesError(f"{label} escapes data_root")
     return candidate
+
+
+def _signature_from_values(values: list[int], grid: int) -> dict[str, Any] | None:
+    if grid <= 0 or len(values) != grid * grid:
+        return None
+    mean = sum(values) / len(values)
+    bits = 0
+    for index, value in enumerate(values):
+        if value >= mean:
+            bits |= 1 << index
+    hex_width = max(1, (len(values) + 3) // 4)
+    return {
+        "grid": grid,
+        "hash": f"{bits:0{hex_width}x}",
+        "mean_luma": round(mean, 2),
+    }
+
+
+def _png_grid_values(data: bytes) -> tuple[list[int], int] | None:
+    if not data.startswith(_PNG_MAGIC):
+        return None
+    position = 8
+    width = height = bit_depth = color_type = interlace = None
+    idat = bytearray()
+    while position + 8 <= len(data):
+        length = struct.unpack(">I", data[position : position + 4])[0]
+        chunk_type = data[position + 4 : position + 8]
+        if position + 12 + length > len(data):
+            return None
+        chunk = data[position + 8 : position + 8 + length]
+        position += 12 + length
+        if chunk_type == b"IHDR":
+            if length < 13:
+                return None
+            width, height, bit_depth, color_type, _comp, _flt, interlace = (
+                struct.unpack(">IIBBBBB", chunk[:13])
+            )
+        elif chunk_type == b"IDAT":
+            idat.extend(chunk)
+        elif chunk_type == b"IEND":
+            break
+    if (
+        not width
+        or not height
+        or bit_depth != 8
+        or color_type not in (0, 2, 4, 6)
+        or interlace != 0
+    ):
+        return None
+    if width * height > 64 * 1024 * 1024 or len(idat) > 64 * 1024 * 1024:
+        return None
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[color_type]
+    row_len = width * channels
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except Exception:
+        return None
+    if len(raw) < height * (row_len + 1):
+        return None
+    grid = min(PHASH_GRID, width, height)
+    if grid <= 0:
+        return None
+    row_targets = {
+        min(height - 1, int((cy + 0.5) * height / grid)): cy
+        for cy in range(grid)
+    }
+    col_positions = [
+        (cx, min(width - 1, int((cx + 0.5) * width / grid))) for cx in range(grid)
+    ]
+    values = [0] * (grid * grid)
+    prev = bytearray(row_len)
+    offset = 0
+    for y in range(height):
+        filter_type = raw[offset]
+        offset += 1
+        line = bytearray(raw[offset : offset + row_len])
+        offset += row_len
+        if filter_type == 1:
+            for i in range(channels, row_len):
+                line[i] = (line[i] + line[i - channels]) & 255
+        elif filter_type == 2:
+            for i in range(row_len):
+                line[i] = (line[i] + prev[i]) & 255
+        elif filter_type == 3:
+            for i in range(row_len):
+                left = line[i - channels] if i >= channels else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 255
+        elif filter_type == 4:
+            for i in range(row_len):
+                left = line[i - channels] if i >= channels else 0
+                up = prev[i]
+                upleft = prev[i - channels] if i >= channels else 0
+                p = left + up - upleft
+                pa = abs(p - left)
+                pb = abs(p - up)
+                pc = abs(p - upleft)
+                if pa <= pb and pa <= pc:
+                    predictor = left
+                elif pb <= pc:
+                    predictor = up
+                else:
+                    predictor = upleft
+                line[i] = (line[i] + predictor) & 255
+        elif filter_type != 0:
+            return None
+        cell_row = row_targets.get(y)
+        if cell_row is not None:
+            for cell_col, x in col_positions:
+                base = x * channels
+                if channels >= 3:
+                    luma = (
+                        line[base] * 299
+                        + line[base + 1] * 587
+                        + line[base + 2] * 114
+                    ) // 1000
+                else:
+                    luma = line[base]
+                values[cell_row * grid + cell_col] = luma
+        prev = line
+    return values, grid
+
+
+def _perceptual_signature(path: Path, data: bytes) -> dict[str, Any] | None:
+    if data.startswith(_PNG_MAGIC) and b"IDAT" not in data:
+        return None
+    values: list[int] | None = None
+    grid = PHASH_GRID
+    exe = os.environ.get("TELA_FFMPEG") or shutil.which("ffmpeg")
+    if exe:
+        try:
+            completed = subprocess.run(
+                [
+                    exe,
+                    "-v",
+                    "error",
+                    "-i",
+                    str(path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    f"scale={PHASH_GRID}:{PHASH_GRID},format=gray",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=PHASH_FFMPEG_TIMEOUT,
+                check=False,
+            )
+            if (
+                completed.returncode == 0
+                and len(completed.stdout) >= PHASH_GRID * PHASH_GRID
+            ):
+                values = list(completed.stdout[: PHASH_GRID * PHASH_GRID])
+        except Exception:
+            values = None
+    if values is None and data.startswith(_PNG_MAGIC):
+        decoded = _png_grid_values(data)
+        if decoded is not None:
+            values, grid = decoded
+    if values is None:
+        return None
+    return _signature_from_values(values, grid)
+
+
+def _phash_near_duplicate(
+    first: Mapping[str, Any] | None, second: Mapping[str, Any] | None
+) -> bool:
+    if not first or not second:
+        return False
+    if first.get("grid") != second.get("grid"):
+        return False
+    try:
+        distance = (
+            int(str(first["hash"]), 16) ^ int(str(second["hash"]), 16)
+        ).bit_count()
+        mean_diff = abs(float(first["mean_luma"]) - float(second["mean_luma"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if mean_diff > PHASH_MAX_MEAN_DIFF:
+        return False
+    return distance <= PHASH_MAX_DISTANCE
 
 
 def _sha256_file(path: Path) -> tuple[str, bytes]:
@@ -416,6 +614,7 @@ def load_quality_samples_for_validation(
     samples: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     seen_shas: dict[str, str] = {}
+    seen_signatures: list[tuple[str, dict[str, Any]]] = []
     for index, item in enumerate(raw_pairs):
         if not isinstance(item, Mapping):
             raise QualitySamplesError(f"sample pair {index} must be an object")
@@ -475,6 +674,13 @@ def load_quality_samples_for_validation(
             raise QualitySamplesError(
                 f"sample {sample_id} base and candidate images are identical"
             )
+        base_signature = _perceptual_signature(base_path, base_data)
+        candidate_signature = _perceptual_signature(candidate_path, candidate_data)
+        if _phash_near_duplicate(base_signature, candidate_signature):
+            raise QualitySamplesError(
+                f"sample {sample_id} base and candidate images are near-duplicates "
+                "(re-encoded or visually identical)"
+            )
         if provenance == QUALITY_PROVENANCE_JOB:
             if (
                 not base_path.is_relative_to(canonical_dir)
@@ -497,13 +703,26 @@ def load_quality_samples_for_validation(
                 raise QualitySamplesError(
                     f"server_sampled sample {sample_id} image sha256 mismatch"
                 )
-        for role, digest in (("base", base_sha), ("candidate", candidate_sha)):
+        for role, digest, signature in (
+            ("base", base_sha, base_signature),
+            ("candidate", candidate_sha, candidate_signature),
+        ):
             if digest in seen_shas:
                 raise QualitySamplesError(
                     f"duplicate image content detected: sample {sample_id} {role} "
                     f"matches {seen_shas[digest]}"
                 )
             seen_shas[digest] = f"sample {sample_id} {role}"
+            if signature is not None:
+                for previous_label, previous_signature in seen_signatures:
+                    if _phash_near_duplicate(signature, previous_signature):
+                        raise QualitySamplesError(
+                            f"near-duplicate image content detected: sample "
+                            f"{sample_id} {role} matches {previous_label}"
+                        )
+                seen_signatures.append(
+                    (f"sample {sample_id} {role}", signature)
+                )
         prompt_raw = item.get("prompt")
         if not isinstance(prompt_raw, str) or not prompt_raw.strip():
             prompt_raw = prompts[index] if index < len(prompts) else ""

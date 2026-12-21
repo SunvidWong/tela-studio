@@ -33,6 +33,7 @@ ENV_KEYS = (
     "TELA_QUALITY_MIN_SCORE_DELTA",
     "TELA_QUALITY_MIN_ORDER_CONSISTENCY",
     "TELA_QUALITY_ALLOW_CALLER_PAIRS",
+    "TELA_QUALITY_ALLOW_SINGLE_ORDER",
     "TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE",
 )
 
@@ -573,10 +574,12 @@ def test_quality_threshold_overrides_cannot_loosen_fixed_gates(ctx, monkeypatch)
         "quality_min_dimension_score": 0.1,
         "quality_score_delta": -0.1,
         "quality_order_consistency": 0.0,
+        "quality_bidirectional": 0.0,
     }
     thresholds = quality_thresholds(ctx.adapters, env={})
     assert thresholds["quality_paired_comparison"] == 1.0
     assert thresholds["quality_provenance_bound"] == 1.0
+    assert thresholds["quality_bidirectional"] == 1.0
     assert thresholds["quality_sample_count"] == 4.0
     assert thresholds["quality_mean_score"] == 0.1
     assert thresholds["quality_win_rate"] == 0.1
@@ -595,6 +598,12 @@ def test_quality_threshold_overrides_cannot_loosen_fixed_gates(ctx, monkeypatch)
             ctx.adapters, env={"TELA_QUALITY_ALLOW_CALLER_PAIRS": "1"}
         )["quality_paired_comparison"]
         == 1.0
+    )
+    assert (
+        quality_thresholds(
+            ctx.adapters, env={"TELA_QUALITY_ALLOW_SINGLE_ORDER": "1"}
+        )["quality_bidirectional"]
+        == 0.0
     )
 
     output_box = [
@@ -629,6 +638,7 @@ def test_quality_threshold_overrides_cannot_loosen_fixed_gates(ctx, monkeypatch)
     assert view["thresholds"]["quality_paired_comparison"] == 1.0
     assert view["thresholds"]["quality_provenance_bound"] == 1.0
     assert view["thresholds"]["quality_sample_count"] == 4.0
+    assert view["thresholds"]["quality_bidirectional"] == 1.0
     assert view["verdict"] == "pass"
 
     ctx.adapters.thresholds = {
@@ -642,6 +652,62 @@ def test_quality_threshold_overrides_cannot_loosen_fixed_gates(ctx, monkeypatch)
     )
     assert invalid_override.status_code == 500
     assert invalid_override.json()["code"] == "quality_config_invalid"
+
+
+def test_quality_eval_single_order_requires_explicit_opt_in(ctx, monkeypatch):
+    _clear_quality_env(monkeypatch)
+    _frozen, job = make_succeeded_job(ctx)
+    skill = _create_skill(ctx, job)
+    assert approve_approval(ctx, job["approval_id"]).status_code == 200
+    server = _server_manifest(ctx, job["id"], job["model_sha256"])
+    output_box = [
+        _quality_output(
+            bidirectional=0.0,
+            order_consistency=1.0,
+            manifest_sha256=server["manifest_sha256"],
+            image_sha256s=server["image_sha256s"],
+        )
+    ]
+    seen: list[dict] = []
+    _install_evaluator(ctx, output_box, seen)
+    blocked = ctx.client.post(
+        BASE + f"/training/jobs/{job['id']}/eval",
+        json={"skill_id": skill["id"], "samples_manifest": server["manifest_rel"]},
+        headers=headers(ctx, "trainer", "eval-single-order-1"),
+    )
+    assert blocked.status_code == 200, blocked.text
+    view = blocked.json()
+    assert view["thresholds"]["quality_bidirectional"] == 1.0
+    assert view["metrics"]["quality_bidirectional"] == 0.0
+    assert view["verdict"] == "fail"
+    assert view["thresholds_met"] is False
+    skill_after = ctx.client.get(
+        BASE + f"/training/skills/{skill['id']}", headers=auth(ctx, "trainer")
+    ).json()
+    assert skill_after["status"] == "draft"
+    promote_blocked = ctx.client.post(
+        BASE + f"/training/skills/{skill['id']}/promote",
+        headers=headers(ctx, "trainer", "promote-single-order-1"),
+    )
+    assert promote_blocked.status_code == 409
+    assert promote_blocked.json()["code"] == "evaluation_below_threshold"
+
+    monkeypatch.setenv("TELA_QUALITY_ALLOW_SINGLE_ORDER", "1")
+    allowed = ctx.client.post(
+        BASE + f"/training/jobs/{job['id']}/eval",
+        json={"skill_id": skill["id"], "samples_manifest": server["manifest_rel"]},
+        headers=headers(ctx, "trainer", "eval-single-order-2"),
+    )
+    assert allowed.status_code == 200, allowed.text
+    allowed_view = allowed.json()
+    assert allowed_view["thresholds"]["quality_bidirectional"] == 0.0
+    assert allowed_view["verdict"] == "pass"
+    assert allowed_view["thresholds_met"] is True
+    promoted = ctx.client.post(
+        BASE + f"/training/skills/{skill['id']}/promote",
+        headers=headers(ctx, "trainer", "promote-single-order-2"),
+    )
+    assert promoted.status_code == 200, promoted.text
 
 
 def test_quality_eval_api_rejects_unpaired_too_few_and_bad_provenance(

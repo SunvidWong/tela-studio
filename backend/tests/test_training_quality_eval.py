@@ -16,9 +16,11 @@ import hashlib
 import importlib.util
 import json
 import os
+import struct
 import subprocess
 import sys
 import threading
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
@@ -104,6 +106,53 @@ def _make_pairs(root: Path, count: int = 4, ids: list[str] | None = None) -> lis
         }
         pairs.append(pair)
     return pairs
+
+
+def _write_png(
+    path: Path,
+    *,
+    width: int = 32,
+    height: int = 32,
+    pattern: str = "left",
+    metadata: str | None = None,
+    compression: int = 6,
+) -> Path:
+    rows: list[bytes] = []
+    for y in range(height):
+        row = bytearray([0])
+        for x in range(width):
+            if pattern == "left":
+                color = (255, 255, 255) if x < width // 2 else (0, 0, 0)
+            elif pattern == "top":
+                color = (255, 255, 255) if y < height // 2 else (0, 0, 0)
+            elif pattern == "diag":
+                color = (255, 255, 255) if x > y else (0, 0, 0)
+            else:
+                color = (
+                    (255, 255, 255)
+                    if ((x // 4 + y // 4) % 2 == 0)
+                    else (0, 0, 0)
+                )
+            row.extend(color)
+        rows.append(bytes(row))
+
+    def chunk(chunk_type: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + chunk_type
+            + payload
+            + struct.pack(">I", zlib.crc32(chunk_type + payload) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    parts = [b"\x89PNG\r\n\x1a\n", chunk(b"IHDR", ihdr)]
+    if metadata:
+        parts.append(chunk(b"tEXt", b"Comment\x00" + metadata.encode()))
+    parts.append(chunk(b"IDAT", zlib.compress(b"".join(rows), compression)))
+    parts.append(chunk(b"IEND", b""))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"".join(parts))
+    return path
 
 
 def _payload(root: Path, pairs, **overrides) -> dict:
@@ -1539,6 +1588,124 @@ def test_command_evaluator_quality_contract_and_anti_gaming_gate(tmp_path, monke
     monkeypatch.setenv("TELA_EVALUATOR_ALLOW_LEGACY_PROMOTE", "1")
     legacy_override = _make_adapter(tmp_path, legacy_runner).evaluate(job, request)
     assert legacy_override["legacy_promote_override"] is True
+
+
+def test_quality_eval_rejects_reencoded_and_near_duplicate_images(tmp_path):
+    env = {"TELA_QUALITY_MIN_SAMPLES": "1", "TELA_QUALITY_BIDIRECTIONAL": "0"}
+    base = _write_png(tmp_path / "samples" / "left.png", pattern="left")
+    reencoded = _write_png(
+        tmp_path / "samples" / "left_reencoded.png",
+        pattern="left",
+        metadata="reencoded-copy",
+        compression=9,
+    )
+    assert base.read_bytes() != reencoded.read_bytes()
+    assert hashlib.sha256(base.read_bytes()).hexdigest() != hashlib.sha256(
+        reencoded.read_bytes()
+    ).hexdigest()
+    transport = FakeTransport(
+        lambda *args: _ollama_response(_scores(4), _scores(3), "A")
+    )
+    with pytest.raises(quality_bridge.QualityEvalError) as near_same_pair:
+        quality_bridge.evaluate_request(
+            _payload(
+                tmp_path,
+                [
+                    {
+                        "id": "re0",
+                        "base_image": "samples/left.png",
+                        "candidate_image": "samples/left_reencoded.png",
+                    }
+                ],
+            ),
+            env=env,
+            transport=transport,
+        )
+    assert near_same_pair.value.exit_code == 3
+    assert "near-duplicate" in str(near_same_pair.value)
+    assert transport.calls == []
+
+    _write_png(tmp_path / "samples" / "top.png", pattern="top")
+    _write_png(tmp_path / "samples" / "diag.png", pattern="diag")
+    with pytest.raises(quality_bridge.QualityEvalError) as near_across_pairs:
+        quality_bridge.evaluate_request(
+            _payload(
+                tmp_path,
+                [
+                    {"id": "a0", "base_image": "samples/left.png", "candidate_image": "samples/top.png"},
+                    {"id": "a1", "base_image": "samples/left_reencoded.png", "candidate_image": "samples/diag.png"},
+                ],
+            ),
+            env={"TELA_QUALITY_MIN_SAMPLES": "2", "TELA_QUALITY_BIDIRECTIONAL": "0"},
+            transport=transport,
+        )
+    assert near_across_pairs.value.exit_code == 3
+    assert "near-duplicate" in str(near_across_pairs.value)
+
+    # Distinct valid images still pass and carry perceptual hashes in details.
+    _write_png(tmp_path / "samples" / "checker.png", pattern="checker")
+    result = quality_bridge.evaluate_request(
+        _payload(
+            tmp_path,
+            [
+                {"id": "ok0", "base_image": "samples/left.png", "candidate_image": "samples/top.png"},
+                {"id": "ok1", "base_image": "samples/diag.png", "candidate_image": "samples/checker.png"},
+            ],
+        ),
+        env={"TELA_QUALITY_MIN_SAMPLES": "2", "TELA_QUALITY_BIDIRECTIONAL": "0"},
+        transport=FakeTransport(
+            lambda *args: _ollama_response(_scores(4), _scores(3), "A")
+        ),
+    )
+    assert result["sample_count"] == 2
+    assert result["details"]["samples"][0]["base_phash"]
+    assert result["details"]["samples"][0]["candidate_phash"]
+    assert result["details"]["samples"][1]["base_phash"]
+
+
+def test_command_evaluator_rejects_reencoded_duplicate_samples(tmp_path, monkeypatch):
+    for name in (
+        "TELA_QUALITY_MIN_SAMPLES",
+        "TELA_QUALITY_ALLOW_CALLER_PAIRS",
+        "TELA_QUALITY_BIDIRECTIONAL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    base = _write_png(tmp_path / "samples" / "left.png", pattern="left")
+    reencoded = _write_png(
+        tmp_path / "samples" / "left_reencoded.png",
+        pattern="left",
+        metadata="reencoded-copy",
+    )
+    pairs = [
+        {
+            "id": "pair_0",
+            "base_image": "samples/left.png",
+            "candidate_image": "samples/left_reencoded.png",
+        }
+    ]
+    job = {
+        "id": "trj_reencoded",
+        "model_sha256": "c" * 64,
+        "skill_type": "style",
+        "base_model": "Comfy-Org/Qwen-Image-2.1",
+        "dataset_id": "ds_reencoded",
+    }
+    request = {
+        "skill_id": "skl_reencoded",
+        "eval_set": [f"prompt {index}" for index in range(10)],
+        "sample_pairs": pairs,
+        "sample_count": 1,
+        "seed": 1,
+        "eval_set_hash": "hash",
+    }
+    runner, _ = _adapter_runner(
+        lambda: _quality_output(sample_count=1, candidate_wins=1, base_wins=0)
+    )
+    with pytest.raises(TrainingFailed) as err:
+        _make_adapter(tmp_path, runner).evaluate(job, request)
+    assert err.value.code == "evaluator_invalid_output"
+    assert "near-duplicate" in err.value.detail
+    assert base.exists() and reencoded.exists()
 
 
 def test_quality_script_compiles_without_external_dependencies():

@@ -530,7 +530,8 @@ def write_review(
     out_dir: str | Path,
     title: str,
     salt: str | None = None,
-    embed: bool = False,
+    embed: bool = True,
+    review_out: str | Path | None = None,
 ) -> dict[str, Any]:
     if not pairs:
         raise AbReviewError("no pairs to render")
@@ -539,6 +540,17 @@ def write_review(
         resolved_salt = secrets.token_hex(16)
     out_root = Path(out_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
+    if review_out is not None:
+        review_path = Path(review_out).expanduser().resolve()
+    else:
+        organizer_name = f"{out_root.name}.organizer"
+        review_path = out_root.parent / organizer_name / "review.json"
+    if review_path.is_relative_to(out_root):
+        raise AbReviewError(
+            "review.json contains the secret salt/A-B mapping and must not be "
+            "placed inside the reviewer HTML output directory; pass --review-out "
+            "to a separate directory"
+        )
     items = prepare_items(pairs, resolved_salt)
     refs: list[dict[str, str]] = []
     image_dir = out_root / "images"
@@ -555,6 +567,12 @@ def write_review(
         for index, item in enumerate(items):
             base_ext = _image_extension(item["base_path"])
             candidate_ext = _image_extension(item["candidate_path"])
+            if base_ext != candidate_ext:
+                raise AbReviewError(
+                    "base and candidate image extensions differ "
+                    f"({base_ext} vs {candidate_ext}); use default embedded mode "
+                    "or normalize extensions so file names cannot leak the side"
+                )
             if item["candidate_is_a"]:
                 a_source, a_ext = item["candidate_path"], candidate_ext
                 b_source, b_ext = item["base_path"], base_ext
@@ -573,25 +591,30 @@ def write_review(
         "title": title,
         "salt": resolved_salt,
         "total": len(items),
-        "items": [
-            {
-                "id": item["id"],
-                "prompt": item["prompt"],
-                "base_image": str(item["base_path"]),
-                "candidate_image": str(item["candidate_path"]),
-                "a_is_candidate": bool(item["candidate_is_a"]),
-                "a_ref": refs[index]["a"],
-                "b_ref": refs[index]["b"],
-            }
-            for index, item in enumerate(items)
-        ],
+        "items": [],
     }
-    review_path = out_root / "review.json"
+    for index, item in enumerate(items):
+        item_doc: dict[str, Any] = {
+            "id": item["id"],
+            "prompt": item["prompt"],
+            "base_image": str(item["base_path"]),
+            "candidate_image": str(item["candidate_path"]),
+            "a_is_candidate": bool(item["candidate_is_a"]),
+        }
+        if not embed:
+            item_doc["a_ref"] = refs[index]["a"]
+            item_doc["b_ref"] = refs[index]["b"]
+        review_doc["items"].append(item_doc)
+    review_path.parent.mkdir(parents=True, exist_ok=True)
     review_path.write_text(
         json.dumps(review_doc, ensure_ascii=False, indent=2) + "\n",
         encoding="utf8",
         newline="\n",
     )
+    try:
+        review_path.chmod(0o600)
+    except OSError:
+        pass
     return {
         "html_path": str(html_path),
         "review_json_path": str(review_path),
@@ -599,6 +622,10 @@ def write_review(
         "count": len(items),
         "title": title,
         "embed": bool(embed),
+        "warning": (
+            "review.json contains the secret salt and A/B mapping; keep it "
+            "private and never send it to reviewers with blind_review.html"
+        ),
     }
 
 
@@ -737,7 +764,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--embed",
         action="store_true",
-        help="embed images as data URIs (single-file HTML) instead of copying files",
+        help="(default) embed images as data URIs (single-file HTML)",
+    )
+    parser.add_argument(
+        "--no-embed",
+        action="store_true",
+        help="copy images to out-dir/images instead of embedding (extensions must match)",
+    )
+    parser.add_argument(
+        "--review-out",
+        help=(
+            "organizer review.json path; defaults to <out-dir>.organizer/review.json "
+            "outside the reviewer HTML directory"
+        ),
     )
     parser.add_argument(
         "--aggregate",
@@ -795,7 +834,8 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=args.out_dir,
             title=args.title,
             salt=args.salt,
-            embed=bool(args.embed),
+            embed=not args.no_embed,
+            review_out=args.review_out,
         )
         print(json.dumps(result, ensure_ascii=False, sort_keys=True), flush=True)
         return 0

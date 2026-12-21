@@ -236,6 +236,8 @@ def serialize_eval(row: Any) -> dict[str, Any]:
             "minimum_samples",
             "legacy_promote_override",
             "legacy_only",
+            "fake_promote_allowed",
+            "fake_only",
             "sample_provenance",
         )
         if key in evaluator
@@ -269,9 +271,15 @@ def serialize_eval(row: Any) -> dict[str, Any]:
         metrics.get("legacy_promote_override")
         or evaluator.get("legacy_promote_override")
     )
+    fake_promote_allowed = bool(
+        metrics.get("fake_promote_allowed")
+        or evaluator.get("fake_promote_allowed")
+    )
     if evaluation_grade == "structural" and not structural_promote_override:
         thresholds_met = False
     if evaluation_grade == "legacy" and not legacy_promote_override:
+        thresholds_met = False
+    if evaluation_grade == "fake" and not fake_promote_allowed:
         thresholds_met = False
     if thresholds_met and isinstance(baseline_cmp, dict):
         for key in (
@@ -320,6 +328,8 @@ def serialize_eval(row: Any) -> dict[str, Any]:
         "structural_promote_override": structural_promote_override,
         "legacy_only": evaluation_grade == "legacy",
         "legacy_promote_override": legacy_promote_override,
+        "fake_only": evaluation_grade == "fake" and not fake_promote_allowed,
+        "fake_promote_allowed": fake_promote_allowed,
         "self_evaluated": False,
         "baseline_metrics": baseline if isinstance(baseline, dict) else None,
         "baseline_comparison": baseline_cmp if isinstance(baseline_cmp, dict) else None,

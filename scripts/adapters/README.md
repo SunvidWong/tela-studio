@@ -409,10 +409,12 @@ Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
   `TELA_QUALITY_VLM_KEEP_ALIVE` (`5m`), `TELA_QUALITY_VLM_TEMPERATURE` (`0`),
   `TELA_QUALITY_VLM_NUM_PREDICT` (default 4096), `TELA_QUALITY_VLM_RETRIES`
   (default 1; retries only empty/invalid JSON responses), `TELA_QUALITY_BIDIRECTIONAL`
-  (default on), `TELA_QUALITY_VLM_ALLOW_REMOTE` (default off; non-loopback
-  HTTP requires `=1`, https is allowed), `TELA_QUALITY_MIN_SAMPLES` (default 4,
-  1–64). CLI flags `--vlm-url`, `--model`, `--timeout`, `--min-samples`,
-  `--num-predict`, `--retries`, `--single-order` override the env.
+  (default on), `TELA_QUALITY_ALLOW_SINGLE_ORDER` (default off; gate requires
+  `quality_bidirectional >= 1.0` unless `=1`), `TELA_QUALITY_VLM_ALLOW_REMOTE`
+  (default off; non-loopback HTTP requires `=1`, https is allowed),
+  `TELA_QUALITY_MIN_SAMPLES` (default 4, 1–64). CLI flags `--vlm-url`,
+  `--model`, `--timeout`, `--min-samples`, `--num-predict`, `--retries`,
+  `--single-order` override the env.
 - The backend `CommandEvaluatorAdapter` / `skills.run_eval` quality gate
   requires explicit `quality_grade` inputs to carry all required `quality_*`
   metrics + `paired_comparison=true` (quality grade with only legacy keys is
@@ -423,7 +425,22 @@ Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
   `TELA_QUALITY_MIN_DIMENSION_SCORE` 0.60, `TELA_QUALITY_MIN_SCORE_DELTA` 0.0,
   `TELA_QUALITY_MIN_ORDER_CONSISTENCY` 0.50, `quality_sample_count >=
   TELA_QUALITY_MIN_SAMPLES`, `quality_paired_comparison >= 1.0` (fixed),
-  `quality_provenance_bound >= 1.0` (fixed unless `TELA_QUALITY_ALLOW_CALLER_PAIRS=1`).
+  `quality_provenance_bound >= 1.0` (fixed unless `TELA_QUALITY_ALLOW_CALLER_PAIRS=1`),
+  `quality_bidirectional >= 1.0` (fixed unless `TELA_QUALITY_ALLOW_SINGLE_ORDER=1`).
+  Near-duplicate images (re-encoded / 1-pixel changes) are rejected by a 16×16
+  aHash perceptual signature (ffmpeg decode when available, pure-Python PNG
+  fallback; Hamming <= 1 and mean-luma diff <= 4) in both script and backend.
+  Non-command evaluators: an output without an explicit grade defaults to
+  `evaluation_grade=legacy` (only `quality_*` metrics may claim quality);
+  `FakeEvaluator` emits `evaluation_grade=fake` and can only pass/promote when
+  the trainer is `FakeTrainer` (`fake_promote_allowed=true`), otherwise
+  `verdict=fake_only` and promote 409 `evaluation_fake_only`; an explicit
+  `quality` grade without `quality_*` metrics is rejected for any evaluator.
+  `TELA_EVALUATOR_ADAPTER=command` without `TELA_EVALUATOR_CMD` no longer
+  falls back to FakeEvaluator: eval fails with `evaluator_not_configured`.
+  Canonical `training/jobs/<job_id>/quality_samples/` must only be written by
+  the server sampler (documented trust boundary; post-run sha re-check has a
+  low-risk TOCTOU if the filesystem is writable).
   `adapters.thresholds` `quality_*` overrides are bounded: paired/provenance
   cannot be overridden; sample_count uses `max(env, override)`; other
   thresholds must stay in `[0,1]` (delta in `[-1,1]`, out-of-range →
@@ -443,10 +460,15 @@ Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
 - Inputs: `--manifest pairs.json` (pairs with `id`/`prompt`/`base_image`/
   `candidate_image`; relative paths resolve against the manifest directory) or
   `--base-dir` + `--candidate-dir` (images matched by filename stem, sorted;
-  mismatched sets or duplicate stems fail). Outputs
-  `<out-dir>/blind_review.html`, opaque `images/item_NNN_a|b.*` copies (unless
-  `--embed` inlines base64 data URIs) and organiser-only `review.json` with the
-  secret salt + side mapping + base/candidate paths.
+  mismatched sets or duplicate stems fail). By default `embed=True`:
+  `<out-dir>/blind_review.html` is a single file with base64 data URIs (no
+  image file names that could leak the side). `--no-embed` copies opaque
+  `images/item_NNN_a|b.*` files but rejects pairs whose base/candidate
+  extensions differ. Organiser-only `review.json` (secret salt + side mapping
+  + base/candidate paths) is written to `<out-dir>.organizer/review.json` by
+  default — never inside the reviewer HTML directory; `--review-out` may point
+  elsewhere but a path inside out-dir is rejected. CLI output carries a
+  `warning` to keep review.json private.
 - **P1-1 mapping secrecy**: a random secret `salt` is generated per build
   (`--salt` optional for deterministic runs); A/B order is
   `sha256(salt:pair_id)`. The salt and `a_is_candidate` mapping exist **only**
