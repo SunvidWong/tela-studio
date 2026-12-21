@@ -7,8 +7,11 @@ filesystem scan/backup actually runs.
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 from test_library_support import (
@@ -195,9 +198,9 @@ def test_c_scan_run_script_missing_and_timeout(lib, monkeypatch):
 
 
 def test_backup_run_pass_skip_degraded_and_verify_only(lib, monkeypatch):
-    script = write(
-        lib.root, "scripts/windows/backup-tela-workbench.ps1", b"# fake script\n"
-    )
+    script = lib.tmp_path / "backup-fake.ps1"
+    script.write_bytes(b"# fake script\n")
+    monkeypatch.setenv("TELA_BACKUP_SCRIPT", str(script))
     calls = []
     results = [
         _result(
@@ -282,6 +285,16 @@ def test_ops_run_concurrency_conflict_and_body_validation(lib):
     )
     assert first.status_code == 202
     assert entered.wait(5)
+    # The in-flight run has a durable running receipt before the child finishes.
+    running_receipt = lib.root / first.json()["receipt_path"]
+    assert running_receipt.is_file()
+    running_doc = json.loads(running_receipt.read_text(encoding="utf8"))
+    assert running_doc["status"] == "running"
+    running_get = lib.client.get(
+        f"{BASE}/system/ops/runs/{first.json()['run_id']}", headers=auth(lib, "reader")
+    )
+    assert running_get.status_code == 200
+    assert running_get.json()["status"] == "running"
     second = lib.client.post(
         BASE + "/system/c-scan:run", headers=auth(lib, "admin")
     )
@@ -302,6 +315,8 @@ def test_ops_run_concurrency_conflict_and_body_validation(lib):
     release.set()
     done = _wait_run(lib, first.json()["run_id"])
     assert done["status"] == "completed" and done["outcome"] == "clean"
+    done_doc = json.loads(running_receipt.read_text(encoding="utf8"))
+    assert done_doc["status"] == "completed" and done_doc["outcome"] == "clean"
 
     # Strict request schema: unknown fields / out-of-range values are 422.
     assert (
@@ -365,3 +380,180 @@ def test_ops_run_timeout_override_and_output_scrub(lib, monkeypatch):
     # leaks via argv (argv contains only fixed flags + validated params).
     assert all("SUPER-SECRET" not in str(token) for token in done["argv"])
     assert "SUPER-SECRET-VALUE" not in str(done["params"])
+
+
+def test_ops_argv_preserves_cjk_space_paths():
+    from app.library import ops as ops_module
+
+    root = Path("/tmp/中文 空格/P 工作台")
+    script = root / "app" / "scripts" / "windows" / "zero-c-scan.ps1"
+    scan_argv = ops_module._ops_argv(
+        "c_scan",
+        script,
+        root,
+        {"hours": 3, "max_list": 7, "update_baseline": False},
+    )
+    assert scan_argv[scan_argv.index("-File") + 1] == str(script)
+    assert scan_argv[scan_argv.index("-Root") + 1] == str(root)
+    assert scan_argv[scan_argv.index("-Hours") + 1] == "3"
+    assert scan_argv[scan_argv.index("-MaxList") + 1] == "7"
+    assert "-NoBaselineUpdate" in scan_argv
+    backup_argv = ops_module._ops_argv(
+        "backup",
+        root / "app" / "scripts" / "windows" / "backup-tela-workbench.ps1",
+        root,
+        {"force": False, "verify_only": True},
+    )
+    assert backup_argv[backup_argv.index("-Root") + 1] == str(root)
+    assert "-VerifyOnly" in backup_argv and "-Force" not in backup_argv
+    # argv is always a list of separate tokens (never a shell-split string).
+    assert all(isinstance(token, str) for token in scan_argv + backup_argv)
+    assert all(" " not in token or token.startswith("/tmp/") for token in scan_argv)
+
+
+def test_ops_script_lookup_ignores_data_root_scripts(lib):
+    planted = write(
+        lib.root, "scripts/windows/zero-c-scan.ps1", b"# planted by data_root writer\n"
+    )
+    seen = []
+
+    def fake_runner(argv, *, timeout, data_root):
+        seen.append(list(argv))
+        return _result(returncode=0, stdout="VERDICT: CLEAN\n")
+
+    lib.app.state.ops_runner = fake_runner
+    response = lib.client.post(
+        BASE + "/system/c-scan:run", headers=auth(lib, "admin")
+    )
+    assert response.status_code == 202, response.text
+    done = _wait_run(lib, response.json()["run_id"])
+    assert Path(done["script"]).resolve() != planted.resolve()
+    assert done["script"].endswith("scripts/windows/zero-c-scan.ps1")
+    assert not str(Path(done["script"]).resolve()).startswith(str(lib.root.resolve()))
+    assert seen
+
+
+def test_startup_marks_running_receipts_interrupted(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from app.core.config import Settings
+    from app.main import create_app
+
+    root = tmp_path / "recover"
+    run_id = "c-scan-20261222-000000-aaaaaa"
+    receipt = root / "logs" / "ops-runs" / f"{run_id}.json"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "kind": "c_scan",
+                "status": "running",
+                "outcome": None,
+                "started_at": "2026-12-22T00:00:00+00:00",
+                "finished_at": None,
+                "error": None,
+            }
+        ),
+        encoding="utf8",
+    )
+    app = create_app(Settings(data_root=root))
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").status_code == 200
+        doc = json.loads(receipt.read_text(encoding="utf8"))
+    assert doc["run_id"] == run_id
+    assert doc["status"] == "failed"
+    assert doc["outcome"] == "interrupted"
+    assert doc["finished_at"]
+    assert "restarted" in doc["error"]
+
+    # Completed receipts are untouched by recovery.
+    assert app.state.db is not None
+    from app.library import ops as ops_module
+
+    done = root / "logs" / "ops-runs" / "c-scan-20261222-000001-bbbbbb.json"
+    done.write_text(
+        json.dumps(
+            {
+                "run_id": done.stem,
+                "kind": "c_scan",
+                "status": "completed",
+                "outcome": "clean",
+            }
+        ),
+        encoding="utf8",
+    )
+    assert ops_module.recover_interrupted_runs(root) == 0
+    assert json.loads(done.read_text(encoding="utf8"))["status"] == "completed"
+
+
+def test_ops_runs_list_filters_by_kind_before_truncating_and_prunes(lib, monkeypatch):
+    from app.library import ops as ops_module
+
+    directory = lib.root / "logs" / "ops-runs"
+    directory.mkdir(parents=True, exist_ok=True)
+    base_time = time.time() - 5000
+    # 120 newer c-scan receipts (c-scan-* sorts after backup-* by name) and 2
+    # older backup receipts: backup history must still be returned from disk.
+    for index in range(120):
+        name = f"c-scan-20261222-{index:06d}-aaaaaa"
+        path = directory / f"{name}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "run_id": name,
+                    "kind": "c_scan",
+                    "status": "completed",
+                    "outcome": "clean",
+                    "started_at": f"2026-12-22T00:00:{index % 60:02d}+00:00",
+                }
+            ),
+            encoding="utf8",
+        )
+        os.utime(path, (base_time + 1000 + index, base_time + 1000 + index))
+    for index in range(2):
+        name = f"backup-20261221-{index:06d}-bbbbbb"
+        path = directory / f"{name}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "run_id": name,
+                    "kind": "backup",
+                    "status": "completed",
+                    "outcome": "completed",
+                    "started_at": f"2026-12-21T00:00:0{index}+00:00",
+                }
+            ),
+            encoding="utf8",
+        )
+        os.utime(path, (base_time + index, base_time + index))
+
+    lib.app.state.ops_run_registry = {"runs": {}, "active": {}, "lock": threading.Lock()}
+    backups = lib.client.get(
+        BASE + "/system/ops/runs",
+        params={"kind": "backup", "limit": 10},
+        headers=auth(lib, "reader"),
+    ).json()
+    assert {item["run_id"] for item in backups["runs"]} == {
+        "backup-20261221-000000-bbbbbb",
+        "backup-20261221-000001-bbbbbb",
+    }
+    scans = lib.client.get(
+        BASE + "/system/ops/runs",
+        params={"kind": "c_scan", "limit": 5},
+        headers=auth(lib, "reader"),
+    ).json()
+    assert scans["count"] == 5
+    assert all(item["kind"] == "c_scan" for item in scans["runs"])
+    assert scans["runs"][0]["run_id"] == "c-scan-20261222-000119-aaaaaa"
+
+    # Pruning keeps the newest N per kind only (default cap reads the constant).
+    monkeypatch.setattr(ops_module, "MAX_OPS_RECEIPTS_PER_KIND", 50)
+    assert ops_module._prune_run_receipts(lib.root, "c_scan") == 70
+    remaining = sorted(p.name for p in directory.iterdir())
+    assert len([name for name in remaining if name.startswith("c-scan-")]) == 50
+    assert len([name for name in remaining if name.startswith("backup-")]) == 2
+    monkeypatch.setattr(ops_module, "MAX_OPS_RECEIPTS_PER_KIND", 1)
+    assert ops_module._prune_run_receipts(lib.root, "c_scan") == 49
+    assert len([p for p in directory.iterdir() if p.name.startswith("c-scan-")]) == 1
+    assert len([p for p in directory.iterdir() if p.name.startswith("backup-")]) == 2

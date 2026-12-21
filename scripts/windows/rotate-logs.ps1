@@ -121,8 +121,16 @@ foreach ($file in @($entries | Where-Object { $_.Name -match '\.log$' })) {
 }
 
 # 2) Retention + max-copy enforcement for rotated files (<name>.log.<digits>).
+# Re-list the directory: step 1 shifted/renamed files, so the initial snapshot
+# is stale (an old x.log.1 may now hold the freshly rotated current log).
+try {
+    $entriesNow = @(Get-ChildItem -LiteralPath $LogDir -File -ErrorAction Stop)
+} catch {
+    Write-Output ("[rotate-logs] cannot re-list {0}: {1}" -f $LogDir, $_.Exception.Message)
+    exit 1
+}
 $cutoff = (Get-Date).AddDays(-1 * $RetentionDays)
-foreach ($item in @($entries | Where-Object { $_.Name -match '\.log\.\d+$' })) {
+foreach ($item in @($entriesNow | Where-Object { $_.Name -match '\.log\.\d+$' })) {
     $index = -1
     if ($item.Name -match '\.log\.(\d+)$') { $index = [int]$Matches[1] }
     $tooOld = ($item.LastWriteTime -lt $cutoff)

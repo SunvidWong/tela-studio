@@ -18,6 +18,7 @@ from .core.logging_config import configure_file_logging
 from .delivery import include_delivery_router
 from .generation import GenerationRuntime, generation_router
 from .library import include_library_router
+from .library import ops as library_ops
 from .pipeline.router import router as pipeline_router
 from .production import include_production_router
 from .reviews.routes import router as reviews_router
@@ -98,6 +99,14 @@ def create_app(settings: Settings | None = None):
         if logging_state.error:
             logger.warning("file logging disabled: %s", logging_state.error)
         app.state.db.init()
+        try:
+            recovered = library_ops.recover_interrupted_runs(settings.data_root)
+            if recovered:
+                logger.info(
+                    "marked %s interrupted ops run(s) from a previous process", recovered
+                )
+        except Exception:
+            logger.exception("ops run recovery failed")
         generation = app.state.generation
         generation.init()
         if generation.worker_enabled:
