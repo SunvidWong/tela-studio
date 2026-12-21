@@ -4,7 +4,7 @@
 
 所有程式、依賴、模型、快取、暫存、日誌與資料庫都放在本機工作磁碟 `<tela-root>`（不使用 `C:`），不依賴雲端服務；線上模型 API 為 opt-in，預設 `local_only`。
 
-> **導覽**：設計規格見 [`docs/tela-h3-development-plan.md`](docs/tela-h3-development-plan.md)（v4.7）；**目前真正完成到哪裡、哪些仍是 mock／P1／待驗證**見 [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md)；**給 owner 的最終交付摘要**見 [`docs/FINAL_DELIVERY_REPORT.md`](docs/FINAL_DELIVERY_REPORT.md)；**Windows `<tela-root>` 運維與部署**見 [`docs/OPERATIONS-P-WORKBENCH.md`](docs/OPERATIONS-P-WORKBENCH.md)；API／MCP 見 [`docs/API_AND_MCP.md`](docs/API_AND_MCP.md)；開發流程見 [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md)。
+> **導覽**：設計規格見 [`docs/tela-h3-development-plan.md`](docs/tela-h3-development-plan.md)（v4.7）；**目前真正完成到哪裡、哪些仍是 mock／P1／待驗證**見 [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md)；**給 owner 的最終交付摘要**見 [`docs/FINAL_DELIVERY_REPORT.md`](docs/FINAL_DELIVERY_REPORT.md)；**Windows `<tela-root>` 運維與部署**見 [`docs/OPERATIONS-P-WORKBENCH.md`](docs/OPERATIONS-P-WORKBENCH.md)；API／MCP 見 [`docs/API_AND_MCP.md`](docs/API_AND_MCP.md)；**Python SDK 與 CLI** 見 [`docs/SDK_AND_CLI.md`](docs/SDK_AND_CLI.md)；開發流程見 [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md)。
 
 ## 專案定位
 
@@ -30,6 +30,7 @@
 
 - **後端**：`/api/v1` 179 個 (method, path) 路由（146 個 OpenAPI paths，含重複掛載／別名）：系列／劇本／提示詞、生成／引擎／providers／路由／用量、審核 Q0–Q3＋Q1a／自動化／VLM 影子、後期剪輯／字幕／交付（真實 ffmpeg assemble）／Resolve 匯出、音樂音效／聲音卡／同意／配音／審批、訓練 Skill、Library（角色卡／場景卡／模型／上傳／資產／license）、Admin、Production 一鍵流程（produce full）、Operations 唯讀、SSE。W5 新增音訊／TTS／music／voice／training 的 **可配置真實 HTTP／command adapter 層**（預設仍 mock）。- **前端**：15 頁工作台；`VITE_API_MODE=mock`（預設，不發網路請求）與 `live`（15 頁皆有 live 分支或明確 mock 標示；W4 已接 Library 角色卡／場景卡／模型註冊／上傳與資產／license／聲音卡 PATCH／同意 metadata／Skill PATCH／Operations 唯讀；未接區塊標示「後端待接」）。
 - **MCP**：`tela-studio` 90 工具（7 個 MVP 提示詞閉環工具＋83 個 REST 對應工具，含 `produce_episode`／`get_production`）；預設 base URL 對齊後端 8000。
+- **Python SDK + CLI（`sdk/`）**：`tela-studio-sdk`（import `tela_studio`，純標準庫、零 runtime 依賴）＋ `tela-studio`／`python -m tela_studio` CLI；覆蓋 26 個常用 `/api/v1` 端點方法（health/status、series/episodes 讀寫、script 讀寫、render 提交／輪詢／取消、QA review queue／audit report、deliver、resolve-export、webhooks outbox、gpu/leases、ops runs、assets 分頁）＋ `iter_assets` 分頁迭代輔助；統一 `TelaStudioError`（`code`／`details`／`request_id`）、安全重試／逾時策略、`--json` 輸出；詳見 [`docs/SDK_AND_CLI.md`](docs/SDK_AND_CLI.md)。
 - **音訊／訓練真實 adapter（W5）**：`TELA_AUDIO_ADAPTER_MODE`／`TELA_<CAP>_ADAPTER_MODE`＝`mock|http|command`（music／sfx／tts／voice design／clone）、`TELA_TRAINING_ADAPTER`／`TELA_TRAINER_ADAPTER`／`TELA_EVALUATOR_ADAPTER`／`TELA_BAKER_ADAPTER`＝`mock|command`；未設定時仍為 deterministic fake。實際模型（ACE-Step 1.5、Qwen3-TTS、VoxCPM2、外部 trainer／`tela quantize --lora`）**尚未安裝／未真跑**，目前僅以 MockTransport／注入 runner 測試。
 - **Windows M0／部署**：`scripts/windows/**`（P: 目錄、env、工具／模型搬移、ACL 探測、C: 掃描、工具驗證、tela 探測、部署腳本、Ollama 切 P:、M0 decisions／final／cleanup），已在 `gpu-host` 實測。M0 final：H3 模型補齊（10 個模型／權重檔＋3 個 manifest JSON，共 13 檔／125,762,930,583 bytes／無 symlink）、舊 C: 資料備份到 `<archive-root>` 後清理、整個 `<tela-root>` ACL 收緊、停用 17 個非必要背景排程。M0 cleanup：再備份清理 51 項殘留（468,989 檔／53,385,884,451 bytes／回收約 40.68 GB，C: free 261.53 GB）、Machine/User PATH 指向 P: 工具、allowlist 28 entries。**最新完整部署驗證紀錄**：`main` @ `e682e0e`（`360 檔／6,535,744 bytes`、Windows `783 passed, 2 skipped in 212.48s`；見 [`scripts/windows/DEPLOY-VERIFY-FINAL.md`](scripts/windows/DEPLOY-VERIFY-FINAL.md) §W5；`e682e0e..main` 其後僅 docs 變更（PR #46–#49），部署 commit 仍 `e682e0e`）。
 - **真機驗證（W4 real smoke，2026-12-20）**：`tela doctor` `ok=true`、`missing_components=[]`；`tela serve`（P: preset `m0-fl2va-pruned-int8.txt`）ready 40.3–54.3s；真實首幀 512x512 PNG 4.47s；真實短影片 39 frames／1.625s／512x512 h264（SSE 69 events）；`DELETE /v1/videos/{id}` 對 queued／in_progress／completed 皆成功；`/free` 約 16.1s；Ollama `qwen3-vl:8b` chat（12.98s）與 vision（166.99s）經 `OllamaProvider`／`ProviderRouter` 成功。詳見 [`scripts/windows/REAL-SMOKE-REPORT.md`](scripts/windows/REAL-SMOKE-REPORT.md)。
@@ -86,7 +87,31 @@ tela-studio-mcp --transport stdio                             # 安裝後可用�
 環境變數：`TELA_STUDIO_API_URL`、`TELA_STUDIO_TOKEN`（只放 env／MCP client 秘密設定，不進 repo／log／CLI 參數）、`TELA_STUDIO_TIMEOUT`（預設 10s）。
 ℹ️ MCP client 的預設 base URL 已對齊後端 `Settings.port`：`http://127.0.0.1:8000/api/v1`（計劃書舊值 7860 未採用）；若後端以 `TELA_PORT` 改 port，請同步設 `TELA_STUDIO_API_URL`（或 `TELA_STUDIO_BASE_URL`／`--base-url`）。
 
-### 4. Windows `<tela-root>` 部署與運維
+### 4. Python SDK 與 CLI（`tela-studio`）
+
+```bash
+cd <repo>
+python -m pip install -e sdk                 # 安裝 tela-studio-sdk（零 runtime 依賴）
+export TELA_STUDIO_URL=http://127.0.0.1:8000/api/v1
+export TELA_STUDIO_TOKEN=<api-key>
+tela-studio status --json
+python -m tela_studio --help                  # 也可不靠 console script
+```
+
+```python
+from tela_studio import Client
+
+client = Client.from_env()                    # 或 Client(base_url, token)
+print(client.status())
+job = client.submit_render("a happy dog running on the beach", frames=24, idempotency_key="r-1")
+final = client.wait_for_job(job["job_id"], timeout=300)
+```
+
+- 常用 CLI：`status`、`series list/show/create`、`episodes list/show/create`、`render submit/wait/cancel/show`、`qa report/queue`、`deliver`、`resolve-export`、`gpu`／`gpu-leases`、`ops runs/show`、`webhooks list/resend`、`assets list`；全域 `--base-url`／`--token`／`--timeout`／`--retries`／`--json` 可放子命令前後。
+- 環境變數：`TELA_STUDIO_URL`（或 `TELA_STUDIO_API_URL`／`TELA_STUDIO_BASE_URL`）、`TELA_STUDIO_TOKEN`、`TELA_STUDIO_TIMEOUT`、`TELA_STUDIO_RETRIES`。token 只放 `Authorization: Bearer` header，不進 URL／log／錯誤輸出。
+- SDK／CLI 覆蓋清單、錯誤／重試／逾時與分頁策略、測試與本機 uvicorn 冒煙紀錄、限制見 [`docs/SDK_AND_CLI.md`](docs/SDK_AND_CLI.md)。
+
+### 5. Windows `<tela-root>` 部署與運維
 
 部署腳本 `scripts/windows/deploy-app.ps1` 把 repo 封存檔安全部署到 `<tela-root>\app`（保留 `.venv`、不碰其他目錄、不寫 C:）。標準流程：`git archive` → `scp` 到 `<tela-root>\temp` → 遠端 `deploy-app.ps1 -Source ... -Branch ... -CommitSha ...` → 在 dot-source 過 `env.ps1` 的 PowerShell 內 `pip install -e ".[test,mcp]"`、`ruff check .`、`pytest`、uvicorn smoke、前端 `npm ci && npm run build`、`zero-c-scan.ps1`。完整步驟與實測紀錄見 [`scripts/windows/README-deploy.md`](scripts/windows/README-deploy.md)、[`scripts/windows/DEPLOY-VERIFY-FINAL.md`](scripts/windows/DEPLOY-VERIFY-FINAL.md) 與 [`scripts/windows/REAL-SMOKE-REPORT.md`](scripts/windows/REAL-SMOKE-REPORT.md)。
 
@@ -97,11 +122,12 @@ tela-studio-mcp --transport stdio                             # 安裝後可用�
 - `<tela-root>` ACL 已收緊（Protected=True；只留 `gpu-host\user`、`SYSTEM`、`Administrators` FullControl），`secrets` 維持收緊未放大；C: 舊資料備份在 `<archive-root>\`（`c-drive-cleanup-20261220-0545`、`c-drive-cleanup-final-20261220-080510`），**尚未有每日自動備份**。
 - 細節、回滾與故障排查見 [`docs/OPERATIONS-P-WORKBENCH.md`](docs/OPERATIONS-P-WORKBENCH.md)。
 
-### 5. 常用指令
+### 6. 常用指令
 
 | 用途 | 指令 |
 | --- | --- |
-| 後端測試（CI 等效） | `scripts/ci/run_backend_tests.sh`，或 `cd backend && python -m pip install -e ".[mcp,test]" && python -m ruff check . && python -m compileall -q app tests && python -m pytest -q` |
+| 後端測試（CI 等效） | `scripts/ci/run_backend_tests.sh`，或 `cd backend && python -m pip install -e ".[mcp,test]" && python -m pip install -e ../sdk && python -m ruff check . ../sdk && python -m compileall -q app tests ../sdk && python -m pytest -q` |
+| SDK／CLI 測試 | `cd backend && python -m pytest tests/test_sdk_client.py tests/test_sdk_integration.py tests/test_sdk_cli.py -q` |
 | 前端建置（CI 等效） | `scripts/ci/run_frontend_build.sh`，或 `cd frontend && npm ci && npm run build` |
 | YAML 語法檢查 | `.venv/bin/python scripts/ci/validate_yaml.py` |
 | MCP 測試 | `cd backend && python -m pytest tests/test_mcp_*.py -q` |
@@ -134,9 +160,10 @@ backend/
     admin_api/         # api-keys、agents/connections、assets、audit events、CORS allowlist
     production/        # 一鍵製作 orchestrator（validate→…→awaiting_human_review）
     mcp_server/        # tela-studio MCP server（stdio/HTTP、90 工具、README）
-  tests/               # 86 個測試檔，pytest 全套（mock/fake，無網路）
+  tests/               # 133 個測試檔（含 SDK/CLI 3 檔），pytest 全套（mock/fake，無網路）
   pyproject.toml
 frontend/              # React 18 + Vite 7 + TS 工作台（15 頁，mock/live 模式）
+sdk/                   # tela-studio-sdk（tela_studio Python SDK＋tela-studio CLI，純標準庫）
 scripts/
   ci/                  # CI 等效本機指令與 YAML 檢查
   windows/             # M0（decisions/final/cleanup）／部署／Ollama／tela probe PowerShell 腳本與報告
@@ -152,6 +179,7 @@ docs/                  # 開發計劃書 v4.7、拓撲圖、運維／API／狀�
 | [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) | **現行實作狀態**：P0/P1 功能矩陣、仍 mock／placeholder 清單、W4/W5 變更、測試與 CI 狀態、下一步建議 |
 | [`docs/OPERATIONS-P-WORKBENCH.md`](docs/OPERATIONS-P-WORKBENCH.md) | **Windows 11／RTX 6000D `<tela-root>` 運維手冊**：目錄、env 變數、M0 decisions/final/cleanup、TelaOllama、tela 0.5.20、真實 adapter 設定、ACL、allowlist、備份、回滾、故障排查 |
 | [`docs/API_AND_MCP.md`](docs/API_AND_MCP.md) | REST `/api/v1` 端點總表（177 method/path、144 paths，本分支實測）、scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（90 工具）、UI live 模式、安全注意事項 |
+| [`docs/SDK_AND_CLI.md`](docs/SDK_AND_CLI.md) | **Python SDK + CLI**：`tela_studio.Client` 方法／端點對照、統一錯誤、重試／逾時、分頁、`tela-studio` 子命令與 `--json` 輸出、測試與本機冒煙、限制 |
 | [`docs/EDITING_EFFECTS_AND_TEMPLATES.md`](docs/EDITING_EFFECTS_AND_TEMPLATES.md) | **剪輯效果與交付模板**：1080p／4K／9:16 模板（`fit=auto` 近比例自動 crop／pad letterbox、fps／碼率、音訊 copy 保持 -16 LUFS、單次模板＋字幕燒錄）、tela 32 倍數生成映射、轉場／速度（不變調／變調）／畫中畫／水印／sharpen＋eq 的 API 與 ffmpeg 對照、resolve-export 特效近似策略、範例與限制 |
 | [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) | 本地開發、測試、CI、分支／PR、worktree／worker 協作、Windows 部署、模組邊界、安全規則 |
 | [`docs/VIDEO_QA_PIPELINE.md`](docs/VIDEO_QA_PIPELINE.md) | **成片影片驗收流水線**：`python -m app.qa` / `tela-video-qa`（L1 技術、L2 剪輯結構對帳、L3 自包含 HTML 審片報告＋可選 VLM 影子複核、L4 回歸基線）、expected spec schema／Tela manifest adapter、閾值與 rubric、CI 接入、已知限制 |
