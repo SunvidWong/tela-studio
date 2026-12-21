@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
 from collections.abc import Mapping
@@ -38,6 +39,7 @@ from .tool_specs import TOOL_DESCRIPTIONS, TOOL_SCHEMAS
 
 SERVER_NAME = "tela-studio"
 SERVER_VERSION = "0.3.0"
+logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
     "Tela Studio MCP server. Call studio_status and list_models to inspect the local "
@@ -287,15 +289,20 @@ if _SDK_FLAVOR == "mcpserver":
                     client = resolve_client_for_request(base_client, _ctx_headers(context))
                     text = await resources.read_resource_text(client, uri_str)
                 except StudioApiError as exc:
+                    sanitized = tools._sanitize_error(exc.tool_error())
                     if _MCPError is not None:
                         raise _MCPError(
                             code=_MCP_INTERNAL_ERROR,
-                            message=f"{exc.code}: {exc.message}",
-                            data={"uri": uri_str, "error": exc.tool_error()},
+                            message=f"{sanitized['code']}: {sanitized['message']}",
+                            data={"uri": uri_str, "error": sanitized},
                         ) from exc
                     if _ResourceNotFoundError is not None:
-                        raise _ResourceNotFoundError(f"resource read failed: {uri_str}") from exc
-                    raise RuntimeError(f"resource read failed: {exc.code}") from exc
+                        raise _ResourceNotFoundError(
+                            f"resource read failed: {uri_str}"
+                        ) from exc
+                    raise RuntimeError(
+                        f"resource read failed: {sanitized['code']}"
+                    ) from exc
                 except resources.UnknownResourceError as exc:
                     if _ResourceNotFoundError is not None:
                         raise _ResourceNotFoundError(f"unknown resource: {uri_str}") from exc
@@ -719,38 +726,47 @@ def _register_rest_tools(server: Any, base_client: StudioApiClient) -> None:
         server.tool(name=tool_name, description=TOOL_DESCRIPTIONS[tool_name])(fn)
 
 
+def _build_prompt_function(spec: prompts.PromptSpec) -> Any:
+    """Build one SDK prompt function from static in-repo prompt metadata."""
+    params: list[str] = []
+    for arg in spec.arguments:
+        params.append(
+            f"{arg.name}: Annotated[str, Field(description={arg.description!r})] = "
+            f"{_literal_expr(arg.default)}"
+        )
+    call_args = ", ".join(f"{arg.name!r}: {arg.name}" for arg in spec.arguments)
+    source = (
+        f"async def _mcp_prompt_{spec.name}({', '.join(params)}) -> str:\n"
+        f"    return render_prompt_text({spec.name!r}, {{{call_args}}})\n"
+    )
+    namespace = dict(_EXEC_NAMESPACE)
+    namespace["render_prompt_text"] = prompts.render_prompt_text
+    # ``dont_inherit=True`` keeps annotations as real objects so pydantic's
+    # validate_call can build the prompt argument schema without re-evaluating
+    # forward references against the generated namespace.
+    exec(
+        compile(source, f"<mcp-prompt:{spec.name}>", "exec", dont_inherit=True),
+        namespace,
+    )
+    fn = namespace[f"_mcp_prompt_{spec.name}"]
+    fn.__name__ = spec.name
+    fn.__doc__ = spec.description
+    return fn
+
+
 def _register_prompts(server: Any) -> None:
     """Register the deterministic prompt templates on an SDK server."""
     if not hasattr(server, "prompt"):
         return  # pragma: no cover - defensive
-    descriptions = {item["name"]: item["description"] for item in prompts.list_prompts()}
-
-    @server.prompt(name="review_checklist", description=descriptions["review_checklist"])
-    async def review_checklist(
-        gate: str = "Q2",
-        episode_id: str = "",
-        review_id: str = "",
-    ) -> str:
-        return prompts.render_prompt_text(
-            "review_checklist",
-            {"gate": gate, "episode_id": episode_id, "review_id": review_id},
-        )
-
-    @server.prompt(name="next_steps", description=descriptions["next_steps"])
-    async def next_steps(episode_id: str = "") -> str:
-        return prompts.render_prompt_text("next_steps", {"episode_id": episode_id})
-
-    @server.prompt(name="prompt_writing", description=descriptions["prompt_writing"])
-    async def prompt_writing(task_id: str = "", shot_id: str = "") -> str:
-        return prompts.render_prompt_text(
-            "prompt_writing", {"task_id": task_id, "shot_id": shot_id}
-        )
-
-    @server.prompt(name="delivery_preflight", description=descriptions["delivery_preflight"])
-    async def delivery_preflight(episode_id: str = "") -> str:
-        return prompts.render_prompt_text(
-            "delivery_preflight", {"episode_id": episode_id}
-        )
+    for spec in prompts.PROMPT_SPECS:
+        fn = _build_prompt_function(spec)
+        try:
+            decorator = server.prompt(
+                name=spec.name, title=spec.title, description=spec.description
+            )
+        except TypeError:  # pragma: no cover - mcp 1.x prompt signature
+            decorator = server.prompt(name=spec.name, description=spec.description)
+        decorator(fn)
 
 
 def create_server(
@@ -783,7 +799,10 @@ def create_server(
     try:
         _register_prompts(server)
     except Exception:  # pragma: no cover - mcp 1.x signature differences
-        pass
+        logger.warning(
+            "failed to register MCP prompt templates; prompts may be unavailable",
+            exc_info=True,
+        )
     return server
 
 

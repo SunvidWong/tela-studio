@@ -1,0 +1,929 @@
+{
+  "voices": [
+    {
+      "id": "voice_1",
+      "name": "Ollie 聲音卡",
+      "role": "ollie",
+      "language": "en",
+      "description": "明亮、慢速、清楚咬字的兒童英語教學旁白",
+      "style": "warm, clear, slow",
+      "tags": [
+        "ollie",
+        "narration"
+      ],
+      "ref_audio_path": "<tela-root>/library/voices/ollie_ref.wav",
+      "provider": "fake-qwen3-tts",
+      "model": "qwen3-tts-fake",
+      "model_snapshot": null,
+      "status": "active",
+      "clone_status": null,
+      "consent": {
+        "hash": "consent_hash_12345678",
+        "scope": [
+          "dubbing",
+          "clone"
+        ],
+        "signed_at": "2026-12-19T10:00:00Z",
+        "expires_at": "2027-12-31",
+        "revoked_at": null
+      },
+      "consent_valid": {
+        "dubbing": {
+          "valid": true,
+          "reasons": []
+        },
+        "clone": {
+          "valid": true,
+          "reasons": []
+        }
+      },
+      "voice_design": {},
+      "metadata": {},
+      "version": 1,
+      "created_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z"
+    },
+    {
+      "id": "voice_2",
+      "name": "Pinch 聲音卡（缺同意）",
+      "role": "pinch",
+      "language": "en",
+      "description": "明亮、慢速、清楚咬字的兒童英語教學旁白",
+      "style": "warm, clear, slow",
+      "tags": [
+        "ollie",
+        "narration"
+      ],
+      "ref_audio_path": "<tela-root>/library/voices/ollie_ref.wav",
+      "provider": "fake-voice-design",
+      "model": "voice-design-fake",
+      "model_snapshot": null,
+      "status": "draft",
+      "clone_status": null,
+      "consent": {
+        "hash": null,
+        "scope": [],
+        "signed_at": null,
+        "expires_at": null,
+        "revoked_at": null
+      },
+      "consent_valid": {
+        "dubbing": {
+          "valid": false,
+          "reasons": [
+            "voice_consent_missing",
+            "voice_consent_expiry_required"
+          ]
+        },
+        "clone": {
+          "valid": false,
+          "reasons": [
+            "voice_consent_missing",
+            "voice_consent_expiry_required"
+          ]
+        }
+      },
+      "voice_design": {},
+      "metadata": {},
+      "version": 1,
+      "created_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z"
+    },
+    {
+      "id": "voice_revoked",
+      "name": "Stella 聲音卡（已撤銷）",
+      "role": "stella",
+      "language": "en",
+      "description": "明亮、慢速、清楚咬字的兒童英語教學旁白",
+      "style": "warm, clear, slow",
+      "tags": [
+        "ollie",
+        "narration"
+      ],
+      "ref_audio_path": "<tela-root>/library/voices/ollie_ref.wav",
+      "provider": "fake-qwen3-tts",
+      "model": "qwen3-tts-fake",
+      "model_snapshot": null,
+      "status": "revoked",
+      "clone_status": null,
+      "consent": {
+        "hash": "consent_hash_revoked_123",
+        "scope": [
+          "dubbing",
+          "clone"
+        ],
+        "signed_at": "2026-12-19T10:00:00Z",
+        "expires_at": "2027-12-31",
+        "revoked_at": "2026-12-19T11:00:00Z"
+      },
+      "consent_valid": {
+        "dubbing": {
+          "valid": false,
+          "reasons": [
+            "voice_consent_revoked"
+          ]
+        },
+        "clone": {
+          "valid": false,
+          "reasons": [
+            "voice_consent_revoked"
+          ]
+        }
+      },
+      "voice_design": {},
+      "metadata": {},
+      "version": 1,
+      "created_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z"
+    }
+  ],
+  "audio_tracks": [
+    {
+      "id": "music_colors_v2",
+      "type": "music",
+      "version": 2,
+      "path": "<tela-root>/library/music/music_colors_v2.wav",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "license_status": "unverified",
+      "status": "ready",
+      "voice_id": null,
+      "voice_ids": [],
+      "series_id": "ollie",
+      "episode_id": "EP07",
+      "shot_id": null,
+      "provider": "fake-ace-step",
+      "model": "ace-step-1.5-fake",
+      "model_snapshot": null,
+      "source_request_id": "fixture-audio-req-1",
+      "prompt": "light acoustic ukulele, glockenspiel, storybook, warm",
+      "lyrics": null,
+      "language": "en",
+      "duration_sec": 12.25,
+      "lufs": -19.4,
+      "true_peak_db": -1.2,
+      "metadata": {
+        "placeholder": true,
+        "local": true
+      },
+      "created_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z",
+      "stale_at": null,
+      "deliverable": false,
+      "delivery_reasons": [
+        "license_unverified"
+      ]
+    },
+    {
+      "id": "sfx_garden_v1",
+      "type": "sfx",
+      "version": 1,
+      "path": "<tela-root>/library/sfx/sfx_garden_v1.wav",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "license_status": "verified",
+      "status": "ready",
+      "voice_id": null,
+      "voice_ids": [],
+      "series_id": "ollie",
+      "episode_id": "EP07",
+      "shot_id": null,
+      "provider": "fake-sfx-step",
+      "model": "sfx-step-fake",
+      "model_snapshot": null,
+      "source_request_id": "fixture-audio-req-1",
+      "prompt": "birds chirping and gentle wind in a garden",
+      "lyrics": null,
+      "language": "en",
+      "duration_sec": 4,
+      "lufs": -19.4,
+      "true_peak_db": -1.2,
+      "metadata": {
+        "placeholder": true,
+        "local": true
+      },
+      "created_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z",
+      "stale_at": null,
+      "deliverable": true,
+      "delivery_reasons": []
+    },
+    {
+      "id": "music_jingle_v1",
+      "type": "music",
+      "version": 1,
+      "path": "<tela-root>/library/music/music_jingle_v1.wav",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "license_status": "verified",
+      "status": "ready",
+      "voice_id": null,
+      "voice_ids": [],
+      "series_id": null,
+      "episode_id": null,
+      "shot_id": null,
+      "provider": "fake-ace-step",
+      "model": "ace-step-1.5-fake",
+      "model_snapshot": null,
+      "source_request_id": "fixture-audio-req-1",
+      "prompt": "bright jingle for kids show intro",
+      "lyrics": null,
+      "language": "en",
+      "duration_sec": 8,
+      "lufs": -19.4,
+      "true_peak_db": -1.2,
+      "metadata": {
+        "placeholder": true,
+        "local": true
+      },
+      "created_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z",
+      "stale_at": null,
+      "deliverable": true,
+      "delivery_reasons": []
+    }
+  ],
+  "delivery_gate": {
+    "ok": false,
+    "episode_id": "EP07",
+    "checked": 2,
+    "allowed": [
+      "sfx_garden_v1"
+    ],
+    "blocked": [
+      {
+        "asset_id": "music_colors_v2",
+        "reasons": [
+          "license_unverified"
+        ]
+      }
+    ]
+  },
+  "training_datasets": [
+    {
+      "id": "ds_e2e_draft",
+      "dataset_id": "ds_e2e_draft",
+      "name": "Ollie 風格首幀資料集",
+      "series_id": "ollie",
+      "kind": "style",
+      "type": "style",
+      "description": "只含 EP05–EP07 已核准首幀（排除 pass-flagged／重做過）",
+      "license": "internal-approved",
+      "consent": null,
+      "status": "draft",
+      "version": 1,
+      "item_count": 1,
+      "train_count": 1,
+      "val_count": 0,
+      "negative_count": 0,
+      "manifest_hash": null,
+      "manifest_path": null,
+      "frozen_at": null,
+      "manifest": null,
+      "created_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z"
+    },
+    {
+      "id": "ds_e2e_frozen",
+      "dataset_id": "ds_e2e_frozen",
+      "name": "Ollie 風格首幀資料集",
+      "series_id": "ollie",
+      "kind": "style",
+      "type": "style",
+      "description": "只含 EP05–EP07 已核准首幀（排除 pass-flagged／重做過）",
+      "license": "internal-approved",
+      "consent": null,
+      "status": "frozen",
+      "version": 1,
+      "item_count": 2,
+      "train_count": 1,
+      "val_count": 1,
+      "negative_count": 0,
+      "manifest_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "manifest_path": "<tela-root>/training/datasets/ds_e2e_frozen/manifest.json",
+      "frozen_at": "2026-12-19T10:00:00Z",
+      "manifest": {
+        "dataset_id": "ds_e2e_frozen",
+        "manifest_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "item_count": 2,
+        "train_count": 1,
+        "val_count": 1,
+        "negative_count": 0
+      },
+      "created_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z"
+    }
+  ],
+  "training_jobs": [
+    {
+      "id": "trj_e2e_done",
+      "job_id": "trj_e2e_done",
+      "dataset_id": "ds_e2e_frozen",
+      "manifest_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "series_id": "ollie",
+      "skill_type": "style",
+      "skill_name": "skill-ollie-style",
+      "base_model": "qwen-image-2.1",
+      "base_checkpoint": null,
+      "trainer_adapter": "fake-trainer",
+      "trainer_version": "0.1.0-fake",
+      "env_lock": {
+        "pip_freeze": [],
+        "commit": "fixture",
+        "cuda": "fake-cuda"
+      },
+      "config": {
+        "rank": 8,
+        "alpha": 16,
+        "steps": 20,
+        "lr": 0.0001,
+        "batch": 1,
+        "epochs": 1
+      },
+      "config_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "priority": 0,
+      "budget": null,
+      "status": "succeeded",
+      "progress": 100,
+      "current_step": 20,
+      "total_steps": 20,
+      "loss": 0.0412,
+      "metrics": {
+        "final_loss": 0.0412,
+        "simulated": true
+      },
+      "result": {
+        "status": "succeeded",
+        "simulated": true
+      },
+      "model_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "artifact": {
+        "path": "<tela-root>/models/loras/e2e.safetensors",
+        "placeholder": true
+      },
+      "error": null,
+      "error_code": null,
+      "gpu": {
+        "mode": "exclusive",
+        "vram_mb": 80000,
+        "lease_id": null,
+        "lease_token": null,
+        "leased": false
+      },
+      "approval_id": null,
+      "approval_status": "not_required",
+      "latest_checkpoint": "<tela-root>/training/runs/trj_e2e_done/step-0020",
+      "checkpoint_count": 1,
+      "retry_count": 0,
+      "created_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "started_at": "2026-12-19T10:00:00Z",
+      "finished_at": "2026-12-19T11:00:00Z",
+      "updated_at": "2026-12-19T11:00:00Z",
+      "version": 1
+    },
+    {
+      "id": "trj_e2e_failed",
+      "job_id": "trj_e2e_failed",
+      "dataset_id": "ds_e2e_frozen",
+      "manifest_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "series_id": "ollie",
+      "skill_type": "style",
+      "skill_name": "skill-ollie-style",
+      "base_model": "qwen-image-2.1",
+      "base_checkpoint": null,
+      "trainer_adapter": "fake-trainer",
+      "trainer_version": "0.1.0-fake",
+      "env_lock": {
+        "pip_freeze": [],
+        "commit": "fixture",
+        "cuda": "fake-cuda"
+      },
+      "config": {
+        "rank": 8,
+        "alpha": 16,
+        "steps": 20,
+        "lr": 0.0001,
+        "batch": 1,
+        "epochs": 1
+      },
+      "config_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "priority": 0,
+      "budget": null,
+      "status": "failed",
+      "progress": 40,
+      "current_step": 8,
+      "total_steps": 20,
+      "loss": 0.0412,
+      "metrics": {
+        "final_loss": 0.0412,
+        "simulated": true
+      },
+      "result": {
+        "status": "succeeded",
+        "simulated": true
+      },
+      "model_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "artifact": {
+        "path": "<tela-root>/models/loras/e2e.safetensors",
+        "placeholder": true
+      },
+      "error": "CUDA out of memory",
+      "error_code": "oom",
+      "gpu": {
+        "mode": "exclusive",
+        "vram_mb": 80000,
+        "lease_id": null,
+        "lease_token": null,
+        "leased": false
+      },
+      "approval_id": null,
+      "approval_status": "not_required",
+      "latest_checkpoint": "<tela-root>/training/runs/trj_e2e_failed/step-0020",
+      "checkpoint_count": 1,
+      "retry_count": 0,
+      "created_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "started_at": "2026-12-19T10:00:00Z",
+      "finished_at": "2026-12-19T11:00:00Z",
+      "updated_at": "2026-12-19T11:00:00Z",
+      "version": 1
+    }
+  ],
+  "training_skills": [
+    {
+      "id": "skill_e2e_evaluated",
+      "skill_id": "skill_e2e_evaluated",
+      "name": "skill-ollie-style",
+      "kind": "lora",
+      "base_model": "qwen-image-2.1",
+      "training_job_id": "trj_e2e_done",
+      "job_id": "trj_e2e_done",
+      "dataset_id": "ds_e2e_frozen",
+      "config_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "model_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "semver": "0.3.0",
+      "trigger_word": "3dsrx_ollie",
+      "trigger_word_conflict": false,
+      "recommended_strength": 0.8,
+      "compatible_engine_versions": [
+        "tela 0.5.20"
+      ],
+      "known_failures": [
+        "雨天場景偶爾多餘雨滴"
+      ],
+      "prohibited_uses": [],
+      "tags": [
+        "style",
+        "ollie"
+      ],
+      "license": "internal-approved",
+      "status": "evaluated",
+      "series_id": "ollie",
+      "last_eval_id": "trev_e2e_1",
+      "last_eval": {
+        "id": "trev_e2e_1",
+        "verdict": "pass",
+        "metrics": {
+          "qa_pass_rate": 0.88
+        },
+        "thresholds_met": true,
+        "seed": 12345,
+        "ab_blind_review": {
+          "required": true,
+          "blind": true,
+          "completed": false,
+          "flag": true,
+          "reviewer": null
+        }
+      },
+      "approval_id": null,
+      "promoted_by": null,
+      "promoted_at": null,
+      "baked": null,
+      "retired_at": null,
+      "retire_reason": null,
+      "notes": null,
+      "model_card": {
+        "name": "skill-ollie-style",
+        "semver": "0.3.0",
+        "kind": "lora",
+        "base_model": "qwen-image-2.1",
+        "trigger_word": "3dsrx_ollie",
+        "recommended_strength": 0.8,
+        "compatible_engine_versions": [
+          "tela 0.5.20"
+        ],
+        "known_failures": [
+          "雨天場景偶爾多餘雨滴"
+        ],
+        "prohibited_uses": [],
+        "tags": [
+          "style",
+          "ollie"
+        ],
+        "license": "internal-approved",
+        "dataset_id": "ds_e2e_frozen",
+        "dataset_manifest_hash": null,
+        "training_job_id": "trj_e2e_done",
+        "config_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "model_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "eval_summary": {
+          "id": "trev_e2e_1",
+          "verdict": "pass",
+          "metrics": {
+            "qa_pass_rate": 0.88
+          },
+          "thresholds_met": true,
+          "seed": 12345,
+          "ab_blind_review": {
+            "required": true,
+            "blind": true,
+            "completed": false,
+            "flag": true,
+            "reviewer": null
+          }
+        },
+        "approval_id": null,
+        "promoted_by": null,
+        "promoted_at": null,
+        "status": "evaluated"
+      },
+      "created_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z",
+      "version": 1
+    },
+    {
+      "id": "skill_e2e_promoted",
+      "skill_id": "skill_e2e_promoted",
+      "name": "ollie-style-v2",
+      "kind": "lora",
+      "base_model": "qwen-image-2.1",
+      "training_job_id": "trj_e2e_done",
+      "job_id": "trj_e2e_done",
+      "dataset_id": "ds_e2e_frozen",
+      "config_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "model_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "semver": "1.0.0",
+      "trigger_word": "3dsrx_ollie2",
+      "trigger_word_conflict": false,
+      "recommended_strength": 0.8,
+      "compatible_engine_versions": [
+        "tela 0.5.20"
+      ],
+      "known_failures": [
+        "雨天場景偶爾多餘雨滴"
+      ],
+      "prohibited_uses": [],
+      "tags": [
+        "style",
+        "ollie"
+      ],
+      "license": "internal-approved",
+      "status": "promoted",
+      "series_id": "ollie",
+      "last_eval_id": "trev_e2e_1",
+      "last_eval": {
+        "id": "trev_e2e_1",
+        "verdict": "pass",
+        "metrics": {
+          "qa_pass_rate": 0.88
+        },
+        "thresholds_met": true,
+        "seed": 12345,
+        "ab_blind_review": {
+          "required": true,
+          "blind": true,
+          "completed": false,
+          "flag": true,
+          "reviewer": null
+        }
+      },
+      "approval_id": "apr_done_1",
+      "promoted_by": "fixture-admin",
+      "promoted_at": "2026-12-19T10:00:00Z",
+      "baked": null,
+      "retired_at": null,
+      "retire_reason": null,
+      "notes": null,
+      "model_card": {
+        "name": "ollie-style-v2",
+        "semver": "1.0.0",
+        "kind": "lora",
+        "base_model": "qwen-image-2.1",
+        "trigger_word": "3dsrx_ollie2",
+        "recommended_strength": 0.8,
+        "compatible_engine_versions": [
+          "tela 0.5.20"
+        ],
+        "known_failures": [
+          "雨天場景偶爾多餘雨滴"
+        ],
+        "prohibited_uses": [],
+        "tags": [
+          "style",
+          "ollie"
+        ],
+        "license": "internal-approved",
+        "dataset_id": "ds_e2e_frozen",
+        "dataset_manifest_hash": null,
+        "training_job_id": "trj_e2e_done",
+        "config_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "model_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "eval_summary": {
+          "id": "trev_e2e_1",
+          "verdict": "pass",
+          "metrics": {
+            "qa_pass_rate": 0.88
+          },
+          "thresholds_met": true,
+          "seed": 12345,
+          "ab_blind_review": {
+            "required": true,
+            "blind": true,
+            "completed": false,
+            "flag": true,
+            "reviewer": null
+          }
+        },
+        "approval_id": "apr_done_1",
+        "promoted_by": "fixture-admin",
+        "promoted_at": "2026-12-19T10:00:00Z",
+        "status": "promoted"
+      },
+      "created_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z",
+      "version": 2
+    }
+  ],
+  "library_characters": [
+    {
+      "id": "char_e2e_ollie",
+      "kind": "character",
+      "name": "Ollie",
+      "role": "ollie",
+      "description": "黃色小鴨，頭頂一撮毛，青綠色圍巾。",
+      "appearance": "yellow duckling, teal scarf, tuft of feathers on head",
+      "prompt_tokens": [
+        "3dsrx",
+        "ollie",
+        "teal scarf"
+      ],
+      "reference_images": [
+        {
+          "path": "library/characters/ollie/ref_01.png",
+          "caption": "正面全身"
+        },
+        {
+          "path": "library/characters/ollie/ref_02.png",
+          "caption": "側面"
+        }
+      ],
+      "voice_id": "voice_1",
+      "tags": [
+        "主角",
+        "english-teaching"
+      ],
+      "status": "active",
+      "notes": null,
+      "series_id": "ollie",
+      "version": 1,
+      "created_by": "fixture",
+      "updated_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z"
+    },
+    {
+      "id": "char_e2e_pinch",
+      "kind": "character",
+      "name": "Pinch",
+      "role": "pinch",
+      "description": "藍白條紋螺殼；動作快、愛指東西。",
+      "appearance": "blue-white striped shell, quick movements",
+      "prompt_tokens": [
+        "3dsrx",
+        "pinch"
+      ],
+      "reference_images": [
+        {
+          "path": "library/characters/pinch/ref_01.png",
+          "caption": "正面"
+        }
+      ],
+      "voice_id": "voice_2",
+      "tags": [
+        "配角"
+      ],
+      "status": "active",
+      "notes": null,
+      "series_id": "ollie",
+      "version": 1,
+      "created_by": "fixture",
+      "updated_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z"
+    }
+  ],
+  "library_scenes": [
+    {
+      "id": "scene_e2e_garden",
+      "kind": "scene",
+      "name": "海邊花園",
+      "location": "seaside garden",
+      "time_of_day": "day",
+      "lighting": "bright sunny",
+      "description": "晴天海邊花園，黃色小花與木柵欄。",
+      "prompt_tokens": [
+        "3dsrx",
+        "seaside garden"
+      ],
+      "reference_images": [
+        {
+          "path": "library/scenes/garden/ref_01.png",
+          "caption": "晴天全景"
+        }
+      ],
+      "tags": [
+        "常設場景"
+      ],
+      "status": "active",
+      "notes": null,
+      "series_id": "ollie",
+      "version": 1,
+      "created_by": "fixture",
+      "updated_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z"
+    },
+    {
+      "id": "scene_e2e_zoo",
+      "kind": "scene",
+      "name": "動物園入口",
+      "location": "zoo entrance",
+      "time_of_day": "morning",
+      "lighting": "soft warm",
+      "description": "動物園入口拱門與售票亭。",
+      "prompt_tokens": [
+        "3dsrx",
+        "zoo entrance"
+      ],
+      "reference_images": [],
+      "tags": [
+        "外出場景"
+      ],
+      "status": "active",
+      "notes": null,
+      "series_id": "ollie",
+      "version": 1,
+      "created_by": "fixture",
+      "updated_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z"
+    }
+  ],
+  "library_models": [
+    {
+      "id": "mdl_e2e_ckpt_int4",
+      "kind": "checkpoint",
+      "name": "h3-int4-fast8",
+      "path": "models/checkpoints/h3-int4-fast8.safetensors",
+      "base_model": "MiniMax H3",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "size_bytes": 12884901888,
+      "trigger_word": null,
+      "recommended_strength": null,
+      "license_status": "restricted",
+      "license": {
+        "status": "restricted",
+        "evidence": null,
+        "notes": null,
+        "verified_by": null,
+        "verified_at": null
+      },
+      "status": "registered",
+      "notes": "H3 檢查點",
+      "tags": [
+        "h3",
+        "int4"
+      ],
+      "metadata": {},
+      "availability": true,
+      "version": 1,
+      "created_by": "fixture",
+      "updated_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z"
+    },
+    {
+      "id": "mdl_e2e_lora_3dsrx",
+      "kind": "lora",
+      "name": "3dsrx-v2",
+      "path": "models/loras/missing/3dsrx-v2.safetensors",
+      "base_model": "qwen-image-2.1",
+      "sha256": null,
+      "size_bytes": null,
+      "trigger_word": "3dsrx",
+      "recommended_strength": 0.8,
+      "license_status": "verified",
+      "license": {
+        "status": "verified",
+        "evidence": null,
+        "notes": null,
+        "verified_by": "fixture-admin",
+        "verified_at": "2026-12-19T10:00:00Z"
+      },
+      "status": "registered",
+      "notes": "fixture：檔案不存在，availability=false",
+      "tags": [
+        "3dsrx",
+        "style"
+      ],
+      "metadata": {},
+      "availability": false,
+      "version": 1,
+      "created_by": "fixture",
+      "updated_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z"
+    }
+  ],
+  "library_assets": [
+    {
+      "id": "asset_e2e_notes",
+      "kind": "text",
+      "filename": "ollie_notes.txt",
+      "content_type": "text/plain; charset=utf-8",
+      "size_bytes": 24,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "path": "library/uploads/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ollie_notes.txt",
+      "content_url": "/api/v1/library/assets/asset_e2e_notes/content",
+      "thumb_url": "/api/v1/library/assets/asset_e2e_notes/thumb",
+      "source": "upload",
+      "license_status": "unverified",
+      "license": {
+        "status": "unverified",
+        "evidence": null,
+        "notes": null,
+        "verified_by": null,
+        "verified_at": null
+      },
+      "episode_id": "EP07",
+      "series_id": "ollie",
+      "tags": [
+        "ollie",
+        "notes"
+      ],
+      "metadata": {},
+      "notes": null,
+      "status": "active",
+      "version": 1,
+      "created_by": "fixture",
+      "updated_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z",
+      "deleted_at": null
+    },
+    {
+      "id": "asset_e2e_ref",
+      "kind": "image",
+      "filename": "ollie_ref.png",
+      "content_type": "image/png",
+      "size_bytes": 20480,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "path": "library/uploads/aa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/ollie_ref.png",
+      "content_url": "/api/v1/library/assets/asset_e2e_ref/content",
+      "thumb_url": "/api/v1/library/assets/asset_e2e_ref/thumb",
+      "source": "upload",
+      "license_status": "unverified",
+      "license": {
+        "status": "unverified",
+        "evidence": null,
+        "notes": null,
+        "verified_by": null,
+        "verified_at": null
+      },
+      "episode_id": "EP07",
+      "series_id": "ollie",
+      "tags": [
+        "ollie",
+        "reference"
+      ],
+      "metadata": {},
+      "notes": null,
+      "status": "active",
+      "version": 1,
+      "created_by": "fixture",
+      "updated_by": "fixture",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:00:00Z",
+      "deleted_at": null
+    }
+  ]
+}

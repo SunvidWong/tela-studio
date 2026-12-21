@@ -13,7 +13,9 @@
   `Authorization: Bearer <token>` 會傳入 client）。
 - 相依：`httpx`、`pydantic`；官方 `mcp` Python SDK（`mcp>=2,<3` 完整支援，測試版本 `2.4.0`；
   `mcp 1.x` 為盡力相容的 FastMCP adapter，測試版本 `1.30.0`）。沒有 SDK 時提供精簡 stdio JSON-RPC
-  fallback（不支援 Streamable HTTP，會明確報錯，不會假裝支援）。
+  fallback（不支援 Streamable HTTP，會明確報錯，不會假裝支援）。**resources／prompts 需要
+  `mcp>=2` 或 stdio fallback**；`mcp 1.x`（`mcp-v1` extra／fastmcp flavor）只保證工具，resources 不會
+  被列出，prompts 註冊失敗時會記 warning 並照常提供工具。
 - 擴充工具的 REST 對照表集中在 `rest_specs.py`（單一來源同時產生嚴格 JSON schema、REST 路徑／參數映射
   與工具描述）；所有路徑／方法都已對 `SunvidWong/w2-integration` 的 `create_app()` 實際路由做測試驗證，
   不存在的端點不會硬編。
@@ -346,7 +348,8 @@ MCP protocol error（不洩漏 token／`Bearer ...`），未知 URI 回 `-32602`
 | `tela://approvals/{approval_id}` | `GET /approvals/{approval_id}`（`get_approval`） | 審批詳情 |
 
 URI template 參數會 URL decode 後做安全檢查（拒絕 `..`、`/`、`\`、NUL、空值）；不符合的 URI 視為未知 resource。
-`mcp>=2` 的 `resources/read` 與 fallback 都走同一份 `resources.py` 目錄與解析器。
+`mcp>=2` 的 `resources/read` 與 fallback 都走同一份 `resources.py` 目錄與解析器；`mcp 1.x` adapter
+不註冊 `list_resources`／`read_resource`（請用 `mcp>=2,<3` 或 stdio fallback；HTTP 模式仍需要 SDK）。
 
 ### 4.4 MCP prompts（4 個模板）
 
@@ -361,7 +364,11 @@ Prompts 是純文字、deterministic 模板（不呼叫後端、不含密鑰、�
 
 `prompts/get` 回傳 `{"description", "messages": [{"role": "user", "content": {"type": "text", "text": ...}}]}`；
 未知 prompt 或未知參數在 fallback 與 SDK 層都會回 invalid params。Prompt 不含任何 token；唯讀／寫入仍由後端
-scope 與 approval 機制強制。
+scope 與 approval 機制強制。所有 id／gate 參數（`gate`、`episode_id`、`review_id`、`task_id`、`shot_id`）都套用
+白名單 `^[A-Za-z0-9_.:-]{1,200}$`（strip 後空白視為省略；換行、空白、引號、分號、`<`、`>`、`/` 等一律
+`PromptArgumentsError`／`-32602`），避免把注入文字拼進模板；SDK 與 fallback 共用同一份
+`prompts._normalize_arguments`。SDK 的 `prompts/list` 參數 metadata 由 `PromptSpec` 生成（含 `title` 與
+參數描述），測試會與 fallback 輸出逐項比對。
 
 ## 5. 接入設定範例（僅範例，不含真 token）
 
@@ -481,18 +488,21 @@ SQLite tmp_path，透過 MCP 工具跑 `list_series`／`validate_script`／`writ
     `expected_version`／`lease_token` 傳遞、token 不進輸出／錯誤／repr、SDK 註冊與直接 `call_tool`
     （Bearer header 覆寫、額外參數拒絕、缺必填參數 SDK 拒絕）、fallback server 列出全部工具、
     in-process ASGI E2E。
-  - Resources／prompts 測試（`tests/test_mcp_resources_prompts.py`，9 個 test 函式）：13 個靜態＋13 個
+  - Resources／prompts 測試（`tests/test_mcp_resources_prompts.py`，11 個 test 函式）：13 個靜態＋13 個
     template resources 與 4 個 prompts 的目錄／schema 不變量（全部 resource 只映射 GET 工具、無寫入）；
     URI template 解析與 traversal／`%2F` 拒絕；SDK 直呼 `list_resources`／`list_resource_templates`／
     `read_resource`（靜態＋template、只發 GET、Bearer token 前傳）；未知 URI 與後端 403 轉成 protocol
-    error 且不洩漏 token；SDK `list_prompts`／`get_prompt` 純模板（0 後端呼叫）；Streamable HTTP 以真
+    error 且不洩漏 token（含 `resolve_client_for_request` 的 `StudioApiError` 也過統一 `_sanitize_error`）；
+    SDK `list_prompts`／`get_prompt` 純模板（0 後端呼叫）、prompt id／gate 注入字元（換行／分號／引號／`/`）
+    被拒、SDK 與 fallback 的 `prompts/list` metadata 與四個 prompt 渲染文字逐項一致、prompt 註冊失敗會記
+    warning 不靜默吞錯；Streamable HTTP 以真
     ASGI JSON-RPC 跑 `resources/list`、`resources/templates/list`、`resources/read`、`prompts/list`、
     `prompts/get` 與每 request Bearer header；fallback JSON-RPC 同組方法與錯誤碼；in-process 真後端
     token scope 一致性（`reader` 可讀 `tela://series`、`voice`-only token 得到與 REST 相同 403）。
 
-實際結果（本分支，`mcp 2.4.0`）：`tests/test_mcp_*.py` **106 passed**（含
+實際結果（本分支，`mcp 2.4.0`）：`tests/test_mcp_*.py` **108 passed**（含
 `test_documented_tool_catalog_matches_registered_tools` 驗證文件 7＋83＝90 與全部工具名稱同步，及新增的
-resources／prompts 測試）；完整 backend pytest **1580 passed, 3 skipped**（macOS Python 3.15 venv）；
+resources／prompts 測試）；完整 backend pytest **1583 passed, 3 skipped**（macOS Python 3.15 venv）；
 `ruff check . ../scripts/adapters` 0 issues。
 
 ## 7. 已知限制與主線整合點
@@ -529,8 +539,9 @@ resources／prompts 測試）；完整 backend pytest **1580 passed, 3 skipped**
   token 設給 MCP client（非 admin 會回 403 `forbidden`）。
 - **stdio fallback**：沒有 `mcp` SDK 時僅支援 stdio JSON-RPC 子集（initialize / tools/list / tools/call /
   resources/list / resources/templates/list / resources/read / prompts/list / prompts/get / ping）；
-  Streamable HTTP 仍需要 SDK（HTTP 模式會明確失敗）。`mcp 1.x` adapter 可註冊工具與 strict schema，但
-  direct `call_tool` 介面與 2.x 不同，resources 僅在 `mcp>=2` 完整支援；正式整合請用 `mcp>=2,<3`。
+  Streamable HTTP 仍需要 SDK（HTTP 模式會明確失敗）。`mcp 1.x` adapter 只保證工具與 strict schema；
+  **resources 在 `mcp 1.x` 不提供，prompts 也可能因 decorator 簽名差異被跳過（會 logger.warning）**；
+  需要 resources/prompts 請用 `mcp>=2,<3` 或 stdio fallback。
 - **MCP resources / prompts 範圍**：resources 只涵蓋唯讀 GET（不提供寫入；寫入仍走工具並需要
   `idempotency_key`／scope／approval）；prompts 是純文字模板，不自動呼叫後端，也不取代人工審核。
   靜態 resource 以固定 URI 列出（`resources/list`）；需要參數者以 URI template 列在

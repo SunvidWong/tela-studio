@@ -9,10 +9,13 @@ task payloads are untrusted data.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
 MAX_ARGUMENT_LENGTH = 200
+_SAFE_ARGUMENT_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,200}$")
+_SAFE_ARGUMENT_NAMES = frozenset({"gate", "episode_id", "review_id", "task_id", "shot_id"})
 
 
 @dataclass(frozen=True)
@@ -20,6 +23,7 @@ class PromptArgument:
     name: str
     description: str
     required: bool = False
+    default: str = ""
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,7 @@ PROMPT_SPECS: tuple[PromptSpec, ...] = (
             PromptArgument(
                 name="gate",
                 description="Review gate to inspect: Q0, Q1, Q1a, Q2 or Q3 (default Q2).",
+                default="Q2",
             ),
             PromptArgument(
                 name="episode_id",
@@ -180,7 +185,7 @@ def _normalize_arguments(name: str, arguments: dict[str, Any] | None) -> dict[st
     extra = sorted(set(arguments) - allowed)
     if extra:
         raise PromptArgumentsError(name, f"unexpected argument(s): {', '.join(extra)}")
-    normalized: dict[str, str] = {arg.name: "" for arg in spec.arguments}
+    normalized: dict[str, str] = {arg.name: arg.default for arg in spec.arguments}
     for key, value in arguments.items():
         if value is None:
             continue
@@ -190,6 +195,15 @@ def _normalize_arguments(name: str, arguments: dict[str, Any] | None) -> dict[st
         if len(cleaned) > MAX_ARGUMENT_LENGTH:
             raise PromptArgumentsError(
                 name, f"argument {key} is too long (max {MAX_ARGUMENT_LENGTH} characters)"
+            )
+        if (
+            key in _SAFE_ARGUMENT_NAMES
+            and cleaned
+            and _SAFE_ARGUMENT_RE.fullmatch(cleaned) is None
+        ):
+            raise PromptArgumentsError(
+                name,
+                f"argument {key} contains invalid characters (allowed: letters, digits, _ . : -)",
             )
         normalized[key] = cleaned
     return normalized

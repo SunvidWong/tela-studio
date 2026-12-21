@@ -1,4 +1,5 @@
 import type { Page, Request, Route } from '@playwright/test';
+import { readFileSync } from 'node:fs';
 
 /**
  * Deterministic in-test API fixtures for Tela Studio E2E.
@@ -13,6 +14,14 @@ const T = '2026-12-19T10:00:00Z';
 const T2 = '2026-12-19T11:00:00Z';
 
 type Json = Record<string, any>;
+
+const fixtureSamples = JSON.parse(
+  readFileSync(new URL('./fixture-samples.json', import.meta.url), 'utf8'),
+) as Record<string, any>;
+
+function cloneFixture<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
 
 export interface RecordedRequest {
   method: string;
@@ -697,6 +706,7 @@ function trainingSkill(id: string, over: Json = {}): Json {
       metrics: { qa_pass_rate: 0.88 },
       thresholds_met: true,
       seed: 12345,
+      ab_blind_review: { required: true, blind: true, completed: false, flag: true, reviewer: null },
     },
     approval_id: null,
     promoted_by: null,
@@ -705,7 +715,29 @@ function trainingSkill(id: string, over: Json = {}): Json {
     retired_at: null,
     retire_reason: null,
     notes: null,
-    model_card: { name: 'skill-ollie-style', semver: '0.3.0', trigger_word: '3dsrx_ollie' },
+    model_card: {
+      name: 'skill-ollie-style',
+      semver: '0.3.0',
+      kind: 'lora',
+      base_model: 'qwen-image-2.1',
+      trigger_word: '3dsrx_ollie',
+      recommended_strength: 0.8,
+      compatible_engine_versions: ['tela 0.5.20'],
+      known_failures: ['雨天場景偶爾多餘雨滴'],
+      prohibited_uses: [],
+      tags: ['style', 'ollie'],
+      license: 'internal-approved',
+      dataset_id: 'ds_e2e_frozen',
+      dataset_manifest_hash: null,
+      training_job_id: 'trj_e2e_done',
+      config_hash: 'd'.repeat(64),
+      model_sha256: 'e'.repeat(64),
+      eval_summary: null,
+      approval_id: null,
+      promoted_by: null,
+      promoted_at: null,
+      status,
+    },
     created_by: 'fixture',
     created_at: T,
     updated_at: T,
@@ -1533,100 +1565,19 @@ export class MockTelaApi {
     checked_at: T,
   };
 
-  audioAssets: Json[] = [
-    audioAsset('music_colors_v2', 'music', {
-      version: 2,
-      prompt: 'light acoustic ukulele, glockenspiel, storybook, warm',
-      license_status: 'unverified',
-      deliverable: false,
-      delivery_reasons: ['license_unverified'],
-    }),
-    audioAsset('sfx_garden_v1', 'sfx', {
-      version: 1,
-      license_status: 'verified',
-      deliverable: true,
-      delivery_reasons: [],
-      prompt: 'birds chirping and gentle wind in a garden',
-      duration_sec: 4,
-    }),
-    audioAsset('music_jingle_v1', 'music', {
-      version: 1,
-      license_status: 'verified',
-      deliverable: true,
-      delivery_reasons: [],
-      episode_id: null,
-      series_id: null,
-      prompt: 'bright jingle for kids show intro',
-      duration_sec: 8,
-    }),
-  ];
+  audioAssets: Json[] = cloneFixture(fixtureSamples.audio_tracks);
 
   generations: Record<string, Json> = {};
 
-  audioGate: Json = {
-    ok: false,
-    episode_id: 'EP07',
-    checked: 2,
-    allowed: ['sfx_garden_v1'],
-    blocked: [{ asset_id: 'music_colors_v2', reasons: ['license_unverified'] }],
-  };
+  audioGate: Json = cloneFixture(fixtureSamples.delivery_gate);
 
-  voices: Json[] = [
-    voiceProfile('voice_1'),
-    voiceProfile('voice_2', {
-      name: 'Pinch 聲音卡（缺同意）',
-      role: 'pinch',
-      status: 'draft',
-      provider: 'fake-voice-design',
-      model: 'voice-design-fake',
-      consent: { hash: null, scope: [], signed_at: null, expires_at: null, revoked_at: null },
-      consent_valid: {
-        dubbing: { valid: false, reasons: ['voice_consent_missing', 'voice_consent_expiry_required'] },
-        clone: { valid: false, reasons: ['voice_consent_missing', 'voice_consent_expiry_required'] },
-      },
-    }),
-    voiceProfile('voice_revoked', {
-      name: 'Stella 聲音卡（已撤銷）',
-      role: 'stella',
-      status: 'revoked',
-      consent: {
-        hash: 'consent_hash_revoked_123',
-        scope: ['dubbing', 'clone'],
-        signed_at: T,
-        expires_at: '2027-12-31',
-        revoked_at: T2,
-      },
-      consent_valid: {
-        dubbing: { valid: false, reasons: ['voice_consent_revoked'] },
-        clone: { valid: false, reasons: ['voice_consent_revoked'] },
-      },
-    }),
-  ];
+  voices: Json[] = cloneFixture(fixtureSamples.voices);
 
   dubbingJobs: Record<string, Json> = {
     dub_e2e_running: dubbingJob('dub_e2e_running', 'EP07', { status: 'running', progress: 40 }),
   };
 
-  trainingDatasets: Json[] = [
-    trainingDataset('ds_e2e_draft', { item_count: 1, train_count: 1 }),
-    trainingDataset('ds_e2e_frozen', {
-      status: 'frozen',
-      manifest_hash: 'c'.repeat(64),
-      manifest_path: '<tela-root>/training/datasets/ds_e2e_frozen/manifest.json',
-      item_count: 2,
-      train_count: 1,
-      val_count: 1,
-      frozen_at: T,
-      manifest: {
-        dataset_id: 'ds_e2e_frozen',
-        manifest_hash: 'c'.repeat(64),
-        item_count: 2,
-        train_count: 1,
-        val_count: 1,
-        negative_count: 0,
-      },
-    }),
-  ];
+  trainingDatasets: Json[] = cloneFixture(fixtureSamples.training_datasets);
 
   datasetItems: Record<string, Json[]> = {
     ds_e2e_draft: [datasetItem('ds_e2e_draft')],
@@ -1642,86 +1593,17 @@ export class MockTelaApi {
     ],
   };
 
-  trainingJobs: Json[] = [
-    trainingJob('trj_e2e_done'),
-    trainingJob('trj_e2e_failed', {
-      status: 'failed',
-      progress: 40,
-      current_step: 8,
-      total_steps: 20,
-      error: 'CUDA out of memory',
-      error_code: 'oom',
-      finished_at: T2,
-    }),
-  ];
+  trainingJobs: Json[] = cloneFixture(fixtureSamples.training_jobs);
 
-  trainingSkills: Json[] = [
-    trainingSkill('skill_e2e_evaluated'),
-    trainingSkill('skill_e2e_promoted', {
-      name: 'ollie-style-v2',
-      semver: '1.0.0',
-      trigger_word: '3dsrx_ollie2',
-      status: 'promoted',
-      promoted_by: 'fixture-admin',
-      promoted_at: T,
-      version: 2,
-      approval_id: 'apr_done_1',
-    }),
-  ];
+  trainingSkills: Json[] = cloneFixture(fixtureSamples.training_skills);
 
-  libraryCharacters: Json[] = [
-    libraryCharacter('char_e2e_ollie'),
-    libraryCharacter('char_e2e_pinch', {
-      name: 'Pinch',
-      role: 'pinch',
-      description: '藍白條紋螺殼；動作快、愛指東西。',
-      appearance: 'blue-white striped shell, quick movements',
-      prompt_tokens: ['3dsrx', 'pinch'],
-      reference_images: [{ path: 'library/characters/pinch/ref_01.png', caption: '正面' }],
-      voice_id: 'voice_2',
-      tags: ['配角'],
-    }),
-  ];
+  libraryCharacters: Json[] = cloneFixture(fixtureSamples.library_characters);
 
-  libraryScenes: Json[] = [
-    libraryScene('scene_e2e_garden'),
-    libraryScene('scene_e2e_zoo', {
-      name: '動物園入口',
-      location: 'zoo entrance',
-      time_of_day: 'morning',
-      lighting: 'soft warm',
-      description: '動物園入口拱門與售票亭。',
-      prompt_tokens: ['3dsrx', 'zoo entrance'],
-      reference_images: [],
-      tags: ['外出場景'],
-    }),
-  ];
+  libraryScenes: Json[] = cloneFixture(fixtureSamples.library_scenes);
 
-  libraryModels: Json[] = [
-    libraryModel('mdl_e2e_ckpt_int4', 'checkpoint'),
-    libraryModel('mdl_e2e_lora_3dsrx', 'lora', {
-      path: 'models/loras/missing/3dsrx-v2.safetensors',
-    }),
-  ];
+  libraryModels: Json[] = cloneFixture(fixtureSamples.library_models);
 
-  libraryAssets: Json[] = [
-    libraryAsset('asset_e2e_notes', {
-      kind: 'text',
-      filename: 'ollie_notes.txt',
-      content_type: 'text/plain; charset=utf-8',
-      size_bytes: 24,
-      sha256: 'a'.repeat(64),
-      tags: ['ollie', 'notes'],
-    }),
-    libraryAsset('asset_e2e_ref', {
-      kind: 'image',
-      filename: 'ollie_ref.png',
-      content_type: 'image/png',
-      size_bytes: 20480,
-      sha256: 'b'.repeat(64),
-      tags: ['ollie', 'reference'],
-    }),
-  ];
+  libraryAssets: Json[] = cloneFixture(fixtureSamples.library_assets);
 
   deletedCharacters: Set<string> = new Set();
   deletedScenes: Set<string> = new Set();

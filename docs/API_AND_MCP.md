@@ -440,7 +440,7 @@ tela-studio-mcp --transport stdio        # pyproject console script（安裝後�
 - 相依：`httpx`、`pydantic`；官方 `mcp` SDK（`mcp>=2,<3` 完整支援，測試 2.4.0；`mcp 1.x` 為盡力相容；無 SDK 時 stdio 用內建 JSON-RPC fallback，HTTP 模式會以 exit code 2 明確失敗）。
 - 環境變數：`TELA_STUDIO_API_URL`（或 `TELA_STUDIO_BASE_URL`）、`TELA_STUDIO_TOKEN`、`TELA_STUDIO_TIMEOUT`（預設 10s）。
 - **預設 base URL 已對齊**：`mcp_server/client.py` 的 `DEFAULT_BASE_URL` 為 `http://127.0.0.1:8000/api/v1`，與後端 `Settings.port` 預設 8000 一致；若後端用 `TELA_PORT` 改 port，請同步設 `TELA_STUDIO_API_URL`（或 `TELA_STUDIO_BASE_URL`）或 `--base-url`。
-- **MCP capabilities**：`tools`（90 工具）、`resources`（`tela://` 唯讀資源，`resources/list`／`resources/templates/list`／`resources/read`）與 `prompts`（`prompts/list`／`prompts/get`）皆已實作；Streamable HTTP 每個 request 的 Bearer header 同時套用到工具與 resources。無 SDK 的 stdio fallback 也支援同一組工具／resources／prompts JSON-RPC 方法。
+- **MCP capabilities**：`tools`（90 工具）、`resources`（`tela://` 唯讀資源，`resources/list`／`resources/templates/list`／`resources/read`）與 `prompts`（`prompts/list`／`prompts/get`）皆已實作；Streamable HTTP 每個 request 的 Bearer header 同時套用到工具與 resources。無 SDK 的 stdio fallback 也支援同一組工具／resources／prompts JSON-RPC 方法。**SDK 的完整 resources／prompts 支援需要 `mcp>=2,<3`**；`mcp 1.x`（`mcp-v1` extra／fastmcp flavor）只保證工具，不註冊 resources、prompts 可能因 decorator 簽名差異被跳過（會記 warning），需要時請用 `mcp>=2` 或 stdio fallback。
 
 ### 6.2 工具目錄（共 90 個＝7 MVP＋83 REST）
 
@@ -514,7 +514,7 @@ URI template 參數會 URL decode 後拒絕 `..`／`/`／`\`／NUL／空值。�
 | `prompt_writing` | `task_id`、`shot_id` | `next_prompt_task` → `heartbeat_prompt_task` → 三段式提示詞（3dsrx、逐字台詞、12.25s）→ `submit_prompt` |
 | `delivery_preflight` | `episode_id` | `deliver_episode` 前檢查 cut_frozen／tracks_fresh／q3_review／audio_license／materialization／resolve_export |
 
-Prompts 為 deterministic 純文字模板（不呼叫後端、不含密鑰、不嵌入上游資料），`prompts/get` 回傳 `{"description", "messages": [{"role": "user", "content": {"type": "text", "text": ...}}]}`；未知 prompt／參數回 `-32602`。寫入仍由後端 scope／approval 強制。
+Prompts 為 deterministic 純文字模板（不呼叫後端、不含密鑰、不嵌入上游資料），`prompts/get` 回傳 `{"description", "messages": [{"role": "user", "content": {"type": "text", "text": ...}}]}`；未知 prompt／參數回 `-32602`。所有 id／gate 參數（`gate`、`episode_id`、`review_id`、`task_id`、`shot_id`）套用白名單 `^[A-Za-z0-9_.:-]{1,200}$`（空白視為省略；換行、空白、引號、分號、`/` 等會被 `PromptArgumentsError` 拒絕並回 `-32602`），SDK 與 fallback 共用同一份參數驗證與 `prompts/list` metadata（測試逐項比對兩側輸出）。寫入仍由後端 scope／approval 強制。
 
 ### 6.3 接入設定（範例，不含真 token）
 
