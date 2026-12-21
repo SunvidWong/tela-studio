@@ -150,6 +150,8 @@ def test_disabled_and_invalid_env_fallbacks(tmp_path, monkeypatch):
     assert config.retention_days == 365
     assert config.backend_path == tmp_path / "logs" / "backend" / "app.log"
     assert config.engine_path == tmp_path / "logs" / "engine" / "tela-serve.log"
+    assert config.ollama_log_dir == tmp_path / "logs" / "ollama"
+    assert config.to_dict()["ollama_log_dir"] == str(tmp_path / "logs" / "ollama")
     assert DEFAULT_LOG_BACKUP_COUNT == 5 and DEFAULT_LOG_RETENTION_DAYS == 14
 
 

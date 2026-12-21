@@ -2651,3 +2651,26 @@ export interface GpuLeaseFilters {
   active?: boolean;
   limit?: number;
 }
+
+/** GET /system/gpu：唯讀 nvidia-smi 即時指標（unknown 不偽造） */
+export interface GpuMetricOut {
+  index: number;
+  name: string;
+  utilization_percent: number | null;
+  memory_used_mb: number | null;
+  memory_total_mb: number | null;
+  memory_used_percent: number | null;
+  temperature_c: number | null;
+}
+
+export interface GpuMetricsOut {
+  /** available（有讀數）／unknown（無輸出、無 GPU、非 NV、逾時、停用） */
+  status: string;
+  source: string;
+  read_only: boolean;
+  gpus: GpuMetricOut[];
+  count: number;
+  reason: string | null;
+  detail: string | null;
+  checked_at: string;
+}

@@ -1541,6 +1541,36 @@ export class MockTelaApi {
 
   backups: Json = { status: 'none', backups: [], count: 0, checked_at: T };
 
+  gpuMetrics: Json = {
+    status: 'available',
+    source: 'nvidia-smi',
+    read_only: true,
+    gpus: [
+      {
+        index: 0,
+        name: 'NVIDIA RTX 6000D',
+        utilization_percent: 12,
+        memory_used_mb: 1234,
+        memory_total_mb: 85651,
+        memory_used_percent: 1.44,
+        temperature_c: 34,
+      },
+      {
+        index: 1,
+        name: 'NVIDIA GeForce GTX 1660 Ti',
+        utilization_percent: 3,
+        memory_used_mb: 4061,
+        memory_total_mb: 6144,
+        memory_used_percent: 66.1,
+        temperature_c: 51,
+      },
+    ],
+    count: 2,
+    reason: null,
+    detail: null,
+    checked_at: T,
+  };
+
   leases: Json = {
     leases: [
       {
@@ -1728,6 +1758,7 @@ export class MockTelaApi {
         if (seg[1] === 'disk') return json(this.disk);
         if (seg[1] === 'c-scan') return json(this.cscan);
         if (seg[1] === 'backups') return json(this.backups);
+        if (seg[1] === 'gpu') return json(this.gpuMetrics);
         return null;
       }
       case 'engines': {

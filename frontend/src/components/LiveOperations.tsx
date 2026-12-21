@@ -17,6 +17,8 @@ import type {
   CScanStatusOut,
   GpuLeaseOut,
   GpuLeasesResponse,
+  GpuMetricOut,
+  GpuMetricsOut,
   SystemDiskOut,
 } from '../lib/backendTypes';
 import { formatBytes, formatEpochSeconds, formatTimestamp, prettyJson } from '../lib/format';
@@ -28,29 +30,33 @@ export interface LiveOperationsState {
   cscan: LiveResource<CScanStatusOut>;
   backups: LiveResource<BackupsStatusOut>;
   leases: LiveResource<GpuLeasesResponse>;
+  gpu: LiveResource<GpuMetricsOut>;
   reloadAll: () => void;
 }
 
 /**
- * Operations（W4 唯讀）：GET /system/disk、/system/c-scan、/system/backups、/gpu/leases。
- * 沒有資料時誠實顯示 unknown／尚未執行，不偽造掃描結果。
+ * Operations（唯讀）：GET /system/disk、/system/c-scan、/system/backups、/gpu/leases、/system/gpu。
+ * 沒有資料時誠實顯示 unknown／尚未執行，不偽造掃描結果或 GPU 讀數。
  */
 export function useLiveOperations(enabled = true): LiveOperationsState {
   const disk = useLiveResource(() => api.systemDisk(), [], enabled);
   const cscan = useLiveResource(() => api.systemCScan(), [], enabled);
   const backups = useLiveResource(() => api.systemBackups(), [], enabled);
   const leases = useLiveResource(() => api.listGpuLeases({ limit: 100 }), [], enabled);
+  const gpu = useLiveResource(() => api.systemGpu(), [], enabled);
   return {
     enabled,
     disk,
     cscan,
     backups,
     leases,
+    gpu,
     reloadAll: () => {
       disk.reload();
       cscan.reload();
       backups.reload();
       leases.reload();
+      gpu.reload();
     },
   };
 }
@@ -66,8 +72,11 @@ export function LiveOpsStatGrid({ ops }: { ops: LiveOperationsState }) {
   const cscan = ops.cscan.data;
   const backups = ops.backups.data;
   const leases = ops.leases.data;
+  const gpu = ops.gpu.data;
+  const firstGpu = gpu?.gpus[0];
+  const gpuAvailable = Boolean(gpu && gpu.status === 'available' && firstGpu);
   return (
-    <div className="stat-grid stat-grid-4">
+    <div className="stat-grid stat-grid-5">
       <StatTile
         label="磁碟空間（GET /system/disk）"
         value={disk ? `${formatBytes(disk.free_bytes)} free` : ops.disk.error ? 'unknown' : '…'}
@@ -109,6 +118,29 @@ export function LiveOpsStatGrid({ ops }: { ops: LiveOperationsState }) {
         hint={leases ? `total ${leases.total} · expired ${leases.counts.expired} · released ${leases.counts.released}` : ops.leases.error ? '查詢失敗' : '載入中…'}
         tone={leases ? (leases.active_count > 0 ? 'info' : 'ok') : ops.leases.error ? 'warn' : 'muted'}
         icon="▶"
+      />
+      <StatTile
+        label="GPU 即時指標（GET /system/gpu）"
+        value={
+          gpu
+            ? gpuAvailable
+              ? `${firstGpu?.utilization_percent ?? '—'}%`
+              : 'unknown'
+            : ops.gpu.error
+              ? 'unknown'
+              : '…'
+        }
+        hint={
+          gpu
+            ? gpuAvailable
+              ? `${firstGpu?.name ?? 'GPU'} · ${firstGpu?.memory_used_mb ?? '—'}/${firstGpu?.memory_total_mb ?? '—'} MB · ${firstGpu?.temperature_c ?? '—'}°C${gpu.count > 1 ? ` · +${gpu.count - 1} 卡` : ''}`
+              : `status ${gpu.status}${gpu.reason ? ` · ${gpu.reason}` : ''}（不偽造讀數）`
+            : ops.gpu.error
+              ? `查詢失敗：${describeApiError(ops.gpu.error).title}`
+              : '載入中…'
+        }
+        tone={gpu ? (gpuAvailable ? 'info' : 'warn') : ops.gpu.error ? 'warn' : 'muted'}
+        icon="◉"
       />
     </div>
   );
@@ -300,6 +332,114 @@ export function LiveBackupsPanel({ ops }: { ops: LiveOperationsState }) {
   );
 }
 
+export function LiveGpuMetricsPanel({ ops }: { ops: LiveOperationsState }) {
+  const { gpu } = ops;
+  const data = gpu.data;
+  const columns: Column<GpuMetricOut>[] = [
+    {
+      key: 'gpu',
+      header: 'GPU',
+      render: (item) => (
+        <div>
+          <div className="cell-strong mono">#{item.index} {item.name}</div>
+          <div className="cell-sub">NVIDIA（nvidia-smi）</div>
+        </div>
+      ),
+    },
+    {
+      key: 'util',
+      header: '利用率',
+      render: (item) => (
+        <span className="mono">
+          {item.utilization_percent === null ? 'N/A' : `${item.utilization_percent}%`}
+        </span>
+      ),
+    },
+    {
+      key: 'memory',
+      header: '顯存（used / total）',
+      render: (item) => (
+        <div>
+          <div className="mono small">
+            {item.memory_used_mb === null || item.memory_total_mb === null
+              ? 'N/A'
+              : `${item.memory_used_mb} / ${item.memory_total_mb} MB`}
+          </div>
+          {item.memory_used_percent !== null && (
+            <Progress
+              value={item.memory_used_percent}
+              tone={item.memory_used_percent >= 90 ? 'danger' : item.memory_used_percent >= 75 ? 'warn' : 'info'}
+              label={`${item.memory_used_percent}%`}
+            />
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'temp',
+      header: '溫度',
+      render: (item) => (
+        <span className="mono">
+          {item.temperature_c === null ? 'N/A' : `${item.temperature_c}°C`}
+        </span>
+      ),
+    },
+  ];
+  const unavailable = Boolean(data && data.status !== 'available');
+  return (
+    <Panel
+      title="GPU 即時指標（GET /system/gpu；唯讀）"
+      subtitle="後端唯讀執行 nvidia-smi（固定查詢、逾時與 TTL 快取）；找不到 nvidia-smi／非 NV GPU／逾時回 status=unknown，UI 不偽造使用率。"
+      padded={false}
+      actions={
+        <button type="button" className="btn btn-sm" onClick={gpu.reload} disabled={gpu.loading}>
+          {gpu.loading ? '載入中…' : '重新整理'}
+        </button>
+      }
+    >
+      {loadingOrError(gpu, gpu.reload, '讀取 GPU 即時指標失敗', '讀取 GPU 即時指標中…')}
+      {!data && !gpu.loading && !gpu.error && <InfoNote tone="warn">GPU 即時指標 unknown：尚無回應資料。</InfoNote>}
+      {data && (
+        <>
+          <div className="panel-body">
+            <div className="inline-tags">
+              <Badge tone={data.status === 'available' ? 'ok' : 'warn'} dot>
+                status：{data.status}
+              </Badge>
+              <Badge tone="neutral">source：{data.source}</Badge>
+              <Badge tone="neutral">count：{data.count}</Badge>
+              <Badge tone="neutral">read_only：{String(data.read_only)}</Badge>
+              <span className="cell-sub mono">checked_at {formatTimestamp(data.checked_at)}</span>
+            </div>
+            {unavailable && (
+              <InfoNote tone="warn">
+                GPU 即時指標不可用（reason：{data.reason ?? 'unknown'}
+                {data.detail ? `；${data.detail}` : ''}）。這不是 0% 使用率，UI 不顯示推測數字。
+              </InfoNote>
+            )}
+            {data.status === 'available' && data.gpus.length === 0 && (
+              <InfoNote tone="warn">nvidia-smi 回報成功但沒有 GPU 資料列（狀態不一致，視為 unknown）。</InfoNote>
+            )}
+          </div>
+          {data.gpus.length > 0 ? (
+            <Table
+              columns={columns}
+              rows={data.gpus}
+              rowKey={(item) => String(item.index)}
+              dense
+            />
+          ) : (
+            <EmptyState icon="◉" title="沒有 GPU 讀數" description="後端回報 status=unknown 或空清單；不顯示 mock GPU 數字。" />
+          )}
+          <div className="panel-foot-note">
+            唯讀端點：不提供逐程序使用率、歷史時序或 GPU 租約申請／釋放；Windows 主機預設查 %SystemRoot%\System32\nvidia-smi.exe，可用 TELA_GPU_METRICS／TELA_NVIDIA_SMI／TELA_GPU_METRICS_TIMEOUT／TELA_GPU_METRICS_TTL 調整。
+          </div>
+        </>
+      )}
+    </Panel>
+  );
+}
+
 export function LiveGpuLeasesPanel({ ops }: { ops: LiveOperationsState }) {
   const { leases } = ops;
   const data = leases.data;
@@ -363,7 +503,7 @@ export function LiveGpuLeasesPanel({ ops }: { ops: LiveOperationsState }) {
   return (
     <Panel
       title="GPU 租約（GET /gpu/leases；唯讀）"
-      subtitle="gpu_lease 表列表／狀態（active／expired／released）、vram_mb、mode、preemptible、租約到期與 heartbeat；lease_token 只回 presence。即時 GPU 使用率／顯存佔用沒有端點，維持 unknown。"
+      subtitle="gpu_lease 表列表／狀態（active／expired／released）、vram_mb、mode、preemptible、租約到期與 heartbeat；lease_token 只回 presence。即時 GPU 利用率／顯存請看上方 GET /system/gpu。"
       padded={false}
       actions={
         <button type="button" className="btn btn-sm" onClick={leases.reload} disabled={leases.loading}>
@@ -381,7 +521,7 @@ export function LiveGpuLeasesPanel({ ops }: { ops: LiveOperationsState }) {
               <Kv k="total / 回傳" v={`${data.total} / ${data.count}`} mono />
               <Kv k="active_count" v={String(data.active_count)} mono />
               <Kv k="checked_at" v={formatTimestamp(data.checked_at)} mono />
-              <Kv k="GPU 即時使用率／顯存" v="unknown（後端無對應端點；請看引擎 health／probe）" tone="warn" />
+              <Kv k="GPU 即時使用率／顯存" v="見 GET /system/gpu 面板" />
             </div>
           </div>
           {data.leases.length === 0 ? (
@@ -409,20 +549,26 @@ export function LiveOperationsPanel() {
         <LiveCScanPanel ops={ops} />
       </div>
       <div className="grid-2">
+        <LiveGpuMetricsPanel ops={ops} />
         <LiveBackupsPanel ops={ops} />
-        <LiveGpuLeasesPanel ops={ops} />
       </div>
-      <Panel title="Operations 區塊說明" subtitle="W4 新增唯讀 operations 端點；沒有資料時顯示 unknown／尚未執行。">
+      <LiveGpuLeasesPanel ops={ops} />
+      <Panel title="Operations 區塊說明" subtitle="唯讀 operations 端點；沒有資料時顯示 unknown／尚未執行。">
         <ActionRow>
-          <button type="button" className="btn btn-sm" onClick={ops.reloadAll} disabled={ops.disk.loading || ops.cscan.loading || ops.backups.loading || ops.leases.loading}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={ops.reloadAll}
+            disabled={ops.disk.loading || ops.cscan.loading || ops.backups.loading || ops.leases.loading || ops.gpu.loading}
+          >
             重新整理全部 Operations
           </button>
           <span className="cell-sub">
-            GET /system/disk（磁碟 free/total/used）、GET /system/c-scan（baseline／allowlist 摘要，無資料 status=unknown）、GET /system/backups（摘要或空）、GET /gpu/leases（leases 列表／狀態，無資料空）。全部唯讀，不會執行掃描或刪檔。
+            GET /system/disk（磁碟 free/total/used）、GET /system/c-scan（baseline／allowlist 摘要，無資料 status=unknown）、GET /system/backups（摘要或空）、GET /gpu/leases（leases 列表／狀態，無資料空）、GET /system/gpu（nvidia-smi 即時利用率／顯存／溫度，不可用回 unknown）。全部唯讀，不會執行掃描或刪檔。
           </span>
         </ActionRow>
         <InfoNote tone="info">
-          仍後端待接：備份執行／還原驗證、C: 掃描執行、GPU 即時使用率、GPU 租約申請／釋放。總覽與設定頁不再顯示 mock 掃描結果或假裝的磁碟數字。
+          以上皆為唯讀端點；C: 掃描執行與備份執行為 admin-only 背景端點（POST /system/c-scan:run、POST /system/backups:run，202＋回執查詢），UI 尚未提供觸發按鈕；GPU 租約申請／釋放仍無端點。總覽與設定頁不顯示 mock 掃描結果或假裝的磁碟／GPU 數字。
         </InfoNote>
       </Panel>
     </>

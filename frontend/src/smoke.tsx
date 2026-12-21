@@ -848,6 +848,14 @@ export async function runSmoke(): Promise<{
       activeLeases.leases.length >= 1 && activeLeases.leases.every((lease) => lease.state === 'active' && !lease.expired),
       'mock gpu leases active filter',
     );
+    const gpuMetrics = await api.systemGpu();
+    check(
+      gpuMetrics.status === 'available' &&
+        gpuMetrics.read_only === true &&
+        gpuMetrics.count === gpuMetrics.gpus.length &&
+        gpuMetrics.gpus.every((item) => typeof item.name === 'string' && 'utilization_percent' in item),
+      'mock system gpu metrics shape',
+    );
 
     checks.push(`mock endpoints: engines=${engines.length}, series=${series.length}, tasks=${tasks.length}, reviews=${reviews.length}, jobs=${jobs.length}, routes=${routes.length}, usage=${usage.count}, cuts=${cuts.count}, artifacts=${artifacts.count}, voices=${voices.length}, approvals=${approvals.length}, datasets=${datasets.length}, trainingJobs=${trainingJobs.length}, skills=${skills.length}, apiKeys=${afterCreate.length}, connections=${connections.length}, audit=${auditAll.count}, assets=${assetPage.total ?? assetPage.items.length}`);
   } finally {
@@ -1114,6 +1122,18 @@ export async function runSmoke(): Promise<{
     if (url.endsWith('/system/backups')) {
       return json(200, { status: 'none', backups: [], count: 0 });
     }
+    if (url.endsWith('/system/gpu')) {
+      return json(200, {
+        status: 'unknown',
+        source: 'nvidia-smi',
+        read_only: true,
+        gpus: [],
+        count: 0,
+        reason: 'unsupported_platform',
+        detail: null,
+        checked_at: '2026-12-19T10:00:00Z',
+      });
+    }
     if (url.includes('/gpu/leases')) {
       return json(200, {
         leases: [],
@@ -1268,6 +1288,11 @@ export async function runSmoke(): Promise<{
     check(httpBackups.status === 'none' && httpBackups.count === 0, 'HttpTelaApi systemBackups none');
     const httpLeases = await liveHttpW4.listGpuLeases({ active: true, limit: 50 });
     check(httpLeases.count === 0 && httpLeases.total === 0, 'HttpTelaApi listGpuLeases');
+    const httpGpu = await liveHttpW4.systemGpu();
+    check(
+      httpGpu.status === 'unknown' && httpGpu.gpus.length === 0 && httpGpu.reason === 'unsupported_platform',
+      'HttpTelaApi systemGpu unknown (never faked)',
+    );
     check(
       w4Calls.some((call) => call.url === 'http://127.0.0.1:8000/api/v1/gpu/leases?active=true&limit=50'),
       'HttpTelaApi gpu leases query params',
@@ -1277,7 +1302,7 @@ export async function runSmoke(): Promise<{
     globalThis.fetch = realFetchForW4;
   }
   checks.push(
-    'W4 library/voice/skill/ops HttpTelaApi fake fetch OK (characters/assets pagination/library blob Authorization/upload base64/purge query/license/voice PATCH+consent/skill PATCH/disk+c-scan+backups+gpu leases; 0 real HTTP)',
+    'W4 library/voice/skill/ops HttpTelaApi fake fetch OK (characters/assets pagination/library blob Authorization/upload base64/purge query/license/voice PATCH+consent/skill PATCH/disk+c-scan+backups+gpu leases+gpu metrics; 0 real HTTP)',
   );
 
   const validPrompt = [

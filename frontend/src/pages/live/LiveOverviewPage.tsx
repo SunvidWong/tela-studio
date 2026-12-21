@@ -266,7 +266,7 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
         index={1}
         title="總覽（Live）"
         priorities={['P0-MVP']}
-        subtitle="即時讀取後端 /health、/system/host、/engines、/jobs、/reviews/queue、/approvals、/model-routes、/usage，以及 W4 唯讀 Operations：/system/disk、/system/c-scan、/system/backups、/gpu/leases。"
+        subtitle="即時讀取後端 /health、/system/host、/engines、/jobs、/reviews/queue、/approvals、/model-routes、/usage，以及唯讀 Operations：/system/disk、/system/c-scan、/system/backups、/gpu/leases、/system/gpu。"
         actions={
           <>
             <button
@@ -587,7 +587,7 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
           <Panel title="仍無後端端點／後端待接" subtitle="總覽中屬於 mock 展示的區塊在 live 模式不偽造資料；已接通的頁面不再列於此。">
             <div className="stack">
               <BackendPendingNote>
-                GPU 即時使用率／顯存、C: 掃描執行（後端只讀 baseline 摘要）、備份執行／還原驗證、GPU 租約申請／釋放：尚無端點，維持 unknown／唯讀；磁碟用量、C: 掃描 baseline 摘要、備份摘要與 gpu_lease 列表已由上方 Operations 區塊接上。
+                GPU 租約申請／釋放、C: 掃描告警歷史仍無端點；C: 掃描執行與備份執行已有 admin-only 背景端點（POST /system/c-scan:run、POST /system/backups:run，202＋回執，GET /system/ops/runs），本頁僅顯示唯讀摘要與 GPU 即時指標（GET /system/gpu），不在總覽觸發寫入。
               </BackendPendingNote>
               <BackendPendingNote>
                 Webhook、MCP server 狀態查詢、多語言配音、A/B 盲審提交、Resolve Bridge 腳本列 P1／上線版；<span className="mono">GET /assets</span> 與 Library 角色卡／場景卡／模型註冊／uploads／assets／license 已接通，見「資產庫」頁。

@@ -5,6 +5,9 @@ The FastAPI process and ``tela serve`` child-process logs are persisted under
 
 * backend / API / uvicorn logs -> ``logs/backend/app.log``
 * tela engine serve logs       -> ``logs/engine/tela-serve.log``
+* Ollama launcher logs         -> ``logs/ollama/*.log`` (rotated before start
+  by ``scripts/windows/rotate-logs.ps1`` using the same ``TELA_LOG_*`` limits,
+  because the cmd launcher holds those files open while ``ollama serve`` runs)
 
 Rotation is configured with environment variables (all optional):
 
@@ -109,12 +112,17 @@ class LoggingConfig:
     def engine_path(self) -> Path:
         return self.log_root / "engine" / "tela-serve.log"
 
+    @property
+    def ollama_log_dir(self) -> Path:
+        return self.log_root / "ollama"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
             "log_root": str(self.log_root),
             "backend_path": str(self.backend_path),
             "engine_path": str(self.engine_path),
+            "ollama_log_dir": str(self.ollama_log_dir),
             "level": self.level,
             "mode": self.mode,
             "max_bytes": self.max_bytes,

@@ -34,6 +34,18 @@ test.describe('總覽（Live）', () => {
     await expect(statTile(page, 'C: 掃描 baseline')).toContainText('尚無 baseline／尚未執行');
     await expect(statTile(page, '備份（GET /system/backups）').locator('.stat-value')).toHaveText('none');
     await expect(statTile(page, 'GPU 租約').locator('.stat-value')).toHaveText('1 active');
+    const gpuTile = statTile(page, 'GPU 即時指標');
+    await expect(gpuTile.locator('.stat-value')).toHaveText('12%');
+    await expect(gpuTile).toContainText('NVIDIA RTX 6000D');
+    await expect(gpuTile).toContainText('1234/85651 MB');
+    await expect(gpuTile).toContainText('34°C');
+    const gpuPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: 'GPU 即時指標（GET /system/gpu' }),
+    });
+    await expect(gpuPanel).toContainText('NVIDIA GeForce GTX 1660 Ti');
+    await expect(gpuPanel).toContainText('66.1%');
+    await expect(gpuPanel).toContainText('51°C');
+    expect(api.requests.some((r) => r.method === 'GET' && r.path === '/system/gpu')).toBe(true);
 
     expect(
       api.requests.some(

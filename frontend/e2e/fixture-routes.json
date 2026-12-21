@@ -7,6 +7,7 @@
     { "method": "GET", "path": "/api/v1/system/disk" },
     { "method": "GET", "path": "/api/v1/system/c-scan" },
     { "method": "GET", "path": "/api/v1/system/backups" },
+    { "method": "GET", "path": "/api/v1/system/gpu" },
     { "method": "GET", "path": "/api/v1/engines" },
     { "method": "POST", "path": "/api/v1/engines/{engine_id}/probe" },
     { "method": "POST", "path": "/api/v1/engines/{engine_id}/free" },

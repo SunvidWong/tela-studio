@@ -63,6 +63,7 @@ Reader = Annotated[Principal, Depends(require_any("read", "admin"))]
 Producer = Annotated[Principal, Depends(require_any("produce", "admin"))]
 ModelWriter = Annotated[Principal, Depends(require_any("models", "train", "produce", "admin"))]
 OpsReader = Annotated[Principal, Depends(require_any("read", "admin"))]
+OpsAdmin = Annotated[Principal, Depends(require_any("admin"))]
 
 PLACEHOLDER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180" role="img" aria-label="Tela Studio library asset placeholder">
 <rect width="320" height="180" fill="#111827"/>
@@ -661,6 +662,59 @@ def system_backups(request: Request, user: OpsReader):
 @router.get("/system/gpu")
 def system_gpu(request: Request, user: OpsReader):
     return ops.gpu_metrics(state=request.app.state)
+
+
+@router.post("/system/c-scan:run", status_code=202)
+@router.post("/system/disk/scan", status_code=202)
+def system_c_scan_run(
+    request: Request,
+    user: OpsAdmin,
+    body: schemas.CScanRunRequest | None = None,
+):
+    """Admin-triggered C: zero-write scan (fixed script; async with receipt)."""
+
+    params = (body or schemas.CScanRunRequest()).model_dump(mode="json")
+    return ops.start_c_scan_run(
+        request.app.state,
+        _data_root(request),
+        actor=user.agent,
+        **params,
+    )
+
+
+@router.post("/system/backups:run", status_code=202)
+def system_backups_run(
+    request: Request,
+    user: OpsAdmin,
+    body: schemas.BackupRunRequest | None = None,
+):
+    """Admin-triggered daily backup / restore verification (async with receipt)."""
+
+    params = (body or schemas.BackupRunRequest()).model_dump(mode="json")
+    return ops.start_backup_run(
+        request.app.state,
+        _data_root(request),
+        actor=user.agent,
+        **params,
+    )
+
+
+@router.get("/system/ops/runs")
+def system_ops_runs(
+    request: Request,
+    user: OpsReader,
+    kind: str | None = None,
+    limit: int = Query(default=20, ge=1, le=100),
+):
+    kind = _filter(kind, "kind", ("c_scan", "backup"))
+    return ops.list_ops_runs(
+        _data_root(request), request.app.state, kind=kind, limit=limit
+    )
+
+
+@router.get("/system/ops/runs/{run_id}")
+def system_ops_run(request: Request, run_id: str, user: OpsReader):
+    return ops.get_ops_run(_data_root(request), request.app.state, run_id)
 
 
 @router.get("/gpu/leases")
