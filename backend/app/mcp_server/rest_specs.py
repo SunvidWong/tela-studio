@@ -1067,6 +1067,7 @@ add(
         B("ref_audio_path", "Reference audio path.", max_len=1024),
         B("description", "Description override.", max_len=2000),
         B("style", "Style override.", max_len=300),
+        B("ref_text", "Reference transcript for ICL clone mode.", max_len=2000),
         B("provider", "Preferred provider id.", max_len=100),
         B("metadata", "Free-form metadata object.", kind="object"),
     ],

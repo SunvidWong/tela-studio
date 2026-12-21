@@ -1204,7 +1204,11 @@ async def test_voice_create_design_clone_revoke_bodies_and_202():
         cloned = await tools.call_tool_by_name(
             client,
             "clone_voice",
-            {"voice_id": "voice_1", "idempotency_key": "v-3"},
+            {
+                "voice_id": "voice_1",
+                "ref_text": "reference transcript words",
+                "idempotency_key": "v-3",
+            },
         )
         revoked = await tools.call_tool_by_name(
             client,
@@ -1220,7 +1224,7 @@ async def test_voice_create_design_clone_revoke_bodies_and_202():
     assert calls[0].url.path == "/api/v1/voices"
     assert json.loads(calls[0].content)["name"] == "Ollie"
     assert calls[1].url.path == "/api/v1/voices:design"
-    assert json.loads(calls[2].content) == {}
+    assert json.loads(calls[2].content) == {"ref_text": "reference transcript words"}
     assert calls[3].url.path == "/api/v1/voices/voice_1/revoke"
     assert json.loads(calls[3].content) == {"reason": "consent withdrawn"}
 

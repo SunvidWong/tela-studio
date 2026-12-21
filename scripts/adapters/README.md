@@ -1,23 +1,25 @@
 # Adapter CLI bridges (`TELA_<CAP>_CMD`, `TELA_*_CMD`)
 
-Two audio CLIs that follow the Tela audio command-adapter contract
+Three standalone audio/ASR CLIs that follow the Tela command-adapter contract
 (`backend/app/audio_api/command_adapters.py`) so the default-mock audio API can
 run real local models on gpu-host:
 
 | Script | Capabilities | Backing model |
 | --- | --- | --- |
 | `comfyui_audio.py` | `music`, `sfx` (experimental / unverified: `tts`, `voice_design` — blocked by the upstream `tts_audio_suite` worker bug, see below) | ComfyUI 0.48.0 HTTP API: **MiniMax Music 3** (`UNETLoader` + `MiniMaxMusic3TextEncode` + `KSampler` + `VAEDecodeAudio`) and **MOSS-SoundEffect v2.0** (`tts_audio_suite` `MossSoundEffectV2EngineNode` + `UnifiedSoundEffectsNode`) |
-| `qwen3_tts_local.py` | `tts`, `voice_design` | **Qwen3-TTS 12Hz 1.7B VoiceDesign** via the `qwen_tts` implementation bundled in `tts_audio_suite` v5.8.3 (`engines/qwen3_tts/impl`), run with the suite's legacy Transformers 4 runtime |
+| `qwen3_tts_local.py` | `tts`, `voice_design`, `voice_clone` | **Qwen3-TTS 12Hz 1.7B VoiceDesign** (`tts` / `voice_design`) and **Qwen3-TTS-12Hz-1.7B-Base** (`voice_clone`) via the `qwen_tts` implementation bundled in `tts_audio_suite` v5.8.3 (`engines/qwen3_tts/impl`), run with the suite's legacy Transformers 4 runtime |
+| `whisper_faster.py` | — (**`TELA_WHISPER_CMD`**, not an audio command adapter) | Offline **faster-whisper** (CTranslate2) using local models under `D:\T8\hf\hub` (`Systran/faster-whisper-small.en` default, `medium` optional; MIT); prints segments JSON to stdout / `<out-dir>/<stem>.json` for subtitles re-align + dialogue-check |
 
 Real-run results, exact gpu-host paths and the env templates are documented
-in [`docs/AUDIO_REAL_RUN.md`](../../docs/AUDIO_REAL_RUN.md).
+in [`docs/AUDIO_REAL_RUN.md`](../../docs/AUDIO_REAL_RUN.md) and
+[`docs/ASR_AND_VOICE_REPORT.md`](../../docs/ASR_AND_VOICE_REPORT.md).
 
 ## Contract
 
 The Tela command adapter writes `request.json`, sets `TELA_ADAPTER_TIMEOUT`
 (the adapter's own timeout in seconds) and these variables:
 
-- `TELA_ADAPTER_CAPABILITY` (`music` / `sfx` / `tts` / `voice_design`)
+- `TELA_ADAPTER_CAPABILITY` (`music` / `sfx` / `tts` / `voice_design` / `voice_clone`)
 - `TELA_ADAPTER_REQUEST_JSON`, `TELA_ADAPTER_OUT_PATH`, `TELA_ADAPTER_OUT_DIR`
 
 Both scripts accept `--out-path` / `--request-json` / `--capability` (falling
@@ -47,6 +49,12 @@ $env:TELA_MUSIC_CMD = '["' + $py + '","<tela-root>\app\scripts\adapters\comfyui_
 $env:TELA_SFX_CMD   = '["' + $py + '","<tela-root>\app\scripts\adapters\comfyui_audio.py","--out-path","{out_path}","--capability","sfx","--server","http://127.0.0.1:18788"]'
 $env:TELA_TTS_CMD   = '["' + $qwen_runtime + '","<tela-root>\app\scripts\adapters\qwen3_tts_local.py","--out-path","{out_path}","--capability","tts"]'
 $env:TELA_VOICE_DESIGN_CMD = '["' + $qwen_runtime + '","<tela-root>\app\scripts\adapters\qwen3_tts_local.py","--out-path","{out_path}","--capability","voice_design"]'
+$env:TELA_VOICE_CLONE_CMD = '["' + $qwen_runtime + '","<tela-root>\app\scripts\adapters\qwen3_tts_local.py","--out-path","{out_path}","--capability","voice_clone"]'
+
+# Whisper ASR (TELA_WHISPER_CMD is a command STRING template, NOT JSON argv)
+$comfy_py = "<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe"
+$env:TELA_WHISPER_CMD = $comfy_py + ' "<tela-root>\app\scripts\adapters\whisper_faster.py" --model small.en --audio {audio}'
+$env:TELA_WHISPER_TIMEOUT = "300"
 
 $env:TELA_AUDIO_ADAPTER_MODE = "command"
 # Provenance labels (otherwise assets record the W5 defaults command-ace-step / ace-step-1.5)
@@ -58,6 +66,13 @@ $env:TELA_TTS_PROVIDER = "command-qwen3-tts-local"
 $env:TELA_TTS_MODEL = "qwen3-tts-1.7b-voicedesign"
 $env:TELA_VOICE_DESIGN_PROVIDER = "command-qwen3-tts-local"
 $env:TELA_VOICE_DESIGN_MODEL = "qwen3-tts-1.7b-voicedesign"
+$env:TELA_VOICE_CLONE_PROVIDER = "command-qwen3-tts-clone"
+$env:TELA_VOICE_CLONE_MODEL = "qwen3-tts-1.7b-base"
+$env:TELA_VOICE_CLONE_MODEL_SNAPSHOT = "Qwen3-TTS-12Hz-1.7B-Base@local"
+
+# Voice clone sentence (pass ref_text per clone request for ICL; omitted -> x-vector-only)
+$env:TELA_QWEN_TTS_CLONE_TEXT = "Hello! I'm Ollie. Let's learn some English together today!"
+$env:TELA_QWEN_TTS_CLONE_LANGUAGE = "en"
 
 # Per-character voices (JSON file or inline JSON; see "Voice map" below)
 $env:TELA_QWEN_TTS_VOICE_MAP = "<tela-root>\config\voice-map.json"
@@ -70,6 +85,7 @@ $env:TELA_MUSIC_CMD_TIMEOUT = "1800"
 $env:TELA_SFX_CMD_TIMEOUT = "1800"
 $env:TELA_TTS_CMD_TIMEOUT = "600"
 $env:TELA_VOICE_DESIGN_CMD_TIMEOUT = "600"
+$env:TELA_VOICE_CLONE_CMD_TIMEOUT = "900"
 $env:TELA_COMFYUI_TIMEOUT = "1500"
 $env:TELA_COMFYUI_SFX_STEPS = "50"      # official default 100; 50 is a good smoke value
 ```
@@ -113,6 +129,37 @@ voices per character, configure a voice map:
   samples each sentence independently. Treat multi-sentence voice identity as a
   subjective check until a speaker-embedding similarity check is added.
 
+## Whisper ASR (`whisper_faster.py`, `TELA_WHISPER_CMD`)
+
+`whisper_faster.py` is not an audio command adapter; it is the CLI behind
+`TELA_WHISPER_CMD` (`backend/app/delivery/transcript.py`).  `TELA_WHISPER_CMD`
+is a **command string** (tokenized with `shlex`; Windows paths with spaces must
+be quoted) — JSON argv arrays are **not** supported there:
+
+```powershell
+$env:TELA_WHISPER_CMD = '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe "<tela-root>\app\scripts\adapters\whisper_faster.py" --model small.en --audio {audio}'
+```
+
+- Model: default `small.en` from `D:\T8\hf\hub\models--Systran--faster-whisper-small.en`
+  (CT2 `model.bin`, 483,545,366 B, MIT); `--model medium` or `--model-dir <path>`
+  select other local models. Missing `model.bin`/`config.json` exits 2 (never
+  downloads). English-only (`.en`) models reject a non-English `--language`
+  with exit 2 (use `--model medium` or omit the language) instead of silently
+  transcribing as English.
+- Output: one JSON document on stdout
+  `{"provider":"faster-whisper","language":"en","duration_sec":12.25,"segments":[{"start":0.0,"end":3.0,"text":"Hello!"},...]}`
+  and optionally `--out-dir <dir>` writes `<audio-stem>.json`; `-o` /
+  `--output_dir` / `--output-dir` are aliases and `--output_format` /
+  `--output-format` accepts `json` (default), `srt`, `txt` so the provider's
+  auto-appended `--output_dir <dir> --output_format json` (when `argv[0]`
+  contains `whisper`) is accepted by argparse.
+- Exit codes: `0` ok, `2` request/config (missing audio/model, bad option),
+  `3` faster-whisper import/transcription failure, `4` output write failure.
+- Runtime: run it with any Python that has `faster-whisper` (on gpu-host the
+  ComfyUI `.venv`, Python 3.13.12, `faster-whisper 1.2.1`); default device
+  `cpu`, compute `int8` (~5s inference for 12.25s audio).  `medium` is slower
+  and produced one unpunctuated segment for the Ollie test clip.
+
 ## ComfyUI safety and cleanup
 
 - **Loopback only**: `TELA_COMFYUI_URL` / `--server` must be `127.0.0.1`,
@@ -153,17 +200,37 @@ voices per character, configure a voice map:
 | `TELA_COMFYUI_TTS_RUNTIME_MODE` | `shared` | `shared` / `main` / `dedicated` (ComfyUI node only) |
 | `TELA_COMFYUI_TTS_VOICE_MAP` / `TELA_TTS_VOICE_MAP` | none | Voice map for `comfyui_audio.py --capability tts` |
 | `TELA_QWEN_TTS_MODEL_DIR` | `<comfyui-root>\ComfyUI-Shared\models\TTS\qwen3_tts\Qwen3-TTS-12Hz-1.7B-VoiceDesign` | Qwen3-TTS model directory |
+| `TELA_QWEN_TTS_BASE_MODEL_DIR` / `TELA_QWEN_TTS_CLONE_MODEL_DIR` | `D:\T8\hf\hub\models--Qwen--Qwen3-TTS-12Hz-1.7B-Base\snapshots\fd4b254389122332181a7c3db7f27e918eec64e3` | Base (voice-clone) model directory; takes precedence over `--model-dir`, and a directory whose `config.json` `tts_model_type` is not `base` is rejected with exit 2 before loading; `TELA_QWEN_TTS_MODEL_DIR` is not used by clone |
+| `TELA_QWEN_TTS_CLONE_TEXT` | `Hello! This is a voice clone preview. Let's tell a story together.` | Sentence spoken by `voice_clone` |
+| `TELA_QWEN_TTS_CLONE_REF_TEXT` | none | Manual-CLI reference transcript only; **ignored for requests** unless `TELA_QWEN_TTS_CLONE_REF_AUDIO` matches the request `ref_audio_path` (records `clone_warning`). Pass `ref_text` per clone request for ICL; without it `voice_clone` uses x-vector-only mode |
+| `TELA_QWEN_TTS_CLONE_REF_AUDIO` | none | Reference audio path guard paired with the manual-CLI `TELA_QWEN_TTS_CLONE_REF_TEXT` |
+| `TELA_QWEN_TTS_CLONE_X_VECTOR_ONLY` | auto (`1` if no ref text) | Force clone mode (`1`/`true` = speaker embedding only, `0` = ICL) |
+| `TELA_QWEN_TTS_CLONE_LANGUAGE` | none (Auto) | Language label for `voice_clone` |
 | `TELA_QWEN_TTS_IMPL_DIR` | `...\tts_audio_suite\engines\qwen3_tts\impl` | Directory containing the bundled `qwen_tts` package |
 | `TELA_QWEN_TTS_VOICE_INSTRUCTION` / `TELA_TTS_VOICE_INSTRUCTION` | neutral clear voice | Default instruction for `tts` (used when the voice map has no match) |
 | `TELA_QWEN_TTS_VOICE_MAP` / `TELA_TTS_VOICE_MAP` | none | Voice map for `qwen3_tts_local.py` |
 | `TELA_QWEN_TTS_DESIGN_TEXT` | `Hello! This is a voice design preview. Let's tell a story together.` | Sentence spoken by `voice_design` |
 | `TELA_QWEN_TTS_SEED` | `12345` | Default fixed seed per voice |
 | `TELA_QWEN_TTS_DEVICE` / `_DTYPE` / `_MAX_NEW_TOKENS` | `cuda:0` / `bfloat16` / `2048` | Qwen3-TTS generation settings (invalid numbers exit 2) |
+| `TELA_WHISPER_CMD` | none | **Command string template** for `WhisperCliProvider` (not JSON argv); supports `{audio}` / `{language}` / `{out}`, stdout or `.whisper_out/<stem>.json` / `.srt` / `.txt`; example above; `.en` models reject non-English `--language` with exit 2 |
+| `TELA_WHISPER_TIMEOUT` | `900` | Whisper CLI timeout (seconds) |
+| `TELA_WHISPER_MODEL` / `TELA_WHISPER_MODEL_DIR` / `TELA_WHISPER_HF_HUB` | `small.en` / none / `D:\T8\hf\hub` | `whisper_faster.py` model selection: name (`small.en`, `medium`) resolved in the HF cache or an explicit CT2 directory |
+| `TELA_WHISPER_DEVICE` / `TELA_WHISPER_COMPUTE_TYPE` / `TELA_WHISPER_BEAM_SIZE` | `cpu` / `int8` (CPU) `float16` (CUDA) / `5` | faster-whisper runtime settings |
 
 ## Known limitations
 
-- `qwen3_tts_local.py` loads the model per invocation (~8.5s); a resident
-  worker/HTTP service is the next step for multi-line dubbing.
+- `qwen3_tts_local.py` loads the model per invocation (~8.5s VoiceDesign,
+  ~70s for the 4.5 GB Base clone model); a resident worker/HTTP service is the
+  next step for multi-line dubbing / repeated clones. Reference audio is not
+  trimmed automatically (3–10 s clean single-speaker clips recommended);
+  speaker similarity has no objective embedding check yet.
+- `voice_clone` passes the per-request `ref_text` (from
+  `POST /voices/{id}/clone` → approval patch → `CommandVoiceCloner` payload /
+  `{ref_text}` placeholder); a bare global `TELA_QWEN_TTS_CLONE_REF_TEXT` is
+  ignored with `clone_warning` so one voice's transcript is never paired with
+  another voice's reference audio. Outputs with peak < −60 dBFS are rejected
+  (`OutputError`, exit 4), and sidecar/stdout `ref_audio_path` is recorded
+  relative to `data_root` (never an absolute path).
 - ComfyUI must be running on the configured loopback URL; start it on an
   isolated port (e.g. `18788`) and stop it afterwards. Never bind
   8765/17860/11434/8000.
