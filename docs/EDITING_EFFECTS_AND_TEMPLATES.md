@@ -1,6 +1,6 @@
 # 剪輯效果與交付模板（Editing Effects & Delivery Templates）
 
-本文件說明本分支新增的**進階剪輯效果**（`app/audio/timeline.py`、`app/delivery/timeline_build.py`、`app/delivery/assemble.py`）與**交付／匯出制式模板**（`app/delivery/templates.py`、`app/delivery/deliver.py`）。所有效果皆在既有 `POST /episodes/{ep}/cuts` / `PATCH /cuts/{id}` 的 `timeline` 設定內介面化，assemble 產生 deterministic ffmpeg plan 並在 `execute=true` 時真實執行；所有命令皆為 argv list（無 shell）、路徑受 `data_root` sandbox 限制。
+本文件說明本分支新增的**進階剪輯效果**（`app/audio/timeline.py`、`app/delivery/timeline_build.py`、`app/delivery/assemble.py`）與**交付／匯出制式模板**（`app/delivery/templates.py`、`app/delivery/deliver.py`）。所有效果皆在既有 `POST /episodes/{ep}/cuts` / `PATCH /cuts/{id}` 的 `timeline` 設定內介面化，assemble 產生 deterministic ffmpeg plan 並在 `execute=true` 時真實執行；所有命令皆為 argv list（無 shell）、路徑受 `data_root` sandbox 限制。後續補上：**vid.stab 兩遍穩定**、**3D LUT `.cube`**、**FCPXML 原生 Cross Dissolve 轉場匯出**、**時間線 cut 片段播放器（前端）**、**長片 4K 碼率／時長／大小估算與驗證**（見 §2.5–§2.7、§3.1、§5）。
 
 ## 1. 交付模板（1080p／4K／9:16）
 
@@ -82,7 +82,13 @@ delivery_template: "1080p"   # 或 4k / 9:16 / default；env: TELA_DELIVERY_TEMP
      "width_pct": 0.25, "margin_px": 16, "start_sec": 2.0, "end_sec": 8.0}
   ],
   "video_effects": {"sharpen": 0.3, "contrast": 1.05, "brightness": 0.0,
-                    "saturation": 1.1, "gamma": 1.0}
+                    "saturation": 1.1, "gamma": 1.0,
+                    "stabilize": {"shakiness": 5, "accuracy": 15, "stepsize": 6,
+                                  "mincontrast": 0.25, "smoothing": 10,
+                                  "optzoom": 1, "zoom": 0, "crop": "keep",
+                                  "interpol": "bilinear"},
+                    "lut": {"path": "<data_root>/luts/teal-orange.cube",
+                            "interp": "tetrahedral", "intensity": 1.0}}
 }
 ```
 
@@ -112,7 +118,32 @@ delivery_template: "1080p"   # 或 4k / 9:16 / default；env: TELA_DELIVERY_TEMP
 - `video_effects`：`sharpen`（0–1.5，`unsharp=5:5:<amt>:5:5:0`）、`brightness`（-1–1）、`contrast`（0.1–3）、`saturation`（0–3）、`gamma`（0.1–10），後四者進 `eq=...`；全為預設值時不輸出 filter。套用順序：主畫面拼接／轉場 → `eq`／`unsharp` → overlays → `-16 LUFS` 母帶。
 - 未做：`vidstab` 穩定（需要 libvidstab 且兩遍分析）、LUT／調色曲線、逐片段效果、轉場以外的 NLE 特效。
 
-### 2.5 assemble／resolve-export 與 ffmpeg 對照
+### 2.5 影像穩定（vidstab 兩遍）與 3D LUT
+
+`video_effects` 新增兩個可選子物件（`app/audio/timeline.py` 的 `StabilizeEffect`／`LutEffect`；API `StabilizeInput`／`LutInput`）。不合法欄位由 Pydantic 或 approve／assemble 的 timeline 驗證回 422 `invalid_timeline`／`invalid_path`。
+
+- **`video_effects.stabilize`**（ffmpeg `vidstabdetect` + `vidstabtransform` 兩遍）：
+  - 參數：`shakiness`（1–10，預設 5）、`accuracy`（1–15，預設 15）、`stepsize`（1–32，預設 6）、`mincontrast`（0–1，預設 0.25）、`smoothing`（0–100 幀，預設 10）、`optzoom`（0–2，預設 1）、`zoom`（-100–100，預設 0）、`crop`（`keep`／`black`，預設 `keep`）、`interpol`（`bilinear`／`bicubic`，預設 `bilinear`）、可選 `maxshift`（1–4096 px）、`maxangle`（0–10 rad）。只想用「強度」時調 `shakiness`（小晃→大晃 1→10）或 `smoothing`（越大越平滑）即可。
+  - **Pass 1（analysis）**：`build_stabilize_analysis_commands(timeline, transform_files, allowed_roots=…)` 對每個主 clip 產生 argv：`ffmpeg -i <clip> -vf "trim=start_frame=HEAD:end_frame=END,setpts=PTS-STARTPTS,vidstabdetect=shakiness=…:accuracy=…:stepsize=…:mincontrast=…:result='<workspace>/stabilize_<rid>.trf':show=0" -an -sn -f null -`。分析範圍與 pass 2 讀取範圍一致（trim 後來源幀），每個 clip 一份 `.trf`，存放於 assemble workspace（`<job workspace>/stabilize_<render_id>.trf`），不是交付 artifact。
+  - **Pass 2（transform）**：主 concat filter 在每個主 clip 的 `trim,setpts` 之後、速度／淡化／xfade 之前插入 `vidstabtransform=input='<workspace>.trf':smoothing=…:optzoom=…:zoom=…:crop=…:interpol=…`（有 `maxshift`／`maxangle` 才輸出）。bookend（intro／outro）不套穩定（文件中列為限制）。
+  - **assemble**：`plan["commands"]` 變成 `[analysis 命令..., concat/mux 命令...]`；`plan["stabilize_commands"]`、`plan["stabilize"]`（config／transforms／analysis_commands）與回應／manifest `stabilize` 同步；`execution.commands` 依序記錄。
+  - **preflight**：`execute=true` 時 `probes.video_effects.stabilize.filters = {"vidstabdetect": bool, "vidstabtransform": bool}`。ffmpeg 缺任一 filter（例如 macOS 這台 ffmpeg 9.0.1 沒 `--enable-libvidstab`）時不會靜默略過：非 strict 回 200 `executed=false`、`execution.status="unavailable"`、`reasons[].code="stabilize_filter_unavailable"`（含 `missing_filters`、`message`、`hint`：安裝 `--enable-libvidstab` 的 ffmpeg 或移除 stabilize）；`strict=true` 轉 422 `assemble_preflight_failed`；deliver 視為硬錯誤（`HARD_MEDIA_CODES`）。`FfmpegRunner.capabilities()["has_vidstab"]` 與 `probes` 可供 UI／診斷。
+  - **本機／gpu-host 冒煙**：macOS ffmpeg 9.0.1 無 vidstab → 真實測試驗證 preflight 回 `stabilize_filter_unavailable`；gpu-host ffmpeg 9.0-full_build 有 `vidstabdetect`／`vidstabtransform` → 隔離後端真實 1s 素材 assemble `executed=true`、`.trf` 非空、輸出 probe ok（見 §3.1）。
+- **`video_effects.lut`**（3D LUT `.cube`）：
+  - 參數：`path`（必須 `.cube` 且在 `data_root` 內；cut 建立／approve 檢查 `invalid_path`／`invalid_timeline`，runner sandbox 再驗 `lut3d=file='…'` 路徑）、`interp`（`nearest`／`trilinear`／`tetrahedral` 預設／`pyramid`／`prism`）、`intensity`（`(0,1]`，預設 1.0）。
+  - filter：`lut3d=file='<escaped>':interp=<interp>`（套在 eq／unsharp 之後、overlays 之前）。`intensity < 1.0` 時 filter graph 以 `split` 分成原圖與 LUT 分支，再 `blend=all_mode=normal:all_opacity=<intensity>` 混合；`intensity=1.0` 直接線性接在 filter chain。
+  - **preflight**：LUT 檔不存在 → `lut_missing`（hard error）；ffmpeg 無 `lut3d` filter → `lut_filter_unavailable`；`probes.video_effects.lut` 記 path／exists／interp／intensity／filter_available。Pydantic 擋非法 interp／intensity；`.cube` 副檔名與範圍在 timeline 驗證時檢查。
+  - 真實 ffmpeg 測試：`test_assemble_real_ffmpeg_lut_intensity_blend`（0.5 強度 blend）在 macOS 與 gpu-host 都通過。
+- **filter 路徑沙箱**：`ffmpeg_runner` 的 filter path 驗證新增 `file=`／`input=`／`result=` 選項路徑（`lut3d`、`vidstabtransform`、`vidstabdetect`），所有 filter 內路徑仍必須解析在 `data_root` 內。
+
+### 2.6 cut 片段播放器（前端時間線）
+
+- `frontend/src/components/ClipPlayer.tsx`（`ClipPlayer` + pure `clipPlaybackWindow(edit, fallbackFrames, fps)`）嵌在 `LiveTimelinePage` 的時間線面板下方；選取任一片段即可看到範圍、來源長度與播放控制。mock 模式的 `TimelinePage` 也有對應的 mock 播放進度區塊（不發網路請求）。
+- 播放來源：`GET /api/v1/assets/{render_id}/content`（現有 admin assets 端點可解析 render row），由 `api.fetchAssetBlob(renderId, 'content')` 帶 `Authorization: Bearer` 取得 Blob，再以 `BlobUrlRegistry` 建 `blob:` URL 給 `<video>`；**token 不進 URL**，切換片段／unmount 時 `revokeObjectURL`。
+- 片段時間範圍：以 `timeline.clips[render_id]` 的 `trim_head_frames`／`trim_tail_frames`／`total_frames` 換算來源秒數 `startSec → endSec`（fps 與 timeline 同步），`playbackRate = clip.speed`（0.25–4；`ClipEditOut` 新增可選 `speed`／`preserve_pitch`）。metadata 載入後自動 seek 到 `startSec`；`timeupdate` 到 `min(endSec, 媒體長度)` 自動暫停並停在結尾；使用者拖曳超出範圍會被拉回；媒體比 trim 範圍短時在 UI 標示「媒體實際長度 …，播放將在 … 停止」。預覽為靜音 blob 播放，不影響交付輸出或 cut 版本。
+- E2E：`frontend/e2e/timeline.spec.ts` 新增 `previews a single cut clip inside its trimmed time window`（把 clip trim 設為 12 幀＝0.5s，驗證 blob 載入請求帶 Bearer、`<video>` 從 ≥0.45s 播放、在 fixture 1.5s 媒體結尾自動暫停、回到片段開頭）與 `clip player surfaces asset content errors`（404 顯示錯誤）；fixture 以 `frontend/e2e/fixtures/tiny.webm`（1.5s VP8，9,512 B）作 `/assets/{render_id}/content` 回應，`e2e/mock-api.ts` 新增 `r_ep07_01`／`r_ep07_02` render assets 與 binary response 支援。不需要新路由（`GET /assets/{asset_id}/content` 已在 `fixture-routes.json`）。
+
+### 2.7 assemble／resolve-export 與 ffmpeg 對照
 
 | 效果 | ffmpeg filter | 備註 |
 | --- | --- | --- |
@@ -120,26 +151,52 @@ delivery_template: "1080p"   # 或 4k / 9:16 / default；env: TELA_DELIVERY_TEMP
 | 速度 | `setpts`、`fps`、`atempo`／`asetrate` | 輸出幀數與時長同步調整 |
 | 水印／PiP | `-loop 1`、`scale2ref`、`overlay` | PiP 無聲；路徑受 sandbox |
 |  sharpen／調色 | `unsharp`、`eq` | 套在主畫面後、overlay 前 |
+| 影像穩定 | `vidstabdetect`（pass 1）+ `vidstabtransform`（pass 2） | 每 clip 一份 `.trf`；preflight 檢查 filter；bookend 不套 |
+| 3D LUT | `lut3d`（+ `split`/`blend` 當 intensity<1） | `.cube` 限 `data_root`；preflight 檢查檔案／filter |
 | 影片交付模板 | `scale`、`pad`／`crop`、`setsar`、`fps`、libx264 | 音訊 `-c:a copy`；模板＋字幕為單次 `-vf "<template>,ass=..."` |
 
 - `POST /episodes/{ep}/assemble` 回應新增 `effects`（`transitions[]` 含 `duration_sec`、`overlays[]`、`video_effects`、非 1x 的 `clip_speeds`）；`timeline.to_dict()`／`assemble_manifest.json` 也含 `transitions`／`overlays`／`video_effects`。
-- `GET /episodes/{ep}/resolve-export`（FCPXML／EDL）在有速度／轉場／overlay／video_effects 時採**明確的近似 hard-cut 1x 佈局**：維持順序不重疊 offsets、`effective_frames` 使用來源有效幀（trim 後、不套速度）、總幀數為順序來源幀總和；回應與 relink manifest 加 `export_layout="approximate_hard_cut_1x"`、`effects_not_exported: ["speed","transitions",...]`（只列實際有使用的類別）與 `warning` 文字；FCPXML 轉場節點／EDL dissolve 仍未輸出，NLE 內需自行重建特效。無特效的 cut 為 `export_layout="source_hard_cut"`、`effects_not_exported=[]`（與舊版輸出一致）。
+- **FCPXML 原生轉場匯出（新）**：當 `format=fcpxml`、cut 只有 `fade`／`dissolve` 轉場且沒有速度／overlay／video_effects／未支援轉場型別時，`build_export_context` 採 `export_layout="fcpxml_transitions"`：
+  - 主 clips 在 spine 以 butt-cut 排列，每個 outgoing 片段的 `duration` 減去其轉場重疊幀數（`configured_effective_frames` 保留原有效幀）；下一個 clip 的 `offset` 等於上一個 clip 結尾＝轉場起始；被減掉的尾部幀即 FCPXML transition 的 outgoing handle（`source_duration_frames - (start_frames + duration)` 必須 ≥ 轉場幀數）。
+  - 在 spine 的兩個 `asset-clip` 之間輸出 `<transition name="Cross Dissolve" offset="…" duration="…"><filter-video ref="rN" name="Cross Dissolve"/></transition>`，`resources` 加 `<effect id="rN" name="Cross Dissolve" uid="FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265"/>`（FCPXML 1.11；Resolve 手冊列 FCP X XML 支援 Cross Dissolve 匯入）。`fade`／`dissolve` 都映射到 Cross Dissolve；`fadeblack`／`fadewhite`／`wipe*`／`slide*`／`smooth*` 尚未映射。
+  - 回應新增/更新：`transition_export`（`mode="fcpxml_transition"`、`video_transitions_exported=true`、`count`、`audio_crossfades_exported=false`、`unsupported_types`、`note`）、`timeline.transitions[]`（`boundary_index`／`after_clip`／`before_clip`／`type`／`effect_name`／`effect_uid`／`offset_frames`／`duration_frames`）；relink manifest 與 export artifact metadata 同步；`validate_fcpxml` 增加 `transition_count_matches`／`transition_times_parse`／`transition_fields_match`／`transition_effects_resolve`／`transition_boundaries_match`／`transition_handles_fit` 檢查。
+  - **限制**：FCPXML 只表示 video cross dissolve；我們 timeline 的 `acrossfade`（音訊交叉淡化）在 FCPXML 沒有對應（音訊層是 hard cut；`audio_crossfades_exported=false`），NLE 內可自行加 audio crossfade。fadeblack/fadewhite/wipe/slide 等不強行套成 dissolve，仍走近似回退。
+- **近似回退（保留）**：FCPXML 其餘特效（速度／overlay／video_effects／未支援轉場）與 **EDL**（EDL dissolve 仍未做）採明確的近似 hard-cut 1x 佈局：維持順序不重疊 offsets、`effective_frames` 使用來源有效幀（trim 後、不套速度）、總幀數為順序來源幀總和；回應與 relink manifest 加 `export_layout="approximate_hard_cut_1x"`、`effects_not_exported: ["speed","transitions",...]`（只列實際有使用的類別）與 `warning` 文字；`transition_export.mode="approximate_hard_cut"` 並列 `unsupported_types`。無特效的 cut 為 `export_layout="source_hard_cut"`、`effects_not_exported=[]`（與舊版輸出一致）。
+- **在 DaVinci Resolve 補非支援特效的步驟**（文件化）：1) Import FCPXML → 檢查 timeline 上 Cross Dissolve 是否出現；2) 其他轉場（dip to colour／wipes）在 Edit page 的 Effects → Transitions 手動加在同一位址（Resolve FCP X XML 支援 Dip to Color Dissolve、Edge Wipe、Clock Wipe 等；本匯出只自動送 Cross Dissolve）；3) 速度：點選片段 → Change Clip Speed 依 cut 的 `clips[].speed`；4) overlays：把 watermark PNG／PiP 影片放上 V2 並用 Inspector 的 Transform／Opacity 對齊 `overlays[]` 的 position／width_pct／start/end；5) video_effects（sharpen／eq／LUT）在 Color page 或用 Fusion/OFX；6) 用 relink manifest／checksums 驗證媒體。
 - 其他影響：`approve` 會驗 timeline；`impact` 計算 clips 時使用新的 `duration_sec`；`subtitles` retime 已按速度與重疊調整。
 
 ## 3. 測試與冒煙
 
-- `backend/tests/test_delivery_templates.py`：模板目錄／別名（不再有 `source`/`original`）／32 倍數生成映射與 `auto_fit`、auto/pad/crop/stretch filter、1080p/4K/9:16 argv、`GET /delivery-templates`、未知模板與 `fps` 無模板 422、`Settings.delivery_template` 啟動驗證（非法值 ValidationError、別名正規化）、請求／回執參數不一致 409 `delivery_params_mismatch`（別名視為相同）、strict 下模板尺寸不符 409（含 `outputs` 雙變體）、fake runner 單次模板＋字幕燒錄（ASS 改寫與暫存清理）、adapt ASS PlayRes/字級/邊界單元測試、真實 ffmpeg 1080p（auto crop）／9:16（4:3 來源 auto pad）／4K（0.25s）輸出尺寸、**音訊 packet hash 與來源一致（copy 驗證）**、manifest/audit 模板欄位；libass 可用時另有真實單次模板＋燒錄測試。
-- `backend/tests/test_delivery_effects.py`：Clip 速度幾何、整數輸出幀驗證、Transition 重疊與 validation、xfade/atempo/asetrate（含 44.1k 修正順序）／overlay/unsharp filter 與 argv、PiP filter、字幕 retime（速度＋轉場）、cut API 效果 plan 與 invalid timeline、缺失 overlay preflight（`overlay_missing`）、overlay 路徑 sandbox／時間窗／x,y 邊界、純音檔 overlay preflight（`overlay_not_decodable` + `no_video_stream`）、真實 ffmpeg assemble（2 段 1s 素材：r1 2x 速度＋fade 轉場＋水印＋PiP＋sharpen/eq；另 44.1k 2x 變調測試音訊／視訊 1.0s 對齊）。
-- `backend/tests/test_delivery_resolve_export.py`：新增速度≠1＋轉場 cut 的 FCPXML／EDL 匯出測試：順序 offsets、來源幀範圍、`total_frames=180`、`export_layout=approximate_hard_cut_1x`、`effects_not_exported=["speed","transitions"]`、warning 與 relink manifest 一致。
-- 本機（macOS，ffmpeg 9.0.1（無 libass）、Python 3.15.2）：`ruff check . ../scripts/adapters` 0 issues、`compileall` OK、完整 `pytest -q` **1624 passed, 4 skipped in 198.38s**（4 skip 含 libass 單次模板燒錄測試與平台守衛）。真實 4K 手動冒煙：0.25s 160×120 素材 → 3840×2160、6 幀、832,503 bytes、0.25s。
-- Windows 主機（`127.0.0.1`）本次**未跑**（環境 SSH 回 `Permission denied (publickey,password,keyboard-interactive)`，無法在不動部署 app 的前提下遠端執行）；真機冒煙待有權限時以隔離 data root 重跑 `pytest tests/test_delivery_templates.py tests/test_delivery_effects.py`。
+- `backend/tests/test_delivery_templates.py`：模板目錄／別名（不再有 `source`/`original`）／32 倍數生成映射與 `auto_fit`、auto/pad/crop/stretch filter、1080p/4K/9:16 argv、`GET /delivery-templates`、未知模板與 `fps` 無模板 422、`Settings.delivery_template` 啟動驗證（非法值 ValidationError、別名正規化）、請求／回執參數不一致 409 `delivery_params_mismatch`（別名視為相同）、strict 下模板尺寸不符 409（含 `outputs` 雙變體）、fake runner 單次模板＋字幕燒錄（ASS 改寫與暫存清理）、adapt ASS PlayRes/字級/邊界單元測試、真實 ffmpeg 1080p（auto crop）／9:16（4:3 來源 auto pad）／4K（0.25s）輸出尺寸、**音訊 packet hash 與來源一致（copy 驗證）**、manifest/audit 模板欄位；libass 可用時另有真實單次模板＋燒錄測試；新增 `test_estimate_delivery_size_for_long_form_4k`（4K 120s／180s 估算：525 MB／787.5 MB 單一變體、1,050 MB／1,575 MB 兩變體）、`test_deliver_real_template_4k_duration_bitrate_and_size_validation`（2s 真實 4K 交付：3840×2160、48 幀、2.0s、平均碼率 2–45.5 Mbps、大小對估算 0.1–1.4 倍）與 opt-in `test_deliver_real_template_4k_long_form_optional`（設 `TELA_4K_LONG_SMOKE_SECONDS=120` 才跑，預設 skip）。
+- `backend/tests/test_delivery_effects.py`：Clip 速度幾何、整數輸出幀驗證、Transition 重疊與 validation、xfade/atempo/asetrate（含 44.1k 修正順序）／overlay/unsharp filter 與 argv、PiP filter、字幕 retime（速度＋轉場）、cut API 效果 plan 與 invalid timeline、缺失 overlay preflight（`overlay_missing`）、overlay 路徑 sandbox／時間窗／x,y 邊界、純音檔 overlay preflight（`overlay_not_decodable` + `no_video_stream`）、真實 ffmpeg assemble（2 段 1s 素材：r1 2x 速度＋fade 轉場＋水印＋PiP＋sharpen/eq；另 44.1k 2x 變調測試音訊／視訊 1.0s 對齊）；新增 stabilize／LUT 7 個測試：模型範圍與 filter 字串（含路徑 escaping）、filter graph（`vidstabtransform`／`lut3d`＋`split`/`blend`，缺 transform 檔回 TimelineError）、`build_stabilize_analysis_commands` argv、runner filter 路徑沙箱（`file/input/result=` 擋 data_root 外）、cut API plan／`probes.video_effects`／fake runner 執行（analysis 先於 concat）／`stabilize_filter_unavailable`（strict 422）／`lut_filter_unavailable`、LUT 路徑政策（data_root 外 `invalid_path`、非 `.cube` `invalid_timeline`、缺檔 `lut_missing`）、真實 ffmpeg LUT 0.5 強度 blend，以及真實 stabilize 條件測試（有 libvidstab 就真跑兩遍並檢查 `.trf`；沒有就驗證清楚 preflight 錯誤）。
+- `backend/tests/test_delivery_resolve_export.py`：速度≠1＋轉場 cut 的近似回退（`export_layout=approximate_hard_cut_1x`、`effects_not_exported=["speed","transitions"]`）；新增 `test_fcpxml_export_native_cross_dissolve_transitions`（3 clips、fade 12 + dissolve 6：`export_layout=fcpxml_transitions`、126 幀、offsets/durations、`<transition>`×2、`<effect>` Cross Dissolve、filter-video ref、handle 檢查、relink manifest、cached 重播、EDL 仍近似回退）與 `test_fcpxml_export_falls_back_for_unsupported_transition_types`（wipeleft → 近似回退、`unsupported_types=["wipeleft"]`、無 `<transition>`）。
+- 前端：`npm run build`（tsc＋vite）通過、`npm run smoke` 通過、`npx playwright test e2e/timeline.spec.ts` **7 passed**（含新增 2 個 clip player 測試）。
+- 本機（macOS，ffmpeg 9.0.1（無 libass／無 libvidstab）、Python 3.15.2）：`ruff check . ../scripts/adapters ../scripts/resolve` 0 issues、`compileall` OK、完整 `pytest -q` 見 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) §3.2（本次新增後於 §3.2 記錄最終數字；stabilize 真實測試在本機走 preflight 分支、LUT 真實測試通過）。
+- **Windows 主機（`gpu-host`／`127.0.0.1`）真機冒煙（2026-12-22，SSH 可用）**：在 `D:\tela-edit-leftovers-smoke-20261222-0635`（ASCII 暫存目錄，已清理）複製本分支 backend，使用 `<tela-root>\app\.venv\Scripts\python.exe`（Python 3.14.7、fastapi 0.168.3、pytest 9.2.0）＋ `<tela-root>\tools\ffmpeg\bin\ffmpeg.exe`（9.0-full_build，ffmpeg filters 有 `vidstabdetect`／`vidstabtransform`／`lut3d`／`xfade`／`unsharp`／`scale2ref`），`TMP/TEMP` 指向隔離目錄、`PYTHONDONTWRITEBYTECODE=1`，**未動 `<tela-root>\app` 部署檔、未用 8765／17860**：
+  - `pytest tests/test_delivery_effects.py tests/test_delivery_templates.py tests/test_delivery_ffmpeg_runner.py`（隔離 backend 複本）：全部通過（含真實 4K 2s、1080p、9:16、LUT blend、**真實 vidstab 兩遍**）。
+  - 另以獨立 `win_smoke.py`（FastAPI TestClient、獨立 data root、真實 ffmpeg）跑 2 段 1s 素材：`clips`: r1 2x 速度、r2 正常；`transitions`: fade 6 幀；`overlays`: watermark PNG（top_right 0.2、opacity 0.8）＋PiP（r2 bottom_left 0.25）；`video_effects`: sharpen 0.3／contrast 1.05／saturation 1.1；assemble `execute=true, strict=true` → `executed=true`、expected 30 幀／1.25s、實際 probe 30 幀／1.259s、輸出 35,268 B；再 `deliver`（`mode=strict`、`burn_in=false`、`include_stems=false`）分別 `template=1080p` 與 `template=vertical_1080`：`delivery_template.verified=true`、`full_subs`／`full_nosubs` 均為 1920×1080（978,053／978,055 B、30 幀、1.259s、~6.2 Mbps）與 1080×1920（406,014／405,901 B、30 幀、1.259s、~2.6 Mbps）。
+  - 隔離目錄已整棵刪除（`Test-Path` 回 `False`）；無常駐 uvicorn／無端口佔用（TestClient 進程內）。
 - CI：既有 `backend` job（ruff → compileall → pytest）會自動涵蓋新測試；測試在無 ffmpeg 時以 lavfi 真實渲染測試自動 skip，純 filter／argv／API 測試仍會執行。
+
+### 3.1 長片 4K 驗證與估算
+
+- **實測（macOS + gpu-host 都跑）**：2s 160×120 testsrc → 4K 模板（`-b:v 35M -maxrate 35M -bufsize 70M`）單一變體實際大小約 **7.38 MB、平均 ~29.5 Mbps**（詳見 test 斷言範圍 2–45.5 Mbps；`test_deliver_real_template_4k_duration_bitrate_and_size_validation` 驗證 3840×2160、48 幀、2.0s、audio copy、size 對估算 0.1–1.4 倍）；0.25s 短冒煙仍保留（6 幀、832,503 B）。
+- **估算器**：`app/delivery/templates.py::estimate_delivery_size(template, seconds)`（`parse_bitrate_bps` 解析 `35M` 等）以模板 video bitrate 估 video bitstream 大小（不含 container overhead／copied audio），並計 `full_subs`＋`full_nosubs` 兩變體：
+
+| 模板 | 目標 video bitrate | 60s 單變體 | 120s（2 分）單變體 | 180s（3 分）單變體 | 120s 兩變體 | 180s 兩變體 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `1080p`／`vertical_1080` | 8 Mbps | 60 MB | 120 MB | 180 MB | 240 MB | 360 MB |
+| `4k` | 35 Mbps | 262.5 MB | **525 MB**（500.7 MiB） | **787.5 MB** | **1,050 MB** | **1,575 MB** |
+| `default` | CRF 18（無目標 bitrate） | 不估 | 不估 | 不估 | 不估 | 不估 |
+
+- **長片真渲**：`test_deliver_real_template_4k_long_form_optional` 預設 skip；要真跑 2–3 分鐘 4K 時在隔離 data root／磁碟空間充足環境設 `TELA_4K_LONG_SMOKE_SECONDS=120`（或 180）跑該測試，會驗證 3840×2160、timeline 幀數 ±12、video/audio 時長 ±1s、平均碼率 1–45.5 Mbps、大小 0.1–1.4×估算，以及兩變體完整輸出。**本次未真跑 120s／180s 4K 長片**（避免長時間佔用與 ~1–1.6 GB 磁碟；以 2s 4K 實測＋估算表＋opt-in 測試補足）。
 
 ## 4. 已知限制
 
-1. 4K 自動測試只用 0.25s 短素材；長片 4K 編碼時間／碼率驗收未在主機量測。
-2. 轉場只支援主 clips 邊界，不支援 intro/outro 之間的 xfade；resolve-export 以近似 hard-cut 1x 匯出（`effects_not_exported` 明示），不輸出 FCPXML transition／EDL dissolve。
-3. 影像穩定（vidstab）、LUT、逐片段調色、PiP 音訊混音、旋轉／裁切自訂、cut 片段播放器前端未做；`fit=crop` 跨比例（如 16:9→9:16）時字幕已改寫到目標 PlayRes 並單次燒錄，但原有換行寬度未重排，長句可能偏窄或溢出，建議交付前檢查或縮短行長。
+1. 4K 自動測試預設以 2s 素材驗證碼率／時長／大小；120s／180s 長片真渲是 opt-in 測試（`TELA_4K_LONG_SMOKE_SECONDS`），本次未執行；估算表基於目標 bitrate，複雜畫面與 container overhead 會有偏差。
+2. 轉場只支援主 clips 邊界，不支援 intro/outro 之間的 xfade；FCPXML 只原生匯出 `fade`／`dissolve` → Cross Dissolve（video；audio acrossfade 不匯出），其他轉場型別與 EDL dissolve 仍以近似 hard-cut 1x 回退並標 `effects_not_exported`／`transition_export.unsupported_types`；FCPXML Cross Dissolve 尚未在 DaVinci Resolve 真機重新匯入驗證（結構由 validator 檢查，Resolve 手冊列為支援）。
+3. 影像穩定只在主 clips 套用（bookend intro/outro 不套），且需要 ffmpeg 有 `vidstabdetect`／`vidstabtransform`（本機 macOS ffmpeg 9.0.1 無；gpu-host ffmpeg 9.0-full_build 有並真跑通過）；LUT 只支援 3D `.cube`，`intensity<1` 用 split/blend（多一層 filter）；逐片段調色、PiP 音訊混音、旋轉／裁切自訂仍不做；`fit=crop` 跨比例（如 16:9→9:16）時字幕已改寫到目標 PlayRes 並單次燒錄，但原有換行寬度未重排，長句可能偏窄或溢出，建議交付前檢查或縮短行長。
 4. 模板轉換是單次 libx264 重編碼；`default` 模板會重編成 1376×768，若只想原樣交付請不指定模板（`template=null`）。
 5. 刪除 overlay／模板檔案的內容定址清理仍沿用既有 artifact 生命週期，無自動清理；bookend 路徑的舊有 sandbox 限制未改（overlay 已限制在 `data_root`）。
 6. `scale2ref` 在 ffmpeg 9.0.1 可用但新版標記 deprecated；gpu-host ffmpeg 版本需確認，必要時改用新版 `scale` 相對寬度語法。
+7. cut 片段播放器以 `GET /assets/{render_id}/content` 取整個 render 檔案成 blob URL（靜音、無縮圖／檔名 metadata、無 HLS/range streaming；大檔會整檔下載後才可播放），播放範圍靠 `<video>.currentTime` 在 trim 窗內 seek／停止；mock 模式只模擬進度；播放器不影響交付輸出。

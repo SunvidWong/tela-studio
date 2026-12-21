@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -25,9 +26,11 @@ from app.delivery.templates import (
     TEMPLATES,
     TemplateError,
     build_template_command,
+    estimate_delivery_size,
     generation_mapping,
     get_template,
     list_templates,
+    parse_bitrate_bps,
     resolve_delivery_template,
     resolve_template_fit,
     template_video_filter,
@@ -534,3 +537,121 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello
     padded_values = padded_style.split(":", 1)[1].strip().split(",")
     assert padded_values[2] == "33"  # 42 * 1080/1376
     assert "PlayResX: 1080" in padded and "PlayResY: 1920" in padded
+
+
+def test_estimate_delivery_size_for_long_form_4k():
+    assert parse_bitrate_bps("35M") == 35_000_000
+    assert parse_bitrate_bps("8M") == 8_000_000
+    assert parse_bitrate_bps("500k") == 500_000
+    assert parse_bitrate_bps(None) is None
+    assert parse_bitrate_bps("not-a-rate") is None
+
+    est = estimate_delivery_size("4k", 120)
+    assert est["estimated"] is True
+    assert est["video_bitrate_mbps"] == 35.0
+    assert est["estimated_video_bytes"] == int(35_000_000 * 120 / 8) == 525_000_000
+    assert est["estimated_video_mb"] == 525.0
+    assert est["estimated_video_mib"] == 500.7
+    assert est["two_outputs_bytes"] == 1_050_000_000
+    assert est["two_outputs_mb"] == 1050.0
+
+    est_180 = estimate_delivery_size("4k", 180)
+    assert est_180["estimated_video_mb"] == 787.5
+    assert est_180["two_outputs_mb"] == 1575.0
+    assert estimate_delivery_size("1080p", 120)["estimated_video_mb"] == 120.0
+    assert estimate_delivery_size("vertical_1080", 120)["estimated_video_mb"] == 120.0
+
+    default_est = estimate_delivery_size("default", 120)
+    assert default_est["estimated"] is False
+    assert default_est["video_bitrate_bps"] is None
+    with pytest.raises(TemplateError):
+        estimate_delivery_size("4k", 0)
+    with pytest.raises(TemplateError):
+        estimate_delivery_size(None, 120)
+
+
+def test_deliver_real_template_4k_duration_bitrate_and_size_validation(dclient):
+    cut = _prepare_short_ready(dclient, seconds=2.0, size="160x120")
+    response = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={
+            "cut_id": cut["id"],
+            "burn_in": False,
+            "include_stems": False,
+            "template": "4k",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["video"]["real"] is True
+    template_info = body["delivery_template"]
+    assert template_info["requested"] == "4k"
+    assert template_info["verified"] is True
+    assert template_info["actual"]["width"] == 3840
+    assert template_info["actual"]["height"] == 2160
+    assert template_info["audio"] == "copy"
+
+    estimate = estimate_delivery_size("4k", 2.0)
+    for key in ("full_subs", "full_nosubs"):
+        path = body["deliverables"][key]["path"]
+        probe = probe_media(path)
+        assert probe["ok"] and probe["has_video"] and probe["has_audio"]
+        assert probe["video"]["width"] == 3840
+        assert probe["video"]["height"] == 2160
+        assert probe["duration_sec"] == pytest.approx(2.0, abs=0.25)
+        assert probe["video"]["duration_sec"] == pytest.approx(2.0, abs=0.25)
+        assert probe["audio"]["duration_sec"] == pytest.approx(2.0, abs=0.25)
+        assert abs((probe["frame_count"] or 0) - 48) <= 3
+        size_bytes = Path(path).stat().st_size
+        avg_mbps = size_bytes * 8 / probe["duration_sec"] / 1_000_000
+        # 4k template target is 35 Mbps (maxrate 35M); synthetic testsrc may
+        # undershoot, but must never exceed maxrate + container/audio overhead.
+        assert 2.0 <= avg_mbps <= 35.0 * 1.3, avg_mbps
+        # Actual file size tracks the target-bitrate estimate within a sane band.
+        assert 0.1 * estimate["estimated_video_bytes"] <= size_bytes <= 1.4 * estimate["estimated_video_bytes"]
+        assert probe["bit_rate"] is None or probe["bit_rate"] <= int(35_000_000 * 1.5)
+
+
+def test_deliver_real_template_4k_long_form_optional(dclient):
+    """Opt-in long-form 4K check: set TELA_4K_LONG_SMOKE_SECONDS=120 (or 180).
+
+    Not run in the normal suite (a real 2–3 minute 4K encode takes minutes and
+    writes ~0.5–1.6 GB for full_subs + full_nosubs).
+    """
+
+    raw = os.environ.get("TELA_4K_LONG_SMOKE_SECONDS", "").strip()
+    try:
+        seconds = float(raw) if raw else 0.0
+    except ValueError:
+        seconds = 0.0
+    if seconds < 30:
+        pytest.skip("set TELA_4K_LONG_SMOKE_SECONDS (e.g. 120) to run long-form 4K validation")
+    cut = _prepare_short_ready(dclient, seconds=seconds, size="160x120")
+    response = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={
+            "cut_id": cut["id"],
+            "burn_in": False,
+            "include_stems": False,
+            "template": "4k",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["delivery_template"]["verified"] is True
+    estimate = estimate_delivery_size("4k", seconds)
+    expected_frames = round(seconds * 24)
+    for key in ("full_subs", "full_nosubs"):
+        path = body["deliverables"][key]["path"]
+        probe = probe_media(path)
+        assert probe["ok"] and probe["has_video"] and probe["has_audio"]
+        assert probe["video"]["width"] == 3840
+        assert probe["video"]["height"] == 2160
+        assert probe["duration_sec"] == pytest.approx(seconds, abs=1.0)
+        assert probe["video"]["duration_sec"] == pytest.approx(seconds, abs=1.0)
+        assert probe["audio"]["duration_sec"] == pytest.approx(seconds, abs=1.0)
+        assert abs((probe["frame_count"] or 0) - expected_frames) <= 12
+        size_bytes = Path(path).stat().st_size
+        avg_mbps = size_bytes * 8 / probe["duration_sec"] / 1_000_000
+        assert 1.0 <= avg_mbps <= 35.0 * 1.3, avg_mbps
+        assert 0.1 * estimate["estimated_video_bytes"] <= size_bytes <= 1.4 * estimate["estimated_video_bytes"]

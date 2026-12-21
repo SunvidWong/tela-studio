@@ -410,3 +410,164 @@ def test_validation_functions_reject_malformed_text():
     failed = {check["name"] for check in edl["checks"] if not check["passed"]}
     assert "fcm_non_drop_frame" in failed
     assert "event_count_matches" in failed
+
+
+def test_fcpxml_export_native_cross_dissolve_transitions(dclient):
+    for rid in ("r1", "r2", "r3"):
+        seed_render(dclient, rid, path=make_file(dclient, f"clips/{rid}.mp4", f"{rid}-bytes"))
+    create_approved_cut(
+        dclient,
+        ("r1", "r2", "r3"),
+        tracks=[],
+        clips=[
+            {"render_id": "r1", "total_frames": 48},
+            {"render_id": "r2", "total_frames": 48},
+            {"render_id": "r3", "total_frames": 48},
+        ],
+        transitions=[
+            {"type": "fade", "duration_frames": 12},
+            {"type": "dissolve", "duration_frames": 6},
+        ],
+    )
+    response = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "fcpxml"}
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["export_layout"] == "fcpxml_transitions"
+    assert body["effects_not_exported"] == []
+    assert body["warning"] is None
+    transition_export = body["transition_export"]
+    assert transition_export["mode"] == "fcpxml_transition"
+    assert transition_export["video_transitions_exported"] is True
+    assert transition_export["count"] == 2
+    assert transition_export["audio_crossfades_exported"] is False
+    assert transition_export["unsupported_types"] == []
+    # 48 + 48 + 48 - 12 - 6 = 126 frames = 5.25s.
+    assert body["timeline"]["total_frames"] == 126
+    assert body["timeline"]["total_duration_sec"] == pytest.approx(5.25)
+    clips = body["timeline"]["clips"]
+    assert [item["offset_frames"] for item in clips] == [0, 36, 78]
+    assert [item["effective_frames"] for item in clips] == [36, 42, 48]
+    transitions = body["timeline"]["transitions"]
+    assert [item["offset_frames"] for item in transitions] == [36, 78]
+    assert [item["duration_frames"] for item in transitions] == [12, 6]
+    assert [item["after_clip"] for item in transitions] == ["r1", "r2"]
+    assert [item["before_clip"] for item in transitions] == ["r2", "r3"]
+    assert all(item["effect_name"] == "Cross Dissolve" for item in transitions)
+
+    validation = body["validation"]
+    assert validation["passed"] is True
+    checks = {check["name"]: check["passed"] for check in validation["checks"]}
+    for name in (
+        "transition_count_matches",
+        "transition_times_parse",
+        "transition_fields_match",
+        "transition_effects_resolve",
+        "transition_boundaries_match",
+        "transition_handles_fit",
+    ):
+        assert checks[name] is True, name
+
+    root = ET.fromstring(body["content"])
+    effects = root.findall("./resources/effect")
+    assert len(effects) == 1
+    effect = effects[0]
+    assert effect.get("name") == "Cross Dissolve"
+    assert effect.get("uid") == "FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265"
+    sequence = root.find("./library/event/project/sequence")
+    assert sequence.get("duration") == "126/24s"
+    spine = sequence.find("spine")
+    children = list(spine)
+    assert [child.tag for child in children] == [
+        "asset-clip",
+        "transition",
+        "asset-clip",
+        "transition",
+        "asset-clip",
+    ]
+    main_clips = spine.findall("asset-clip")
+    assert [clip.get("offset") for clip in main_clips] == [
+        "0s",
+        "36/24s",
+        "78/24s",
+    ]
+    assert [clip.get("duration") for clip in main_clips] == [
+        "36/24s",
+        "42/24s",
+        "48/24s",
+    ]
+    assert [clip.get("start") for clip in main_clips] == ["0s", "0s", "0s"]
+    xml_transitions = spine.findall("transition")
+    assert [item.get("name") for item in xml_transitions] == [
+        "Cross Dissolve",
+        "Cross Dissolve",
+    ]
+    assert [item.get("offset") for item in xml_transitions] == [
+        "36/24s",
+        "78/24s",
+    ]
+    assert [item.get("duration") for item in xml_transitions] == ["12/24s", "6/24s"]
+    for item in xml_transitions:
+        filter_video = item.find("filter-video")
+        assert filter_video is not None
+        assert filter_video.get("ref") == effect.get("id")
+        assert filter_video.get("name") == "Cross Dissolve"
+
+    relink_doc = json.loads(Path(body["relink"]["path"]).read_text(encoding="utf8"))
+    assert relink_doc["export_layout"] == "fcpxml_transitions"
+    assert relink_doc["transition_export"]["count"] == 2
+
+    cached = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "fcpxml"}
+    )
+    assert cached.status_code == 200, cached.text
+    cached_body = cached.json()
+    assert cached_body["cached"] is True
+    assert cached_body["export_layout"] == "fcpxml_transitions"
+    assert cached_body["validation"]["passed"] is True
+
+    # EDL keeps the truthful approximate hard-cut 1x fallback (no dissolve export).
+    edl = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "edl"}
+    )
+    assert edl.status_code == 200, edl.text
+    edl_body = edl.json()
+    assert edl_body["export_layout"] == "approximate_hard_cut_1x"
+    assert edl_body["effects_not_exported"] == ["transitions"]
+    assert edl_body["timeline"]["total_frames"] == 144
+    assert "transitions" in edl_body["warning"]
+    assert edl_body["validation"]["passed"] is True
+
+
+def test_fcpxml_export_falls_back_for_unsupported_transition_types(dclient):
+    for rid in ("r1", "r2"):
+        seed_render(dclient, rid, path=make_file(dclient, f"clips/{rid}.mp4", f"{rid}-bytes"))
+    create_approved_cut(
+        dclient,
+        ("r1", "r2"),
+        tracks=[],
+        clips=[
+            {"render_id": "r1", "total_frames": 48},
+            {"render_id": "r2", "total_frames": 48},
+        ],
+        transitions=[{"type": "wipeleft", "duration_frames": 12}],
+    )
+    response = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "fcpxml"}
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["export_layout"] == "approximate_hard_cut_1x"
+    assert body["effects_not_exported"] == ["transitions"]
+    assert body["warning"] and "transitions" in body["warning"]
+    transition_export = body["transition_export"]
+    assert transition_export["mode"] == "approximate_hard_cut"
+    assert transition_export["video_transitions_exported"] is False
+    assert transition_export["count"] == 0
+    assert transition_export["unsupported_types"] == ["wipeleft"]
+    assert body["timeline"]["total_frames"] == 96
+    root = ET.fromstring(body["content"])
+    assert root.findall(".//transition") == []
+    assert root.findall("./resources/effect") == []
+    assert body["validation"]["passed"] is True

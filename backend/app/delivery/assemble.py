@@ -27,6 +27,7 @@ from ..audio.timeline import (
     TimelineError,
     build_concat_filter,
     build_ffmpeg_concat_command,
+    build_stabilize_analysis_commands,
 )
 from ..core.errors import Error
 from .assemble_tracks import required_tracks_for
@@ -337,6 +338,96 @@ def _preflight_media(
     return issues, probes
 
 
+def _runner_supports_filter(runner, name: str) -> bool:
+    if runner is None:
+        return False
+    if hasattr(runner, "supports_filter"):
+        try:
+            return bool(runner.supports_filter(name))
+        except Exception:  # pragma: no cover - injected fake
+            pass
+    if hasattr(runner, "capabilities"):
+        try:
+            caps = runner.capabilities() or {}
+        except Exception:  # pragma: no cover - injected fake
+            caps = {}
+        filters = set(caps.get("filters") or ())
+        if caps.get("filters_known") and name in filters:
+            return True
+    return False
+
+
+def _preflight_video_effects(runner, timeline) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Check LUT file / ffmpeg filter availability for stabilisation and LUTs."""
+
+    issues: list[dict[str, Any]] = []
+    info: dict[str, Any] = {"stabilize": None, "lut": None}
+    effects = timeline.video_effects
+    if effects is None:
+        return issues, info
+    if effects.lut is not None:
+        lut = effects.lut
+        exists = Path(lut.path).is_file()
+        lut_probe: dict[str, Any] = {
+            "path": lut.path,
+            "exists": exists,
+            "interp": lut.interp,
+            "intensity": lut.intensity,
+            "filter_available": None,
+        }
+        if runner is not None and exists:
+            lut_probe["filter_available"] = _runner_supports_filter(runner, "lut3d")
+            if not lut_probe["filter_available"]:
+                issues.append(
+                    {
+                        "code": "lut_filter_unavailable",
+                        "path": lut.path,
+                        "missing_filters": ["lut3d"],
+                        "message": "ffmpeg build lacks the lut3d filter required by video_effects.lut",
+                    }
+                )
+        if not exists:
+            issues.append(
+                {
+                    "code": "lut_missing",
+                    "path": lut.path,
+                    "message": "LUT file not found (must be a .cube file inside data_root)",
+                }
+            )
+        info["lut"] = lut_probe
+    if effects.stabilize is not None:
+        stabilize = effects.stabilize
+        stab_probe: dict[str, Any] = {
+            "config": stabilize.to_dict(),
+            "filters": {},
+        }
+        if runner is not None:
+            missing: list[str] = []
+            for name in ("vidstabdetect", "vidstabtransform"):
+                ok = _runner_supports_filter(runner, name)
+                stab_probe["filters"][name] = ok
+                if not ok:
+                    missing.append(name)
+            if missing:
+                issues.append(
+                    {
+                        "code": "stabilize_filter_unavailable",
+                        "missing_filters": missing,
+                        "message": (
+                            "ffmpeg build lacks vid.stab filters required by "
+                            "video_effects.stabilize"
+                        ),
+                        "hint": (
+                            "install an ffmpeg built with --enable-libvidstab "
+                            "(provides vidstabdetect/vidstabtransform) or remove "
+                            "video_effects.stabilize"
+                        ),
+                    }
+                )
+        info["stabilize"] = stab_probe
+    return issues, info
+
+
 def _verify_render_outputs(
     runner,
     final_output: Path,
@@ -462,12 +553,42 @@ def create_assemble_plan(
     expected_duration = float(timeline.total_duration_sec)
     expected_frames = round(expected_duration * float(timeline.fps or 24.0))
 
+    stabilize_commands: list[list[str]] = []
+    stabilize_transforms: dict[str, str] | None = None
+    stabilize_plan: dict[str, Any] | None = None
+    stabilize_effect = (
+        timeline.video_effects.stabilize if timeline.video_effects else None
+    )
+    if stabilize_effect is not None:
+        stabilize_transforms = {
+            clip.render_id: str(
+                (workspace / f"stabilize_{safe_segment(clip.render_id)}.trf").resolve()
+            )
+            for clip in timeline.clips
+        }
+        stabilize_plan = {
+            "enabled": True,
+            "config": stabilize_effect.to_dict(),
+            "transforms": stabilize_transforms,
+            "analysis_commands": [],
+        }
     try:
-        concat_filter = build_concat_filter(timeline)
+        if stabilize_effect is not None:
+            stabilize_commands = build_stabilize_analysis_commands(
+                timeline,
+                stabilize_transforms or {},
+                allowed_roots=[str(data_root)],
+            )
+            assert stabilize_plan is not None
+            stabilize_plan["analysis_commands"] = stabilize_commands
+        concat_filter = build_concat_filter(
+            timeline, stabilize_transforms=stabilize_transforms
+        )
         concat_argv = build_ffmpeg_concat_command(
             timeline,
             str(concat_output),
             allowed_roots=[str(data_root)],
+            stabilize_transforms=stabilize_transforms,
         )
     except (TimelineError, PathPolicyError) as exc:
         raise Error("invalid_timeline", 422, detail=str(exc)) from exc
@@ -480,7 +601,7 @@ def create_assemble_plan(
     mix_dict = None
     mux_command = None
     warnings: list[str] = []
-    commands: list[list[str]] = [concat_argv]
+    commands: list[list[str]] = [*stabilize_commands, concat_argv]
     mix_output = (workspace / "audio" / "final_mix.m4a").resolve()
     stems_dir = (workspace / "audio" / "stems").resolve()
     if tracks:
@@ -589,6 +710,9 @@ def create_assemble_plan(
         )
         execution["probes"] = probes
         issues.extend(media_issues)
+        effect_issues, effect_probe = _preflight_video_effects(runner, timeline)
+        probes["video_effects"] = effect_probe
+        issues.extend(effect_issues)
         # 2) ffmpeg/ffprobe availability comes after media problems so the first
         #    reason is stable across environments (clip_missing before
         #    ffmpeg_unavailable).
@@ -761,6 +885,7 @@ def create_assemble_plan(
         "ffmpeg": commands,
         "timeline": timeline.to_dict(),
         "effects": _effects_summary(timeline),
+        "stabilize": stabilize_plan,
         "tracks": resolved_tracks,
         "warnings": warnings,
         "execution": execution,
@@ -798,6 +923,7 @@ def create_assemble_plan(
             "audio_policy": policy,
             "timeline": timeline.to_dict(),
             "effects": _effects_summary(timeline),
+            "stabilize": stabilize_plan,
             "placements": [placement.to_dict() for placement in timeline.placements()],
             "clips": clip_infos,
             "tracks": resolved_tracks,
@@ -965,6 +1091,7 @@ def create_assemble_plan(
         "empty_tracks": len(tracks) == 0,
         "timeline": timeline.to_dict(),
         "effects": _effects_summary(timeline),
+        "stabilize": stabilize_plan,
         "placements": [placement.to_dict() for placement in timeline.placements()],
         "clips": clip_infos,
         "output": {
@@ -985,6 +1112,8 @@ def create_assemble_plan(
             "stem_commands": stem_commands,
             "mux_command": mux_command,
             "commands": commands,
+            "stabilize_commands": stabilize_commands,
+            "stabilize": stabilize_plan,
             "warnings": warnings,
             "execute_requested": execute_requested,
             "expected_frames": expected_frames,

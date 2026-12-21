@@ -98,6 +98,9 @@ HARD_MEDIA_CODES = {
     "assemble_failed_verification",
     "overlay_missing",
     "overlay_not_decodable",
+    "lut_missing",
+    "lut_filter_unavailable",
+    "stabilize_filter_unavailable",
 }
 
 

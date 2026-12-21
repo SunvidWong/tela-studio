@@ -18,6 +18,7 @@ type Json = Record<string, any>;
 const fixtureSamples = JSON.parse(
   readFileSync(new URL('./fixture-samples.json', import.meta.url), 'utf8'),
 ) as Record<string, any>;
+const tinyWebm = readFileSync(new URL('./fixtures/tiny.webm', import.meta.url));
 
 function cloneFixture<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -43,6 +44,7 @@ interface ApiResult {
   status?: number;
   body?: unknown;
   text?: string;
+  buffer?: Buffer;
   contentType?: string;
   headers?: Record<string, string>;
 }
@@ -1726,6 +1728,15 @@ export class MockTelaApi {
 
   private async fulfill(route: Route, result: ApiResult): Promise<void> {
     const headers: Record<string, string> = { ...(result.headers ?? {}) };
+    if (result.buffer !== undefined) {
+      headers['Content-Type'] = result.contentType ?? 'application/octet-stream';
+      await route.fulfill({
+        status: result.status ?? 200,
+        headers,
+        body: result.buffer,
+      });
+      return;
+    }
     let payload: string;
     if (result.text !== undefined) {
       payload = result.text;
@@ -4080,7 +4091,28 @@ export class MockTelaApi {
             ...(next !== '' ? { 'X-Next-Offset': String(next) } : {}),
           });
         }
-        const found = this.assets.find((a) => a.id === seg[1]);
+        const found =
+          this.assets.find((a) => a.id === seg[1]) ??
+          (seg[1] === 'r_ep07_01' || seg[1] === 'r_ep07_02'
+            ? {
+                id: seg[1],
+                kind: 'render',
+                type: 'video',
+                render_type: 'video',
+                version: 1,
+                status: 'succeeded',
+                stale: false,
+                series_id: 'ollie',
+                episode_id: 'EP07',
+                shot_id: seg[1] === 'r_ep07_01' ? 'EP07-01' : 'EP07-02',
+                path: `projects/ollie/episodes/EP07/renders/${seg[1]}.mp4`,
+                content_url: `/api/v1/assets/${seg[1]}/content`,
+                thumb_url: `/api/v1/assets/${seg[1]}/thumb`,
+                metadata: {},
+                created_at: T,
+                updated_at: T,
+              }
+            : undefined);
         if (!found) return apiError(404, 'not_found', `找不到 asset ${seg[1]}`);
         if (seg[2] === 'thumb' && method === 'GET') {
           return {
@@ -4090,6 +4122,13 @@ export class MockTelaApi {
           };
         }
         if (seg[2] === 'content' && method === 'GET') {
+          if (found.kind === 'render' && found.type === 'video') {
+            return {
+              status: 200,
+              buffer: tinyWebm,
+              contentType: 'video/webm',
+            };
+          }
           return text(`fixture content ${found.id}`);
         }
         return json(found);

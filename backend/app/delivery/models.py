@@ -118,6 +118,42 @@ class OverlayInput(BaseModel):
         return self.model_dump(exclude_none=True)
 
 
+class StabilizeInput(BaseModel):
+    """Two-pass vid.stab stabilisation parameters (optionally configurable)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    shakiness: int = Field(default=5, ge=1, le=10)
+    accuracy: int = Field(default=15, ge=1, le=15)
+    stepsize: int = Field(default=6, ge=1, le=32)
+    mincontrast: float = Field(default=0.25, ge=0.0, le=1.0)
+    smoothing: int = Field(default=10, ge=0, le=100)
+    optzoom: int = Field(default=1, ge=0, le=2)
+    zoom: int = Field(default=0, ge=-100, le=100)
+    crop: Literal["keep", "black"] = "keep"
+    maxshift: int | None = Field(default=None, ge=1, le=4096)
+    maxangle: float | None = Field(default=None, ge=0.0, le=10.0)
+    interpol: Literal["bilinear", "bicubic"] = "bilinear"
+
+    def to_timeline_dict(self) -> dict[str, Any]:
+        return self.model_dump(exclude_none=True)
+
+
+class LutInput(BaseModel):
+    """3D LUT (``.cube``) look applied with ffmpeg ``lut3d``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    path: str = Field(min_length=1, max_length=1024)
+    interp: Literal["nearest", "trilinear", "tetrahedral", "pyramid", "prism"] = (
+        "tetrahedral"
+    )
+    intensity: float = Field(default=1.0, gt=0.0, le=1.0)
+
+    def to_timeline_dict(self) -> dict[str, Any]:
+        return self.model_dump()
+
+
 class VideoEffectsInput(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -126,6 +162,8 @@ class VideoEffectsInput(BaseModel):
     contrast: float = Field(default=1.0, ge=0.1, le=3.0)
     saturation: float = Field(default=1.0, ge=0.0, le=3.0)
     gamma: float = Field(default=1.0, ge=0.1, le=10.0)
+    stabilize: StabilizeInput | None = None
+    lut: LutInput | None = None
 
     def to_timeline_dict(self) -> dict[str, Any]:
         return self.model_dump()

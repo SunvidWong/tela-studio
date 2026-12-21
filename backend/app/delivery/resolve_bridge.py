@@ -238,7 +238,7 @@ def resolve_bridge_status(
     public = {
         "status": status,
         "note": note,
-        "script": str(BRIDGE_SCRIPT_RELATIVE),
+        "script": BRIDGE_SCRIPT_RELATIVE.as_posix(),
         "installed": install_dir is not None,
     }
     if not detailed:

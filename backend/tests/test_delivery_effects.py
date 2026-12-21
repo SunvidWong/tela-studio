@@ -23,7 +23,9 @@ from test_delivery_support import (
 
 from app.audio.timeline import (
     Clip,
+    LutEffect,
     Overlay,
+    StabilizeEffect,
     SubtitleCue,
     Timeline,
     TimelineError,
@@ -31,6 +33,7 @@ from app.audio.timeline import (
     VideoEffects,
     build_concat_filter,
     build_ffmpeg_concat_command,
+    build_stabilize_analysis_commands,
     retime_subtitles,
 )
 
@@ -664,3 +667,441 @@ def test_overlay_audio_only_file_fails_preflight(dclient):
     reasons = body["execution"]["reasons"]
     assert reasons[0]["code"] == "overlay_not_decodable"
     assert "no_video_stream" in reasons[0]["reasons"]
+
+
+# ---------------------------------------------------------------------------
+# vid.stab stabilisation + 3D LUT (video_effects.stabilize / video_effects.lut)
+# ---------------------------------------------------------------------------
+
+
+def _write_cube(path: Path) -> str:
+    lines = ["LUT_3D_SIZE 2"]
+    for b in (0, 1):
+        for g in (0, 1):
+            for r in (0, 1):
+                lines.append(f"{b} {g} {r}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf8")
+    return str(path)
+
+
+def _esc(path) -> str:
+    return str(path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
+def test_stabilize_and_lut_model_validation_and_filters(tmp_path):
+    stab = StabilizeEffect(
+        shakiness=7,
+        accuracy=9,
+        stepsize=4,
+        mincontrast=0.4,
+        smoothing=20,
+        optzoom=2,
+        zoom=5,
+        crop="black",
+        maxshift=48,
+        maxangle=0.05,
+        interpol="bicubic",
+    )
+    assert StabilizeEffect.from_dict(stab.to_dict()) == stab
+    trf = tmp_path / "pass one.trf"
+    detect = stab.detect_filter(str(trf))
+    assert detect.startswith(
+        "vidstabdetect=shakiness=7:accuracy=9:stepsize=4:mincontrast=0.4"
+    )
+    assert f"result='{_esc(trf)}'" in detect and ":show=0" in detect
+    transform = stab.transform_filter(str(trf))
+    assert transform.startswith(f"vidstabtransform=input='{_esc(trf)}'")
+    assert (
+        "smoothing=20:optzoom=2:zoom=5:crop=black:interpol=bicubic"
+        ":maxshift=48:maxangle=0.05"
+    ) in transform
+
+    for kwargs in (
+        {"shakiness": 0},
+        {"shakiness": 11},
+        {"accuracy": 16},
+        {"stepsize": 0},
+        {"mincontrast": 1.5},
+        {"smoothing": -1},
+        {"optzoom": 3},
+        {"zoom": 101},
+        {"crop": "fill"},
+        {"maxshift": 0},
+        {"maxangle": -0.1},
+        {"interpol": "lanczos"},
+    ):
+        with pytest.raises(TimelineError):
+            StabilizeEffect(**kwargs)
+
+    cube = _write_cube(tmp_path / "looks" / "teal-orange.cube")
+    lut = LutEffect(path=cube, interp="trilinear", intensity=0.5)
+    assert LutEffect.from_dict(lut.to_dict()) == lut
+    assert lut.filter_str() == f"lut3d=file='{_esc(cube)}':interp=trilinear"
+    for kwargs in (
+        {"path": str(tmp_path / "looks" / "teal.cube.png")},
+        {"path": ""},
+        {"interp": "bicubic"},
+        {"intensity": 0.0},
+        {"intensity": 1.5},
+    ):
+        with pytest.raises(TimelineError):
+            LutEffect(**kwargs)
+
+    effects = VideoEffects(
+        sharpen=0.2,
+        stabilize=stab,
+        lut=LutEffect(path=cube, intensity=1.0),
+    )
+    assert VideoEffects.from_dict(effects.to_dict()) == effects
+    assert not effects.is_noop
+    assert VideoEffects().is_noop
+    # Full-strength LUT is a plain linear filter; partial strength is handled by the graph.
+    assert effects.filter_str().endswith(
+        f"lut3d=file='{_esc(cube)}':interp=tetrahedral"
+    )
+    partial = VideoEffects(sharpen=0.2, lut=lut)
+    assert "lut3d" not in partial.filter_str()
+    assert partial.base_filter_str() == "unsharp=5:5:0.2:5:5:0"
+
+
+def test_stabilize_and_lut_filter_graph_and_analysis_commands(tmp_path):
+    cube = _write_cube(tmp_path / "look.cube")
+    a = Clip(
+        render_id="a",
+        path=str(tmp_path / "a.mp4"),
+        total_frames=48,
+        fps=24.0,
+        trim_head_frames=6,
+    )
+    b = Clip(
+        render_id="b",
+        path=str(tmp_path / "b.mp4"),
+        total_frames=48,
+        fps=24.0,
+    )
+    timeline = Timeline(
+        clips=(a, b),
+        fps=24.0,
+        transitions=(Transition("fade", 6),),
+        video_effects=VideoEffects(
+            sharpen=0.4,
+            stabilize=StabilizeEffect(shakiness=8, smoothing=15, optzoom=2),
+            lut=LutEffect(path=cube, interp="trilinear", intensity=0.5),
+        ),
+    )
+    transforms = {
+        "a": str(tmp_path / "a.trf"),
+        "b": str(tmp_path / "b.trf"),
+    }
+    graph = build_concat_filter(timeline, stabilize_transforms=transforms)
+    assert (
+        f"vidstabtransform=input='{_esc(transforms['a'])}':smoothing=15:optzoom=2:"
+        "zoom=0:crop=keep:interpol=bilinear"
+    ) in graph
+    assert "trim=start_frame=6:end_frame=48,setpts=PTS-STARTPTS,vidstabtransform=" in graph
+    assert f"lut3d=file='{_esc(cube)}':interp=trilinear" in graph
+    assert "[vprelut]split[vluta][vlutb]" in graph
+    assert "[vluta][vlutlut]blend=all_mode=normal:all_opacity=0.5[vout]" in graph
+    assert "xfade=transition=fade:duration=0.25:offset=" in graph
+
+    # Transform files are mandatory when stabilization is configured.
+    with pytest.raises(TimelineError):
+        build_concat_filter(timeline)
+    with pytest.raises(TimelineError):
+        build_concat_filter(timeline, stabilize_transforms={"a": transforms["a"]})
+
+    commands = build_stabilize_analysis_commands(
+        timeline, transforms, allowed_roots=(str(tmp_path),)
+    )
+    assert len(commands) == 2
+    first = commands[0]
+    assert first[0] == "ffmpeg" and first[-3:] == ["-f", "null", "-"]
+    vf = first[first.index("-vf") + 1]
+    assert vf.startswith("trim=start_frame=6:end_frame=48,setpts=PTS-STARTPTS,vidstabdetect=")
+    assert "shakiness=8:accuracy=15:stepsize=6:mincontrast=0.25" in vf
+    assert f"result='{_esc(transforms['a'])}'" in vf
+    assert commands[1][commands[1].index("-i") + 1] == str(tmp_path / "b.mp4")
+
+    argv = build_ffmpeg_concat_command(
+        timeline,
+        str(tmp_path / "out.mp4"),
+        allowed_roots=(str(tmp_path),),
+        stabilize_transforms=transforms,
+    )
+    assert argv[-1] == str(tmp_path / "out.mp4")
+    # No stabilize -> no analysis commands.
+    plain = Timeline(clips=(a,), fps=24.0)
+    assert build_stabilize_analysis_commands(
+        plain, {}, allowed_roots=(str(tmp_path),)
+    ) == []
+
+
+def test_runner_validates_lut_and_stabilize_filter_paths(tmp_path):
+    import sys
+
+    from app.delivery.ffmpeg_runner import FfmpegRunner, PathPolicyError
+
+    runner = FfmpegRunner(tmp_path, ffmpeg=sys.executable, ffprobe=sys.executable)
+    inside = tmp_path / "looks" / "inside.cube"
+    outside = tmp_path.parent / "outside.cube"
+    runner._validate_filter_paths(f"lut3d=file='{inside}':interp=tetrahedral")
+    runner._validate_filter_paths(
+        f"vidstabtransform=input='{tmp_path / 'a.trf'}':smoothing=10"
+    )
+    runner._validate_filter_paths(
+        f"vidstabdetect=result='{tmp_path / 'a.trf'}':show=0"
+    )
+    with pytest.raises(PathPolicyError):
+        runner._validate_filter_paths(f"lut3d=file='{outside}':interp=tetrahedral")
+    with pytest.raises(PathPolicyError):
+        runner._validate_filter_paths(f"vidstabtransform=input='{outside}':smoothing=10")
+    with pytest.raises(PathPolicyError):
+        runner._validate_filter_paths(f"vidstabdetect=result='{outside}':show=0")
+
+
+def test_cut_api_stabilize_lut_plan_and_preflight(dclient):
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
+    cube = _write_cube(Path(dclient.tmp_path) / "luts" / "look.cube")
+    cut = create_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[{"render_id": "r1", "total_frames": 48}],
+        video_effects={
+            "sharpen": 0.2,
+            "stabilize": {"shakiness": 7, "smoothing": 12, "optzoom": 2},
+            "lut": {"path": cube, "interp": "trilinear", "intensity": 0.5},
+        },
+    )
+    approved = approve_cut(dclient, cut["id"], cut["version"])
+    assert approved["status"] == "frozen"
+
+    plan = dclient.post(f"{BASE}/episodes/{EP}/assemble", json={"cut_id": cut["id"]})
+    assert plan.status_code == 200, plan.text
+    body = plan.json()
+    assert body["executed"] is False
+    effects = body["effects"]["video_effects"]
+    assert effects["stabilize"]["shakiness"] == 7
+    assert effects["stabilize"]["smoothing"] == 12
+    assert effects["lut"]["path"] == cube
+    assert effects["lut"]["intensity"] == 0.5
+    assert body["stabilize"]["enabled"] is True
+    assert list(body["stabilize"]["transforms"]) == ["r1"]
+    assert len(body["plan"]["stabilize_commands"]) == 1
+    analysis = body["plan"]["stabilize_commands"][0]
+    assert "vidstabdetect" in analysis[analysis.index("-vf") + 1]
+    assert len(body["plan"]["commands"]) == 2
+    assert body["plan"]["commands"][0] == analysis
+    concat_graph = body["plan"]["filter_complex"]
+    assert "vidstabtransform=input='" in concat_graph
+    assert "lut3d=file='" in concat_graph
+    assert "blend=all_mode=normal:all_opacity=0.5" in concat_graph
+
+    # Fake runner capabilities all true -> execute succeeds, running analysis first.
+    dclient.app.state.ffmpeg_runner = FakeFfmpegRunner(frames=48, duration=2.0)
+    executed = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut["id"], "execute": True, "strict": True},
+    )
+    assert executed.status_code == 200, executed.text
+    exec_body = executed.json()
+    assert exec_body["executed"] is True, exec_body.get("execution")
+    recorded = dclient.app.state.ffmpeg_runner.commands
+    assert any("vidstabdetect" in " ".join(cmd) for cmd in recorded)
+    assert recorded[0][recorded[0].index("-vf") + 1].startswith("trim=")
+    assert "vidstabdetect" in recorded[0][recorded[0].index("-vf") + 1]
+    assert "vidstabtransform" in recorded[1][recorded[1].index("-filter_complex") + 1]
+    assert exec_body["execution"]["probes"]["video_effects"]["stabilize"]["filters"] == {
+        "vidstabdetect": True,
+        "vidstabtransform": True,
+    }
+
+    # ffmpeg without libvidstab -> structured preflight failure (not silent).
+    dclient.app.state.ffmpeg_runner = FakeFfmpegRunner(has_vidstab=False)
+    missing = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut["id"], "execute": True},
+    )
+    assert missing.status_code == 200, missing.text
+    missing_body = missing.json()
+    assert missing_body["executed"] is False
+    assert missing_body["execution"]["status"] == "unavailable"
+    reasons = missing_body["execution"]["reasons"]
+    stabilize_reason = next(
+        reason
+        for reason in reasons
+        if reason["code"] == "stabilize_filter_unavailable"
+    )
+    assert stabilize_reason["missing_filters"] == [
+        "vidstabdetect",
+        "vidstabtransform",
+    ]
+    assert "libvidstab" in stabilize_reason["hint"]
+    assert (
+        missing_body["execution"]["probes"]["video_effects"]["stabilize"]["filters"]
+        == {"vidstabdetect": False, "vidstabtransform": False}
+    )
+    strict = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut["id"], "execute": True, "strict": True},
+    )
+    assert strict.status_code == 422, strict.text
+    assert strict.json()["code"] == "assemble_preflight_failed"
+    assert strict.json()["details"]["reasons"][0]["code"] == "stabilize_filter_unavailable"
+
+    # ffmpeg without lut3d -> lut_filter_unavailable.
+    dclient.app.state.ffmpeg_runner = FakeFfmpegRunner(has_lut3d=False)
+    no_lut3d = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut["id"], "execute": True},
+    )
+    assert no_lut3d.status_code == 200, no_lut3d.text
+    codes = [r["code"] for r in no_lut3d.json()["execution"]["reasons"]]
+    assert "lut_filter_unavailable" in codes
+
+
+def test_cut_api_lut_path_policy_and_missing_file(dclient):
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
+    outside = str(dclient.tmp_path.parent / "outside.cube")
+    _write_cube(Path(outside))
+    outside_cut = create_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[{"render_id": "r1", "total_frames": 24}],
+        video_effects={"lut": {"path": outside}},
+    )
+    rejected = dclient.post(
+        f"{BASE}/cuts/{outside_cut['id']}/approve",
+        json={"expected_version": outside_cut["version"]},
+    )
+    assert rejected.status_code == 422, rejected.text
+    assert rejected.json()["code"] == "invalid_path"
+
+    # Non-.cube extension is rejected when the timeline is validated.
+    png = make_file(dclient, "luts/look.png", "not a cube")
+    bad_ext = create_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[{"render_id": "r1", "total_frames": 24}],
+        video_effects={"lut": {"path": png}},
+    )
+    bad_ext_resp = dclient.post(
+        f"{BASE}/cuts/{bad_ext['id']}/approve",
+        json={"expected_version": bad_ext["version"]},
+    )
+    assert bad_ext_resp.status_code == 422, bad_ext_resp.text
+    assert bad_ext_resp.json()["code"] == "invalid_timeline"
+    assert ".cube" in bad_ext_resp.text
+
+    # Stabilize option outside [1,10] fails Pydantic validation on cut create.
+    bad_range = dclient.post(
+        f"{BASE}/episodes/{EP}/cuts",
+        json={
+            "render_ids": ["r1"],
+            "video_effects": {"stabilize": {"shakiness": 11}},
+        },
+    )
+    assert bad_range.status_code == 422
+
+    # Missing LUT file inside data_root passes cut validation but preflight reports it.
+    missing = str(dclient.tmp_path / "luts" / "missing.cube")
+    missing_cut = create_approved_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[{"render_id": "r1", "total_frames": 48}],
+        video_effects={"lut": {"path": missing}},
+    )
+    dclient.app.state.ffmpeg_runner = FakeFfmpegRunner(frames=48, duration=2.0)
+    response = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": missing_cut["id"], "execute": True},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["executed"] is False
+    assert body["execution"]["reasons"][0]["code"] == "lut_missing"
+    assert body["execution"]["probes"]["video_effects"]["lut"]["exists"] is False
+
+
+def test_assemble_real_ffmpeg_lut_intensity_blend(dclient):
+    require_ffmpeg(dclient.tmp_path)
+    clip = make_clip(dclient, "clips/r1.mp4", seconds=1.0, size="160x120")
+    seed_render(dclient, "r1", path=clip)
+    cube = _write_cube(Path(dclient.tmp_path) / "luts" / "swap.cube")
+    cut = create_approved_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[{"render_id": "r1", "total_frames": 24}],
+        video_effects={
+            "sharpen": 0.2,
+            "lut": {"path": cube, "interp": "trilinear", "intensity": 0.5},
+        },
+    )
+    response = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut["id"], "execute": True, "strict": True},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["executed"] is True, body.get("execution")
+    graph = body["plan"]["filter_complex"]
+    assert f"lut3d=file='{_esc(cube)}':interp=trilinear" in graph
+    assert "blend=all_mode=normal:all_opacity=0.5" in graph
+    probe = probe_media(body["output"]["path"])
+    assert probe["ok"] and probe["has_video"] and probe["has_audio"]
+    assert probe["video"]["width"] == 160 and probe["video"]["height"] == 120
+    assert probe["duration_sec"] == pytest.approx(1.0, abs=0.25)
+
+
+def test_assemble_real_ffmpeg_stabilize_smoke_or_preflight(dclient):
+    """Run a real two-pass stabilize when ffmpeg has libvidstab; otherwise the
+    preflight must report ``stabilize_filter_unavailable`` clearly."""
+
+    require_ffmpeg(dclient.tmp_path)
+    from app.delivery.ffmpeg_runner import FfmpegRunner
+
+    caps = FfmpegRunner(dclient.tmp_path).capabilities()
+    clip = make_clip(dclient, "clips/r1.mp4", seconds=1.0, size="160x120")
+    seed_render(dclient, "r1", path=clip)
+    cut = create_approved_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[{"render_id": "r1", "total_frames": 24}],
+        video_effects={
+            "stabilize": {
+                "shakiness": 5,
+                "accuracy": 9,
+                "stepsize": 6,
+                "smoothing": 10,
+                "optzoom": 1,
+            }
+        },
+    )
+    response = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut["id"], "execute": True},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    if caps.get("has_vidstab"):
+        assert body["executed"] is True, body.get("execution")
+        trf = Path(body["stabilize"]["transforms"]["r1"])
+        assert trf.is_file() and trf.stat().st_size > 0
+        probe = probe_media(body["output"]["path"])
+        assert probe["ok"] and probe["has_video"] and probe["has_audio"]
+        assert abs((probe["frame_count"] or 0) - 24) <= 2
+    else:
+        assert body["executed"] is False
+        reasons = body["execution"]["reasons"]
+        reason = next(
+            item for item in reasons if item["code"] == "stabilize_filter_unavailable"
+        )
+        assert "vidstabdetect" in reason["missing_filters"]
+        assert "libvidstab" in reason["hint"]
+        assert body["execution"]["probes"]["video_effects"]["stabilize"]["filters"]

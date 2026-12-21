@@ -50,6 +50,9 @@ _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _FILTER_PATH_RE = re.compile(
     r"(?:ass|subtitles|movie|amovie)=('|\")([^'\"]+)\1|(?:ass|subtitles|movie|amovie)=([^:,\[\]]+)"
 )
+_FILTER_OPTION_PATH_RE = re.compile(
+    r"(?:^|[:=])(?:file|input|result)=(?:'((?:\\.|[^'])+)'|\"((?:\\.|[^\"])+)\"|((?:\\.|[^:,\[\]])+))"
+)
 
 
 class FfmpegUnavailable(RuntimeError):
@@ -369,6 +372,8 @@ class FfmpegRunner:
             "has_ass": False,
             "has_loudnorm": False,
             "has_sidechaincompress": False,
+            "has_vidstab": False,
+            "has_lut3d": False,
             "has_libx264": False,
             "has_aac": False,
             "has_pcm_s16le": False,
@@ -390,6 +395,10 @@ class FfmpegRunner:
             info["has_ass"] = "ass" in names
             info["has_loudnorm"] = "loudnorm" in names
             info["has_sidechaincompress"] = "sidechaincompress" in names
+            info["has_vidstab"] = (
+                "vidstabdetect" in names and "vidstabtransform" in names
+            )
+            info["has_lut3d"] = "lut3d" in names
         encoders = self._run_raw(
             [self.ffmpeg_path, "-hide_banner", "-encoders"], timeout=60
         )
@@ -565,6 +574,17 @@ class FfmpegRunner:
                 continue
             cleaned = raw.replace("\\:", ":").replace("\\'", "'").replace('\\"', '"')
             if not cleaned or cleaned.startswith(("http", "data:")):
+                continue
+            self.sandbox.check(cleaned, label="filter path")
+        for match in _FILTER_OPTION_PATH_RE.finditer(expression or ""):
+            raw = match.group(1) or match.group(2) or match.group(3)
+            if not raw:
+                continue
+            cleaned = raw.replace("\\:", ":").replace("\\'", "'").replace('\\"', '"')
+            if not cleaned or cleaned.startswith(("http", "data:")):
+                continue
+            if cleaned.replace(".", "").replace("-", "").replace("_", "").isdigit():
+                # numeric option value in a filter named e.g. ``input=0``
                 continue
             self.sandbox.check(cleaned, label="filter path")
 

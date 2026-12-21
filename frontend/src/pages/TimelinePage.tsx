@@ -43,6 +43,8 @@ function MockTimelinePage({ onNavigate }: PageProps) {
   const [titleCard, setTitleCard] = useState(true);
   const [endCard, setEndCard] = useState(true);
   const [cutFrozen, setCutFrozen] = useState(false);
+  const [mockPlayerPlaying, setMockPlayerPlaying] = useState(false);
+  const [mockPlayerSec, setMockPlayerSec] = useState(0);
   const [notice, pushNotice] = useNotice();
 
   const clip = clips[selectedIdx];
@@ -68,6 +70,26 @@ function MockTimelinePage({ onNavigate }: PageProps) {
     const id = window.setTimeout(() => setCutPreview(null), 900);
     return () => window.clearTimeout(id);
   }, [cutPreview]);
+
+  useEffect(() => {
+    setMockPlayerPlaying(false);
+    setMockPlayerSec(0);
+  }, [selectedIdx]);
+
+  useEffect(() => {
+    if (!mockPlayerPlaying) return;
+    const id = window.setInterval(() => {
+      setMockPlayerSec((prev) => {
+        const next = prev + 0.25;
+        if (next >= clip.durationSec) {
+          setMockPlayerPlaying(false);
+          return clip.durationSec;
+        }
+        return next;
+      });
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [mockPlayerPlaying, clip.durationSec]);
 
   const updateClip = (patch: Partial<typeof clip>) => {
     setClips((list) =>
@@ -347,6 +369,49 @@ function MockTimelinePage({ onNavigate }: PageProps) {
                 </div>
               </span>
             </div>
+          </div>
+          <div className="result-box" data-mock-clip-player={clip.shotId}>
+            <div className="inline-tags" style={{ justifyContent: 'space-between' }}>
+              <span className="inline-tags">
+                <Badge tone="info">cut 片段播放器（mock）</Badge>
+                <span className="mono small">{clip.shotId}</span>
+              </span>
+              <span className="cell-sub mono small">
+                片段 {(clip.trimInFrames / FPS).toFixed(2)}s →{' '}
+                {((SHOT_FRAMES - clip.trimOutFrames) / FPS).toFixed(2)}s ·{' '}
+                {clip.durationSec.toFixed(2)}s
+              </span>
+            </div>
+            <div className="cutpoint-progress">
+              <Progress
+                value={clip.durationSec > 0 ? (mockPlayerSec / clip.durationSec) * 100 : 0}
+                tone="info"
+              />
+              <span className="mono small">
+                {mockPlayerSec.toFixed(2)}s / {clip.durationSec.toFixed(2)}s
+              </span>
+            </div>
+            <ActionRow>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => {
+                  if (mockPlayerPlaying) {
+                    setMockPlayerPlaying(false);
+                    return;
+                  }
+                  if (mockPlayerSec >= clip.durationSec - 0.01) setMockPlayerSec(0);
+                  setMockPlayerPlaying(true);
+                }}
+              >
+                {mockPlayerPlaying ? '暫停片段（mock）' : '▶ 播放片段（mock）'}
+              </button>
+              <span className="cell-sub">
+                mock 模式僅模擬播放進度；Live 模式以{' '}
+                <span className="mono">GET /assets/&#123;render_id&#125;/content</span> 的 blob URL
+                在 trim 時間窗內播放真實片段。
+              </span>
+            </ActionRow>
           </div>
           <ActionRow>
             <button type="button" className="btn btn-sm" onClick={() => moveClip(-1)} disabled={selectedIdx === 0}>

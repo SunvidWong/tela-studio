@@ -854,6 +854,8 @@ export interface ClipEditOut {
   has_audio?: boolean | null;
   volume_db?: number;
   total_frames?: number | null;
+  speed?: number;
+  preserve_pitch?: boolean;
 }
 
 export interface ClipEditBody {
@@ -865,6 +867,8 @@ export interface ClipEditBody {
   has_audio?: boolean | null;
   volume_db?: number;
   total_frames?: number | null;
+  speed?: number;
+  preserve_pitch?: boolean;
 }
 
 export interface BookendBody {

@@ -203,6 +203,21 @@ def build_cut_timeline(
     overlays = _parse_overlays(timeline_data)
     video_effects = _parse_video_effects(timeline_data)
     data_root_path = Path(settings.data_root).resolve()
+    if video_effects is not None and video_effects.lut is not None:
+        lut = video_effects.lut
+        try:
+            resolved_lut = Path(lut.path).expanduser().resolve()
+        except OSError as exc:
+            raise Error(
+                "invalid_path", 422, path=lut.path, reason=str(exc)
+            ) from exc
+        if not is_path_within_roots(str(resolved_lut), [str(data_root_path)]):
+            raise Error(
+                "invalid_path",
+                422,
+                path=lut.path,
+                reason="lut path must resolve inside data_root",
+            )
     width = int(col(series, "width", 1376) or 1376)
     height = int(col(series, "height", 768) or 768)
     for overlay in overlays:

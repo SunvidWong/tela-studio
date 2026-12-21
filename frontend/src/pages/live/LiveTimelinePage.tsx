@@ -13,6 +13,7 @@ import {
 } from '../../components/ui';
 import { BackendPendingNote, ErrorBlock, LoadingBlock } from '../../components/LiveStates';
 import { Details, EpisodeSelect, JsonBlock, Kv } from '../../components/LiveHelpers';
+import { ClipPlayer } from '../../components/ClipPlayer';
 import { ApiError, api, artifactContentUrl } from '../../lib/api';
 import type {
   ArtifactOut,
@@ -828,6 +829,12 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
                     })}
                   </div>
                 </div>
+                <div className="list-divider" />
+                <ClipPlayer
+                  renderId={selectedClip}
+                  edit={selectedClip ? selectedCut.timeline?.clips?.[selectedClip] : undefined}
+                  fallbackFrames={fallbackFrames}
+                />
 
                 <div className="lane-board">
                   {selectedCut.tracks.length === 0 && (
@@ -1607,7 +1614,10 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
                     音樂／音效 license_status 確認（改成 verified）目前沒有 REST 端點：GET /audio/tracks 與 GET /audio/delivery-gate 只讀；未確認授權（unverified）會阻擋 deliver（audio_license gate）。
                   </BackendPendingNote>
                   <BackendPendingNote>
-                    render 的影片播放器／縮圖／檔名中繼資料：cut 只帶 render_id；如需檢視片段內容請到「集數詳情」查看 render 詳細（GET /shots/{'{id}'}/renders、GET /renders/{'{id}'}）。
+                    片段播放器已支援以 render_id 取得 {''}
+                    <span className="mono">GET /assets/{'{render_id}'}/content</span>{' '}
+                    並在 trim 時間窗內播放；但 render 縮圖／檔名等中繼資料仍請到「集數詳情」查看（GET
+                    /shots/{'{id}'}/renders、GET /renders/{'{id}'}）。
                   </BackendPendingNote>
                   <BackendPendingNote>
                     Q3 成片審核判定在「審核中心」以 subject_type=cut、subject_id=cut_id、expected_version=cut.version 提交（POST /reviews/{'{id}'}/verdict）；deliver 的 q3_review gate 只認最新 cut 版本。

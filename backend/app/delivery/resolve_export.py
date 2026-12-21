@@ -47,6 +47,19 @@ _EDL_EVENT_RE = re.compile(
 )
 _EDL_TC_RE = re.compile(r"^\d{2}:\d{2}:\d{2}:\d{2}$")
 
+# Final Cut Pro / DaVinci Resolve built-in Cross Dissolve effect. Final Cut
+# writes FxPlug effects with the ``FxPlug:`` prefix; Resolve maps the FCP X
+# XML "Cross Dissolve" transition to its own cross dissolve on import.
+FCPXML_EFFECT_CROSS_DISSOLVE = {
+    "name": "Cross Dissolve",
+    "uid": "FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265",
+}
+# ffmpeg xfade types that map cleanly to an FCPXML cross dissolve.
+FCPXML_TRANSITION_MAP: dict[str, str] = {
+    "fade": "fade",
+    "dissolve": "dissolve",
+}
+
 
 def _fps_fraction(fps: float) -> Fraction:
     return Fraction(float(fps)).limit_denominator(100000)
@@ -84,25 +97,99 @@ def _edl_tc(frames: int, fps: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}:{ff:02d}"
 
 
-def build_export_context(db, settings, ep_row, cut_row) -> dict[str, Any]:
+def _export_warning(ctx: dict[str, Any]) -> str | None:
+    effects = ctx.get("effects_not_exported") or []
+    if not effects:
+        return None
+    return (
+        "effects not represented in this FCPXML/EDL export: "
+        + ", ".join(effects)
+        + "; layout is approximate hard-cut 1x (see effects_not_exported)"
+    )
+
+
+def build_export_context(
+    db, settings, ep_row, cut_row, *, fmt: str = "fcpxml"
+) -> dict[str, Any]:
     series = series_row(db, ep_row["series_id"])
     timeline, clip_infos, _ = build_cut_timeline(db, settings, ep_row, cut_row)
     tracks, resolved_tracks = resolve_cut_tracks(db, settings, ep_row, cut_row)
     fps = float(timeline.fps)
     entries: list[dict[str, Any]] = []
     effects_not_exported: list[str] = []
-    if any(abs(clip.speed - 1.0) > 1e-9 for clip in timeline.clips):
-        effects_not_exported.append("speed")
-    if any(transition.type != "cut" for transition in timeline.transitions):
-        effects_not_exported.append("transitions")
-    if timeline.overlays:
-        effects_not_exported.append("overlays")
-    if timeline.video_effects is not None and not timeline.video_effects.is_noop:
-        effects_not_exported.append("video_effects")
-    # FCPXML/EDL export intentionally stays on an approximate hard-cut 1x
-    # layout: sequential offsets and source effective frames.  Speed changes,
-    # xfade transitions, overlays and finishing effects are NOT represented in
-    # the NLE export; consumers get an explicit ``effects_not_exported`` list.
+    has_speed = any(abs(clip.speed - 1.0) > 1e-9 for clip in timeline.clips)
+    has_transitions = any(
+        transition.type != "cut" for transition in timeline.transitions
+    )
+    has_overlays = bool(timeline.overlays)
+    has_video_effects = (
+        timeline.video_effects is not None and not timeline.video_effects.is_noop
+    )
+    unsupported_transition_types = sorted(
+        {
+            transition.type
+            for transition in timeline.transitions
+            if transition.type != "cut"
+            and transition.type not in FCPXML_TRANSITION_MAP
+        }
+    )
+    # FCPXML can represent cross dissolves as <transition> elements with the
+    # real overlapping timeline (outgoing clip is shortened by the overlap and
+    # its trimmed tail becomes the transition handle).  Anything else (speed,
+    # overlays, finishing filters, wipes/slides) keeps the truthful approximate
+    # hard-cut 1x layout with ``effects_not_exported``.  EDL stays on the
+    # approximate layout too (EDL dissolve export is not implemented).
+    other_non_exported: list[str] = []
+    if has_speed:
+        other_non_exported.append("speed")
+    if has_overlays:
+        other_non_exported.append("overlays")
+    if has_video_effects:
+        other_non_exported.append("video_effects")
+    native_transitions = (
+        fmt == "fcpxml"
+        and has_transitions
+        and not unsupported_transition_types
+        and not other_non_exported
+    )
+    overlap_by_boundary: dict[int, int] = {}
+    if native_transitions:
+        for index, clip in enumerate(timeline.clips):
+            outgoing = (
+                timeline.transitions[index].duration_frames
+                if index < len(timeline.transitions)
+                and index < len(timeline.clips) - 1
+                and timeline.transitions[index].type != "cut"
+                else 0
+            )
+            if outgoing:
+                if clip.effective_frames - outgoing <= 0:
+                    native_transitions = False
+                    break
+                overlap_by_boundary[index] = outgoing
+    transition_items: list[dict[str, Any]] = []
+    if native_transitions:
+        effects_not_exported = []
+        export_layout = "fcpxml_transitions"
+    else:
+        if has_speed:
+            effects_not_exported.append("speed")
+        if has_transitions:
+            effects_not_exported.append("transitions")
+        if has_overlays:
+            effects_not_exported.append("overlays")
+        if has_video_effects:
+            effects_not_exported.append("video_effects")
+        export_layout = (
+            "approximate_hard_cut_1x" if effects_not_exported else "source_hard_cut"
+        )
+        overlap_by_boundary = {}
+
+    # Sequential offsets.  Approximate layout ignores overlaps/speed; the
+    # native FCPXML transition layout uses butt-cut clips whose visible
+    # duration is shortened by the outgoing transition overlap, so the next
+    # clip starts exactly at the cut (= transition offset) and the trimmed tail
+    # acts as the FCPXML transition handle.
     cursor = 0
     if timeline.intro is not None:
         intro_frames = round(timeline.intro.duration_sec * fps)
@@ -121,7 +208,10 @@ def build_export_context(db, settings, ep_row, cut_row) -> dict[str, Any]:
             }
         )
         cursor += intro_frames
-    for clip in timeline.clips:
+    for index, clip in enumerate(timeline.clips):
+        outgoing = overlap_by_boundary.get(index, 0)
+        visible_frames = clip.effective_frames - outgoing
+        entry_offset = cursor
         entry = {
             "kind": "clip",
             "name": clip.render_id,
@@ -129,15 +219,32 @@ def build_export_context(db, settings, ep_row, cut_row) -> dict[str, Any]:
             "path": clip.path,
             "start_frames": clip.source_start_frame,
             "source_duration_frames": clip.total_frames,
-            "effective_frames": clip.effective_frames,
-            "offset_frames": cursor,
+            "effective_frames": visible_frames,
+            "configured_effective_frames": clip.effective_frames,
+            "offset_frames": entry_offset,
             "has_audio": clip.has_audio,
+            "transition_out_frames": outgoing,
         }
         if clip.speed != 1.0:
             entry["configured_speed"] = clip.speed
             entry["exported_speed"] = 1.0
         entries.append(entry)
-        cursor += clip.effective_frames
+        cursor = entry_offset + visible_frames
+        if outgoing:
+            transition = timeline.transitions[index]
+            effect_name = FCPXML_EFFECT_CROSS_DISSOLVE["name"]
+            transition_items.append(
+                {
+                    "boundary_index": index,
+                    "after_clip": clip.render_id,
+                    "before_clip": timeline.clips[index + 1].render_id,
+                    "type": transition.type,
+                    "effect_name": effect_name,
+                    "effect_uid": FCPXML_EFFECT_CROSS_DISSOLVE["uid"],
+                    "offset_frames": cursor,
+                    "duration_frames": outgoing,
+                }
+            )
     if timeline.outro is not None:
         outro_frames = round(timeline.outro.duration_sec * fps)
         entries.append(
@@ -168,9 +275,25 @@ def build_export_context(db, settings, ep_row, cut_row) -> dict[str, Any]:
         "total_frames": total_frames,
         "total_duration_sec": total_frames / fps if fps else 0.0,
         "effects_not_exported": effects_not_exported,
-        "export_layout": (
-            "approximate_hard_cut_1x" if effects_not_exported else "source_hard_cut"
-        ),
+        "export_layout": export_layout,
+        "transitions": transition_items,
+        "transition_export": {
+            "mode": (
+                "fcpxml_transition"
+                if native_transitions
+                else ("approximate_hard_cut" if has_transitions else "none")
+            ),
+            "video_transitions_exported": bool(native_transitions),
+            "count": len(transition_items),
+            "audio_crossfades_exported": False,
+            "unsupported_types": unsupported_transition_types,
+            "note": (
+                "FCPXML transitions export video cross dissolves; audio "
+                "acrossfades are not represented (audio is hard-cut)"
+                if native_transitions
+                else None
+            ),
+        },
         "width": width,
         "height": height,
         "series": series,
@@ -240,6 +363,23 @@ def render_fcpxml(ctx: dict[str, Any], ep_row, cut_row) -> str:
             "media-rep",
             {"kind": "original-media", "src": _file_uri(track["path"])},
         )
+    effect_ref: str | None = None
+    transitions = list(ctx.get("transitions") or [])
+    if transitions:
+        effect_ref = f"r{next_ref}"
+        next_ref += 1
+        ET.SubElement(
+            resources,
+            "effect",
+            {
+                "id": effect_ref,
+                "name": FCPXML_EFFECT_CROSS_DISSOLVE["name"],
+                "uid": FCPXML_EFFECT_CROSS_DISSOLVE["uid"],
+            },
+        )
+    transitions_by_after: dict[str, dict[str, Any]] = {
+        item["after_clip"]: item for item in transitions
+    }
     library = ET.SubElement(root, "library")
     event = ET.SubElement(library, "event", {"name": safe_segment(ep_row["id"])})
     project = ET.SubElement(
@@ -276,6 +416,22 @@ def render_fcpxml(ctx: dict[str, Any], ep_row, cut_row) -> str:
         )
         if first_clip is None:
             first_clip = element
+        transition = transitions_by_after.get(entry["name"])
+        if transition is not None and effect_ref is not None:
+            transition_el = ET.SubElement(
+                spine,
+                "transition",
+                {
+                    "name": transition["effect_name"],
+                    "offset": _frames_time(transition["offset_frames"], fps),
+                    "duration": _frames_time(transition["duration_frames"], fps),
+                },
+            )
+            ET.SubElement(
+                transition_el,
+                "filter-video",
+                {"ref": effect_ref, "name": transition["effect_name"]},
+            )
     parent = first_clip if first_clip is not None else spine
     for ref, name in audio_refs:
         ET.SubElement(
@@ -392,6 +548,102 @@ def validate_fcpxml(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
                 and all((rep.get("src") or "").startswith("file://") for rep in media_reps),
                 len(media_reps),
             )
+            expected_transitions = list(ctx.get("transitions") or [])
+            if expected_transitions:
+                spine_children = list(spine) if spine is not None else []
+                transition_els = [
+                    child for child in spine_children if child.tag == "transition"
+                ]
+                add(
+                    "transition_count_matches",
+                    len(transition_els) == len(expected_transitions),
+                    {
+                        "expected": len(expected_transitions),
+                        "actual": len(transition_els),
+                    },
+                )
+                effect_ids = {
+                    eff.get("id")
+                    for eff in (
+                        resources.findall("effect")
+                        if resources is not None
+                        else []
+                    )
+                }
+                transition_times_ok = True
+                transitions_match = True
+                transitions_resolve = True
+                boundaries_match = True
+                handles_ok = True
+                by_name = {entry["name"]: entry for entry in ctx["entries"]}
+                for element, expected in zip(
+                    transition_els, expected_transitions, strict=False
+                ):
+                    offset = element.get("offset")
+                    duration = element.get("duration")
+                    if not (
+                        offset
+                        and duration
+                        and _FCPXML_TIME_RE.match(offset)
+                        and _FCPXML_TIME_RE.match(duration)
+                    ):
+                        transition_times_ok = False
+                    if (
+                        offset != _frames_time(expected["offset_frames"], ctx["fps"])
+                        or duration
+                        != _frames_time(expected["duration_frames"], ctx["fps"])
+                        or element.get("name") != expected["effect_name"]
+                    ):
+                        transitions_match = False
+                    filter_video = element.find("filter-video")
+                    if (
+                        filter_video is None
+                        or filter_video.get("ref") not in effect_ids
+                        or filter_video.get("name") != expected["effect_name"]
+                    ):
+                        transitions_resolve = False
+                    index = spine_children.index(element)
+                    previous = (
+                        spine_children[index - 1] if index > 0 else None
+                    )
+                    following = (
+                        spine_children[index + 1]
+                        if index + 1 < len(spine_children)
+                        else None
+                    )
+                    if (
+                        previous is None
+                        or following is None
+                        or previous.tag != "asset-clip"
+                        or following.tag != "asset-clip"
+                        or previous.get("name") != expected["after_clip"]
+                        or following.get("name") != expected["before_clip"]
+                    ):
+                        boundaries_match = False
+                    outgoing = by_name.get(expected["after_clip"])
+                    incoming = by_name.get(expected["before_clip"])
+                    if outgoing is None or incoming is None:
+                        handles_ok = False
+                        continue
+                    out_point = (
+                        outgoing["start_frames"] + outgoing["effective_frames"]
+                    )
+                    tail_handle = (
+                        outgoing["source_duration_frames"] - out_point
+                    )
+                    if tail_handle < expected["duration_frames"]:
+                        handles_ok = False
+                    if (
+                        outgoing["offset_frames"] + outgoing["effective_frames"]
+                        != expected["offset_frames"]
+                        or expected["offset_frames"] != incoming["offset_frames"]
+                    ):
+                        handles_ok = False
+                add("transition_times_parse", transition_times_ok)
+                add("transition_fields_match", transitions_match)
+                add("transition_effects_resolve", transitions_resolve)
+                add("transition_boundaries_match", boundaries_match)
+                add("transition_handles_fit", handles_ok)
     passed = all(check["passed"] for check in checks)
     return {"passed": passed, "checks": checks, "format": "fcpxml"}
 
@@ -644,7 +896,7 @@ def resolve_export(
     series_id = ep_row["series_id"]
     cut_id = cut_row["id"]
     cut_version = int(cut_row["version"] or 1)
-    ctx = build_export_context(db, settings, ep_row, cut_row)
+    ctx = build_export_context(db, settings, ep_row, cut_row, fmt=fmt)
     validator = validate_fcpxml if fmt == "fcpxml" else validate_edl
     cached = None if force else _find_cached_export(db, episode_id, fmt, cut_id, cut_version)
     if cached is not None:
@@ -687,13 +939,8 @@ def resolve_export(
             "validation": validation,
             "export_layout": ctx["export_layout"],
             "effects_not_exported": list(ctx["effects_not_exported"]),
-            "warning": (
-                "effects not represented in this FCPXML/EDL export: "
-                + ", ".join(ctx["effects_not_exported"])
-                + "; layout is approximate hard-cut 1x (see effects_not_exported)"
-                if ctx["effects_not_exported"]
-                else None
-            ),
+            "warning": _export_warning(ctx),
+            "transition_export": ctx["transition_export"],
             "relink": {
                 "artifact_id": relink_artifact["id"] if relink_artifact else None,
                 "url": artifact_url(episode_id, relink_artifact["id"]) if relink_artifact else None,
@@ -716,6 +963,7 @@ def resolve_export(
                 "total_duration_sec": ctx["total_duration_sec"],
                 "export_layout": ctx["export_layout"],
                 "effects_not_exported": list(ctx["effects_not_exported"]),
+                "transitions": list(ctx["transitions"]),
                 "clips": [
                     {
                         "name": entry["name"],
@@ -801,6 +1049,7 @@ def resolve_export(
         "count": len(media),
         "export_layout": ctx["export_layout"],
         "effects_not_exported": list(ctx["effects_not_exported"]),
+        "transition_export": ctx["transition_export"],
         "note": "relink list for DaVinci Resolve; missing media must be relinked manually",
     }
     relink_text = json.dumps(relink_manifest, ensure_ascii=False, indent=2, sort_keys=True)
@@ -851,6 +1100,7 @@ def resolve_export(
             "missing_media": missing,
             "export_layout": ctx["export_layout"],
             "effects_not_exported": list(ctx["effects_not_exported"]),
+            "transition_export": ctx["transition_export"],
             "validation_passed": True,
             "resolve_bridge": bridge["status"],
             "generated_at": stamp,
@@ -921,13 +1171,8 @@ def resolve_export(
         "validation": validation,
         "export_layout": ctx["export_layout"],
         "effects_not_exported": list(ctx["effects_not_exported"]),
-        "warning": (
-            "effects not represented in this FCPXML/EDL export: "
-            + ", ".join(ctx["effects_not_exported"])
-            + "; layout is approximate hard-cut 1x (see effects_not_exported)"
-            if ctx["effects_not_exported"]
-            else None
-        ),
+        "warning": _export_warning(ctx),
+        "transition_export": ctx["transition_export"],
         "relink": {
             "artifact_id": relink_artifact["id"],
             "url": artifact_url(episode_id, relink_artifact["id"]),
@@ -950,6 +1195,7 @@ def resolve_export(
             "total_duration_sec": ctx["total_duration_sec"],
             "export_layout": ctx["export_layout"],
             "effects_not_exported": list(ctx["effects_not_exported"]),
+            "transitions": list(ctx["transitions"]),
             "clips": [
                 {
                     "name": entry["name"],

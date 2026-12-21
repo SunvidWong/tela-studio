@@ -15,6 +15,7 @@ transform scales/crops that 8 px overscan back to the exact 1080×1920 output.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -347,3 +348,71 @@ def template_to_dict(template: DeliveryTemplate) -> dict[str, Any]:
 
 def list_templates() -> list[dict[str, Any]]:
     return [template_to_dict(template) for template in TEMPLATES]
+
+
+_BITRATE_RE = re.compile(r"^(\d+(?:\.\d+)?)([kKmMgG]?)$")
+
+
+def parse_bitrate_bps(value: str | None) -> int | None:
+    """Parse ffmpeg-style bitrate strings (``35M`` / ``8M`` / ``500k``)."""
+
+    if not value:
+        return None
+    match = _BITRATE_RE.match(str(value).strip())
+    if match is None:
+        return None
+    amount = float(match.group(1))
+    unit = match.group(2).lower()
+    scale = {"": 1, "k": 1000, "m": 1_000_000, "g": 1_000_000_000}[unit]
+    return int(amount * scale)
+
+
+def estimate_delivery_size(
+    template: DeliveryTemplate | str | None,
+    seconds: float,
+) -> dict[str, Any]:
+    """Estimate the video bitstream size for *seconds* of a template output.
+
+    The estimate is based on the template's target video bitrate (``-b:v``).
+    Audio is stream-copied from the assembled master, so its size is the
+    source audio bitrate and is not included here.  ``deliver`` writes both
+    ``full_subs`` and ``full_nosubs`` (two encodes) unless one variant cannot
+    be produced, so ``two_outputs_bytes`` doubles the estimate.
+    """
+
+    resolved = (
+        get_template(template) if isinstance(template, str) else template
+    )
+    if resolved is None:
+        raise TemplateError("estimate_delivery_size requires a template")
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        raise TemplateError("seconds must be a number")
+    if seconds <= 0:
+        raise TemplateError("seconds must be > 0")
+    bitrate_bps = parse_bitrate_bps(resolved.video_bitrate)
+    if bitrate_bps is None:
+        return {
+            "template": resolved.id,
+            "seconds": float(seconds),
+            "video_bitrate_bps": None,
+            "estimated": False,
+            "reason": "template_uses_crf_without_target_bitrate",
+        }
+    video_bytes = int(bitrate_bps * float(seconds) / 8)
+    return {
+        "template": resolved.id,
+        "seconds": float(seconds),
+        "video_bitrate_bps": bitrate_bps,
+        "video_bitrate_mbps": round(bitrate_bps / 1_000_000, 3),
+        "estimated_video_bytes": video_bytes,
+        "estimated_video_mb": round(video_bytes / 1_000_000, 1),
+        "estimated_video_mib": round(video_bytes / (1024 * 1024), 1),
+        "two_outputs_bytes": video_bytes * 2,
+        "two_outputs_mb": round(video_bytes * 2 / 1_000_000, 1),
+        "estimated": True,
+        "basis": (
+            "video target bitrate (container overhead / muxed copied audio "
+            "not included); both full_subs and full_nosubs variants counted "
+            "in two_outputs_*"
+        ),
+    }
