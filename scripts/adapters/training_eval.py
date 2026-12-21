@@ -13,15 +13,21 @@ real_adapters.py) without any external model or network access:
   sanity),
 * inspects the holdout prompt set (count, uniqueness, trigger-word coverage
   when a trigger word is available),
-* computes deterministic 0..1 scores and writes them as ``metrics.json`` plus
-  a ``details`` block that spells out exactly which structural checks produced
-  each score.
+* computes deterministic 0..1 **structural** scores (``structural_*`` keys) and
+  writes them as ``metrics.json`` plus a ``details`` block that spells out
+  exactly which structural checks produced each score.
 
-This is **not** a VLM/quality judge: `ab_blind_review_required` stays true and
-no claim of visual quality is made.  It exists so the command evaluator path
-runs a real independent process on real artifacts instead of the deterministic
-fake evaluator; a real aesthetic/semantic judge can later replace or extend
-it without changing the adapter contract.
+This is **not** a VLM/quality judge: `score_grade="structural"`,
+`quality_judgement=false`, `structural_only=true` and
+`ab_blind_review_required=true` are always emitted, and the four quality score
+keys (``style_consistency`` / ``character_consistency`` / ``qa_pass_rate`` /
+``fail_recall``) are **not** emitted as metrics.  Proxy values live under
+``proxy_quality_scores`` only for smoke runs that explicitly opt in to
+``TELA_EVALUATOR_ALLOW_STRUCTURAL_PROMOTE=1`` in the adapter.
+
+Integrity failures (empty artifact, declared sha256 mismatch, invalid or
+inconsistent safetensors payload) raise ``EvalError(exit_code=3)`` so the API
+cannot record a passing verdict for a swapped/corrupted artifact.
 
 Exit codes: 0 success, 2 request/config error, 3 artifact/evaluation error.
 """
@@ -35,14 +41,15 @@ import math
 import os
 import struct
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-SCORE_KEYS = (
-    "style_consistency",
-    "character_consistency",
-    "qa_pass_rate",
-    "fail_recall",
+STRUCTURAL_KEYS = (
+    "structural_artifact_integrity",
+    "structural_lora_pair_consistency",
+    "structural_trigger_coverage",
+    "structural_prompt_set_validation",
 )
 MAX_HEADER_BYTES = 128 * 1024 * 1024
 
@@ -221,7 +228,9 @@ def evaluate_request(payload: dict[str, Any]) -> dict[str, Any]:
         checks.append({"name": name, "ok": bool(ok), "detail": detail})
 
     size = artifact.stat().st_size
-    check("artifact_not_empty", size > 0, f"size_bytes={size}")
+    if size <= 0:
+        raise EvalError("artifact file is empty", exit_code=3)
+    check("artifact_not_empty", True, f"size_bytes={size}")
     actual_sha = _sha256(artifact)
     declared = str(
         payload.get("model_sha256")
@@ -231,39 +240,44 @@ def evaluate_request(payload: dict[str, Any]) -> dict[str, Any]:
     declared_sha_present = bool(declared)
     sha_ok = bool(declared) and declared == actual_sha
     if declared_sha_present:
+        if not sha_ok:
+            raise EvalError(
+                "artifact sha256 mismatch: declared "
+                f"{declared[:16]}… actual {actual_sha[:16]}…",
+                exit_code=3,
+            )
         check("artifact_sha_matches", sha_ok, f"actual={actual_sha[:16]}…")
     else:
         check("artifact_sha_matches", True, "no declared sha256 to compare")
 
-    header_error = ""
-    header: dict[str, Any] | None = None
     try:
         header = parse_safetensors_header(artifact)
     except EvalError as exc:
-        header_error = str(exc)
-    check("safetensors_header_valid", header is not None, header_error or "ok")
-    summary: dict[str, Any] = {}
-    if header is not None:
-        summary = summarize_tensors(header["tensors"])
-        check("tensors_present", summary["tensor_count"] > 0, f"tensors={summary['tensor_count']}")
-        total_bytes = sum(info["bytes"] for info in header["tensors"].values())
-        expected_payload = header["header_bytes"] + 8
-        bytes_sane = total_bytes <= max(0, size - expected_payload)
-        check(
-            "tensor_shapes_valid",
-            bool(summary["param_count"] > 0 and bytes_sane),
-            f"param_count={summary['param_count']}",
+        raise EvalError(f"invalid safetensors artifact: {exc}", exit_code=3) from None
+    check("safetensors_header_valid", True, "ok")
+    summary = summarize_tensors(header["tensors"])
+    if summary["tensor_count"] <= 0:
+        raise EvalError("artifact contains no tensors", exit_code=3)
+    check("tensors_present", True, f"tensors={summary['tensor_count']}")
+    total_bytes = sum(info["bytes"] for info in header["tensors"].values())
+    expected_payload = header["header_bytes"] + 8
+    bytes_sane = total_bytes <= max(0, size - expected_payload)
+    if summary["param_count"] <= 0 or not bytes_sane:
+        raise EvalError(
+            "artifact tensor payload is inconsistent with the safetensors header",
+            exit_code=3,
         )
-        pair_ratio = summary.get("lora_pair_ratio")
-        if pair_ratio is None:
-            check("lora_pairs_consistent", True, "no down/up tensor pairs detected")
-            pair_ratio = 1.0
-        else:
-            check(
-                "lora_pairs_consistent",
-                pair_ratio >= 1.0,
-                f"pairs={summary['lora_pairs']} consistent={summary['lora_pairs_consistent']}",
-            )
+    check("tensor_shapes_valid", True, f"param_count={summary['param_count']}")
+    pair_ratio = summary.get("lora_pair_ratio")
+    if pair_ratio is None:
+        check("lora_pairs_consistent", True, "no down/up tensor pairs detected")
+        pair_ratio = 1.0
+    else:
+        check(
+            "lora_pairs_consistent",
+            pair_ratio >= 1.0,
+            f"pairs={summary['lora_pairs']} consistent={summary['lora_pairs_consistent']}",
+        )
 
     eval_set_raw = payload.get("eval_set")
     eval_set = [str(prompt).strip() for prompt in eval_set_raw] if isinstance(eval_set_raw, list) else []
@@ -293,13 +307,36 @@ def evaluate_request(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         trigger_ratio = round(len(unique) / len(non_empty), 4) if non_empty else 0.0
 
+    integrity_names = (
+        "artifact_not_empty",
+        "artifact_sha_matches",
+        "safetensors_header_valid",
+        "tensors_present",
+        "tensor_shapes_valid",
+        "lora_pairs_consistent",
+    )
+    prompt_names = ("eval_set_size_10_20", "eval_set_prompts_non_empty_unique")
+    integrity_checks = [item for item in checks if item["name"] in integrity_names]
+    prompt_checks = [item for item in checks if item["name"] in prompt_names]
+    integrity_passed = sum(1 for item in integrity_checks if item["ok"])
+    prompt_passed = sum(1 for item in prompt_checks if item["ok"])
+    structural_integrity = (
+        round(integrity_passed / len(integrity_checks), 4) if integrity_checks else 0.0
+    )
+    structural_lora_pairs = round(min(1.0, max(0.0, float(pair_ratio))), 4)
+    structural_trigger = round(min(1.0, max(0.0, float(trigger_ratio))), 4)
+    structural_prompt = round(prompt_passed / len(prompt_checks), 4) if prompt_checks else 0.0
+    structural_scores = {
+        "structural_artifact_integrity": structural_integrity,
+        "structural_lora_pair_consistency": structural_lora_pairs,
+        "structural_trigger_coverage": structural_trigger,
+        "structural_prompt_set_validation": structural_prompt,
+    }
+    for key, value in structural_scores.items():
+        if value != value or math.isinf(value):
+            raise EvalError(f"computed metric {key} is not finite", exit_code=3)
     passed = sum(1 for item in checks if item["ok"])
     qa_pass_rate = round(passed / len(checks), 4) if checks else 0.0
-    pair_ratio_value = float(summary.get("lora_pair_ratio") or 1.0) if summary else 0.0
-    if header is None:
-        pair_ratio_value = 0.0
-    style_consistency = round(min(1.0, max(0.0, pair_ratio_value)), 4)
-    character_consistency = round(min(1.0, max(0.0, trigger_ratio)), 4)
     risk_checks = [
         item
         for item in checks
@@ -314,20 +351,24 @@ def evaluate_request(payload: dict[str, Any]) -> dict[str, Any]:
     ]
     risk_passed = sum(1 for item in risk_checks if item["ok"])
     fail_recall = round(risk_passed / len(risk_checks), 4) if risk_checks else 0.0
-    scores = {
-        "style_consistency": style_consistency,
-        "character_consistency": character_consistency,
+    proxy_scores = {
+        "style_consistency": structural_lora_pairs,
+        "character_consistency": structural_trigger,
         "qa_pass_rate": qa_pass_rate,
         "fail_recall": fail_recall,
     }
-    for key, value in scores.items():
+    for key, value in proxy_scores.items():
         if value != value or math.isinf(value):
-            raise EvalError(f"computed metric {key} is not finite", exit_code=3)
+            raise EvalError(f"computed proxy metric {key} is not finite", exit_code=3)
     sample_count = payload.get("sample_count")
     if sample_count is None:
         sample_count = len(non_empty)
     return {
-        "metrics": scores,
+        "score_grade": "structural",
+        "quality_judgement": False,
+        "structural_only": True,
+        "metrics": structural_scores,
+        "proxy_quality_scores": proxy_scores,
         "sample_count": sample_count,
         "seed": payload.get("seed"),
         "eval_set_hash": payload.get("eval_set_hash"),
@@ -336,13 +377,14 @@ def evaluate_request(payload: dict[str, Any]) -> dict[str, Any]:
         "self_evaluated": False,
         "details": {
             "method": "structural_smoke_v1",
+            "score_grade": "structural",
             "quality_judgement": False,
             "vlm_judge": False,
             "note": (
                 "Structural artifact/prompt-set evaluation only; not a visual "
                 "quality verdict. Human A/B blind review is still required."
             ),
-            "evaluated_at": payload.get("seed"),
+            "evaluated_at": datetime.now(UTC).isoformat(timespec="seconds"),
             "artifact": {
                 "path": str(artifact),
                 "size_bytes": size,
@@ -366,11 +408,16 @@ def evaluate_request(payload: dict[str, Any]) -> dict[str, Any]:
                 else None,
             },
             "checks": checks,
+            "proxy_quality_scores": proxy_scores,
             "score_formulas": {
-                "qa_pass_rate": "passed structural checks / total structural checks",
-                "style_consistency": "consistent LoRA down/up tensor pairs / detected pairs (1.0 if generic)",
-                "character_consistency": "eval prompts containing trigger_word / eval prompts (unique ratio when no trigger)",
-                "fail_recall": "passed risk checks / risk checks (artifact, sha, header, shapes, eval-set uniqueness)",
+                "structural_artifact_integrity": "passed integrity checks / integrity checks",
+                "structural_lora_pair_consistency": "consistent LoRA down/up tensor pairs / detected pairs (1.0 if generic)",
+                "structural_trigger_coverage": "eval prompts containing trigger_word / eval prompts (unique ratio when no trigger)",
+                "structural_prompt_set_validation": "passed prompt-set checks / prompt-set checks",
+                "proxy_quality_scores": (
+                    "smoke-only proxies; never emitted as quality metrics unless the "
+                    "adapter sets structural_promote_override via TELA_EVALUATOR_ALLOW_STRUCTURAL_PROMOTE=1"
+                ),
             },
         },
     }

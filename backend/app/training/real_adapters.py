@@ -64,7 +64,8 @@ _LOSS_RE = re.compile(r"\bloss\s*[=: ]\s*([-+0-9.eE]+)", re.IGNORECASE)
 _TRAINING_MODES = ("mock", "command")
 _DEFAULT_TELA_BIN = r"<tela-root>\tools\tela\bin\tela.exe"
 _BAKER_QUANT_FORMATS = {"int4": "int4", "nvfp4": "nvfp4"}
-_BAKER_LORA_MODES = {"fold", "", "ref"}
+_BAKER_LORA_MODES = frozenset({"fold"})
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 TrainingRunner = Callable[..., Any]
 
@@ -84,6 +85,38 @@ def _job_artifact(job: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(parsed, Mapping):
             return dict(parsed)
     return {}
+
+
+def _finite_metric(name: str, value: Any) -> float:
+    if isinstance(value, bool):
+        raise TrainingFailed(
+            "evaluator_invalid_output",
+            detail=f"metric {name} must be a number",
+        )
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise TrainingFailed(
+            "evaluator_invalid_output",
+            detail=f"metric {name} must be a number",
+        ) from None
+    if number != number or number in (float("inf"), float("-inf")):
+        raise TrainingFailed(
+            "evaluator_invalid_output",
+            detail=f"metric {name} must be finite",
+        )
+    return number
+
+
+def _env_flag(name: str) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return False
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _windows_drive_path(raw: str) -> bool:
+    return bool(_WINDOWS_DRIVE_RE.match(str(raw).strip()))
 
 
 def _tokenize_command(raw: str, *, code: str) -> list[str]:
@@ -156,6 +189,12 @@ def _tail(text: Any, limit: int = 400) -> str:
 
 def _resolve_under_root(root: Any, raw: str | os.PathLike[str], *, field_name: str) -> Path:
     root_path = Path(root).expanduser().resolve()
+    raw_text = str(raw).strip()
+    if _windows_drive_path(raw_text) and raw_text[:2].upper() == "C:":
+        raise TrainingFailed(
+            "invalid_path",
+            detail=f"{field_name} must stay inside data_root",
+        )
     candidate = Path(raw).expanduser()
     target = candidate.resolve() if candidate.is_absolute() else (root_path / candidate).resolve()
     if target.drive.upper() == "C:" or not target.is_relative_to(root_path):
@@ -1353,36 +1392,93 @@ class CommandEvaluatorAdapter:
             )
         nested = raw_output.get("metrics")
         source = dict(nested) if isinstance(nested, Mapping) else dict(raw_output)
+        grade_raw = str(
+            raw_output.get("score_grade") or raw_output.get("evaluation_grade") or ""
+        ).strip().lower()
+        details = raw_output.get("details")
+        method = (
+            str(details.get("method") or "").strip().lower()
+            if isinstance(details, Mapping)
+            else ""
+        )
+        structural_only = (
+            bool(raw_output.get("structural_only"))
+            or grade_raw in ("structural", "structural_smoke", "structural_smoke_v1")
+            or method.startswith("structural")
+        )
+        if structural_only:
+            structural_scores: dict[str, float] = {}
+            for key, value in source.items():
+                name = str(key)
+                if not name.startswith("structural_"):
+                    continue
+                structural_scores[name] = _finite_metric(name, value)
+            if not structural_scores:
+                raise TrainingFailed(
+                    "evaluator_invalid_output",
+                    detail="structural evaluator metrics missing structural_* keys",
+                )
+            allow_override = _env_flag("TELA_EVALUATOR_ALLOW_STRUCTURAL_PROMOTE")
+            override_scores: dict[str, float] = {}
+            if allow_override:
+                proxy_raw = raw_output.get("proxy_quality_scores")
+                proxy_source = dict(proxy_raw) if isinstance(proxy_raw, Mapping) else {}
+                if not proxy_source:
+                    raise TrainingFailed(
+                        "evaluator_invalid_output",
+                        detail="structural evaluator proxy_quality_scores missing",
+                    )
+                for key in _SCORE_KEYS:
+                    if key not in proxy_source:
+                        raise TrainingFailed(
+                            "evaluator_invalid_output",
+                            detail=f"structural evaluator proxy metric {key} missing",
+                        )
+                    override_scores[key] = _finite_metric(key, proxy_source[key])
+            return {
+                "metrics": override_scores,
+                "structural_metrics": structural_scores,
+                "evaluation_grade": "structural",
+                "quality_judgement": False,
+                "structural_only": True,
+                "structural_promote_override": allow_override,
+                "sample_count": request.get("sample_count"),
+                "seed": request.get("seed"),
+                "eval_set_hash": request.get("eval_set_hash"),
+                "ab_blind_review_required": True,
+                "ab_blind_review_completed": False,
+                "self_evaluated": False,
+                "evaluator": {
+                    "name": self.name,
+                    "version": self.version,
+                    "independent": True,
+                    "self_evaluated": False,
+                    "command": True,
+                    "evaluation_grade": "structural",
+                    "quality_judgement": False,
+                    "structural_only": True,
+                    "structural_promote_override": allow_override,
+                },
+            }
         scores: dict[str, float] = {}
         for key in _SCORE_KEYS:
             if key not in source:
                 continue
-            value = source.get(key)
-            if isinstance(value, bool):
-                raise TrainingFailed(
-                    "evaluator_invalid_output",
-                    detail=f"metric {key} must be a number",
-                )
-            try:
-                number = float(value)
-            except (TypeError, ValueError):
-                raise TrainingFailed(
-                    "evaluator_invalid_output",
-                    detail=f"metric {key} must be a number",
-                ) from None
-            if number != number or number in (float("inf"), float("-inf")):
-                raise TrainingFailed(
-                    "evaluator_invalid_output",
-                    detail=f"metric {key} must be finite",
-                )
-            scores[key] = number
+            scores[key] = _finite_metric(key, source.get(key))
         if not scores:
             raise TrainingFailed(
                 "evaluator_invalid_output",
                 detail="evaluator metrics missing required score keys",
             )
+        quality_judgement = raw_output.get("quality_judgement")
+        if not isinstance(quality_judgement, bool):
+            quality_judgement = True
         return {
             "metrics": scores,
+            "evaluation_grade": grade_raw or "quality",
+            "quality_judgement": quality_judgement,
+            "structural_only": False,
+            "structural_promote_override": False,
             "sample_count": request.get("sample_count"),
             "seed": request.get("seed"),
             "eval_set_hash": request.get("eval_set_hash"),
@@ -1395,6 +1491,9 @@ class CommandEvaluatorAdapter:
                 "independent": True,
                 "self_evaluated": False,
                 "command": True,
+                "evaluation_grade": grade_raw or "quality",
+                "quality_judgement": quality_judgement,
+                "structural_only": False,
             },
         }
 
@@ -1505,6 +1604,11 @@ class CommandBakerAdapter:
 
     def _resolve_base_checkpoint(self, raw: str) -> Path:
         root = Path(self.data_root).expanduser().resolve()
+        if _windows_drive_path(raw) and str(raw).strip()[:2].upper() == "C:":
+            raise TrainingFailed(
+                "invalid_path",
+                detail="base_checkpoint must stay inside data_root",
+            )
         candidate = Path(raw).expanduser()
         if candidate.is_absolute():
             target = candidate.resolve()
@@ -1539,6 +1643,11 @@ class CommandBakerAdapter:
 
     def _resolve_lora_path(self, raw: str) -> Path:
         root = Path(self.data_root).expanduser().resolve()
+        if _windows_drive_path(raw) and str(raw).strip()[:2].upper() == "C:":
+            raise TrainingFailed(
+                "invalid_path",
+                detail="lora_path must stay inside data_root",
+            )
         candidate = Path(raw).expanduser()
         if candidate.is_absolute():
             target = candidate.resolve()
@@ -1595,12 +1704,9 @@ class CommandBakerAdapter:
         raw = self.config.models_dir
         if not raw:
             return None, None
-        try:
-            models_path = _resolve_under_root(
-                self.data_root, raw, field_name="TELA_BAKER_MODELS_DIR"
-            )
-        except TrainingFailed:
-            raise
+        models_path = _resolve_under_root(
+            self.data_root, raw, field_name="TELA_BAKER_MODELS_DIR"
+        )
         if not models_path.is_dir():
             raise TrainingFailed(
                 "models_dir_missing",
@@ -1610,6 +1716,31 @@ class CommandBakerAdapter:
 
     def bail(self, code: str, detail: str) -> TrainingFailed:
         return TrainingFailed(code, detail=detail)
+
+    def _check_base_compatibility(
+        self, skill: Mapping[str, Any], base_path: Path
+    ) -> None:
+        base_model = str(skill.get("base_model") or "").lower()
+        base_name = base_path.name.lower()
+        base_model_is_qwen = "qwen" in base_model
+        base_model_is_h3 = "h3" in base_model or "minimax" in base_model
+        base_file_is_h3 = "h3" in base_name or "minimax" in base_name
+        base_file_is_qwen = "qwen" in base_name
+        if base_model_is_qwen and base_file_is_h3:
+            raise TrainingFailed(
+                "incompatible_base",
+                detail=(
+                    "tela quantize --lora folds H3 LoRAs into H3 checkpoints; "
+                    "Qwen-Image LoRAs cannot be baked against an H3 base checkpoint"
+                ),
+            )
+        if base_model_is_h3 and base_file_is_qwen:
+            raise TrainingFailed(
+                "incompatible_base",
+                detail=(
+                    "H3 skill base_model does not match a Qwen base checkpoint"
+                ),
+            )
 
     def bake(self, skill: Mapping[str, Any], request: Mapping[str, Any]) -> dict[str, Any]:
         quant = str(request.get("quant") or "int4").strip().lower()
@@ -1621,12 +1752,19 @@ class CommandBakerAdapter:
                 "invalid_quant",
                 detail="tela quantize --format supports only int4 or nvfp4",
             )
+        lora_mode = self.config.lora_mode
+        if lora_mode not in _BAKER_LORA_MODES:
+            raise TrainingFailed(
+                "invalid_lora_mode",
+                detail="tela quantize --lora only supports :fold (TELA_BAKER_LORA_MODE must be fold)",
+            )
         base_raw = str(
             request.get("base_checkpoint")
             or skill.get("base_model")
             or "unknown-base"
         )
         base_path = self._resolve_base_checkpoint(base_raw)
+        self._check_base_compatibility(skill, base_path)
         lora_raw = (
             request.get("lora_path")
             or skill.get("lora_path")
@@ -1654,12 +1792,6 @@ class CommandBakerAdapter:
                 "lora_sha_mismatch",
                 detail="skill model_sha256 does not match the LoRA file on disk",
             )
-        lora_mode = self.config.lora_mode
-        if lora_mode not in _BAKER_LORA_MODES:
-            raise TrainingFailed(
-                "invalid_lora_mode",
-                detail="TELA_BAKER_LORA_MODE must be fold, ref or empty",
-            )
         skill_id = safe_component(skill.get("id"), "skill_id")
         output_root = _resolve_under_root(
             self.data_root, self.config.output_dir, field_name="TELA_BAKER_OUTPUT_DIR"
@@ -1685,9 +1817,7 @@ class CommandBakerAdapter:
         if out_dir_alias:
             alias_records.append({"role": "output_dir", **out_dir_alias})
         out_arg = str(Path(output_dir_arg) / output_path.name)
-        lora_spec = f"{lora_arg_path}:{self.config.lora_strength:g}"
-        if lora_mode:
-            lora_spec += f":{lora_mode}"
+        lora_spec = f"{lora_arg_path}:{self.config.lora_strength:g}:{lora_mode}"
         models_arg, models_alias = self._models_dir_arg()
         if models_alias:
             alias_records.append({"role": "models_dir", **models_alias})

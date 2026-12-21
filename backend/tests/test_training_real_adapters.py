@@ -653,6 +653,78 @@ def test_command_baker_dry_run_execute_argv_and_failures(tmp_path, monkeypatch):
         unsupported.bake(bad_sha, request)
     assert sha_mismatch.value.code == "lora_sha_mismatch"
 
+    empty_lora = lora_dir / "empty.safetensors"
+    empty_lora.write_bytes(b"")
+    empty_skill = dict(
+        skill,
+        lora_path="models/loras/trj_bake/empty.safetensors",
+        model_sha256=hashlib.sha256(b"").hexdigest(),
+    )
+    with pytest.raises(TrainingFailed) as lora_empty:
+        unsupported.bake(empty_skill, request)
+    assert lora_empty.value.code == "lora_empty"
+
+    for bad_lora_path in (
+        "../escape.safetensors",
+        str(tmp_path.parent / "outside.safetensors"),
+        "C:/secret.safetensors",
+    ):
+        with pytest.raises(TrainingFailed) as escaped_lora:
+            unsupported.bake(dict(skill, lora_path=bad_lora_path), request)
+        assert escaped_lora.value.code == "invalid_path", bad_lora_path
+
+    for bad_mode in ("ref", ""):
+        bad_mode_adapter = CommandBakerAdapter(
+            data_root=tmp_path,
+            tela_bin="tela",
+            dry_run=True,
+            runner=runner,
+            lora_mode=bad_mode,
+        )
+        with pytest.raises(TrainingFailed) as invalid_mode:
+            bad_mode_adapter.bake(skill, request)
+        assert invalid_mode.value.code == "invalid_lora_mode"
+    monkeypatch.setenv("TELA_BAKER_LORA_MODE", "ref")
+    with pytest.raises(TrainingFailed) as invalid_env_mode:
+        CommandBakerAdapter(
+            data_root=tmp_path, tela_bin="tela", dry_run=True, runner=runner
+        ).bake(skill, request)
+    assert invalid_env_mode.value.code == "invalid_lora_mode"
+    monkeypatch.delenv("TELA_BAKER_LORA_MODE", raising=False)
+
+    missing_models = CommandBakerAdapter(
+        data_root=tmp_path,
+        tela_bin="tela",
+        dry_run=True,
+        runner=runner,
+        models_dir="models/missing",
+    )
+    with pytest.raises(TrainingFailed) as models_missing:
+        missing_models.bake(skill, request)
+    assert models_missing.value.code == "models_dir_missing"
+    models_ok = CommandBakerAdapter(
+        data_root=tmp_path,
+        tela_bin="tela",
+        dry_run=True,
+        runner=runner,
+        models_dir="models/h3",
+    )
+    models_plan = models_ok.bake(skill, request)
+    models_flag = models_plan["command"].index("--models")
+    assert models_plan["command"][models_flag + 1] == str(
+        (tmp_path / "models" / "h3").resolve()
+    )
+
+    qwen_skill = dict(skill, base_model="Qwen-Image-2.1")
+    with pytest.raises(TrainingFailed) as incompatible:
+        unsupported.bake(qwen_skill, request)
+    assert incompatible.value.code == "incompatible_base"
+    qwen_base = base_dir / "qwen_image_2.1_int8_convrot.safetensors"
+    qwen_base.write_bytes(b"qwen-base")
+    with pytest.raises(TrainingFailed) as incompatible2:
+        unsupported.bake(skill, request | {"base_checkpoint": qwen_base.name})
+    assert incompatible2.value.code == "incompatible_base"
+
     missing_base = CommandBakerAdapter(
         data_root=tmp_path, tela_bin="tela", dry_run=True, runner=runner
     )

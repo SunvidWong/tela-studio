@@ -459,7 +459,6 @@ class FakeBaker:
         ).hexdigest()
         skill_id = str(skill.get("id"))
         path = f"models/loras/baked/{skill_id}/{quant}.safetensors"
-        quant_format = quant if quant in ("int4", "nvfp4") else "int4"
         lora_ref = str(skill.get("lora_path") or skill_id)
         command = [
             "tela",
@@ -469,7 +468,7 @@ class FakeBaker:
             "-o",
             path,
             "--format",
-            quant_format,
+            quant,
             "--lora",
             f"{lora_ref}:1:fold",
         ]

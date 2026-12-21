@@ -192,7 +192,7 @@ Two standalone CLIs implementing the Training command-adapter contract
 | Script | Adapter | Backing tool |
 | --- | --- | --- |
 | `ai_toolkit_trainer.py` | `CommandTrainerAdapter` (`TELA_TRAINER_CMD`) | `ostris/ai-toolkit` (`run.py` + JSON config) for Qwen-Image-2.1 (`qwen_image_2`) and MiniMax-H3 (`minimax_h3` / `minimax_h3_ref2va`) LoRA training |
-| `training_eval.py` | `CommandEvaluatorAdapter` (`TELA_EVALUATOR_CMD`) | stdlib-only structural evaluator: safetensors header/tensor/rank-pair checks, artifact sha256 verification, holdout prompt-set + trigger-word checks (not a VLM/aesthetic judge; `ab_blind_review_required` stays true) |
+| `training_eval.py` | `CommandEvaluatorAdapter` (`TELA_EVALUATOR_CMD`) | stdlib-only **structural** evaluator (`score_grade=structural`): safetensors header/tensor/rank-pair checks, artifact sha256 verification (mismatch/bad header/empty → exit 3), holdout prompt-set + trigger-word checks; emits `structural_*` scores, not the four quality keys (not a VLM/aesthetic judge) |
 
 Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
 `TELA_EVALUATOR_REQUEST_JSON` / stdin) and never go through a shell.
@@ -203,8 +203,8 @@ Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
   (`job_id/dataset_id/config/manifest_path/run_dir/output_dir/checkpoint_dir/data_root`)
   and the frozen manifest snapshot (`manifest.json`).
 - Copies/hardlinks train-split items into `<run_dir>/dataset/NNNN.<ext>` with
-  `NNNN.txt` captions (trigger word prefixed when missing) and rejects missing
-  or unsupported media (exit 2).
+  `NNNN.txt` captions (trigger word prefixed when missing) and rejects missing,
+  unsupported or out-of-`data_root` media paths (exit 2).
 - Builds `<run_dir>/ai_toolkit_config.json` (ai-toolkit accepts JSON configs)
   with rank/alpha/steps/lr/batch/seed from the job config, `disable_sampling`
   unless sampling is opted in, and runs
@@ -212,7 +212,9 @@ Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
 - Streams JSONL `progress`/`checkpoint` events on stdout (only the training
   progress bar whose prefix equals the config name; auxiliary text-embedding
   tqdm bars are ignored), mirrors the full ai-toolkit log to stderr and
-  `<run_dir>/ai_toolkit.log`.
+  `<run_dir>/ai_toolkit.log`; a reader thread + `process.wait(timeout)` enforces
+  the timeout even when the child is silent (terminate then kill, also in
+  `finally`).
 - Copies the final LoRA to `<output_dir>/lora.safetensors`, verifies it is
   non-empty, writes `result.json` (artifact path/sha256/metrics) and emits a
   final `result` JSON line. Exit codes: 0 success, 2 request/config, 3
@@ -225,9 +227,10 @@ Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
 | `TELA_AI_TOOLKIT_ARCH` | `qwen_image_2` | `qwen_image_2`, `qwen_image`, `minimax_h3`, `minimax_h3_ref2va` |
 | `TELA_AI_TOOLKIT_BASE` | `Comfy-Org/Qwen-Image-2.1` | Model `name_or_path` (can be overridden per job via `base_model`) |
 | `TELA_AI_TOOLKIT_MODELS_PATH` | `<root>/models` | ai-toolkit `MODELS_PATH` (ComfyUI layout: `diffusion_models/`, `text_encoders/`, `vae/`) |
-| `TELA_AI_TOOLKIT_HF_HOME` | `D:\hf` on Windows when present | HF cache for configs/tokenizer/processor |
+| `TELA_AI_TOOLKIT_HF_HOME` | `D:\hf` on Windows when present, else `<cache_base>/hf` | HF cache for configs/tokenizer/processor; never left unset (no fallback to `C:\Users\…\.cache`) |
+| `TELA_AI_TOOLKIT_CACHE_DIR` | `<data_root>/cache` (or `<root>\.tela-cache` on Windows when `data_root` is non-ASCII) | Base for `TORCHINDUCTOR_CACHE_DIR` / `TRITON_CACHE_DIR` / `CUDA_CACHE_PATH` / `TORCH_HOME` / fallback `HF_HOME` |
 | `TELA_AI_TOOLKIT_HF_ENDPOINT` | unset | e.g. `https://huggingface.co` (the machine-wide mirror can reject gated repos) |
-| `TELA_AI_TOOLKIT_OFFLINE` | off | `=1` sets `HF_HUB_OFFLINE=1`; Qwen-Image-2.1 currently needs online lookups for one processor config |
+| `TELA_AI_TOOLKIT_OFFLINE` | off (`0`) | `=1` sets `HF_HUB_OFFLINE=1`; Qwen-Image-2.1 currently needs online lookups for one processor config, so the default stays online (documented) |
 | `TELA_AI_TOOLKIT_TRIGGER` | `config.trigger_word` → `skill_name` | Trigger word prefixed to captions and set as dataset `trigger_word` |
 | `TELA_AI_TOOLKIT_SAVE_EVERY` | `config.save_every` → total steps | Checkpoint cadence |
 | `TELA_AI_TOOLKIT_SAMPLING` | off | `=1` enables `sample` previews (slower) |
@@ -243,14 +246,27 @@ Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
   the job `model_sha256`/`artifact_sha256`, and parses the safetensors header
   with the standard library only (`tensor_count`, `param_count`, dtypes,
   down/up LoRA pair rank consistency, payload size sanity).
+- **Integrity failures are fatal**: empty artifact, declared sha256 mismatch,
+  invalid safetensors header or inconsistent tensor payload raise
+  `EvalError(exit_code=3)` so the API records `evaluator_failed` instead of a
+  passing verdict.
 - Checks the holdout prompt set (10–20 non-empty unique prompts) and
   trigger-word coverage when `trigger_word` is present.
-- Writes `metrics.json` to `{out_path}` (and prints the score summary on
-  stdout) with the four required score keys plus a `details` block describing
-  every check and the exact score formula.
+- Writes `metrics.json` to `{out_path}` (and prints the summary on stdout)
+  with `score_grade="structural"`, `quality_judgement=false`,
+  `structural_only=true`, `metrics` under `structural_artifact_integrity` /
+  `structural_lora_pair_consistency` / `structural_trigger_coverage` /
+  `structural_prompt_set_validation`, `proxy_quality_scores` (reference only)
+  and a `details` block describing every check and formula.
 
 > This evaluator is a **structural/smoke** evaluator: it proves the command
 > evaluator path runs on the real artifact and prompt set, but it is not a
-> visual quality judge. `ab_blind_review_required=true`,
-> `ab_blind_review_completed=false`, and the API still records
-> `self_evaluated=false`.
+> visual quality judge. `CommandEvaluatorAdapter` returns
+> `evaluation_grade="structural"`, `structural_only=true`; `run_eval` records
+> `verdict=structural_only`, `thresholds_met=false`, and `promote` rejects with
+> 409 `evaluation_structural_only`. Set
+> `TELA_EVALUATOR_ALLOW_STRUCTURAL_PROMOTE=1` in the backend process to
+> explicitly opt in to using `proxy_quality_scores` as smoke-only promote
+> scores (still recorded with `evaluation_grade="structural"` and
+> `structural_promote_override=true`). `ab_blind_review_required=true`,
+> `ab_blind_review_completed=false`, `self_evaluated=false`.

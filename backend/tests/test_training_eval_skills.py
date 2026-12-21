@@ -528,11 +528,17 @@ def test_bake_fake_adapter_only_after_promotion(ctx):
     assert replay.json() == bake
     conflict = ctx.client.post(
         BASE + f"/training/skills/{skill_id}/bake",
-        json={"quant": "int8"},
+        json={"quant": "nvfp4"},
         headers=headers(ctx, "trainer", "bake-1"),
     )
     assert conflict.status_code == 409
     assert conflict.json()["code"] == "idempotency_conflict"
+    invalid_quant = ctx.client.post(
+        BASE + f"/training/skills/{skill_id}/bake",
+        json={"quant": "int8"},
+        headers=headers(ctx, "trainer", "bake-invalid-quant"),
+    )
+    assert invalid_quant.status_code == 422
 
     fetched = ctx.client.get(
         BASE + f"/training/skills/{skill_id}", headers=auth(ctx, "trainer")

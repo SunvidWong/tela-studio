@@ -48,6 +48,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -210,6 +211,9 @@ def _prepare_dataset(
         if not source.is_absolute():
             source = data_root / source
         source = source.resolve()
+        root = data_root.resolve()
+        if not source.is_relative_to(root):
+            raise BridgeError(f"dataset item path escapes data_root: {raw_path}")
         if not source.is_file():
             raise BridgeError(f"dataset item file does not exist: {source}")
         ext = source.suffix.lower()
@@ -287,6 +291,42 @@ def _model_config(
     return model
 
 
+def _config_int(
+    config: dict[str, Any],
+    key: str,
+    default: int,
+    *,
+    minimum: int = 1,
+    fallback_key: str | None = None,
+) -> int:
+    raw = config.get(key)
+    if raw in (None, "") and fallback_key:
+        raw = config.get(fallback_key)
+    if raw in (None, ""):
+        return default
+    if isinstance(raw, bool):
+        raise BridgeError(f"config.{key} must be an integer")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise BridgeError(f"config.{key} must be an integer") from None
+    if value < minimum:
+        raise BridgeError(f"config.{key} must be >= {minimum}")
+    return value
+
+
+def _config_float(config: dict[str, Any], key: str, default: float) -> float:
+    raw = config.get(key)
+    if raw in (None, ""):
+        return default
+    if isinstance(raw, bool):
+        raise BridgeError(f"config.{key} must be a number")
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        raise BridgeError(f"config.{key} must be a number") from None
+
+
 def build_config(
     request: dict[str, Any],
     *,
@@ -301,19 +341,22 @@ def build_config(
 
     env = env or {}
     config = request.get("config") if isinstance(request.get("config"), dict) else {}
-    steps = max(1, int(config.get("steps") or 1))
-    rank = max(1, int(config.get("rank") or 16))
-    alpha = max(1, int(config.get("alpha") or rank))
-    lr = float(config.get("lr") or 0.0001)
-    batch = max(1, int(config.get("batch") or config.get("batch_size") or 1))
+    steps = _config_int(config, "steps", 1)
+    rank = _config_int(config, "rank", 16)
+    alpha = _config_int(config, "alpha", rank)
+    lr = _config_float(config, "lr", 0.0001)
+    batch = _config_int(config, "batch", 1, fallback_key="batch_size")
     resolution = _parse_resolution(
         config.get("resolution") or env.get("TELA_AI_TOOLKIT_RESOLUTION")
     )
     save_raw = env.get("TELA_AI_TOOLKIT_SAVE_EVERY") or config.get("save_every")
-    try:
-        save_every = max(1, min(steps, int(save_raw))) if save_raw else steps
-    except (TypeError, ValueError):
+    if save_raw in (None, ""):
         save_every = steps
+    else:
+        try:
+            save_every = max(1, min(steps, int(save_raw)))
+        except (TypeError, ValueError):
+            raise BridgeError("save_every must be an integer") from None
     sampling = env.get("TELA_AI_TOOLKIT_SAMPLING", "").strip().lower() in ("1", "true", "yes", "on")
     dataset_cfg: dict[str, Any] = {
         "folder_path": str(dataset_dir),
@@ -339,7 +382,11 @@ def build_config(
     }
     if not sampling:
         train_cfg["disable_sampling"] = True
-    seed = config.get("seed")
+    seed: int | None = (
+        _config_int(config, "seed", 0, minimum=0)
+        if config.get("seed") not in (None, "")
+        else None
+    )
     process: dict[str, Any] = {
         "type": "diffusion_trainer",
         "training_folder": str(training_folder),
@@ -364,7 +411,7 @@ def build_config(
             "samples": [{"prompt": f"{trigger_word}, a simple test image"}],
         }
     if seed is not None:
-        process["seed"] = int(seed)
+        process["seed"] = seed
     return {
         "job": "extension",
         "config": {
@@ -386,13 +433,27 @@ def _child_env(
     child["PYTHONUNBUFFERED"] = "1"
     child["PYTHONIOENCODING"] = "utf-8"
     child.setdefault("MODELS_PATH", str(Path(env.get("TELA_AI_TOOLKIT_MODELS_PATH") or (root / "models"))))
+    cache_raw = env.get("TELA_AI_TOOLKIT_CACHE_DIR")
+    if cache_raw:
+        cache_base = Path(cache_raw).expanduser()
+    else:
+        cache_base = data_root / "cache"
+        if os.name == "nt" and not str(data_root).isascii():
+            # Triton (and some CUDA helpers) read cache env vars through a
+            # non-UTF-8 path; keep them on an ASCII directory under the ASCII
+            # ai-toolkit root instead of a CJK data_root.
+            cache_base = root / ".tela-cache"
     hf_home = env.get("TELA_AI_TOOLKIT_HF_HOME")
     if not hf_home and os.name == "nt":
         candidate = Path(r"D:\hf")
         if (candidate / "hub").is_dir():
             hf_home = str(candidate)
-    if hf_home:
-        child["HF_HOME"] = hf_home
+    if not hf_home:
+        # Never leave HF_HOME unset (it would fall back to the C: user profile).
+        hf_home = str(cache_base / "hf")
+    Path(hf_home).mkdir(parents=True, exist_ok=True)
+    child["HF_HOME"] = hf_home
+    child.setdefault("HF_HUB_CACHE", str(Path(hf_home) / "hub"))
     offline = (env.get("TELA_AI_TOOLKIT_OFFLINE") or "0").strip().lower() in (
         "1",
         "true",
@@ -404,12 +465,6 @@ def _child_env(
     endpoint = env.get("TELA_AI_TOOLKIT_HF_ENDPOINT")
     if endpoint:
         child["HF_HUB_ENDPOINT"] = endpoint
-    cache_base = data_root / "cache"
-    if os.name == "nt" and not str(data_root).isascii():
-        # Triton (and some CUDA helpers) read cache env vars through a
-        # non-UTF-8 path; keep them on an ASCII directory under the ASCII
-        # ai-toolkit root instead of a CJK data_root.
-        cache_base = root / ".tela-cache"
     # The parent adapter already exports TMP/TRITON/TORCHINDUCTOR under
     # ``data_root/cache``; replace non-ASCII values on Windows.
     for key, subdir in (
@@ -519,6 +574,28 @@ def _run_child(
     except OSError as exc:
         raise BridgeError(f"ai-toolkit could not start: {exc}", exit_code=3) from None
 
+    def _terminate_process() -> None:
+        if process is None or process.poll() is not None:
+            return
+        try:
+            process.terminate()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=5.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+
     def _terminate(*_args: Any) -> None:
         if process is not None and process.poll() is None:
             try:
@@ -536,32 +613,54 @@ def _run_child(
             signal.signal(sig, _terminate)
         except (ValueError, OSError):
             pass
+    reader_errors: list[str] = []
+
+    def _reader() -> None:
+        buffer = ""
+        try:
+            assert process is not None and process.stdout is not None
+            fd = process.stdout.fileno()
+            while True:
+                chunk = os.read(fd, 8192)
+                if not chunk:
+                    break
+                buffer += chunk.decode("utf8", errors="replace")
+                parts = re.split(r"[\r\n]", buffer)
+                buffer = parts.pop()
+                for part in parts:
+                    _handle_line(part)
+            if buffer:
+                _handle_line(buffer)
+        except Exception as exc:  # pragma: no cover - defensive reader
+            reader_errors.append(f"{type(exc).__name__}: {exc}")
+
+    reader_thread = threading.Thread(
+        target=_reader, name="ai-toolkit-log-reader", daemon=True
+    )
+    reader_thread.start()
     deadline = time.time() + timeout if timeout > 0 else None
-    buffer = ""
     try:
-        assert process.stdout is not None
-        fd = process.stdout.fileno()
-        while True:
+        while process.poll() is None:
             if deadline is not None and time.time() > deadline:
-                _terminate()
                 raise BridgeError(f"ai-toolkit timed out after {timeout:.0f}s", exit_code=3)
-            chunk = os.read(fd, 8192)
-            if not chunk:
-                break
-            buffer += chunk.decode("utf8", errors="replace")
-            parts = re.split(r"[\r\n]", buffer)
-            buffer = parts.pop()
-            for part in parts:
-                _handle_line(part)
-        if buffer:
-            _handle_line(buffer)
+            time.sleep(0.1)
         returncode = process.wait()
+    except BaseException:
+        _terminate_process()
+        raise
     finally:
+        if process.poll() is None:
+            _terminate_process()
+        reader_thread.join(timeout=10.0)
         for sig, handler in previous_handlers.items():
             try:
                 signal.signal(sig, handler)
             except (ValueError, OSError):
                 pass
+    if reader_errors:
+        raise BridgeError(
+            f"failed to read ai-toolkit output: {reader_errors[0]}", exit_code=3
+        )
     if returncode != 0:
         raise BridgeError(f"ai-toolkit exited with {returncode}", exit_code=3)
     step_files = sorted(output_root.glob("*.safetensors"))
