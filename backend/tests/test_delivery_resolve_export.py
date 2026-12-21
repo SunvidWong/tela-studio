@@ -440,6 +440,8 @@ def test_fcpxml_export_native_cross_dissolve_transitions(dclient):
     transition_export = body["transition_export"]
     assert transition_export["mode"] == "fcpxml_transition"
     assert transition_export["video_transitions_exported"] is True
+    assert transition_export["nle_import_verified"] is True
+    assert "DaVinci Resolve Studio 21.2.0.5" in transition_export["nle_import_verified_with"]
     assert transition_export["count"] == 2
     assert transition_export["audio_crossfades_exported"] is False
     assert transition_export["unsupported_types"] == []
@@ -564,6 +566,8 @@ def test_fcpxml_export_falls_back_for_unsupported_transition_types(dclient):
     transition_export = body["transition_export"]
     assert transition_export["mode"] == "approximate_hard_cut"
     assert transition_export["video_transitions_exported"] is False
+    assert transition_export["nle_import_verified"] is False
+    assert transition_export["nle_import_verified_with"] is None
     assert transition_export["count"] == 0
     assert transition_export["unsupported_types"] == ["wipeleft"]
     assert body["timeline"]["total_frames"] == 96
@@ -571,3 +575,117 @@ def test_fcpxml_export_falls_back_for_unsupported_transition_types(dclient):
     assert root.findall(".//transition") == []
     assert root.findall("./resources/effect") == []
     assert body["validation"]["passed"] is True
+
+
+def test_fcpxml_cache_invalidated_when_transition_layout_changes(dclient, monkeypatch):
+    """P0-1: an old approximate hard-cut cache must not be validated against
+    the new native-transition layout (and must not return 500)."""
+
+    import app.delivery.resolve_export as export_module
+
+    for rid in ("r1", "r2"):
+        seed_render(dclient, rid, path=make_file(dclient, f"clips/{rid}.mp4", f"{rid}-bytes"))
+    create_approved_cut(
+        dclient,
+        ("r1", "r2"),
+        tracks=[],
+        clips=[
+            {"render_id": "r1", "total_frames": 48},
+            {"render_id": "r2", "total_frames": 48},
+        ],
+        transitions=[{"type": "fade", "duration_frames": 12}],
+    )
+    # Simulate the pre-PR build (no FCPXML transition mapping) exporting first.
+    monkeypatch.setattr(export_module, "FCPXML_TRANSITION_MAP", {})
+    old = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "fcpxml"}
+    )
+    assert old.status_code == 200, old.text
+    old_body = old.json()
+    assert old_body["export_layout"] == "approximate_hard_cut_1x"
+    assert old_body["timeline"]["total_frames"] == 96
+    assert old_body["cached"] is False
+    old_path = Path(old_body["path"])
+    assert old_path.is_file()
+
+    # Restore the new mapping; the old cached artifact must be skipped because
+    # its layout no longer matches the context (no force flag needed).
+    monkeypatch.setattr(
+        export_module,
+        "FCPXML_TRANSITION_MAP",
+        {"fade": "fade", "dissolve": "dissolve"},
+    )
+    new = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "fcpxml"}
+    )
+    assert new.status_code == 200, new.text
+    body = new.json()
+    assert body["cached"] is False
+    assert body["version"] == old_body["version"] + 1
+    assert body["export_layout"] == "fcpxml_transitions"
+    assert body["layout_version"] == export_module.EXPORT_LAYOUT_VERSION
+    assert body["timeline"]["total_frames"] == 84
+    assert body["transition_export"]["mode"] == "fcpxml_transition"
+    assert body["transition_export"]["nle_import_verified"] is True
+    assert body["validation"]["passed"] is True
+    assert body["path"] != old_body["path"]
+    assert old_path.is_file()
+
+    # Artifact metadata records the layout version, and a subsequent call hits
+    # the new cache.
+    fcpxml_artifacts = dclient.get(
+        f"{BASE}/episodes/{EP}/artifacts", params={"kind": "fcpxml"}
+    ).json()["artifacts"]
+    latest = fcpxml_artifacts[0]
+    assert latest["metadata"]["export_layout"] == "fcpxml_transitions"
+    assert latest["metadata"]["layout_version"] == export_module.EXPORT_LAYOUT_VERSION
+    cached = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "fcpxml"}
+    )
+    assert cached.status_code == 200, cached.text
+    cached_body = cached.json()
+    assert cached_body["cached"] is True
+    assert cached_body["export_layout"] == "fcpxml_transitions"
+    assert cached_body["layout_version"] == export_module.EXPORT_LAYOUT_VERSION
+    assert cached_body["transition_export"]["mode"] == "fcpxml_transition"
+
+
+def test_fcpxml_cached_validation_failure_regenerates_instead_of_500(dclient):
+    """P0-1: if a cached export fails readback validation under the current
+    context, regenerate a new version instead of raising 500."""
+
+    for rid in ("r1", "r2"):
+        seed_render(dclient, rid, path=make_file(dclient, f"clips/{rid}.mp4", f"{rid}-bytes"))
+    create_approved_cut(
+        dclient,
+        ("r1", "r2"),
+        tracks=[],
+        clips=[
+            {"render_id": "r1", "total_frames": 48},
+            {"render_id": "r2", "total_frames": 48},
+        ],
+        transitions=[{"type": "fade", "duration_frames": 12}],
+    )
+    first = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "fcpxml"}
+    )
+    assert first.status_code == 200, first.text
+    first_body = first.json()
+    assert first_body["cached"] is False
+    export_path = Path(first_body["path"])
+    # Corrupt the cached file without touching the artifact row/metadata.
+    export_path.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n<fcpxml version="1.11"><broken/></fcpxml>\n',
+        encoding="utf8",
+    )
+    second = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "fcpxml"}
+    )
+    assert second.status_code == 200, second.text
+    body = second.json()
+    assert body["cached"] is False
+    assert body["version"] == first_body["version"] + 1
+    assert body["validation"]["passed"] is True
+    assert body["export_layout"] == "fcpxml_transitions"
+    assert body["path"] != first_body["path"]
+    assert Path(body["path"]).is_file()

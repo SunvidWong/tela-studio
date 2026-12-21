@@ -44,23 +44,23 @@ export function clipPlaybackWindow(
 }
 
 function playbackRange(
-  window: ClipPlaybackWindow,
+  playWindow: ClipPlaybackWindow,
   videoDuration: number | null,
 ): { startSec: number; endSec: number; clampedByMedia: boolean } {
   const mediaEnd =
     videoDuration !== null && Number.isFinite(videoDuration) && videoDuration > 0
       ? videoDuration
-      : window.endSec;
-  const cutEnd = Math.min(window.endSec, mediaEnd);
+      : playWindow.endSec;
+  const cutEnd = Math.min(playWindow.endSec, mediaEnd);
   const maxStart = Math.max(0, cutEnd - 0.02);
-  const cutStart = Math.max(0, Math.min(window.startSec, maxStart));
+  const cutStart = Math.max(0, Math.min(playWindow.startSec, maxStart));
   if (cutEnd <= cutStart) {
     return { startSec: 0, endSec: mediaEnd, clampedByMedia: true };
   }
   return {
     startSec: cutStart,
     endSec: cutEnd,
-    clampedByMedia: mediaEnd + 1e-6 < window.endSec,
+    clampedByMedia: mediaEnd + 1e-6 < playWindow.endSec,
   };
 }
 
@@ -95,7 +95,7 @@ export function ClipPlayer({
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
 
-  const window = clipPlaybackWindow(edit, fallbackFrames, fps);
+  const playWindow = clipPlaybackWindow(edit, fallbackFrames, fps);
 
   const getRegistry = (): BlobUrlRegistry => {
     if (!registryRef.current) registryRef.current = new BlobUrlRegistry();
@@ -160,9 +160,9 @@ export function ClipPlayer({
     const duration =
       Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
     setVideoDuration(duration);
-    const range = playbackRange(window, duration);
+    const range = playbackRange(playWindow, duration);
     video.muted = true;
-    video.playbackRate = window.speed;
+    video.playbackRate = playWindow.speed;
     try {
       video.currentTime = range.startSec;
     } catch {
@@ -174,7 +174,7 @@ export function ClipPlayer({
 
   const handleTimeUpdate = (event: SyntheticEvent<HTMLVideoElement>) => {
     const video = event.currentTarget;
-    const range = playbackRange(window, videoDuration);
+    const range = playbackRange(playWindow, videoDuration);
     setCurrentTime(video.currentTime);
     if (video.currentTime >= range.endSec - 0.03) {
       video.pause();
@@ -189,7 +189,7 @@ export function ClipPlayer({
 
   const handleSeeked = (event: SyntheticEvent<HTMLVideoElement>) => {
     const video = event.currentTarget;
-    const range = playbackRange(window, videoDuration);
+    const range = playbackRange(playWindow, videoDuration);
     if (video.currentTime < range.startSec - 0.02) {
       video.currentTime = range.startSec;
     } else if (video.currentTime > range.endSec + 0.02) {
@@ -208,14 +208,14 @@ export function ClipPlayer({
     const video = videoRef.current;
     if (!video) return;
     if (video.paused) {
-      const range = playbackRange(window, videoDuration);
+      const range = playbackRange(playWindow, videoDuration);
       if (
         video.currentTime >= range.endSec - 0.05 ||
         video.currentTime < range.startSec - 0.02
       ) {
         video.currentTime = range.startSec;
       }
-      video.playbackRate = window.speed;
+      video.playbackRate = playWindow.speed;
       try {
         await video.play();
       } catch (err) {
@@ -235,7 +235,7 @@ export function ClipPlayer({
     );
   }
 
-  const mediaRange = playbackRange(window, videoDuration);
+  const mediaRange = playbackRange(playWindow, videoDuration);
   const progressPct =
     mediaRange.endSec > mediaRange.startSec
       ? Math.min(
@@ -271,15 +271,15 @@ export function ClipPlayer({
           </Badge>
         </span>
         <span className="cell-sub mono small">
-          片段 {window.startSec.toFixed(2)}s → {window.endSec.toFixed(2)}s · 輸出{' '}
-          {window.outputDurationSec.toFixed(2)}s @ {window.speed}x
+          片段 {playWindow.startSec.toFixed(2)}s → {playWindow.endSec.toFixed(2)}s · 輸出{' '}
+          {playWindow.outputDurationSec.toFixed(2)}s @ {playWindow.speed}x
         </span>
       </div>
 
       <div className="stack">
         <div className="cell-sub">
-          來源 {window.sourceDurationSec.toFixed(2)}s（{window.totalFrames} 幀 @ {window.fps}fps；有效{' '}
-          {window.effectiveFrames} 幀）
+          來源 {playWindow.sourceDurationSec.toFixed(2)}s（{playWindow.totalFrames} 幀 @ {playWindow.fps}fps；有效{' '}
+          {playWindow.effectiveFrames} 幀）
           {mediaRange.clampedByMedia && videoDuration !== null
             ? ` · 媒體實際長度 ${videoDuration.toFixed(2)}s，播放將在 ${mediaRange.endSec.toFixed(2)}s 停止`
             : ''}
@@ -363,7 +363,7 @@ export function ClipPlayer({
               const video = videoRef.current;
               if (!video) return;
               video.pause();
-              video.currentTime = playbackRange(window, videoDuration).startSec;
+              video.currentTime = playbackRange(playWindow, videoDuration).startSec;
             }}
           >
             ⏮ 回到片段開頭

@@ -9,6 +9,7 @@ when ``POST /episodes/{ep}/resolve-bridge`` has pushed the export to Resolve).
 from __future__ import annotations
 
 import json
+import logging
 import re
 import xml.etree.ElementTree as ET
 from fractions import Fraction
@@ -38,6 +39,12 @@ from .storage import (
     sha256_text,
 )
 from .timeline_build import build_cut_timeline, resolve_cut_tracks
+
+logger = logging.getLogger(__name__)
+
+# Bump when the FCPXML/EDL layout semantics change (e.g. transition layout);
+# cached export artifacts with an older layout version are regenerated.
+EXPORT_LAYOUT_VERSION = 2
 
 _FCPXML_TIME_RE = re.compile(r"^(0s|\d+/\d+s)$")
 _EDL_EVENT_RE = re.compile(
@@ -284,6 +291,18 @@ def build_export_context(
                 else ("approximate_hard_cut" if has_transitions else "none")
             ),
             "video_transitions_exported": bool(native_transitions),
+            # Cross Dissolve placement (offset at the cut, duration = outgoing
+            # overlap) was imported and inspected in DaVinci Resolve Studio
+            # 21.2.0.5 (gpu-host headless): transitions appeared between the
+            # clips at the exact offsets/durations and with the expected frame
+            # count and no warnings. Final Cut Pro itself was not exercised.
+            "nle_import_verified": bool(native_transitions),
+            "nle_import_verified_with": (
+                "DaVinci Resolve Studio 21.2.0.5 headless FCPXML import "
+                "(gpu-host, 2026-12-22; Final Cut Pro not tested)"
+                if native_transitions
+                else None
+            ),
             "count": len(transition_items),
             "audio_crossfades_exported": False,
             "unsupported_types": unsupported_transition_types,
@@ -839,13 +858,29 @@ def verify_media_integrity(
     }
 
 
-def _find_cached_export(db, episode_id: str, fmt: str, cut_id: str, cut_version: int):
+def _find_cached_export(
+    db,
+    episode_id: str,
+    fmt: str,
+    cut_id: str,
+    cut_version: int,
+    *,
+    expected_layout: str | None = None,
+):
     for row in list_artifact_rows(db, episode_id, kinds=(fmt,)):
         item = artifact_row_to_dict(row)
         metadata = item.get("metadata") or {}
         if metadata.get("cut_id") != cut_id:
             continue
         if int(metadata.get("cut_version") or 0) != int(cut_version):
+            continue
+        # Layout changes (for example approximate hard-cut -> native FCPXML
+        # transitions) alter clip durations/offsets and total frames; an old
+        # cached file must never be validated against the new layout context.
+        if expected_layout is not None and metadata.get("export_layout") != expected_layout:
+            continue
+        cached_layout_version = metadata.get("layout_version")
+        if cached_layout_version is not None and int(cached_layout_version) != EXPORT_LAYOUT_VERSION:
             continue
         if item.get("path") and Path(item["path"]).is_file():
             return item
@@ -898,103 +933,121 @@ def resolve_export(
     cut_version = int(cut_row["version"] or 1)
     ctx = build_export_context(db, settings, ep_row, cut_row, fmt=fmt)
     validator = validate_fcpxml if fmt == "fcpxml" else validate_edl
-    cached = None if force else _find_cached_export(db, episode_id, fmt, cut_id, cut_version)
+    cached = (
+        None
+        if force
+        else _find_cached_export(
+            db,
+            episode_id,
+            fmt,
+            cut_id,
+            cut_version,
+            expected_layout=ctx["export_layout"],
+        )
+    )
     if cached is not None:
         export_path = Path(cached["path"])
         text = export_path.read_text(encoding="utf8")
         validation = validator(text, ctx)
-        if not validation["passed"]:
-            raise Error(
-                "export_validation_failed",
-                500,
-                format=fmt,
-                checks=validation["checks"],
+        if validation["passed"]:
+            metadata = cached.get("metadata") or {}
+            relink_artifact = _artifact_by_id(
+                db, episode_id, metadata.get("relink_artifact_id")
             )
-        metadata = cached.get("metadata") or {}
-        relink_artifact = _artifact_by_id(
-            db, episode_id, metadata.get("relink_artifact_id")
-        )
-        checksums_artifact = _artifact_by_id(
-            db, episode_id, metadata.get("checksums_artifact_id")
-        )
-        relink_manifest = None
-        checksum_manifest = None
-        if relink_artifact and relink_artifact.get("path") and Path(relink_artifact["path"]).is_file():
-            relink_manifest = json.loads(Path(relink_artifact["path"]).read_text(encoding="utf8"))
-        if checksums_artifact and checksums_artifact.get("path") and Path(checksums_artifact["path"]).is_file():
-            checksum_manifest = json.loads(Path(checksums_artifact["path"]).read_text(encoding="utf8"))
-        return {
-            "episode_id": episode_id,
-            "series_id": series_id,
-            "cut_id": cut_id,
-            "cut_version": cut_version,
-            "format": fmt,
-            "version": int(cached["version"] or 1),
-            "cached": True,
-            "path": str(export_path),
-            "url": artifact_url(episode_id, cached["id"]),
-            "sha256": cached.get("sha256"),
-            "size_bytes": cached.get("size_bytes"),
-            "content": text,
-            "validation": validation,
-            "export_layout": ctx["export_layout"],
-            "effects_not_exported": list(ctx["effects_not_exported"]),
-            "warning": _export_warning(ctx),
-            "transition_export": ctx["transition_export"],
-            "relink": {
-                "artifact_id": relink_artifact["id"] if relink_artifact else None,
-                "url": artifact_url(episode_id, relink_artifact["id"]) if relink_artifact else None,
-                "path": relink_artifact["path"] if relink_artifact else None,
-                "sha256": relink_artifact["sha256"] if relink_artifact else None,
-                "media": (relink_manifest or {}).get("media", []),
-                "missing": (relink_manifest or {}).get("missing", 0),
-            },
-            "checksum_manifest": {
-                "artifact_id": checksums_artifact["id"] if checksums_artifact else None,
-                "url": artifact_url(episode_id, checksums_artifact["id"]) if checksums_artifact else None,
-                "path": checksums_artifact["path"] if checksums_artifact else None,
-                "sha256": checksums_artifact["sha256"] if checksums_artifact else None,
-                "algorithm": "sha256",
-                "files": (checksum_manifest or {}).get("files", {}),
-            },
-            "timeline": {
-                "fps": ctx["fps"],
-                "total_frames": ctx["total_frames"],
-                "total_duration_sec": ctx["total_duration_sec"],
+            checksums_artifact = _artifact_by_id(
+                db, episode_id, metadata.get("checksums_artifact_id")
+            )
+            relink_manifest = None
+            checksum_manifest = None
+            if relink_artifact and relink_artifact.get("path") and Path(relink_artifact["path"]).is_file():
+                relink_manifest = json.loads(Path(relink_artifact["path"]).read_text(encoding="utf8"))
+            if checksums_artifact and checksums_artifact.get("path") and Path(checksums_artifact["path"]).is_file():
+                checksum_manifest = json.loads(Path(checksums_artifact["path"]).read_text(encoding="utf8"))
+            return {
+                "episode_id": episode_id,
+                "series_id": series_id,
+                "cut_id": cut_id,
+                "cut_version": cut_version,
+                "format": fmt,
+                "version": int(cached["version"] or 1),
+                "cached": True,
+                "path": str(export_path),
+                "url": artifact_url(episode_id, cached["id"]),
+                "sha256": cached.get("sha256"),
+                "size_bytes": cached.get("size_bytes"),
+                "content": text,
+                "validation": validation,
                 "export_layout": ctx["export_layout"],
+                "layout_version": EXPORT_LAYOUT_VERSION,
                 "effects_not_exported": list(ctx["effects_not_exported"]),
-                "transitions": list(ctx["transitions"]),
-                "clips": [
-                    {
-                        "name": entry["name"],
-                        "path": entry["path"],
-                        "offset_frames": entry["offset_frames"],
-                        "effective_frames": entry["effective_frames"],
-                    }
-                    for entry in ctx["entries"]
-                ],
-                "tracks": [
-                    {
-                        "track_type": track["track_type"],
-                        "asset_id": track["asset_id"],
-                        "version": track["version"],
-                        "path": track["path"],
-                    }
-                    for track in ctx["resolved_tracks"]
-                ],
-            },
-            "media_integrity": verify_media_integrity(ctx, checksum_manifest),
-            "resolve_bridge": resolve_bridge_block(
-                settings,
-                db,
-                episode_id,
-                cut_id=cut_id,
-                cut_version=cut_version,
-                fmt=fmt,
-                export_sha256=cached.get("sha256") or sha256_text(text),
+                "warning": _export_warning(ctx),
+                "transition_export": ctx["transition_export"],
+                "relink": {
+                    "artifact_id": relink_artifact["id"] if relink_artifact else None,
+                    "url": artifact_url(episode_id, relink_artifact["id"]) if relink_artifact else None,
+                    "path": relink_artifact["path"] if relink_artifact else None,
+                    "sha256": relink_artifact["sha256"] if relink_artifact else None,
+                    "media": (relink_manifest or {}).get("media", []),
+                    "missing": (relink_manifest or {}).get("missing", 0),
+                },
+                "checksum_manifest": {
+                    "artifact_id": checksums_artifact["id"] if checksums_artifact else None,
+                    "url": artifact_url(episode_id, checksums_artifact["id"]) if checksums_artifact else None,
+                    "path": checksums_artifact["path"] if checksums_artifact else None,
+                    "sha256": checksums_artifact["sha256"] if checksums_artifact else None,
+                    "algorithm": "sha256",
+                    "files": (checksum_manifest or {}).get("files", {}),
+                },
+                "timeline": {
+                    "fps": ctx["fps"],
+                    "total_frames": ctx["total_frames"],
+                    "total_duration_sec": ctx["total_duration_sec"],
+                    "export_layout": ctx["export_layout"],
+                    "effects_not_exported": list(ctx["effects_not_exported"]),
+                    "transitions": list(ctx["transitions"]),
+                    "clips": [
+                        {
+                            "name": entry["name"],
+                            "path": entry["path"],
+                            "offset_frames": entry["offset_frames"],
+                            "effective_frames": entry["effective_frames"],
+                        }
+                        for entry in ctx["entries"]
+                    ],
+                    "tracks": [
+                        {
+                            "track_type": track["track_type"],
+                            "asset_id": track["asset_id"],
+                            "version": track["version"],
+                            "path": track["path"],
+                        }
+                        for track in ctx["resolved_tracks"]
+                    ],
+                },
+                "media_integrity": verify_media_integrity(ctx, checksum_manifest),
+                "resolve_bridge": resolve_bridge_block(
+                    settings,
+                    db,
+                    episode_id,
+                    cut_id=cut_id,
+                    cut_version=cut_version,
+                    fmt=fmt,
+                    export_sha256=cached.get("sha256") or sha256_text(text),
+                ),
+                "generated_at": metadata.get("generated_at"),
+            }
+        logger.warning(
+            "cached %s export %s for cut %s v%s failed validation (%s); regenerating",
+            fmt,
+            cached.get("id"),
+            cut_id,
+            cut_version,
+            ", ".join(
+                check["name"]
+                for check in validation["checks"]
+                if not check["passed"]
             ),
-            "generated_at": metadata.get("generated_at"),
-        }
+        )
 
     export_version = next_artifact_version(db, episode_id, (fmt,))
     export_dir = (
@@ -1048,6 +1101,7 @@ def resolve_export(
         "missing": missing,
         "count": len(media),
         "export_layout": ctx["export_layout"],
+        "layout_version": EXPORT_LAYOUT_VERSION,
         "effects_not_exported": list(ctx["effects_not_exported"]),
         "transition_export": ctx["transition_export"],
         "note": "relink list for DaVinci Resolve; missing media must be relinked manually",
@@ -1099,6 +1153,7 @@ def resolve_export(
             "media_count": len(media),
             "missing_media": missing,
             "export_layout": ctx["export_layout"],
+            "layout_version": EXPORT_LAYOUT_VERSION,
             "effects_not_exported": list(ctx["effects_not_exported"]),
             "transition_export": ctx["transition_export"],
             "validation_passed": True,
@@ -1170,6 +1225,7 @@ def resolve_export(
         "content": readback_text,
         "validation": validation,
         "export_layout": ctx["export_layout"],
+        "layout_version": EXPORT_LAYOUT_VERSION,
         "effects_not_exported": list(ctx["effects_not_exported"]),
         "warning": _export_warning(ctx),
         "transition_export": ctx["transition_export"],
