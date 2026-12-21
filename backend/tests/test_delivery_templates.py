@@ -20,6 +20,7 @@ from test_delivery_support import (
     seed_render,
 )
 
+from app.delivery.subtitles import adapt_ass_for_template
 from app.delivery.templates import (
     TEMPLATES,
     TemplateError,
@@ -28,6 +29,7 @@ from app.delivery.templates import (
     get_template,
     list_templates,
     resolve_delivery_template,
+    resolve_template_fit,
     template_video_filter,
 )
 
@@ -47,6 +49,8 @@ def test_template_catalogue_and_generation_mapping():
     assert get_template("9:16").id == "vertical_1080"
     assert get_template("1080x1920").id == "vertical_1080"
     assert get_template(None) is None
+    with pytest.raises(TemplateError):
+        get_template("source")
 
     default = get_template("default")
     assert (default.width, default.height) == (1376, 768)
@@ -55,17 +59,28 @@ def test_template_catalogue_and_generation_mapping():
     fhd = generation_mapping(get_template("1080p"))
     assert (fhd["width"], fhd["height"]) == (1920, 1088)
     assert fhd["exact"] is False and fhd["strategy"] == "crop_or_scale"
+    assert fhd["auto_fit"] == "crop"
     assert fhd["delta_px"] == {"width": 0, "height": 8}
     assert fhd["width"] % 32 == 0 and fhd["height"] % 32 == 0
 
     uhd = generation_mapping(get_template("4k"))
     assert (uhd["width"], uhd["height"]) == (3840, 2176)
     assert uhd["delta_px"] == {"width": 0, "height": 16}
+    assert uhd["auto_fit"] == "crop"
 
     vertical = generation_mapping(get_template("9:16"))
     assert (vertical["width"], vertical["height"]) == (1088, 1920)
     assert vertical["delta_px"] == {"width": 8, "height": 0}
     assert vertical["width"] % 32 == 0 and vertical["height"] % 32 == 0
+    assert vertical["auto_fit"] == "crop"
+
+    # Auto fit: near-matching aspects crop (no thin bars); different aspects pad.
+    fhd_template = get_template("1080p")
+    assert resolve_template_fit(fhd_template, 1920, 1088) == "crop"
+    assert resolve_template_fit(fhd_template, 1376, 768) == "crop"
+    assert resolve_template_fit(get_template("9:16"), 1088, 1920) == "crop"
+    assert resolve_template_fit(get_template("9:16"), 1376, 768) == "pad"
+    assert resolve_template_fit(resolve_delivery_template("9:16", fit="crop"), 1376, 768) == "crop"
 
     catalogue = list_templates()
     by_id = {entry["id"]: entry for entry in catalogue}
@@ -81,6 +96,11 @@ def test_template_filter_and_argv(tmp_path):
     assert "scale=1920:1080:force_original_aspect_ratio=decrease" in pad_filter
     assert "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black" in pad_filter
     assert pad_filter.endswith("setsar=1,format=yuv420p")
+
+    auto_crop_filter = template_video_filter(fhd, source_width=1920, source_height=1088)
+    assert "force_original_aspect_ratio=increase" in auto_crop_filter
+    assert "crop=1920:1080" in auto_crop_filter
+    assert "pad=" not in auto_crop_filter
 
     vertical = resolve_delivery_template("9:16", fit="crop", fps=30)
     crop_filter = template_video_filter(vertical)
@@ -218,13 +238,19 @@ def test_deliver_template_request_config_and_replay_mismatch(dclient):
 
 
 def test_deliver_template_config_from_settings_object(tmp_path):
+    from pydantic import ValidationError
+
     from app.core.config import Settings
 
     settings = Settings(data_root=tmp_path, delivery_template="4k")
     assert settings.delivery_template == "4k"
+    assert Settings(data_root=tmp_path, delivery_template="fhd").delivery_template == "1080p"
+    assert Settings(data_root=tmp_path, delivery_template=" ").delivery_template is None
+    with pytest.raises(ValidationError):
+        Settings(data_root=tmp_path, delivery_template="bogus")
 
 
-def test_deliver_template_with_burn_in_uses_temp_source(dclient):
+def test_deliver_template_with_burn_in_is_single_pass(dclient):
     fake = FakeFfmpegRunner(
         has_ass=True, frames=270, duration=11.25
     )
@@ -249,15 +275,55 @@ def test_deliver_template_with_burn_in_uses_temp_source(dclient):
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["materialization"]["burn_in"]["burned_in"] is True
+    adapted = body["materialization"]["burn_in"]["template_adapted_ass"]
+    assert adapted["enabled"] is True
+    assert adapted["target_play_res"] == {"width": 1920, "height": 1080}
+    assert adapted["single_pass_with_template"] is True
+    assert adapted["fit"] == "crop"  # 1376x768 source is near 16:9
     assert body["video"]["burned_in"] is True
     assert body["delivery_template"]["applied"] is True
-    assert any("ass=" in " ".join(command) for command in fake.commands)
+    assert body["delivery_template"]["variants"]["full_subs"]["single_pass"] is True
     variant = body["delivery_template"]["commands"]["full_subs"]
-    input_path = variant[variant.index("-i") + 1]
-    assert input_path != body["deliverables"]["full_subs"]["path"]
-    assert "burn_source" in input_path
+    vf = variant[variant.index("-vf") + 1]
+    assert "crop=1920:1080" in vf and "ass=" in vf
+    assert variant[variant.index("-i") + 1] == body["video"]["source_path"]
+    # One template+burn pass for full_subs + one transform for full_nosubs.
+    template_commands = [
+        command
+        for command in fake.commands
+        if "-vf" in command and command[command.index("-vf") + 1].startswith(
+            ("scale=", "fps=")
+        )
+    ]
+    assert len(template_commands) == 2
     delivery_dir = Path(body["deliverables"]["full_subs"]["path"]).parent
+    assert list(delivery_dir.glob(".*_template.ass")) == []
     assert list(delivery_dir.glob(".*_burn_source.mp4")) == []
+
+
+def test_deliver_template_dimension_mismatch_strict_409(dclient):
+    cut = _deliver_ready_fake(dclient)
+    response = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={
+            "cut_id": cut["id"],
+            "mode": "strict",
+            "burn_in": False,
+            "include_stems": False,
+            "template": "1080p",
+        },
+    )
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert body["code"] == "delivery_gate_failed"
+    reason = next(
+        item
+        for item in body["details"]["reasons"]
+        if item["code"] == "template_output_dimensions_mismatch"
+    )
+    assert reason["phase"] == "template"
+    assert reason["template"] == "1080p"
+    assert set(reason["outputs"]) == {"full_subs", "full_nosubs"}
 
 
 def _prepare_short_ready(dclient, *, seconds: float = 1.0, size: str = "160x120"):
@@ -293,9 +359,11 @@ def test_deliver_real_template_1080p_letterbox(dclient):
     assert template_info["requested"] == "1080p"
     assert template_info["applied"] is True
     assert template_info["verified"] is True
+    assert template_info["effective_fit"] == "crop"
     assert template_info["actual"]["width"] == 1920
     assert template_info["actual"]["height"] == 1080
     assert template_info["audio"] == "copy"
+    assert set(template_info["outputs"]) == {"full_subs", "full_nosubs"}
     deliverables = body["deliverables"]
     for key in ("full_subs", "full_nosubs"):
         probe = probe_media(deliverables[key]["path"])
@@ -303,6 +371,11 @@ def test_deliver_real_template_1080p_letterbox(dclient):
         assert probe["video"]["width"] == 1920
         assert probe["video"]["height"] == 1080
         assert probe["duration_sec"] == pytest.approx(1.0, abs=0.2)
+    # Audio must be stream-copied: compressed audio packet hash matches the assembled source.
+    ffmpeg, _ = require_ffmpeg(dclient.tmp_path)
+    source_hash = _audio_packet_hash(ffmpeg, body["video"]["source_path"])
+    for key in ("full_subs", "full_nosubs"):
+        assert _audio_packet_hash(ffmpeg, deliverables[key]["path"]) == source_hash
     manifest_file = json.loads(
         Path(deliverables["manifest"]["path"]).read_text(encoding="utf8")
     )
@@ -327,6 +400,7 @@ def test_deliver_real_template_vertical_from_settings_default(dclient):
     template_info = body["delivery_template"]
     assert template_info["requested"] == "vertical_1080"
     assert template_info["verified"] is True
+    assert template_info["effective_fit"] == "pad"  # 4:3 source -> 9:16 is a real aspect change
     assert template_info["actual"]["width"] == 1080
     assert template_info["actual"]["height"] == 1920
     for key in ("full_subs", "full_nosubs"):
@@ -360,3 +434,103 @@ def test_deliver_real_template_4k_short_clip(dclient):
         assert probe["video"]["width"] == 3840
         assert probe["video"]["height"] == 2160
         assert probe["has_audio"] is True
+
+
+def test_deliver_real_template_burn_in_single_pass_if_libass(dclient):
+    require_ffmpeg(dclient.tmp_path)
+    from app.delivery.ffmpeg_runner import FfmpegRunner
+
+    caps = FfmpegRunner(dclient.tmp_path).capabilities()
+    if not caps.get("has_ass"):
+        pytest.skip("ffmpeg has no libass/ass filter")
+    cut = _prepare_short_ready(dclient, seconds=1.0)
+    response = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={
+            "cut_id": cut["id"],
+            "burn_in": True,
+            "include_stems": False,
+            "template": "1080p",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["video"]["burned_in"] is True
+    assert body["materialization"]["burn_in"]["template_adapted_ass"]["enabled"] is True
+    assert body["delivery_template"]["verified"] is True
+    vf = body["delivery_template"]["commands"]["full_subs"]
+    assert "ass=" in " ".join(vf)
+
+
+def _audio_packet_hash(ffmpeg: str, path: str) -> str:
+    import subprocess
+
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            path,
+            "-map",
+            "0:a:0",
+            "-c",
+            "copy",
+            "-f",
+            "hash",
+            "-hash",
+            "sha256",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.strip()
+
+
+def test_adapt_ass_for_template_scales_playres_and_styles():
+    ass_text = """[Script Info]
+PlayResX: 1376
+PlayResY: 768
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,42,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,1,2,60,60,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello
+"""
+    adapted = adapt_ass_for_template(
+        ass_text,
+        source_width=1376,
+        source_height=768,
+        target_width=1920,
+        target_height=1080,
+        fit="crop",
+    )
+    assert "PlayResX: 1920" in adapted
+    assert "PlayResY: 1080" in adapted
+    style = next(line for line in adapted.splitlines() if line.startswith("Style:"))
+    values = style.split(":", 1)[1].strip().split(",")
+    assert values[2] == "59"  # 42 * max(1920/1376, 1080/768) = 59
+    assert values[19:22] == ["84", "84", "56"]
+    assert "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello" in adapted
+    # Padding a 16:9 source into 9:16 uses the smaller scale factor.
+    padded = adapt_ass_for_template(
+        ass_text,
+        source_width=1376,
+        source_height=768,
+        target_width=1080,
+        target_height=1920,
+        fit="pad",
+    )
+    padded_style = next(
+        line for line in padded.splitlines() if line.startswith("Style:")
+    )
+    padded_values = padded_style.split(":", 1)[1].strip().split(",")
+    assert padded_values[2] == "33"  # 42 * 1080/1376
+    assert "PlayResX: 1080" in padded and "PlayResY: 1920" in padded

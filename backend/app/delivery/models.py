@@ -260,5 +260,6 @@ class DeliverRequest(BaseModel):
     template: str | None = Field(default=None, max_length=64)
     # Optional output fps override applied with the template transform.
     fps: float | None = Field(default=None, gt=0, le=240)
-    # Optional fit override (``pad`` letterbox / ``crop`` fill / ``stretch``).
-    fit: Literal["pad", "crop", "stretch"] | None = None
+    # Optional fit override (``auto`` aspect-aware / ``pad`` letterbox /
+    # ``crop`` fill / ``stretch``).
+    fit: Literal["auto", "pad", "crop", "stretch"] | None = None

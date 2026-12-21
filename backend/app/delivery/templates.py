@@ -19,14 +19,18 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from ..audio.timeline import _fmt, ensure_output_path, validate_binary, validate_path_arg
+from ..core.template_names import (
+    TEMPLATE_ALIASES,
+    TemplateNameError,
+    normalize_template_name,
+)
 from ..engine.tela_frames import SIZE_MULTIPLE, snap_size
 
-TemplateFit = Literal["pad", "crop", "stretch"]
-TEMPLATE_FITS: tuple[str, ...] = ("pad", "crop", "stretch")
+TemplateFit = Literal["auto", "pad", "crop", "stretch"]
+TEMPLATE_FITS: tuple[str, ...] = ("auto", "pad", "crop", "stretch")
+AUTO_CROP_ASPECT_TOLERANCE = 0.02
 
-
-class TemplateError(ValueError):
-    """Unknown or invalid delivery template."""
+TemplateError = TemplateNameError
 
 
 @dataclass(frozen=True)
@@ -37,7 +41,7 @@ class DeliveryTemplate:
     height: int
     aspect: str
     aliases: tuple[str, ...] = ()
-    fit: TemplateFit = "pad"
+    fit: TemplateFit = "auto"
     fps: float | None = None
     video_codec: str = "libx264"
     preset: str = "medium"
@@ -67,12 +71,12 @@ class DeliveryTemplate:
 TEMPLATES: tuple[DeliveryTemplate, ...] = (
     DeliveryTemplate(
         id="default",
-        label="Default / Source 1376×768 (16:9)",
+        label="Default 1376×768 (16:9)",
         width=1376,
         height=768,
         aspect="16:9",
-        aliases=("source", "original", "1376x768", "16:9", "16x9"),
-        fit="pad",
+        aliases=TEMPLATE_ALIASES["default"],
+        fit="auto",
         crf=18,
     ),
     DeliveryTemplate(
@@ -81,8 +85,8 @@ TEMPLATES: tuple[DeliveryTemplate, ...] = (
         width=1920,
         height=1080,
         aspect="16:9",
-        aliases=("fhd", "full_hd", "1920x1080"),
-        fit="pad",
+        aliases=TEMPLATE_ALIASES["1080p"],
+        fit="auto",
         crf=18,
         video_bitrate="8M",
         maxrate="8M",
@@ -94,8 +98,8 @@ TEMPLATES: tuple[DeliveryTemplate, ...] = (
         width=3840,
         height=2160,
         aspect="16:9",
-        aliases=("2160p", "uhd", "4k_uhd", "3840x2160"),
-        fit="pad",
+        aliases=TEMPLATE_ALIASES["4k"],
+        fit="auto",
         crf=20,
         video_bitrate="35M",
         maxrate="35M",
@@ -107,16 +111,8 @@ TEMPLATES: tuple[DeliveryTemplate, ...] = (
         width=1080,
         height=1920,
         aspect="9:16",
-        aliases=(
-            "9:16",
-            "9x16",
-            "1080x1920",
-            "portrait",
-            "vertical",
-            "shorts",
-            "reels",
-        ),
-        fit="pad",
+        aliases=TEMPLATE_ALIASES["vertical_1080"],
+        fit="auto",
         crf=18,
         video_bitrate="8M",
         maxrate="8M",
@@ -129,18 +125,6 @@ for _template in TEMPLATES:
     _TEMPLATE_BY_KEY[_template.id.lower()] = _template
     for _alias in _template.aliases:
         _TEMPLATE_BY_KEY[_alias.lower()] = _template
-
-
-def normalize_template_name(name: str | None) -> str | None:
-    if name is None:
-        return None
-    if not isinstance(name, str) or not name.strip():
-        raise TemplateError("template name must be a non-empty string")
-    template = _TEMPLATE_BY_KEY.get(name.strip().lower())
-    if template is None:
-        allowed = ", ".join(template.id for template in TEMPLATES)
-        raise TemplateError(f"unknown delivery template {name!r} (allowed: {allowed})")
-    return template.id
 
 
 def get_template(name: str | None) -> DeliveryTemplate | None:
@@ -173,14 +157,53 @@ def resolve_delivery_template(
     return template
 
 
-def template_video_filter(template: DeliveryTemplate, *, fps: float | None = None) -> str:
+def resolve_template_fit(
+    template: DeliveryTemplate,
+    source_width: int | float | None = None,
+    source_height: int | float | None = None,
+) -> str:
+    """Resolve ``fit=auto`` against the source/target aspect ratio.
+
+    Near-matching aspects (<= 2% relative difference, e.g. the 32-multiple
+    generation sizes 1088×1920 / 1920×1088 / 3840×2176, or 1376×768 → 1080p)
+    resolve to ``crop`` so no thin letterbox bars are introduced; genuinely
+    different aspects resolve to ``pad`` (letterbox) unless overridden.
+    """
+
+    if template.fit != "auto":
+        return template.fit
+    if not source_width or not source_height:
+        return "pad"
+    try:
+        source_aspect = float(source_width) / float(source_height)
+        target_aspect = template.width / template.height
+    except (TypeError, ValueError, ZeroDivisionError):
+        return "pad"
+    if target_aspect <= 0:
+        return "pad"
+    if abs(source_aspect - target_aspect) / target_aspect <= AUTO_CROP_ASPECT_TOLERANCE:
+        return "crop"
+    return "pad"
+
+
+def template_video_filter(
+    template: DeliveryTemplate,
+    *,
+    fps: float | None = None,
+    source_width: int | float | None = None,
+    source_height: int | float | None = None,
+    fit: str | None = None,
+) -> str:
     """ffmpeg ``-vf`` chain for scaling/padding/fps conversion."""
 
     rate = fps if fps is not None else template.fps
+    effective_fit = fit or resolve_template_fit(template, source_width, source_height)
+    if effective_fit not in TEMPLATE_FITS:
+        raise TemplateError(f"fit must be one of {TEMPLATE_FITS}")
     parts: list[str] = []
     if rate is not None:
         parts.append(f"fps={_fmt(float(rate))}")
-    if template.fit == "pad":
+    if effective_fit == "pad":
         parts.append(
             f"scale={template.width}:{template.height}"
             ":force_original_aspect_ratio=decrease:flags=lanczos"
@@ -189,7 +212,7 @@ def template_video_filter(template: DeliveryTemplate, *, fps: float | None = Non
             f"pad={template.width}:{template.height}"
             f":(ow-iw)/2:(oh-ih)/2:color={template.pad_color}"
         )
-    elif template.fit == "crop":
+    elif effective_fit == "crop":
         parts.append(
             f"scale={template.width}:{template.height}"
             ":force_original_aspect_ratio=increase:flags=lanczos"
@@ -211,6 +234,9 @@ def build_template_command(
     *,
     allowed_roots: list[str] | tuple[str, ...] | None = None,
     fps: float | None = None,
+    source_width: int | float | None = None,
+    source_height: int | float | None = None,
+    fit: str | None = None,
 ) -> list[str]:
     """ffmpeg argv that converts ``source`` into the template format."""
 
@@ -226,7 +252,13 @@ def build_template_command(
         "-i",
         src,
         "-vf",
-        template_video_filter(template, fps=effective_fps),
+        template_video_filter(
+            template,
+            fps=effective_fps,
+            source_width=source_width,
+            source_height=source_height,
+            fit=fit,
+        ),
         "-c:v",
         template.video_codec,
         "-preset",
@@ -256,6 +288,7 @@ def generation_mapping(template: DeliveryTemplate) -> dict[str, Any]:
     delta_w = generation_w - template.width
     delta_h = generation_h - template.height
     exact = delta_w == 0 and delta_h == 0
+    auto_fit = resolve_template_fit(template, generation_w, generation_h)
     return {
         "width": generation_w,
         "height": generation_h,
@@ -263,10 +296,12 @@ def generation_mapping(template: DeliveryTemplate) -> dict[str, Any]:
         "snap_mode": "ceil",
         "exact": exact,
         "strategy": "exact" if exact else "crop_or_scale",
+        "auto_fit": auto_fit,
         "delta_px": {"width": delta_w, "height": delta_h},
         "note": (
             "tela requires 32-multiple frame dimensions; generate at "
-            f"{generation_w}x{generation_h} and let delivery scale/crop to "
+            f"{generation_w}x{generation_h}; the <=2% aspect overscan is "
+            f"auto-fitted with {auto_fit} to "
             f"{template.width}x{template.height}"
             if not exact
             else f"{template.width}x{template.height} is already a 32-multiple"
@@ -275,6 +310,10 @@ def generation_mapping(template: DeliveryTemplate) -> dict[str, Any]:
 
 
 def template_to_dict(template: DeliveryTemplate) -> dict[str, Any]:
+    generation = generation_mapping(template)
+    preview_w = generation["width"]
+    preview_h = generation["height"]
+    effective_preview_fit = resolve_template_fit(template, preview_w, preview_h)
     return {
         "id": template.id,
         "label": template.label,
@@ -283,6 +322,8 @@ def template_to_dict(template: DeliveryTemplate) -> dict[str, Any]:
         "height": template.height,
         "aspect": template.aspect,
         "fit": template.fit,
+        "effective_fit_preview": effective_preview_fit,
+        "auto_crop_aspect_tolerance": AUTO_CROP_ASPECT_TOLERANCE,
         "fps": template.fps,
         "video": {
             "codec": template.video_codec,
@@ -297,8 +338,10 @@ def template_to_dict(template: DeliveryTemplate) -> dict[str, Any]:
             "bitrate": template.audio_bitrate,
             "preserve_loudness": template.audio_codec == "copy",
         },
-        "filter": template_video_filter(template),
-        "generation": generation_mapping(template),
+        "filter": template_video_filter(
+            template, source_width=preview_w, source_height=preview_h
+        ),
+        "generation": generation,
     }
 
 

@@ -15,6 +15,7 @@ from ..audio.timeline import (
     TimelineError,
     Transition,
     VideoEffects,
+    is_path_within_roots,
 )
 from ..core.errors import Error
 from .repo import (
@@ -201,6 +202,39 @@ def build_cut_timeline(
     transitions = _parse_transitions(timeline_data)
     overlays = _parse_overlays(timeline_data)
     video_effects = _parse_video_effects(timeline_data)
+    data_root_path = Path(settings.data_root).resolve()
+    width = int(col(series, "width", 1376) or 1376)
+    height = int(col(series, "height", 768) or 768)
+    for overlay in overlays:
+        try:
+            resolved_overlay = Path(overlay.path).expanduser().resolve()
+        except OSError as exc:
+            raise Error(
+                "invalid_path", 422, path=overlay.path, reason=str(exc)
+            ) from exc
+        if not is_path_within_roots(str(resolved_overlay), [str(data_root_path)]):
+            raise Error(
+                "invalid_path",
+                422,
+                path=overlay.path,
+                reason="overlay path must resolve inside data_root",
+            )
+        if overlay.x_px is not None and overlay.x_px >= width:
+            raise Error(
+                "invalid_timeline",
+                422,
+                detail=(
+                    f"overlay x_px={overlay.x_px} is outside frame width {width}"
+                ),
+            )
+        if overlay.y_px is not None and overlay.y_px >= height:
+            raise Error(
+                "invalid_timeline",
+                422,
+                detail=(
+                    f"overlay y_px={overlay.y_px} is outside frame height {height}"
+                ),
+            )
     try:
         timeline = Timeline(
             clips=tuple(clips),

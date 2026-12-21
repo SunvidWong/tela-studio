@@ -392,6 +392,13 @@ class Clip:
         speed = _require_number(self.speed, "speed")
         if not (0.25 <= speed <= 4.0):
             raise TimelineError("speed must be within [0.25, 4.0]")
+        if abs(speed - 1.0) > 1e-9:
+            output_frames = effective / speed
+            if abs(output_frames - round(output_frames)) > 1e-6:
+                raise TimelineError(
+                    "speed change must yield a whole number of output frames "
+                    f"(effective_frames={effective}, speed={speed}); adjust trims or speed"
+                )
         if not isinstance(self.preserve_pitch, bool):
             raise TimelineError("preserve_pitch must be a bool")
 
@@ -945,6 +952,23 @@ class Timeline:
         for item in overlays:
             if not isinstance(item, Overlay):
                 raise TimelineError("timeline overlays must be Overlay instances")
+        base_duration = (
+            (self.intro.duration_sec if self.intro is not None else 0.0)
+            + sum(clip.duration_sec for clip in clips)
+            + (self.outro.duration_sec if self.outro is not None else 0.0)
+            - sum(
+                transition.duration_sec(fps)
+                for transition in transitions
+                if transition.type != "cut"
+            )
+        )
+        total_duration = max(0.0, base_duration)
+        for item in overlays:
+            if total_duration > 0 and item.start_sec >= total_duration - 1e-9:
+                raise TimelineError(
+                    f"overlay start_sec {item.start_sec}s is outside the timeline "
+                    f"duration {total_duration:.3f}s (overlay would never show)"
+                )
         if self.video_effects is not None and not isinstance(self.video_effects, VideoEffects):
             raise TimelineError("timeline video_effects must be VideoEffects or None")
         object.__setattr__(self, "clips", clips)
@@ -1270,6 +1294,7 @@ def build_concat_filter(
                 a_chain = [
                     f"atrim=start={_fmt(clip.source_start_sec)}:end={_fmt(clip.source_end_sec)}",
                     "asetpts=PTS-STARTPTS",
+                    f"aresample={rate}",
                 ]
                 if clip.speed != 1.0:
                     if clip.preserve_pitch:
@@ -1279,7 +1304,6 @@ def build_concat_filter(
                         a_chain.extend(
                             [f"asetrate={shifted}", f"aresample={rate}"]
                         )
-                a_chain.append(f"aresample={rate}")
                 if clip.volume_db != 0.0:
                     a_chain.append(f"volume={_fmt(clip.volume_db)}dB")
                 a_chain.extend(fades_a)

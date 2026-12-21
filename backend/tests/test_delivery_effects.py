@@ -85,6 +85,10 @@ def test_clip_speed_geometry_validation_and_roundtrip():
     ):
         with pytest.raises(TimelineError):
             _clip("bad", **kwargs)
+    # Speed changes must yield a whole number of output frames (keeps xfade
+    # offsets and audio/video durations frame-aligned).
+    with pytest.raises(TimelineError):
+        _clip("bad", total_frames=25, speed=2.0)
 
 
 def test_transition_model_timeline_overlap_and_validation():
@@ -198,6 +202,7 @@ def test_speed_pitch_modes_and_silent_audio():
         clips=(_clip("p", total_frames=48, speed=2.0, preserve_pitch=False),)
     )
     graph2 = build_concat_filter(pitched)
+    assert "asetpts=PTS-STARTPTS,aresample=48000,asetrate=96000,aresample=48000" in graph2
     assert "asetrate=96000" in graph2
     assert "aresample=48000" in graph2
     assert "atempo" not in graph2
@@ -412,6 +417,55 @@ def test_assemble_missing_overlay_is_reported_before_ffmpeg(dclient):
     assert strict.json()["details"]["reasons"][0]["code"] == "overlay_missing"
 
 
+def test_overlay_validation_rejects_outside_root_and_out_of_window(dclient):
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
+    outside = str(dclient.tmp_path.parent / "outside_logo.png")
+    cut = create_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[{"render_id": "r1", "total_frames": 24}],
+        overlays=[{"kind": "watermark", "path": outside}],
+    )
+    rejected = dclient.post(
+        f"{BASE}/cuts/{cut['id']}/approve",
+        json={"expected_version": cut["version"]},
+    )
+    assert rejected.status_code == 422, rejected.text
+    assert rejected.json()["code"] == "invalid_path"
+
+    inside = make_file(dclient, "assets/logo.png", "png")
+    outside_window = create_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[{"render_id": "r1", "total_frames": 24}],
+        overlays=[{"kind": "watermark", "path": inside, "start_sec": 5.0}],
+    )
+    bad_window = dclient.post(
+        f"{BASE}/cuts/{outside_window['id']}/approve",
+        json={"expected_version": outside_window["version"]},
+    )
+    assert bad_window.status_code == 422, bad_window.text
+    assert bad_window.json()["code"] == "invalid_timeline"
+
+    off_frame = create_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[{"render_id": "r1", "total_frames": 24}],
+        overlays=[
+            {"kind": "watermark", "path": inside, "x_px": 2000, "y_px": 10}
+        ],
+    )
+    bad_xy = dclient.post(
+        f"{BASE}/cuts/{off_frame['id']}/approve",
+        json={"expected_version": off_frame["version"]},
+    )
+    assert bad_xy.status_code == 422, bad_xy.text
+    assert bad_xy.json()["code"] == "invalid_timeline"
+
+
 # ---------------------------------------------------------------------------
 # Real ffmpeg integration test
 # ---------------------------------------------------------------------------
@@ -498,3 +552,115 @@ def test_assemble_real_ffmpeg_transition_speed_overlay_and_effects(dclient):
     assert abs((probe["frame_count"] or 0) - 30) <= 2
     manifest = Path(body["output"]["manifest_path"]).read_text(encoding="utf8")
     assert '"transitions"' in manifest and '"overlays"' in manifest
+
+
+def test_assemble_real_ffmpeg_speed_pitch_shift_44k_audio_sync(dclient):
+    """P1-1: 44.1k source + preserve_pitch=false must keep audio/video aligned."""
+
+    require_ffmpeg(dclient.tmp_path)
+    ffmpeg, _ = require_ffmpeg(dclient.tmp_path)
+    target = Path(dclient.tmp_path) / "clips" / "r1_44k.mp4"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=24:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(target),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    seed_render(dclient, "r1", path=str(target))
+    cut = create_approved_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[
+            {
+                "render_id": "r1",
+                "total_frames": 48,
+                "speed": 2.0,
+                "preserve_pitch": False,
+            }
+        ],
+    )
+    response = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut["id"], "execute": True, "strict": True},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["executed"] is True, body.get("execution")
+    graph = body["plan"]["filter_complex"]
+    assert "asetpts=PTS-STARTPTS,aresample=48000,asetrate=96000,aresample=48000" in graph
+    probe = probe_media(body["output"]["path"])
+    assert probe["ok"]
+    video_duration = probe["video"]["duration_sec"] or probe["duration_sec"]
+    audio_duration = probe["audio"]["duration_sec"] or probe["duration_sec"]
+    assert video_duration == pytest.approx(1.0, abs=0.1)
+    assert audio_duration == pytest.approx(1.0, abs=0.1)
+    assert abs(video_duration - audio_duration) <= 0.06
+
+
+def test_overlay_audio_only_file_fails_preflight(dclient):
+    require_ffmpeg(dclient.tmp_path)
+    clip = make_clip(dclient, "clips/r1.mp4", seconds=1.0)
+    wav = str(Path(dclient.tmp_path) / "assets" / "tone.wav")
+    Path(wav).parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            require_ffmpeg(dclient.tmp_path)[0],
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:a",
+            "pcm_s16le",
+            wav,
+        ],
+        check=True,
+    )
+    seed_render(dclient, "r1", path=clip)
+    cut = create_approved_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[{"render_id": "r1", "total_frames": 24}],
+        overlays=[{"kind": "watermark", "path": wav}],
+    )
+    response = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut["id"], "execute": True},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["executed"] is False
+    reasons = body["execution"]["reasons"]
+    assert reasons[0]["code"] == "overlay_not_decodable"
+    assert "no_video_stream" in reasons[0]["reasons"]

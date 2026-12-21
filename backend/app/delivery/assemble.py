@@ -312,7 +312,7 @@ def _preflight_media(
         if runner is None:
             probe = _existence_only_probe(path, reason="ffmpeg_unavailable")
         else:
-            probe = verify_clip(runner, path, require_video=False)
+            probe = verify_clip(runner, path, require_video=True)
         probes["overlays"].append(
             {
                 "index": index,
