@@ -398,9 +398,10 @@ def test_ops_argv_preserves_cjk_space_paths():
     assert scan_argv[scan_argv.index("-Hours") + 1] == "3"
     assert scan_argv[scan_argv.index("-MaxList") + 1] == "7"
     assert "-NoBaselineUpdate" in scan_argv
+    backup_script = root / "app" / "scripts" / "windows" / "backup-tela-workbench.ps1"
     backup_argv = ops_module._ops_argv(
         "backup",
-        root / "app" / "scripts" / "windows" / "backup-tela-workbench.ps1",
+        backup_script,
         root,
         {"force": False, "verify_only": True},
     )
@@ -408,7 +409,10 @@ def test_ops_argv_preserves_cjk_space_paths():
     assert "-VerifyOnly" in backup_argv and "-Force" not in backup_argv
     # argv is always a list of separate tokens (never a shell-split string).
     assert all(isinstance(token, str) for token in scan_argv + backup_argv)
-    assert all(" " not in token or token.startswith("/tmp/") for token in scan_argv)
+    # Tokens containing spaces are exactly the intact script/root path args
+    # (the path separator differs between POSIX and Windows).
+    assert [token for token in scan_argv if " " in token] == [str(script), str(root)]
+    assert [token for token in backup_argv if " " in token] == [str(backup_script), str(root)]
 
 
 def test_ops_script_lookup_ignores_data_root_scripts(lib):
@@ -428,7 +432,7 @@ def test_ops_script_lookup_ignores_data_root_scripts(lib):
     assert response.status_code == 202, response.text
     done = _wait_run(lib, response.json()["run_id"])
     assert Path(done["script"]).resolve() != planted.resolve()
-    assert done["script"].endswith("scripts/windows/zero-c-scan.ps1")
+    assert Path(done["script"]).as_posix().endswith("scripts/windows/zero-c-scan.ps1")
     assert not str(Path(done["script"]).resolve()).startswith(str(lib.root.resolve()))
     assert seen
 
