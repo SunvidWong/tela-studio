@@ -173,4 +173,72 @@ test.describe('剪輯時間線（Live）', () => {
       '交付 gate 未通過：請檢查上方 ErrorBlock 的 gates／reasons',
     );
   });
+
+  test('previews a single cut clip inside its trimmed time window', async ({ page, api }) => {
+    await gotoRoute(page, 'timeline');
+
+    // Select clip #2 and trim its head to 12 frames (0.5s at 24fps).
+    await page.locator('.timeline-clip', { hasText: 'r_ep07_02' }).click();
+    const player = page.locator('[data-clip-player="r_ep07_02"]');
+    await expect(player).toBeVisible();
+    await expect(player).toContainText('0.08s');
+    await expect(player).toContainText('12.25s');
+
+    await page.getByLabel('trim_head_frames').fill('12');
+    await page.getByRole('button', { name: '儲存片段（PATCH /cuts/{id}）' }).click();
+    await expect(
+      page.getByText('已儲存片段 r_ep07_02 的 trim／fade（cut v2；舊版保留）'),
+    ).toBeVisible();
+
+    await expect(player).toContainText('片段 0.50s → 12.25s');
+    await expect(player).toContainText('來源 12.25s');
+
+    // Play loads GET /assets/{render_id}/content (Bearer token, blob URL) and
+    // starts inside the trimmed window (fixture webm is 1.5s long).
+    await player.getByRole('button', { name: '播放片段' }).click();
+    const video = player.locator('video');
+    await expect(video).toBeVisible();
+    const contentRequest = api.requests.find(
+      (r) => r.method === 'GET' && r.path === '/assets/r_ep07_02/content',
+    );
+    expect(contentRequest).toBeTruthy();
+    expect(contentRequest!.headers['authorization']).toBe('Bearer tela_e2e_admin_token');
+
+    await expect
+      .poll(async () => video.evaluate((el: HTMLVideoElement) => el.paused), { timeout: 5_000 })
+      .toBe(false);
+    const startedAt = await video.evaluate((el: HTMLVideoElement) => el.currentTime);
+    expect(startedAt).toBeGreaterThanOrEqual(0.45);
+    await expect(player).toContainText('暫停片段');
+
+    // Playback stops automatically at min(trimmed end, media duration) = 1.5s.
+    await expect
+      .poll(async () => video.evaluate((el: HTMLVideoElement) => el.paused), { timeout: 5_000 })
+      .toBe(true);
+    const endAt = await video.evaluate((el: HTMLVideoElement) => el.currentTime);
+    expect(endAt).toBeGreaterThanOrEqual(1.4);
+    expect(endAt).toBeLessThanOrEqual(1.6);
+    await expect(player).toContainText('播放片段');
+
+    // Restarting after the window end clamps back to the trim start.
+    await player.getByRole('button', { name: '⏮ 回到片段開頭' }).click();
+    await expect
+      .poll(async () => video.evaluate((el: HTMLVideoElement) => el.currentTime))
+      .toBeLessThan(0.6);
+  });
+
+  test('clip player surfaces asset content errors', async ({ page, api }) => {
+    await gotoRoute(page, 'timeline');
+
+    api.failNext('GET', '/assets/r_ep07_01/content', 404, {
+      code: 'not_found',
+      message: 'missing render file',
+    });
+    const player = page.locator('[data-clip-player="r_ep07_01"]');
+    await expect(player).toBeVisible();
+    await player.getByRole('button', { name: '播放片段' }).click();
+
+    await expect(player).toContainText('載入失敗');
+    await expect(player.locator('[data-clip-player-error]')).toContainText('missing render file');
+  });
 });

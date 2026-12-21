@@ -393,6 +393,8 @@ class FakeFfmpegRunner:
         frames=552,
         duration=23.0,
         has_ass=False,
+        has_vidstab=True,
+        has_lut3d=True,
         create_outputs=True,
     ):
         self.available = available
@@ -402,6 +404,8 @@ class FakeFfmpegRunner:
         self.frames = frames
         self.duration = duration
         self.has_ass = has_ass
+        self.has_vidstab = has_vidstab
+        self.has_lut3d = has_lut3d
         self.create_outputs = create_outputs
         self.commands = []
         self.probed = []
@@ -421,13 +425,21 @@ class FakeFfmpegRunner:
             "has_ass": self.has_ass,
             "has_loudnorm": True,
             "has_sidechaincompress": True,
+            "has_vidstab": self.has_vidstab,
+            "has_lut3d": self.has_lut3d,
             "has_libx264": True,
             "has_aac": True,
             "has_pcm_s16le": True,
         }
 
     def supports_filter(self, name):
-        return name == "ass" and self.has_ass
+        if name == "ass":
+            return self.has_ass
+        if name in ("vidstabdetect", "vidstabtransform"):
+            return self.has_vidstab
+        if name == "lut3d":
+            return self.has_lut3d
+        return False
 
     def run(self, argv, timeout=None, cancel_event=None, validate=True):
         from app.delivery.ffmpeg_runner import RunResult

@@ -587,6 +587,216 @@ OVERLAY_POSITIONS: tuple[str, ...] = (
     "center",
 )
 
+# vid.stab option ranges (ffmpeg filters ``vidstabdetect`` / ``vidstabtransform``).
+LUT_INTERPOLATIONS: tuple[str, ...] = (
+    "nearest",
+    "trilinear",
+    "tetrahedral",
+    "pyramid",
+    "prism",
+)
+STABILIZE_CROP_MODES: tuple[str, ...] = ("keep", "black")
+STABILIZE_INTERPOLATIONS: tuple[str, ...] = ("bilinear", "bicubic")
+
+
+def _escape_filter_path(path: Any, *, field_name: str = "filter path") -> str:
+    """Escape a path for use inside an ffmpeg filter option value.
+
+    Mirrors :func:`app.delivery.subtitles._ffmpeg_filter_path`: backslashes
+    become forward slashes (ffmpeg accepts them on every platform) and the
+    filtergraph separators ``:`` / ``'`` are escaped so the path can be wrapped
+    in single quotes.
+    """
+
+    text = validate_path_arg(path, field_name=field_name).replace("\\", "/")
+    return text.replace(":", "\\:").replace("'", "\\'")
+
+
+@dataclass(frozen=True)
+class StabilizeEffect:
+    """Two-pass vid.stab video stabilisation (``vidstabdetect`` + ``vidstabtransform``).
+
+    Pass 1 analyses each main clip's trimmed source range and writes one
+    ``.trf`` transform sidecar per clip into the assemble workspace; pass 2
+    applies ``vidstabtransform`` inside the main concat filter chain before
+    speed changes, fades and transitions.
+    """
+
+    shakiness: int = 5
+    accuracy: int = 15
+    stepsize: int = 6
+    mincontrast: float = 0.25
+    smoothing: int = 10
+    optzoom: int = 1
+    zoom: int = 0
+    crop: str = "keep"
+    maxshift: int | None = None
+    maxangle: float | None = None
+    interpol: str = "bilinear"
+
+    def __post_init__(self) -> None:
+        shakiness = _require_int(self.shakiness, "stabilize shakiness")
+        if not (1 <= shakiness <= 10):
+            raise TimelineError("stabilize shakiness must be within [1, 10]")
+        accuracy = _require_int(self.accuracy, "stabilize accuracy")
+        if not (1 <= accuracy <= 15):
+            raise TimelineError("stabilize accuracy must be within [1, 15]")
+        stepsize = _require_int(self.stepsize, "stabilize stepsize")
+        if not (1 <= stepsize <= 32):
+            raise TimelineError("stabilize stepsize must be within [1, 32]")
+        mincontrast = _require_number(self.mincontrast, "stabilize mincontrast")
+        if not (0.0 <= mincontrast <= 1.0):
+            raise TimelineError("stabilize mincontrast must be within [0, 1]")
+        smoothing = _require_int(self.smoothing, "stabilize smoothing")
+        if not (0 <= smoothing <= 100):
+            raise TimelineError("stabilize smoothing must be within [0, 100]")
+        optzoom = _require_int(self.optzoom, "stabilize optzoom")
+        if not (0 <= optzoom <= 2):
+            raise TimelineError("stabilize optzoom must be within [0, 2]")
+        zoom = _require_int(self.zoom, "stabilize zoom")
+        if not (-100 <= zoom <= 100):
+            raise TimelineError("stabilize zoom must be within [-100, 100]")
+        if self.crop not in STABILIZE_CROP_MODES:
+            raise TimelineError(
+                f"stabilize crop must be one of {STABILIZE_CROP_MODES}"
+            )
+        if self.maxshift is not None:
+            maxshift = _require_int(self.maxshift, "stabilize maxshift")
+            if not (1 <= maxshift <= 4096):
+                raise TimelineError("stabilize maxshift must be within [1, 4096]")
+            object.__setattr__(self, "maxshift", maxshift)
+        if self.maxangle is not None:
+            maxangle = _require_number(self.maxangle, "stabilize maxangle")
+            if not (0.0 <= maxangle <= 10.0):
+                raise TimelineError("stabilize maxangle must be within [0, 10]")
+            object.__setattr__(self, "maxangle", maxangle)
+        if self.interpol not in STABILIZE_INTERPOLATIONS:
+            raise TimelineError(
+                f"stabilize interpol must be one of {STABILIZE_INTERPOLATIONS}"
+            )
+        object.__setattr__(self, "shakiness", shakiness)
+        object.__setattr__(self, "accuracy", accuracy)
+        object.__setattr__(self, "stepsize", stepsize)
+        object.__setattr__(self, "mincontrast", mincontrast)
+        object.__setattr__(self, "smoothing", smoothing)
+        object.__setattr__(self, "optzoom", optzoom)
+        object.__setattr__(self, "zoom", zoom)
+
+    def detect_filter(self, result_path: str) -> str:
+        """``vidstabdetect`` pass-1 filter writing transforms to *result_path*."""
+
+        escaped = _escape_filter_path(result_path, field_name="stabilize result path")
+        return (
+            f"vidstabdetect=shakiness={self.shakiness}:accuracy={self.accuracy}"
+            f":stepsize={self.stepsize}:mincontrast={_fmt(self.mincontrast)}"
+            f":result='{escaped}':show=0"
+        )
+
+    def transform_filter(self, input_path: str) -> str:
+        """``vidstabtransform`` pass-2 filter reading *input_path*."""
+
+        escaped = _escape_filter_path(input_path, field_name="stabilize input path")
+        parts = [
+            f"input='{escaped}'",
+            f"smoothing={self.smoothing}",
+            f"optzoom={self.optzoom}",
+            f"zoom={self.zoom}",
+            f"crop={self.crop}",
+            f"interpol={self.interpol}",
+        ]
+        if self.maxshift is not None:
+            parts.append(f"maxshift={self.maxshift}")
+        if self.maxangle is not None:
+            parts.append(f"maxangle={_fmt(self.maxangle)}")
+        return "vidstabtransform=" + ":".join(parts)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "shakiness": self.shakiness,
+            "accuracy": self.accuracy,
+            "stepsize": self.stepsize,
+            "mincontrast": self.mincontrast,
+            "smoothing": self.smoothing,
+            "optzoom": self.optzoom,
+            "zoom": self.zoom,
+            "crop": self.crop,
+            "maxshift": self.maxshift,
+            "maxangle": self.maxangle,
+            "interpol": self.interpol,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> StabilizeEffect:
+        if not isinstance(data, Mapping):
+            raise TimelineError("StabilizeEffect.from_dict expects a mapping")
+        allowed = {
+            "shakiness",
+            "accuracy",
+            "stepsize",
+            "mincontrast",
+            "smoothing",
+            "optzoom",
+            "zoom",
+            "crop",
+            "maxshift",
+            "maxangle",
+            "interpol",
+        }
+        unknown = set(data.keys()) - allowed
+        if unknown:
+            raise TimelineError(
+                f"unknown stabilize field(s): {', '.join(sorted(unknown))}"
+            )
+        try:
+            return cls(**data)
+        except TypeError as exc:
+            raise TimelineError(f"invalid stabilize effect: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class LutEffect:
+    """3D LUT (``.cube``) look applied with ffmpeg's ``lut3d`` filter."""
+
+    path: str = ""
+    interp: str = "tetrahedral"
+    intensity: float = 1.0
+
+    def __post_init__(self) -> None:
+        path = validate_path_arg(self.path, field_name="lut path")
+        if not path.lower().endswith(".cube"):
+            raise TimelineError("lut path must point to a .cube file")
+        if self.interp not in LUT_INTERPOLATIONS:
+            raise TimelineError(f"lut interp must be one of {LUT_INTERPOLATIONS}")
+        intensity = _require_number(self.intensity, "lut intensity")
+        if not (0.0 < intensity <= 1.0):
+            raise TimelineError("lut intensity must be within (0, 1]")
+        object.__setattr__(self, "path", path)
+        object.__setattr__(self, "intensity", intensity)
+
+    def filter_str(self) -> str:
+        escaped = _escape_filter_path(self.path, field_name="lut path")
+        return f"lut3d=file='{escaped}':interp={self.interp}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "interp": self.interp,
+            "intensity": self.intensity,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LutEffect:
+        if not isinstance(data, Mapping):
+            raise TimelineError("LutEffect.from_dict expects a mapping")
+        allowed = {"path", "interp", "intensity"}
+        unknown = set(data.keys()) - allowed
+        if unknown:
+            raise TimelineError(f"unknown lut field(s): {', '.join(sorted(unknown))}")
+        try:
+            return cls(**data)
+        except TypeError as exc:
+            raise TimelineError(f"invalid lut effect: {exc}") from exc
+
 
 def normalize_transition_type(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
@@ -738,6 +948,8 @@ class VideoEffects:
     contrast: float = 1.0
     saturation: float = 1.0
     gamma: float = 1.0
+    stabilize: StabilizeEffect | None = None
+    lut: LutEffect | None = None
 
     def __post_init__(self) -> None:
         sharpen = _require_number(self.sharpen, "sharpen")
@@ -755,6 +967,10 @@ class VideoEffects:
         gamma = _require_number(self.gamma, "gamma")
         if not (0.1 <= gamma <= 10.0):
             raise TimelineError("gamma must be within [0.1, 10]")
+        if self.stabilize is not None and not isinstance(self.stabilize, StabilizeEffect):
+            raise TimelineError("video_effects.stabilize must be a StabilizeEffect or None")
+        if self.lut is not None and not isinstance(self.lut, LutEffect):
+            raise TimelineError("video_effects.lut must be a LutEffect or None")
         object.__setattr__(self, "sharpen", sharpen)
         object.__setattr__(self, "brightness", brightness)
         object.__setattr__(self, "contrast", contrast)
@@ -769,9 +985,13 @@ class VideoEffects:
             and self.contrast == 1.0
             and self.saturation == 1.0
             and self.gamma == 1.0
+            and self.stabilize is None
+            and self.lut is None
         )
 
-    def filter_str(self) -> str:
+    def base_filter_str(self) -> str:
+        """eq/unsharp finishing filters (everything except 3D LUT)."""
+
         filters: list[str] = []
         if (
             self.brightness != 0.0
@@ -787,6 +1007,21 @@ class VideoEffects:
             filters.append(f"unsharp=5:5:{_fmt(self.sharpen)}:5:5:0")
         return ",".join(filters)
 
+    def filter_str(self) -> str:
+        """Linear filter chain for eq/unsharp and a full-strength LUT.
+
+        A LUT with ``intensity < 1`` needs a split/blend branch and is handled
+        by :func:`build_concat_filter` instead.
+        """
+
+        filters: list[str] = []
+        base = self.base_filter_str()
+        if base:
+            filters.append(base)
+        if self.lut is not None and self.lut.intensity >= 1.0:
+            filters.append(self.lut.filter_str())
+        return ",".join(filters)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "sharpen": self.sharpen,
@@ -794,18 +1029,39 @@ class VideoEffects:
             "contrast": self.contrast,
             "saturation": self.saturation,
             "gamma": self.gamma,
+            "stabilize": self.stabilize.to_dict() if self.stabilize else None,
+            "lut": self.lut.to_dict() if self.lut else None,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> VideoEffects:
         if not isinstance(data, Mapping):
             raise TimelineError("VideoEffects.from_dict expects a mapping")
-        allowed = {"sharpen", "brightness", "contrast", "saturation", "gamma"}
+        allowed = {
+            "sharpen",
+            "brightness",
+            "contrast",
+            "saturation",
+            "gamma",
+            "stabilize",
+            "lut",
+        }
         unknown = set(data.keys()) - allowed
         if unknown:
             raise TimelineError(f"unknown VideoEffects field(s): {', '.join(sorted(unknown))}")
+        payload = dict(data)
+        raw_stabilize = payload.get("stabilize")
+        if raw_stabilize is not None and not isinstance(raw_stabilize, StabilizeEffect):
+            if not isinstance(raw_stabilize, Mapping):
+                raise TimelineError("video_effects.stabilize must be an object")
+            payload["stabilize"] = StabilizeEffect.from_dict(raw_stabilize)
+        raw_lut = payload.get("lut")
+        if raw_lut is not None and not isinstance(raw_lut, LutEffect):
+            if not isinstance(raw_lut, Mapping):
+                raise TimelineError("video_effects.lut must be an object")
+            payload["lut"] = LutEffect.from_dict(raw_lut)
         try:
-            return cls(**data)
+            return cls(**payload)
         except TypeError as exc:
             raise TimelineError(f"invalid VideoEffects: {exc}") from exc
 
@@ -1189,6 +1445,7 @@ def build_concat_filter(
     sample_rate: int = 48000,
     master_loudnorm: LoudnormSettings | None = None,
     apply_loudnorm: bool = True,
+    stabilize_transforms: Mapping[str, str] | None = None,
 ) -> str:
     """Build the ``filter_complex`` graph for ``build_ffmpeg_concat_command``."""
 
@@ -1198,6 +1455,7 @@ def build_concat_filter(
     master = master_loudnorm or LoudnormSettings.master_default()
     if not isinstance(master, LoudnormSettings):
         raise TimelineError("master_loudnorm must be LoudnormSettings")
+    stabilize = timeline.video_effects.stabilize if timeline.video_effects else None
 
     entries = _concat_entries(timeline)
     first_clip_entry = 1 if timeline.intro is not None else 0
@@ -1277,6 +1535,15 @@ def build_concat_filter(
                 f"trim=start_frame={head}:end_frame={end}",
                 "setpts=PTS-STARTPTS",
             ]
+            if stabilize is not None:
+                if not stabilize_transforms or clip.render_id not in stabilize_transforms:
+                    raise TimelineError(
+                        "video_effects.stabilize requires a transform file path for "
+                        f"clip {clip.render_id!r} (pass stabilize_transforms)"
+                    )
+                v_chain.append(
+                    stabilize.transform_filter(str(stabilize_transforms[clip.render_id]))
+                )
             if clip.speed != 1.0:
                 v_chain.extend(
                     [
@@ -1352,23 +1619,40 @@ def build_concat_filter(
             f"{''.join(concat_inputs)}concat=n={count}:v=1:a=1[vcat][acat]"
         )
     effects = timeline.video_effects
-    effects_filter = (
-        effects.filter_str()
-        if effects is not None and not effects.is_noop
-        else ""
-    )
+    effects_filter = ""
+    lut_effect: LutEffect | None = None
+    if effects is not None and not effects.is_noop:
+        if effects.lut is not None and effects.lut.intensity < 1.0:
+            effects_filter = effects.base_filter_str()
+            lut_effect = effects.lut
+        else:
+            effects_filter = effects.filter_str()
     overlays = timeline.overlays
-    if effects_filter or overlays:
+    if effects_filter or overlays or lut_effect is not None:
         base_chain = "[vcat]format=yuv420p"
         if effects_filter:
             base_chain += f",{effects_filter}"
-        if not overlays:
+        if lut_effect is not None:
+            # Partial-strength LUT: blend the LUT branch over the base branch.
+            parts.append(base_chain + "[vprelut]")
+            parts.append("[vprelut]split[vluta][vlutb]")
+            parts.append(f"[vlutb]{lut_effect.filter_str()}[vlutlut]")
+            lut_out = "[vfx]" if overlays else "[vout]"
+            parts.append(
+                "[vluta][vlutlut]blend=all_mode=normal:all_opacity="
+                f"{_fmt(lut_effect.intensity)}{lut_out}"
+            )
+            prepared_overlays = overlays
+        elif not overlays:
             parts.append(base_chain + "[vout]")
+            prepared_overlays = ()
         else:
             parts.append(base_chain + "[vfx]")
+            prepared_overlays = overlays
+        if prepared_overlays:
             current_label = "[vfx]"
             total_duration = timeline.total_duration_sec
-            for overlay_index, overlay in enumerate(overlays):
+            for overlay_index, overlay in enumerate(prepared_overlays):
                 input_index = count + overlay_index
                 raw_chain = _overlay_filter_chain(
                     overlay, duration=total_duration, fps=timeline.fps
@@ -1390,7 +1674,7 @@ def build_concat_filter(
                     end = min(end, total_duration)
                 out_label = (
                     "[vout]"
-                    if overlay_index == len(overlays) - 1
+                    if overlay_index == len(prepared_overlays) - 1
                     else f"[vov{overlay_index}]"
                 )
                 parts.append(
@@ -1439,6 +1723,7 @@ def build_ffmpeg_concat_command(
     apply_loudnorm: bool = True,
     master_loudnorm: LoudnormSettings | None = None,
     extra_output_args: Sequence[str] = (),
+    stabilize_transforms: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Return ffmpeg argv that trims, fades, concatenates and loudnorms clips.
 
@@ -1459,6 +1744,7 @@ def build_ffmpeg_concat_command(
         sample_rate=rate,
         master_loudnorm=master_loudnorm,
         apply_loudnorm=apply_loudnorm,
+        stabilize_transforms=stabilize_transforms,
     )
     argv: list[str] = [ffmpeg_bin, "-hide_banner", "-nostdin", "-y"]
     for _, item in _concat_entries(timeline):
@@ -1508,6 +1794,70 @@ def build_ffmpeg_concat_command(
         argv.append(extra)
     argv.append(output)
     return argv
+
+
+def build_stabilize_analysis_commands(
+    timeline: Timeline,
+    transform_files: Mapping[str, str],
+    *,
+    allowed_roots: Sequence[str] | None = None,
+    ffmpeg: str = "ffmpeg",
+) -> list[list[str]]:
+    """Pass-1 ``vidstabdetect`` commands, one per main clip.
+
+    Each command analyses the clip's trimmed source frame range (same range
+    pass 2 reads before ``vidstabtransform``) and writes a transform sidecar
+    to ``transform_files[render_id]``.  All paths must resolve inside
+    ``allowed_roots``; commands are deterministic argv lists (no shell).
+    """
+
+    if not isinstance(timeline, Timeline):
+        raise TimelineError("build_stabilize_analysis_commands expects a Timeline")
+    stabilize = timeline.video_effects.stabilize if timeline.video_effects else None
+    if stabilize is None:
+        return []
+    ffmpeg_bin = validate_binary(ffmpeg)
+    commands: list[list[str]] = []
+    for clip in timeline.clips:
+        target = transform_files.get(clip.render_id) if transform_files else None
+        if not target:
+            raise TimelineError(
+                "stabilize analysis requires a transform file path for "
+                f"clip {clip.render_id!r}"
+            )
+        ensure_output_path(
+            target,
+            allowed_roots if allowed_roots is not None else DEFAULT_OUTPUT_ROOTS,
+        )
+        source = ensure_output_path(
+            clip.path,
+            allowed_roots if allowed_roots is not None else DEFAULT_OUTPUT_ROOTS,
+        )
+        filters = ",".join(
+            [
+                f"trim=start_frame={clip.source_start_frame}:end_frame={clip.source_end_frame}",
+                "setpts=PTS-STARTPTS",
+                stabilize.detect_filter(target),
+            ]
+        )
+        commands.append(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-nostdin",
+                "-y",
+                "-i",
+                source,
+                "-vf",
+                filters,
+                "-an",
+                "-sn",
+                "-f",
+                "null",
+                "-",
+            ]
+        )
+    return commands
 
 
 # ---------------------------------------------------------------------------
