@@ -357,6 +357,10 @@ class Clip:
     fade_out_frames: int = 0
     has_audio: bool = True
     volume_db: float = 0.0
+    # Basic editing effect: playback speed multiplier (0.25x..4x) and whether
+    # audio pitch is preserved (``atempo``) or shifted (``asetrate``).
+    speed: float = 1.0
+    preserve_pitch: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -385,6 +389,11 @@ class Clip:
         volume = _require_number(self.volume_db, "volume_db")
         if not (-60.0 <= volume <= 24.0):
             raise TimelineError("volume_db must be within [-60, 24] dB")
+        speed = _require_number(self.speed, "speed")
+        if not (0.25 <= speed <= 4.0):
+            raise TimelineError("speed must be within [0.25, 4.0]")
+        if not isinstance(self.preserve_pitch, bool):
+            raise TimelineError("preserve_pitch must be a bool")
 
     # -- derived geometry ---------------------------------------------------
 
@@ -414,15 +423,19 @@ class Clip:
 
     @property
     def duration_sec(self) -> float:
-        return self.effective_frames / self.fps
+        return self.effective_frames / (self.fps * self.speed)
 
     @property
     def fade_in_sec(self) -> float:
-        return self.fade_in_frames / self.fps
+        return self.fade_in_frames / (self.fps * self.speed)
 
     @property
     def fade_out_sec(self) -> float:
-        return self.fade_out_frames / self.fps
+        return self.fade_out_frames / (self.fps * self.speed)
+
+    @property
+    def output_frames(self) -> int:
+        return round(self.effective_frames / self.speed)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -436,6 +449,8 @@ class Clip:
             "fade_out_frames": self.fade_out_frames,
             "has_audio": self.has_audio,
             "volume_db": self.volume_db,
+            "speed": self.speed,
+            "preserve_pitch": self.preserve_pitch,
         }
 
     @classmethod
@@ -453,6 +468,8 @@ class Clip:
             "fade_out_frames",
             "has_audio",
             "volume_db",
+            "speed",
+            "preserve_pitch",
         }
         unknown = set(data.keys()) - allowed
         if unknown:
@@ -516,6 +533,294 @@ class BookendTemplate:
             raise TimelineError(f"invalid BookendTemplate: {exc}") from exc
 
 
+# ---------------------------------------------------------------------------
+# Editing effects: transitions, overlays (watermark / PiP), video effects
+# ---------------------------------------------------------------------------
+
+# ffmpeg ``xfade`` transition names accepted by the editor.  ``fade`` is a
+# crossfade; ``fadeblack`` / ``fadewhite`` dip through a colour; ``wipe*``,
+# ``slide*`` and ``dissolve`` are the classic wipe variants.
+XFADE_TRANSITIONS: tuple[str, ...] = (
+    "fade",
+    "fadeblack",
+    "fadewhite",
+    "wipeleft",
+    "wiperight",
+    "wipeup",
+    "wipedown",
+    "slideleft",
+    "slideright",
+    "dissolve",
+    "smoothleft",
+    "smoothright",
+)
+
+TRANSITION_ALIASES: dict[str, str] = {
+    "crossfade": "fade",
+    "dissolve": "dissolve",
+    "fade_black": "fadeblack",
+    "fade_white": "fadewhite",
+    "wipe": "wipeleft",
+    "wipe_left": "wipeleft",
+    "wipe_right": "wiperight",
+    "wipe_up": "wipeup",
+    "wipe_down": "wipedown",
+    "slide_left": "slideleft",
+    "slide_right": "slideright",
+    "slideleft": "slideleft",
+    "slideright": "slideright",
+}
+
+OVERLAY_KINDS: tuple[str, ...] = ("watermark", "pip")
+OVERLAY_POSITIONS: tuple[str, ...] = (
+    "top_left",
+    "top_right",
+    "bottom_left",
+    "bottom_right",
+    "center",
+)
+
+
+def normalize_transition_type(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise TimelineError("transition type must be a non-empty string")
+    key = value.strip().lower()
+    key = TRANSITION_ALIASES.get(key, key)
+    if key != "cut" and key not in XFADE_TRANSITIONS:
+        allowed = ", ".join(("cut", *XFADE_TRANSITIONS))
+        raise TimelineError(f"unknown transition type {value!r} (allowed: {allowed})")
+    return key
+
+
+@dataclass(frozen=True)
+class Transition:
+    """Transition between two consecutive main clips (not bookends).
+
+    ``duration_frames`` is measured in timeline output frames (at timeline fps)
+    and overlaps the tail of the outgoing clip with the head of the incoming
+    one, so the edited timeline gets shorter by that duration.  ``cut`` is the
+    default hard cut with zero overlap.
+    """
+
+    type: str = "cut"
+    duration_frames: int = 0
+
+    def __post_init__(self) -> None:
+        normalized = normalize_transition_type(self.type)
+        frames = _require_int(self.duration_frames, "duration_frames")
+        if normalized == "cut":
+            frames = 0
+        elif frames < 1:
+            raise TimelineError("non-cut transition requires duration_frames >= 1")
+        object.__setattr__(self, "type", normalized)
+        object.__setattr__(self, "duration_frames", frames)
+
+    def duration_sec(self, fps: float) -> float:
+        rate = _require_number(fps, "fps")
+        if rate <= 0:
+            raise TimelineError("fps must be > 0")
+        return self.duration_frames / rate
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"type": self.type, "duration_frames": self.duration_frames}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Transition:
+        if not isinstance(data, Mapping):
+            raise TimelineError("Transition.from_dict expects a mapping")
+        allowed = {"type", "duration_frames"}
+        unknown = set(data.keys()) - allowed
+        if unknown:
+            raise TimelineError(f"unknown Transition field(s): {', '.join(sorted(unknown))}")
+        try:
+            return cls(type=data.get("type", "cut"), duration_frames=data.get("duration_frames", 0))
+        except TypeError as exc:
+            raise TimelineError(f"invalid Transition: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class Overlay:
+    """Watermark image or picture-in-picture video composited over the cut."""
+
+    kind: str = "watermark"
+    path: str = ""
+    position: str = "top_right"
+    width_pct: float = 0.12
+    margin_px: int = 24
+    opacity: float = 1.0
+    start_sec: float = 0.0
+    end_sec: float | None = None
+    x_px: int | None = None
+    y_px: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in OVERLAY_KINDS:
+            raise TimelineError(f"overlay kind must be one of {OVERLAY_KINDS}")
+        object.__setattr__(self, "path", validate_path_arg(self.path, field_name="overlay path"))
+        if self.position not in OVERLAY_POSITIONS:
+            raise TimelineError(f"overlay position must be one of {OVERLAY_POSITIONS}")
+        width_pct = _require_number(self.width_pct, "overlay width_pct")
+        if not (0.01 <= width_pct <= 1.0):
+            raise TimelineError("overlay width_pct must be within [0.01, 1]")
+        margin = _require_int(self.margin_px, "overlay margin_px")
+        if margin > 4096:
+            raise TimelineError("overlay margin_px must be <= 4096")
+        opacity = _require_number(self.opacity, "overlay opacity")
+        if not (0.0 <= opacity <= 1.0):
+            raise TimelineError("overlay opacity must be within [0, 1]")
+        start = _require_number(self.start_sec, "overlay start_sec")
+        if start < 0:
+            raise TimelineError("overlay start_sec must be >= 0")
+        end = None if self.end_sec is None else _require_number(self.end_sec, "overlay end_sec")
+        if end is not None and end <= start:
+            raise TimelineError("overlay end_sec must be > start_sec")
+        for name, value in (("x_px", self.x_px), ("y_px", self.y_px)):
+            if value is not None:
+                _require_int(value, f"overlay {name}")
+        object.__setattr__(self, "width_pct", width_pct)
+        object.__setattr__(self, "margin_px", margin)
+        object.__setattr__(self, "opacity", opacity)
+        object.__setattr__(self, "start_sec", start)
+        object.__setattr__(self, "end_sec", end)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "path": self.path,
+            "position": self.position,
+            "width_pct": self.width_pct,
+            "margin_px": self.margin_px,
+            "opacity": self.opacity,
+            "start_sec": self.start_sec,
+            "end_sec": self.end_sec,
+            "x_px": self.x_px,
+            "y_px": self.y_px,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Overlay:
+        if not isinstance(data, Mapping):
+            raise TimelineError("Overlay.from_dict expects a mapping")
+        allowed = {
+            "kind",
+            "path",
+            "position",
+            "width_pct",
+            "margin_px",
+            "opacity",
+            "start_sec",
+            "end_sec",
+            "x_px",
+            "y_px",
+        }
+        unknown = set(data.keys()) - allowed
+        if unknown:
+            raise TimelineError(f"unknown Overlay field(s): {', '.join(sorted(unknown))}")
+        try:
+            return cls(**data)
+        except TypeError as exc:
+            raise TimelineError(f"invalid Overlay: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class VideoEffects:
+    """Simple, deterministic picture finishing filters applied to the cut."""
+
+    sharpen: float = 0.0
+    brightness: float = 0.0
+    contrast: float = 1.0
+    saturation: float = 1.0
+    gamma: float = 1.0
+
+    def __post_init__(self) -> None:
+        sharpen = _require_number(self.sharpen, "sharpen")
+        if not (0.0 <= sharpen <= 1.5):
+            raise TimelineError("sharpen must be within [0, 1.5]")
+        brightness = _require_number(self.brightness, "brightness")
+        if not (-1.0 <= brightness <= 1.0):
+            raise TimelineError("brightness must be within [-1, 1]")
+        contrast = _require_number(self.contrast, "contrast")
+        if not (0.1 <= contrast <= 3.0):
+            raise TimelineError("contrast must be within [0.1, 3]")
+        saturation = _require_number(self.saturation, "saturation")
+        if not (0.0 <= saturation <= 3.0):
+            raise TimelineError("saturation must be within [0, 3]")
+        gamma = _require_number(self.gamma, "gamma")
+        if not (0.1 <= gamma <= 10.0):
+            raise TimelineError("gamma must be within [0.1, 10]")
+        object.__setattr__(self, "sharpen", sharpen)
+        object.__setattr__(self, "brightness", brightness)
+        object.__setattr__(self, "contrast", contrast)
+        object.__setattr__(self, "saturation", saturation)
+        object.__setattr__(self, "gamma", gamma)
+
+    @property
+    def is_noop(self) -> bool:
+        return (
+            self.sharpen == 0.0
+            and self.brightness == 0.0
+            and self.contrast == 1.0
+            and self.saturation == 1.0
+            and self.gamma == 1.0
+        )
+
+    def filter_str(self) -> str:
+        filters: list[str] = []
+        if (
+            self.brightness != 0.0
+            or self.contrast != 1.0
+            or self.saturation != 1.0
+            or self.gamma != 1.0
+        ):
+            filters.append(
+                f"eq=contrast={_fmt(self.contrast)}:brightness={_fmt(self.brightness)}"
+                f":saturation={_fmt(self.saturation)}:gamma={_fmt(self.gamma)}"
+            )
+        if self.sharpen > 0.0:
+            filters.append(f"unsharp=5:5:{_fmt(self.sharpen)}:5:5:0")
+        return ",".join(filters)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sharpen": self.sharpen,
+            "brightness": self.brightness,
+            "contrast": self.contrast,
+            "saturation": self.saturation,
+            "gamma": self.gamma,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VideoEffects:
+        if not isinstance(data, Mapping):
+            raise TimelineError("VideoEffects.from_dict expects a mapping")
+        allowed = {"sharpen", "brightness", "contrast", "saturation", "gamma"}
+        unknown = set(data.keys()) - allowed
+        if unknown:
+            raise TimelineError(f"unknown VideoEffects field(s): {', '.join(sorted(unknown))}")
+        try:
+            return cls(**data)
+        except TypeError as exc:
+            raise TimelineError(f"invalid VideoEffects: {exc}") from exc
+
+
+def _atempo_chain(speed: float) -> list[str]:
+    """Build an ``atempo`` chain for speed in [0.25, 4] (pitch preserved)."""
+
+    if abs(speed - 1.0) <= 1e-9:
+        return []
+    factors: list[float] = []
+    remaining = float(speed)
+    while remaining > 2.0 + 1e-9:
+        factors.append(2.0)
+        remaining /= 2.0
+    while remaining < 0.5 - 1e-9:
+        factors.append(0.5)
+        remaining /= 0.5
+    if abs(remaining - 1.0) > 1e-9:
+        factors.append(remaining)
+    return [f"atempo={_fmt(factor)}" for factor in factors]
+
+
 @dataclass(frozen=True)
 class SegmentPlacement:
     """Where a clip lands on the edited timeline."""
@@ -548,6 +853,9 @@ class Timeline:
     fps: float = 24.0
     intro: BookendTemplate | None = None
     outro: BookendTemplate | None = None
+    transitions: tuple[Transition, ...] = ()
+    overlays: tuple[Overlay, ...] = ()
+    video_effects: VideoEffects | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.clips, (Clip, str, bytes)) or not isinstance(self.clips, Iterable):
@@ -573,8 +881,76 @@ class Timeline:
             raise TimelineError("timeline.intro must be a BookendTemplate with kind='intro'")
         if self.outro is not None and self.outro.kind != "outro":
             raise TimelineError("timeline.outro must be a BookendTemplate with kind='outro'")
+        raw_transitions = self.transitions
+        if raw_transitions is None:
+            raw_transitions = ()
+        if isinstance(raw_transitions, (Transition, str, bytes)) or not isinstance(
+            raw_transitions, Iterable
+        ):
+            raise TimelineError("timeline transitions must be a sequence of Transition")
+        transitions = tuple(raw_transitions)
+        for item in transitions:
+            if not isinstance(item, Transition):
+                raise TimelineError("timeline transitions must be Transition instances")
+        boundary_count = max(0, len(clips) - 1)
+        if len(transitions) > boundary_count:
+            raise TimelineError(
+                f"timeline has {len(transitions)} transitions but only "
+                f"{boundary_count} clip boundaries"
+            )
+        if len(transitions) < boundary_count:
+            transitions = transitions + tuple(
+                Transition("cut", 0) for _ in range(boundary_count - len(transitions))
+            )
+        for index, transition in enumerate(transitions):
+            if transition.type == "cut":
+                continue
+            previous = clips[index]
+            following = clips[index + 1]
+            duration = transition.duration_sec(fps)
+            if duration > previous.duration_sec + 1e-9:
+                raise TimelineError(
+                    f"transition {index} duration {duration}s exceeds the previous clip duration"
+                )
+            if duration > following.duration_sec + 1e-9:
+                raise TimelineError(
+                    f"transition {index} duration {duration}s exceeds the next clip duration"
+                )
+        # A middle clip can carry an incoming and an outgoing overlap; together
+        # they must not consume more than the clip itself.
+        for index, clip in enumerate(clips):
+            incoming = (
+                transitions[index - 1].duration_sec(fps)
+                if index > 0 and transitions[index - 1].type != "cut"
+                else 0.0
+            )
+            outgoing = (
+                transitions[index].duration_sec(fps)
+                if index < len(transitions) and transitions[index].type != "cut"
+                else 0.0
+            )
+            if incoming + outgoing > clip.duration_sec + 1e-9:
+                raise TimelineError(
+                    f"transitions around clip {index} ({clip.render_id!r}) overlap more than "
+                    "its duration"
+                )
+        raw_overlays = self.overlays
+        if raw_overlays is None:
+            raw_overlays = ()
+        if isinstance(raw_overlays, (Overlay, str, bytes)) or not isinstance(
+            raw_overlays, Iterable
+        ):
+            raise TimelineError("timeline overlays must be a sequence of Overlay")
+        overlays = tuple(raw_overlays)
+        for item in overlays:
+            if not isinstance(item, Overlay):
+                raise TimelineError("timeline overlays must be Overlay instances")
+        if self.video_effects is not None and not isinstance(self.video_effects, VideoEffects):
+            raise TimelineError("timeline video_effects must be VideoEffects or None")
         object.__setattr__(self, "clips", clips)
         object.__setattr__(self, "fps", fps)
+        object.__setattr__(self, "transitions", transitions)
+        object.__setattr__(self, "overlays", overlays)
 
     @property
     def intro_duration_sec(self) -> float:
@@ -586,21 +962,42 @@ class Timeline:
 
     @property
     def total_duration_sec(self) -> float:
-        return (
+        base = (
             self.intro_duration_sec
             + sum(clip.duration_sec for clip in self.clips)
             + self.outro_duration_sec
         )
+        overlap = sum(
+            transition.duration_sec(self.fps)
+            for transition in self.transitions
+            if transition.type != "cut"
+        )
+        return max(0.0, base - overlap)
 
     @property
     def total_frames(self) -> int:
-        return sum(clip.effective_frames for clip in self.clips)
+        frames = sum(clip.output_frames for clip in self.clips)
+        frames -= sum(
+            transition.duration_frames
+            for transition in self.transitions
+            if transition.type != "cut"
+        )
+        return max(0, frames)
 
     def placements(self) -> tuple[SegmentPlacement, ...]:
         cursor = self.intro_duration_sec
         result: list[SegmentPlacement] = []
         for index, clip in enumerate(self.clips):
-            start = cursor
+            if index > 0:
+                transition = self.transitions[index - 1] if index - 1 < len(self.transitions) else None
+                overlap = (
+                    transition.duration_sec(self.fps)
+                    if transition is not None and transition.type != "cut"
+                    else 0.0
+                )
+                start = cursor - overlap
+            else:
+                start = cursor
             end = start + clip.duration_sec
             result.append(
                 SegmentPlacement(
@@ -626,13 +1023,24 @@ class Timeline:
             "clips": [clip.to_dict() for clip in self.clips],
             "intro": self.intro.to_dict() if self.intro else None,
             "outro": self.outro.to_dict() if self.outro else None,
+            "transitions": [transition.to_dict() for transition in self.transitions],
+            "overlays": [overlay.to_dict() for overlay in self.overlays],
+            "video_effects": self.video_effects.to_dict() if self.video_effects else None,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Timeline:
         if not isinstance(data, Mapping):
             raise TimelineError("Timeline.from_dict expects a mapping")
-        allowed = {"fps", "clips", "intro", "outro"}
+        allowed = {
+            "fps",
+            "clips",
+            "intro",
+            "outro",
+            "transitions",
+            "overlays",
+            "video_effects",
+        }
         unknown = set(data.keys()) - allowed
         if unknown:
             raise TimelineError(f"unknown Timeline field(s): {', '.join(sorted(unknown))}")
@@ -647,7 +1055,23 @@ class Timeline:
             if data.get("outro")
             else None
         )
-        return cls(clips=clips, fps=float(data.get("fps", 24.0)), intro=intro, outro=outro)
+        transitions = tuple(
+            Transition.from_dict(item) for item in (data.get("transitions") or [])
+        )
+        overlays = tuple(Overlay.from_dict(item) for item in (data.get("overlays") or []))
+        effects_data = data.get("video_effects")
+        video_effects = (
+            VideoEffects.from_dict(effects_data) if effects_data else None
+        )
+        return cls(
+            clips=clips,
+            fps=float(data.get("fps", 24.0)),
+            intro=intro,
+            outro=outro,
+            transitions=transitions,
+            overlays=overlays,
+            video_effects=video_effects,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -690,6 +1114,51 @@ def _concat_entries(timeline: Timeline) -> list[tuple[str, Clip | BookendTemplat
     return entries
 
 
+def _overlay_filter_chain(
+    overlay: Overlay, *, duration: float, fps: float
+) -> str:
+    parts: list[str] = []
+    if overlay.kind == "watermark":
+        parts.extend(
+            [
+                f"trim=duration={_fmt(duration)}",
+                "setpts=PTS-STARTPTS",
+            ]
+        )
+    else:
+        parts.append("setpts=PTS-STARTPTS")
+        if overlay.start_sec > 0:
+            parts.append(f"setpts=PTS+{_fmt(overlay.start_sec)}/TB")
+    parts.append(f"format=rgba,fps={_fmt(fps)}")
+    if overlay.opacity < 1.0:
+        parts.append(f"colorchannelmixer=aa={_fmt(overlay.opacity)}")
+    return ",".join(parts)
+
+
+def _overlay_position_expr(overlay: Overlay) -> str:
+    margin = overlay.margin_px
+    if overlay.position == "top_left":
+        x_expr = f"{margin}"
+        y_expr = f"{margin}"
+    elif overlay.position == "top_right":
+        x_expr = f"W-w-{margin}"
+        y_expr = f"{margin}"
+    elif overlay.position == "bottom_left":
+        x_expr = f"{margin}"
+        y_expr = f"H-h-{margin}"
+    elif overlay.position == "bottom_right":
+        x_expr = f"W-w-{margin}"
+        y_expr = f"H-h-{margin}"
+    else:  # center
+        x_expr = "(W-w)/2"
+        y_expr = "(H-h)/2"
+    if overlay.x_px is not None:
+        x_expr = str(overlay.x_px)
+    if overlay.y_px is not None:
+        y_expr = str(overlay.y_px)
+    return f"x={x_expr}:y={y_expr}"
+
+
 def build_concat_filter(
     timeline: Timeline,
     *,
@@ -707,8 +1176,17 @@ def build_concat_filter(
         raise TimelineError("master_loudnorm must be LoudnormSettings")
 
     entries = _concat_entries(timeline)
+    first_clip_entry = 1 if timeline.intro is not None else 0
+    active_transitions: dict[int, Transition] = {}
+    for boundary_index, transition in enumerate(timeline.transitions):
+        if transition.type == "cut":
+            continue
+        # Boundary j is between entries[j] and entries[j + 1].
+        active_transitions[first_clip_entry + boundary_index] = transition
+    has_transitions = bool(active_transitions)
     parts: list[str] = []
     concat_inputs: list[str] = []
+    entry_durations: list[float] = []
     for index, (kind, item) in enumerate(entries):
         if kind == "bookend":
             bookend = item
@@ -732,9 +1210,10 @@ def build_concat_filter(
                 f"trim=start=0:end={_fmt(duration)}",
                 "setpts=PTS-STARTPTS",
                 f"fps={_fmt(timeline.fps)}",
-                "format=yuv420p",
-                *fades_v,
             ]
+            if has_transitions:
+                v_chain.append("settb=AVTB")
+            v_chain.extend(["format=yuv420p", *fades_v])
             parts.append(f"[{index}:v]{','.join(v_chain)}[v{index}]")
             if bookend.has_audio:
                 a_chain = [
@@ -749,6 +1228,7 @@ def build_concat_filter(
                     f"anullsrc=r={rate}:cl=stereo,atrim=start=0:end={_fmt(duration)},"
                     f"asetpts=PTS-STARTPTS[a{index}]"
                 )
+            entry_durations.append(duration)
         else:
             clip = item
             assert isinstance(clip, Clip)
@@ -772,16 +1252,34 @@ def build_concat_filter(
             v_chain = [
                 f"trim=start_frame={head}:end_frame={end}",
                 "setpts=PTS-STARTPTS",
-                *fades_v,
-                "format=yuv420p",
             ]
+            if clip.speed != 1.0:
+                v_chain.extend(
+                    [
+                        f"setpts=PTS/{_fmt(clip.speed)}",
+                        f"fps={_fmt(timeline.fps)}",
+                    ]
+                )
+            if has_transitions:
+                if clip.speed == 1.0:
+                    v_chain.append(f"fps={_fmt(timeline.fps)}")
+                v_chain.append("settb=AVTB")
+            v_chain.extend([*fades_v, "format=yuv420p"])
             parts.append(f"[{index}:v]{','.join(v_chain)}[v{index}]")
             if clip.has_audio:
                 a_chain = [
                     f"atrim=start={_fmt(clip.source_start_sec)}:end={_fmt(clip.source_end_sec)}",
                     "asetpts=PTS-STARTPTS",
-                    f"aresample={rate}",
                 ]
+                if clip.speed != 1.0:
+                    if clip.preserve_pitch:
+                        a_chain.extend(_atempo_chain(clip.speed))
+                    else:
+                        shifted = round(rate * clip.speed)
+                        a_chain.extend(
+                            [f"asetrate={shifted}", f"aresample={rate}"]
+                        )
+                a_chain.append(f"aresample={rate}")
                 if clip.volume_db != 0.0:
                     a_chain.append(f"volume={_fmt(clip.volume_db)}dB")
                 a_chain.extend(fades_a)
@@ -791,13 +1289,95 @@ def build_concat_filter(
                     f"anullsrc=r={rate}:cl=stereo,atrim=start=0:end={_fmt(duration)},"
                     f"asetpts=PTS-STARTPTS[a{index}]"
                 )
+            entry_durations.append(duration)
         concat_inputs.extend([f"[v{index}]", f"[a{index}]"])
 
     count = len(entries)
-    parts.append(
-        f"{''.join(concat_inputs)}concat=n={count}:v=1:a=1[vcat][acat]"
+    if has_transitions:
+        current_v = "[v0]"
+        current_a = "[a0]"
+        current_duration = entry_durations[0]
+        for index in range(1, count):
+            transition = active_transitions.get(index - 1)
+            if transition is not None:
+                duration = transition.duration_sec(timeline.fps)
+                offset = max(0.0, current_duration - duration)
+                parts.append(
+                    f"{current_v}[v{index}]xfade=transition={transition.type}"
+                    f":duration={_fmt(duration)}:offset={_fmt(offset)}[vx{index}]"
+                )
+                parts.append(
+                    f"{current_a}[a{index}]acrossfade=d={_fmt(duration)}"
+                    f":c1=tri:c2=tri[ax{index}]"
+                )
+                current_v = f"[vx{index}]"
+                current_a = f"[ax{index}]"
+                current_duration = current_duration + entry_durations[index] - duration
+            else:
+                parts.append(
+                    f"{current_v}{current_a}[v{index}][a{index}]"
+                    f"concat=n=2:v=1:a=1[vc{index}][ac{index}]"
+                )
+                current_v = f"[vc{index}]"
+                current_a = f"[ac{index}]"
+                current_duration += entry_durations[index]
+        parts.append(f"{current_v}format=yuv420p[vcat]")
+        parts.append(f"{current_a}anull[acat]")
+    else:
+        parts.append(
+            f"{''.join(concat_inputs)}concat=n={count}:v=1:a=1[vcat][acat]"
+        )
+    effects = timeline.video_effects
+    effects_filter = (
+        effects.filter_str()
+        if effects is not None and not effects.is_noop
+        else ""
     )
-    parts.append("[vcat]format=yuv420p[vout]")
+    overlays = timeline.overlays
+    if effects_filter or overlays:
+        base_chain = "[vcat]format=yuv420p"
+        if effects_filter:
+            base_chain += f",{effects_filter}"
+        if not overlays:
+            parts.append(base_chain + "[vout]")
+        else:
+            parts.append(base_chain + "[vfx]")
+            current_label = "[vfx]"
+            total_duration = timeline.total_duration_sec
+            for overlay_index, overlay in enumerate(overlays):
+                input_index = count + overlay_index
+                raw_chain = _overlay_filter_chain(
+                    overlay, duration=total_duration, fps=timeline.fps
+                )
+                parts.append(
+                    f"[{input_index}:v]{raw_chain}[ovraw{overlay_index}]"
+                )
+                parts.append(
+                    f"[ovraw{overlay_index}]{current_label}"
+                    f"scale2ref=w=main_w*{_fmt(overlay.width_pct)}:h=-2"
+                    f"[ov{overlay_index}][baseref{overlay_index}]"
+                )
+                end = (
+                    overlay.end_sec
+                    if overlay.end_sec is not None
+                    else total_duration
+                )
+                if total_duration > 0:
+                    end = min(end, total_duration)
+                out_label = (
+                    "[vout]"
+                    if overlay_index == len(overlays) - 1
+                    else f"[vov{overlay_index}]"
+                )
+                parts.append(
+                    f"[baseref{overlay_index}][ov{overlay_index}]overlay="
+                    f"{_overlay_position_expr(overlay)}"
+                    f":enable='between(t,{_fmt(overlay.start_sec)},{_fmt(end)})'"
+                    f"{out_label}"
+                )
+                current_label = out_label
+    else:
+        parts.append("[vcat]format=yuv420p[vout]")
     if apply_loudnorm:
         parts.append(
             f"[acat]{master.filter_str()},aresample={rate}[aout]"
@@ -859,6 +1439,22 @@ def build_ffmpeg_concat_command(
     argv: list[str] = [ffmpeg_bin, "-hide_banner", "-nostdin", "-y"]
     for _, item in _concat_entries(timeline):
         argv.extend(["-i", item.path])
+    for overlay in timeline.overlays:
+        if overlay.kind == "watermark":
+            # Loop a still image for the whole cut so ``overlay`` can enable it
+            # on any time window.
+            argv.extend(
+                [
+                    "-loop",
+                    "1",
+                    "-framerate",
+                    _fmt(timeline.fps),
+                    "-i",
+                    overlay.path,
+                ]
+            )
+        else:
+            argv.extend(["-i", overlay.path])
     argv.extend(["-filter_complex", filter_complex])
     argv.extend(["-map", "[vout]", "-map", "[aout]"])
     argv.extend(
@@ -1700,8 +2296,9 @@ def retime_subtitles(
         overlap_end = min(cue.end_sec, window_end)
         if overlap_end - overlap_start <= 1e-9:
             continue  # fully trimmed away
-        new_start = placement.start_sec + (overlap_start - window_start)
-        new_end = placement.start_sec + (overlap_end - window_start)
+        speed = float(getattr(clip, "speed", 1.0) or 1.0)
+        new_start = placement.start_sec + (overlap_start - window_start) / speed
+        new_end = placement.start_sec + (overlap_end - window_start) / speed
         if snap_to_frame:
             new_start = round(new_start * frame_rate) / frame_rate
             new_end = round(new_end * frame_rate) / frame_rate

@@ -83,7 +83,7 @@ def build_export_context(db, settings, ep_row, cut_row) -> dict[str, Any]:
     tracks, resolved_tracks = resolve_cut_tracks(db, settings, ep_row, cut_row)
     fps = float(timeline.fps)
     entries: list[dict[str, Any]] = []
-    cursor = 0
+    placements = {placement.render_id: placement for placement in timeline.placements()}
     if timeline.intro is not None:
         intro_frames = round(timeline.intro.duration_sec * fps)
         entries.append(
@@ -96,28 +96,37 @@ def build_export_context(db, settings, ep_row, cut_row) -> dict[str, Any]:
                 "start_frames": 0,
                 "source_duration_frames": intro_frames,
                 "effective_frames": intro_frames,
-                "offset_frames": cursor,
+                "offset_frames": 0,
                 "has_audio": timeline.intro.has_audio,
             }
         )
-        cursor += intro_frames
     for clip in timeline.clips:
-        entries.append(
-            {
-                "kind": "clip",
-                "name": clip.render_id,
-                "render_id": clip.render_id,
-                "path": clip.path,
-                "start_frames": clip.source_start_frame,
-                "source_duration_frames": clip.total_frames,
-                "effective_frames": clip.effective_frames,
-                "offset_frames": cursor,
-                "has_audio": clip.has_audio,
-            }
+        placement = placements.get(clip.render_id)
+        offset_frames = (
+            round(placement.start_sec * fps)
+            if placement is not None
+            else 0
         )
-        cursor += clip.effective_frames
+        entry = {
+            "kind": "clip",
+            "name": clip.render_id,
+            "render_id": clip.render_id,
+            "path": clip.path,
+            "start_frames": clip.source_start_frame,
+            "source_duration_frames": clip.total_frames,
+            "effective_frames": clip.output_frames,
+            "offset_frames": offset_frames,
+            "has_audio": clip.has_audio,
+        }
+        if clip.speed != 1.0:
+            entry["speed"] = clip.speed
+            entry["preserve_pitch"] = clip.preserve_pitch
+        entries.append(entry)
     if timeline.outro is not None:
         outro_frames = round(timeline.outro.duration_sec * fps)
+        outro_offset = round(
+            max(0.0, timeline.total_duration_sec - timeline.outro_duration_sec) * fps
+        )
         entries.append(
             {
                 "kind": "bookend",
@@ -128,12 +137,11 @@ def build_export_context(db, settings, ep_row, cut_row) -> dict[str, Any]:
                 "start_frames": 0,
                 "source_duration_frames": outro_frames,
                 "effective_frames": outro_frames,
-                "offset_frames": cursor,
+                "offset_frames": outro_offset,
                 "has_audio": timeline.outro.has_audio,
             }
         )
-        cursor += outro_frames
-    total_frames = cursor
+    total_frames = round(timeline.total_duration_sec * fps)
     width = int(col(series, "width", 1376) or 1376)
     height = int(col(series, "height", 768) or 768)
     return {

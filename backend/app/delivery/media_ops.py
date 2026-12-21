@@ -12,6 +12,7 @@ from typing import Any
 
 from .ffmpeg_runner import ProbeResult, RunResult
 from .storage import file_info
+from .templates import DeliveryTemplate, build_template_command
 
 
 def probe_media(runner, path: str | Path) -> dict[str, Any]:
@@ -229,4 +230,56 @@ def extract_audio(runner, source: str | Path, output: str | Path) -> dict[str, A
         "result": payload,
         "command": command,
         "reason": None if payload.get("ok") else "audio_extract_failed",
+    }
+
+
+def transform_to_template(
+    runner,
+    source: str | Path,
+    output: str | Path,
+    template: DeliveryTemplate,
+    *,
+    fps: float | None = None,
+    allowed_roots: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Scale/letterbox/crop a video into a delivery template format.
+
+    Audio is stream-copied so the loudness-mastered mix stays bit-exact.
+    """
+
+    capability: dict[str, Any] = {}
+    if hasattr(runner, "capabilities"):
+        try:
+            capability = runner.capabilities() or {}
+        except Exception:  # pragma: no cover - injected fake
+            capability = {}
+    if capability.get("has_libx264") is False:
+        return {
+            "ok": False,
+            "executed": False,
+            "reason": "template_encoder_unavailable",
+            "message": "ffmpeg build has no libx264 encoder for template conversion",
+            "capabilities": {
+                key: capability.get(key)
+                for key in ("available", "encoders_known", "has_libx264", "version")
+            },
+        }
+    binary = getattr(runner, "ffmpeg_path", None) or "ffmpeg"
+    command = build_template_command(
+        binary,
+        str(source),
+        str(output),
+        template,
+        allowed_roots=allowed_roots,
+        fps=fps,
+    )
+    result = runner.run(command)
+    payload = result.to_dict() if isinstance(result, RunResult) else dict(result)
+    return {
+        "ok": bool(payload.get("ok")),
+        "executed": True,
+        "reason": None if payload.get("ok") else "template_transform_failed",
+        "result": payload,
+        "command": command,
+        "template": template.id,
     }

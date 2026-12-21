@@ -10,8 +10,11 @@ from ..audio.contracts import TrackRef
 from ..audio.timeline import (
     BookendTemplate,
     Clip,
+    Overlay,
     Timeline,
     TimelineError,
+    Transition,
+    VideoEffects,
 )
 from ..core.errors import Error
 from .repo import (
@@ -37,6 +40,53 @@ def _clip_edits(timeline_data: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
                 result[rid] = data
         return result
     return {}
+
+
+def _parse_transitions(timeline_data: Mapping[str, Any]) -> tuple[Transition, ...]:
+    raw = timeline_data.get("transitions") if timeline_data else None
+    if not raw:
+        return ()
+    if not isinstance(raw, list):
+        raise Error("invalid_timeline", 422, detail="transitions must be a list")
+    try:
+        parsed: list[Transition] = []
+        for item in raw:
+            if not isinstance(item, Mapping):
+                raise TimelineError("transition entries must be objects")
+            parsed.append(Transition.from_dict(item))
+        return tuple(parsed)
+    except TimelineError as exc:
+        raise Error("invalid_timeline", 422, detail=str(exc)) from exc
+
+
+def _parse_overlays(timeline_data: Mapping[str, Any]) -> tuple[Overlay, ...]:
+    raw = timeline_data.get("overlays") if timeline_data else None
+    if not raw:
+        return ()
+    if not isinstance(raw, list):
+        raise Error("invalid_timeline", 422, detail="overlays must be a list")
+    try:
+        parsed: list[Overlay] = []
+        for item in raw:
+            if not isinstance(item, Mapping):
+                raise TimelineError("overlay entries must be objects")
+            parsed.append(Overlay.from_dict(item))
+        return tuple(parsed)
+    except TimelineError as exc:
+        raise Error("invalid_timeline", 422, detail=str(exc)) from exc
+
+
+def _parse_video_effects(timeline_data: Mapping[str, Any]) -> VideoEffects | None:
+    raw = timeline_data.get("video_effects") if timeline_data else None
+    if not raw:
+        return None
+    if not isinstance(raw, Mapping):
+        raise Error("invalid_timeline", 422, detail="video_effects must be an object")
+    try:
+        effects = VideoEffects.from_dict(raw)
+    except TimelineError as exc:
+        raise Error("invalid_timeline", 422, detail=str(exc)) from exc
+    return None if effects.is_noop else effects
 
 
 def build_cut_timeline(
@@ -97,6 +147,8 @@ def build_cut_timeline(
                 fade_out_frames=int(edit.get("fade_out_frames", 0) or 0),
                 has_audio=bool(has_audio),
                 volume_db=float(edit.get("volume_db", 0.0) or 0.0),
+                speed=float(edit.get("speed", 1.0) or 1.0),
+                preserve_pitch=bool(edit.get("preserve_pitch", True)),
             )
         except TimelineError as exc:
             raise Error(
@@ -146,8 +198,19 @@ def build_cut_timeline(
             )
             clip_infos.insert(0 if kind == "intro" else len(clip_infos), book_info)
 
+    transitions = _parse_transitions(timeline_data)
+    overlays = _parse_overlays(timeline_data)
+    video_effects = _parse_video_effects(timeline_data)
     try:
-        timeline = Timeline(clips=tuple(clips), fps=fps, intro=intro, outro=outro)
+        timeline = Timeline(
+            clips=tuple(clips),
+            fps=fps,
+            intro=intro,
+            outro=outro,
+            transitions=transitions,
+            overlays=overlays,
+            video_effects=video_effects,
+        )
     except TimelineError as exc:
         raise Error("invalid_timeline", 422, detail=str(exc)) from exc
     return timeline, clip_infos, timeline_data

@@ -1,0 +1,306 @@
+"""Delivery / export format templates (1080p, 4K, 9:16 vertical, source).
+
+Templates are applied on the *delivery* side: the frozen cut is assembled at
+the series resolution (the tela generation resolution), then each deliverable
+video is re-encoded once with the template's scale/letterbox/crop filter, fps,
+codec/bitrate settings.  Audio is stream-copied (``-c:a copy``) so the
+``-16 LUFS / <= -1 dBTP`` loudness master produced by ``assemble`` is kept
+bit-exact.
+
+Because the tela engine only generates dimensions that are multiples of 32,
+the catalogue also reports a generation mapping for every template.  For
+example 1080×1920 (9:16) maps to a 1088×1920 generation frame; the delivery
+transform scales/crops that 8 px overscan back to the exact 1080×1920 output.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Any, Literal
+
+from ..audio.timeline import _fmt, ensure_output_path, validate_binary, validate_path_arg
+from ..engine.tela_frames import SIZE_MULTIPLE, snap_size
+
+TemplateFit = Literal["pad", "crop", "stretch"]
+TEMPLATE_FITS: tuple[str, ...] = ("pad", "crop", "stretch")
+
+
+class TemplateError(ValueError):
+    """Unknown or invalid delivery template."""
+
+
+@dataclass(frozen=True)
+class DeliveryTemplate:
+    id: str
+    label: str
+    width: int
+    height: int
+    aspect: str
+    aliases: tuple[str, ...] = ()
+    fit: TemplateFit = "pad"
+    fps: float | None = None
+    video_codec: str = "libx264"
+    preset: str = "medium"
+    crf: int = 18
+    video_bitrate: str | None = None
+    maxrate: str | None = None
+    bufsize: str | None = None
+    audio_codec: str = "copy"
+    audio_bitrate: str | None = None
+    pad_color: str = "black"
+
+    def __post_init__(self) -> None:
+        if self.width <= 0 or self.height <= 0:
+            raise TemplateError("template dimensions must be positive")
+        if self.width % 2 or self.height % 2:
+            raise TemplateError("template dimensions must be even for yuv420p")
+        if self.fit not in TEMPLATE_FITS:
+            raise TemplateError(f"template fit must be one of {TEMPLATE_FITS}")
+        if self.fps is not None and self.fps <= 0:
+            raise TemplateError("template fps must be > 0")
+        if not 0 <= self.crf <= 51:
+            raise TemplateError("template crf must be within [0, 51]")
+        if not isinstance(self.video_codec, str) or not self.video_codec.strip():
+            raise TemplateError("template video_codec must be a non-empty string")
+
+
+TEMPLATES: tuple[DeliveryTemplate, ...] = (
+    DeliveryTemplate(
+        id="default",
+        label="Default / Source 1376×768 (16:9)",
+        width=1376,
+        height=768,
+        aspect="16:9",
+        aliases=("source", "original", "1376x768", "16:9", "16x9"),
+        fit="pad",
+        crf=18,
+    ),
+    DeliveryTemplate(
+        id="1080p",
+        label="Full HD 1080p (1920×1080)",
+        width=1920,
+        height=1080,
+        aspect="16:9",
+        aliases=("fhd", "full_hd", "1920x1080"),
+        fit="pad",
+        crf=18,
+        video_bitrate="8M",
+        maxrate="8M",
+        bufsize="16M",
+    ),
+    DeliveryTemplate(
+        id="4k",
+        label="UHD 4K (3840×2160)",
+        width=3840,
+        height=2160,
+        aspect="16:9",
+        aliases=("2160p", "uhd", "4k_uhd", "3840x2160"),
+        fit="pad",
+        crf=20,
+        video_bitrate="35M",
+        maxrate="35M",
+        bufsize="70M",
+    ),
+    DeliveryTemplate(
+        id="vertical_1080",
+        label="Vertical 9:16 (1080×1920)",
+        width=1080,
+        height=1920,
+        aspect="9:16",
+        aliases=(
+            "9:16",
+            "9x16",
+            "1080x1920",
+            "portrait",
+            "vertical",
+            "shorts",
+            "reels",
+        ),
+        fit="pad",
+        crf=18,
+        video_bitrate="8M",
+        maxrate="8M",
+        bufsize="16M",
+    ),
+)
+
+_TEMPLATE_BY_KEY: dict[str, DeliveryTemplate] = {}
+for _template in TEMPLATES:
+    _TEMPLATE_BY_KEY[_template.id.lower()] = _template
+    for _alias in _template.aliases:
+        _TEMPLATE_BY_KEY[_alias.lower()] = _template
+
+
+def normalize_template_name(name: str | None) -> str | None:
+    if name is None:
+        return None
+    if not isinstance(name, str) or not name.strip():
+        raise TemplateError("template name must be a non-empty string")
+    template = _TEMPLATE_BY_KEY.get(name.strip().lower())
+    if template is None:
+        allowed = ", ".join(template.id for template in TEMPLATES)
+        raise TemplateError(f"unknown delivery template {name!r} (allowed: {allowed})")
+    return template.id
+
+
+def get_template(name: str | None) -> DeliveryTemplate | None:
+    canonical = normalize_template_name(name)
+    if canonical is None:
+        return None
+    return _TEMPLATE_BY_KEY[canonical]
+
+
+def resolve_delivery_template(
+    name: str | None,
+    *,
+    fps: float | None = None,
+    fit: str | None = None,
+) -> DeliveryTemplate | None:
+    """Resolve a template name/alias plus optional per-request overrides."""
+
+    template = get_template(name)
+    if template is None:
+        return None
+    if fps is not None:
+        if fps <= 0:
+            raise TemplateError("fps must be > 0")
+        template = replace(template, fps=float(fps))
+    if fit is not None:
+        normalized = fit.strip().lower()
+        if normalized not in TEMPLATE_FITS:
+            raise TemplateError(f"fit must be one of {TEMPLATE_FITS}")
+        template = replace(template, fit=normalized)  # type: ignore[arg-type]
+    return template
+
+
+def template_video_filter(template: DeliveryTemplate, *, fps: float | None = None) -> str:
+    """ffmpeg ``-vf`` chain for scaling/padding/fps conversion."""
+
+    rate = fps if fps is not None else template.fps
+    parts: list[str] = []
+    if rate is not None:
+        parts.append(f"fps={_fmt(float(rate))}")
+    if template.fit == "pad":
+        parts.append(
+            f"scale={template.width}:{template.height}"
+            ":force_original_aspect_ratio=decrease:flags=lanczos"
+        )
+        parts.append(
+            f"pad={template.width}:{template.height}"
+            f":(ow-iw)/2:(oh-ih)/2:color={template.pad_color}"
+        )
+    elif template.fit == "crop":
+        parts.append(
+            f"scale={template.width}:{template.height}"
+            ":force_original_aspect_ratio=increase:flags=lanczos"
+        )
+        parts.append(f"crop={template.width}:{template.height}")
+    else:
+        parts.append(
+            f"scale={template.width}:{template.height}:flags=lanczos"
+        )
+    parts.extend(["setsar=1", "format=yuv420p"])
+    return ",".join(parts)
+
+
+def build_template_command(
+    ffmpeg: str,
+    source: str,
+    output: str,
+    template: DeliveryTemplate,
+    *,
+    allowed_roots: list[str] | tuple[str, ...] | None = None,
+    fps: float | None = None,
+) -> list[str]:
+    """ffmpeg argv that converts ``source`` into the template format."""
+
+    binary = validate_binary(ffmpeg)
+    src = validate_path_arg(source, field_name="template source")
+    target = ensure_output_path(output, allowed_roots)
+    effective_fps = fps if fps is not None else template.fps
+    argv: list[str] = [
+        binary,
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-i",
+        src,
+        "-vf",
+        template_video_filter(template, fps=effective_fps),
+        "-c:v",
+        template.video_codec,
+        "-preset",
+        template.preset,
+    ]
+    if template.video_bitrate:
+        argv.extend(["-b:v", template.video_bitrate])
+        if template.maxrate:
+            argv.extend(["-maxrate", template.maxrate])
+        if template.bufsize:
+            argv.extend(["-bufsize", template.bufsize])
+    else:
+        argv.extend(["-crf", str(template.crf)])
+    argv.extend(["-pix_fmt", "yuv420p", "-c:a", template.audio_codec])
+    if template.audio_codec != "copy" and template.audio_bitrate:
+        argv.extend(["-b:a", template.audio_bitrate])
+    argv.extend(["-movflags", "+faststart", target])
+    return argv
+
+
+def generation_mapping(template: DeliveryTemplate) -> dict[str, Any]:
+    """Exact delivery size vs. tela's 32-multiple generation frame size."""
+
+    generation_w, generation_h = snap_size(
+        template.width, template.height, multiple=SIZE_MULTIPLE, mode="ceil"
+    )
+    delta_w = generation_w - template.width
+    delta_h = generation_h - template.height
+    exact = delta_w == 0 and delta_h == 0
+    return {
+        "width": generation_w,
+        "height": generation_h,
+        "multiple": SIZE_MULTIPLE,
+        "snap_mode": "ceil",
+        "exact": exact,
+        "strategy": "exact" if exact else "crop_or_scale",
+        "delta_px": {"width": delta_w, "height": delta_h},
+        "note": (
+            "tela requires 32-multiple frame dimensions; generate at "
+            f"{generation_w}x{generation_h} and let delivery scale/crop to "
+            f"{template.width}x{template.height}"
+            if not exact
+            else f"{template.width}x{template.height} is already a 32-multiple"
+        ),
+    }
+
+
+def template_to_dict(template: DeliveryTemplate) -> dict[str, Any]:
+    return {
+        "id": template.id,
+        "label": template.label,
+        "aliases": list(template.aliases),
+        "width": template.width,
+        "height": template.height,
+        "aspect": template.aspect,
+        "fit": template.fit,
+        "fps": template.fps,
+        "video": {
+            "codec": template.video_codec,
+            "preset": template.preset,
+            "crf": template.crf,
+            "bitrate": template.video_bitrate,
+            "maxrate": template.maxrate,
+            "bufsize": template.bufsize,
+        },
+        "audio": {
+            "codec": template.audio_codec,
+            "bitrate": template.audio_bitrate,
+            "preserve_loudness": template.audio_codec == "copy",
+        },
+        "filter": template_video_filter(template),
+        "generation": generation_mapping(template),
+    }
+
+
+def list_templates() -> list[dict[str, Any]]:
+    return [template_to_dict(template) for template in TEMPLATES]

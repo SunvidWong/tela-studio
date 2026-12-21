@@ -18,6 +18,10 @@ class Settings(BaseModel):
     provider: str = "ollama"
     model: str = "qwen4:35b-a3b"
     audio_policy: AudioPolicy = AudioPolicy.NATIVE
+    # Default delivery/export template (``default``/``1080p``/``4k``/``9:16``)
+    # used when ``POST /episodes/{ep}/deliver`` omits ``template``.  ``None``
+    # keeps the source/series resolution unchanged.
+    delivery_template: str | None = None
     # Optional adapter switches (env ``TELA_AUDIO_ADAPTER_MODE`` /
     # ``TELA_TRAINING_ADAPTER`` etc. still work when these stay ``None``).
     audio_adapter_mode: str | None = None
