@@ -20,7 +20,7 @@ def test_frontend_e2e_fixture_routes_exist_in_backend_openapi(tmp_path):
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["basePath"] == "/api/v1"
     routes = manifest["routes"]
-    assert len(routes) >= 40, "fixture route manifest looks unexpectedly small"
+    assert len(routes) >= 150, "fixture route manifest looks unexpectedly small"
 
     app = create_app(Settings(data_root=tmp_path))
     available = {
@@ -44,3 +44,48 @@ def test_frontend_e2e_fixture_routes_exist_in_backend_openapi(tmp_path):
     assert not missing, (
         "frontend E2E fixture routes missing from backend OpenAPI: " + ", ".join(missing)
     )
+
+    required_families = {
+        ("GET", "/api/v1/audio/tracks"),
+        ("GET", "/api/v1/audio/delivery-gate"),
+        ("POST", "/api/v1/audio/music:generate"),
+        ("POST", "/api/v1/voices:design"),
+        ("POST", "/api/v1/voices/{voice_id}/consent"),
+        ("POST", "/api/v1/dubbing/jobs"),
+        ("GET", "/api/v1/training/skills"),
+        ("POST", "/api/v1/training/jobs/{job_id}/eval"),
+        ("POST", "/api/v1/library/uploads"),
+        ("GET", "/api/v1/library/assets/{asset_id}/content"),
+        ("POST", "/api/v1/episodes/{episode_id}/prompt-tasks"),
+    }
+    missing_families = required_families - seen
+    assert not missing_families, (
+        "fixture manifest missing expanded-page routes: "
+        + ", ".join(f"{method} {path}" for method, path in sorted(missing_families))
+    )
+
+
+def test_frontend_e2e_specs_visit_all_fifteen_live_pages():
+    e2e_dir = Path(__file__).resolve().parents[2] / "frontend" / "e2e"
+    spec_files = sorted(e2e_dir.glob("*.spec.ts"))
+    assert len(spec_files) >= 15, f"expected >= 15 Playwright specs, found {len(spec_files)}"
+    contents = "\n".join(path.read_text(encoding="utf-8") for path in spec_files)
+    route_ids = (
+        "overview",
+        "series",
+        "script",
+        "episode",
+        "prompts",
+        "jobs",
+        "review",
+        "timeline",
+        "music",
+        "voice",
+        "assets",
+        "models",
+        "agent-api",
+        "training",
+        "settings",
+    )
+    missing = [route_id for route_id in route_ids if f"gotoRoute(page, '{route_id}')" not in contents]
+    assert not missing, f"live pages without a Playwright spec visiting them: {missing}"
