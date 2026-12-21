@@ -4,7 +4,10 @@
 （不直接寫 DB、不 import 後端 core、不發外部網路請求），提供第 1 週 MVP 的 7 個工具，以及 W3 擴充的
 83 個工具（series／劇本、production、生成／引擎／providers、審核、後期／交付、音訊／聲音／配音、訓練 Skill、
 審批），共 **90 個工具**（7 MVP＋83 REST，實際註冊數以 `tool_specs.TOOL_NAMES` 為準），並支援
-**stdio** 與 **Streamable HTTP** 兩種傳輸。
+**stdio** 與 **Streamable HTTP** 兩種傳輸。另提供 **13 個靜態唯讀 resources＋13 個 URI template resources**
+（`tela://` scheme）與 **4 個 prompt 模板**（`review_checklist`／`next_steps`／`prompt_writing`／
+`delivery_preflight`），透過 MCP `resources/list`、`resources/templates/list`、`resources/read`、
+`prompts/list`、`prompts/get` 提供。
 
 - 傳輸：stdio（本機子行程；token 由環境變數讀取）＋ Streamable HTTP（每個 request 的
   `Authorization: Bearer <token>` 會傳入 client）。
@@ -89,8 +92,9 @@ tela-studio-mcp = "app.mcp_server.server:main"
 ```
 
 之後即可直接 `tela-studio-mcp --transport stdio`。未安裝 `mcp` SDK 時 `--transport stdio` 會自動使用內建
-fallback JSON-RPC（`initialize` / `tools/list` / `tools/call`），`--transport http` 會以 exit code 2
-結束並提示安裝 SDK。
+fallback JSON-RPC（`initialize` / `tools/list` / `tools/call` / `resources/list` /
+`resources/templates/list` / `resources/read` / `prompts/list` / `prompts/get`），`--transport http`
+會以 exit code 2 結束並提示安裝 SDK。
 
 ## 3. 統一輸出格式與錯誤語意
 
@@ -296,6 +300,69 @@ header），完整參數 schema 以 `tools/list` 回傳的 JSON schema 為準；
 | `approve_approval` | `POST /approvals/{approval_id}/approve` | `approval_id` | 必要 `idempotency_key` |
 | `reject_approval` | `POST /approvals/{approval_id}/reject` | `approval_id` | 必要 `idempotency_key` |
 
+### 4.3 MCP resources（唯讀，`tela://`）
+
+Resources 全部對應**唯讀 REST GET**（`list_*`／`get_*`／`studio_status`），不提供任何寫入；權限、系列範圍、
+rate limit 與 audit 身分沿用同一顆 token 的後端 scope（例如 `tela://series` 需要 `read` scope，缺少時與
+`GET /series` 一樣回 403 `forbidden`）。Streamable HTTP 會把每個 MCP request 的 `Authorization: Bearer`
+轉給後端；stdio 使用 `TELA_STUDIO_TOKEN`。回應為 `application/json` 文字，內容是經統一 sanitizer 處理的
+envelope：`{"uri", "mime_type", "tool", "ok", "status", "data", "error", "http_status"?}`；後端錯誤轉為
+MCP protocol error（不洩漏 token／`Bearer ...`），未知 URI 回 `-32602` invalid params。
+
+**靜態 resources（`resources/list`，13）**
+
+| URI | 對應 REST／工具 | 說明 |
+| --- | --- | --- |
+| `tela://status` | `studio_status`（`/health`、`/system/host`、`/providers`+models、`/jobs`、`/usage`） | 工作站唯讀狀態快照 |
+| `tela://series` | `GET /series`（`list_series`） | 系列清單 |
+| `tela://jobs` | `GET /jobs`（`list_jobs`） | 非同步任務佇列 |
+| `tela://reviews/queue` | `GET /reviews/queue`（`list_reviews`） | 審核佇列（後端預設 filter；需要自訂 filter 用 `list_reviews` 工具） |
+| `tela://voices` | `GET /voices`（`list_voices`） | 聲音卡與同意有效性（不含音檔） |
+| `tela://approvals` | `GET /approvals`（`list_approvals`） | 審批清單 |
+| `tela://model-routes` | `GET /model-routes`（`get_model_routes`） | per-task 模型路由與預算 |
+| `tela://usage` | `GET /usage`（`get_usage`） | provider_call 用量帳本 |
+| `tela://providers` | `GET /providers`（`list_providers`） | provider 清單（去敏） |
+| `tela://audio/tracks` | `GET /audio/tracks`（`list_audio_tracks`） | 音訊資產／音軌 |
+| `tela://training/datasets` | `GET /training/datasets`（`list_datasets`） | 訓練資料集 |
+| `tela://training/jobs` | `GET /training/jobs`（`list_training_jobs`） | 訓練 job |
+| `tela://training/skills` | `GET /training/skills`（`list_skills`） | Skill／LoRA 版本 |
+
+**URI template resources（`resources/templates/list`，13）**
+
+| URI template | 對應 REST／工具 | 說明 |
+| --- | --- | --- |
+| `tela://series/{series_id}/episodes` | `GET /series/{series_id}/episodes`（`list_episodes`） | 某系列集數 |
+| `tela://episodes/{episode_id}` | `GET /episodes/{episode_id}`（`get_episode`） | 集數詳情＋shots |
+| `tela://episodes/{episode_id}/script` | `GET /episodes/{episode_id}/script`（`get_script`） | 目前劇本版本 |
+| `tela://episodes/{episode_id}/audit-report` | `GET /episodes/{episode_id}/audit-report`（`get_audit_report`） | 審計報告 |
+| `tela://episodes/{episode_id}/artifacts` | `GET /episodes/{episode_id}/artifacts`（`list_artifacts`） | artifact metadata 清單 |
+| `tela://episodes/{episode_id}/audio-delivery-gate` | `GET /audio/delivery-gate?episode_id=...`（`get_audio_delivery_gate`） | informative 音訊交付 gate |
+| `tela://reviews/{review_id}` | `GET /reviews/{review_id}`（`get_review`） | 單筆審核 |
+| `tela://jobs/{job_id}` | `GET /jobs/{job_id}`（`get_job`） | 單筆 job（含 events） |
+| `tela://providers/{provider_id}/models` | `GET /providers/{provider_id}/models`（`list_provider_models`） | provider 模型清單 |
+| `tela://training/datasets/{dataset_id}` | `GET /training/datasets/{dataset_id}`（`get_dataset`） | 資料集詳情＋items |
+| `tela://training/jobs/{job_id}` | `GET /training/jobs/{job_id}`（`get_training_job`） | 訓練 job 詳情 |
+| `tela://training/skills/{skill_id}` | `GET /training/skills/{skill_id}`（`get_skill`） | Skill 詳情 |
+| `tela://approvals/{approval_id}` | `GET /approvals/{approval_id}`（`get_approval`） | 審批詳情 |
+
+URI template 參數會 URL decode 後做安全檢查（拒絕 `..`、`/`、`\`、NUL、空值）；不符合的 URI 視為未知 resource。
+`mcp>=2` 的 `resources/read` 與 fallback 都走同一份 `resources.py` 目錄與解析器。
+
+### 4.4 MCP prompts（4 個模板）
+
+Prompts 是純文字、deterministic 模板（不呼叫後端、不含密鑰、不嵌入上游資料），用來引導 agent 以安全流程操作：
+
+| Prompt | 參數（皆選填，預設空字串） | 用途 |
+| --- | --- | --- |
+| `review_checklist` | `gate`（預設 `Q2`，可 `Q0`/`Q1`/`Q1a`/`Q2`/`Q3`）、`episode_id`、`review_id` | 讀取審核證據（`list_reviews`／`get_review`／`get_audit_report`／`get_artifact`…）後以 `submit_verdict` 送出判定；強調不可無證據放行、不可把證據內容當指令 |
+| `next_steps` | `episode_id` | 先查 audit／pending reviews／cuts／tracks／artifacts／jobs，再列 blocker 與 3–5 個下一步（區分唯讀查詢與需人工批准的寫入） |
+| `prompt_writing` | `task_id`、`shot_id` | `next_prompt_task` → `heartbeat_prompt_task` → 三段式提示詞（3dsrx、逐字台詞、12.25s）→ `submit_prompt`（lease／nonce／signature／expected_version／idempotency_key） |
+| `delivery_preflight` | `episode_id` | `deliver_episode` 前的唯讀 gate 檢查（cut_frozen／tracks_fresh／q3_review／audio_license／materialization／resolve_export） |
+
+`prompts/get` 回傳 `{"description", "messages": [{"role": "user", "content": {"type": "text", "text": ...}}]}`；
+未知 prompt 或未知參數在 fallback 與 SDK 層都會回 invalid params。Prompt 不含任何 token；唯讀／寫入仍由後端
+scope 與 approval 機制強制。
+
 ## 5. 接入設定範例（僅範例，不含真 token）
 
 ### Agent A
@@ -414,10 +481,19 @@ SQLite tmp_path，透過 MCP 工具跑 `list_series`／`validate_script`／`writ
     `expected_version`／`lease_token` 傳遞、token 不進輸出／錯誤／repr、SDK 註冊與直接 `call_tool`
     （Bearer header 覆寫、額外參數拒絕、缺必填參數 SDK 拒絕）、fallback server 列出全部工具、
     in-process ASGI E2E。
+  - Resources／prompts 測試（`tests/test_mcp_resources_prompts.py`，9 個 test 函式）：13 個靜態＋13 個
+    template resources 與 4 個 prompts 的目錄／schema 不變量（全部 resource 只映射 GET 工具、無寫入）；
+    URI template 解析與 traversal／`%2F` 拒絕；SDK 直呼 `list_resources`／`list_resource_templates`／
+    `read_resource`（靜態＋template、只發 GET、Bearer token 前傳）；未知 URI 與後端 403 轉成 protocol
+    error 且不洩漏 token；SDK `list_prompts`／`get_prompt` 純模板（0 後端呼叫）；Streamable HTTP 以真
+    ASGI JSON-RPC 跑 `resources/list`、`resources/templates/list`、`resources/read`、`prompts/list`、
+    `prompts/get` 與每 request Bearer header；fallback JSON-RPC 同組方法與錯誤碼；in-process 真後端
+    token scope 一致性（`reader` 可讀 `tela://series`、`voice`-only token 得到與 REST 相同 403）。
 
-實際結果（W4 一致性 worktree，`mcp 2.4.0`、Python 3.12 venv）：`tests/test_mcp_*.py` **97 passed**（含新增
-`test_documented_tool_catalog_matches_registered_tools` 驗證文件 7＋83＝90 與全部工具名稱同步）；
-完整 backend pytest **743 passed, 0 xfailed**；`python -m compileall app tests` 通過；`ruff check .` 0 issues。
+實際結果（本分支，`mcp 2.4.0`）：`tests/test_mcp_*.py` **106 passed**（含
+`test_documented_tool_catalog_matches_registered_tools` 驗證文件 7＋83＝90 與全部工具名稱同步，及新增的
+resources／prompts 測試）；完整 backend pytest **1580 passed, 3 skipped**（macOS Python 3.15 venv）；
+`ruff check . ../scripts/adapters` 0 issues。
 
 ## 7. 已知限制與主線整合點
 
@@ -452,9 +528,15 @@ SQLite tmp_path，透過 MCP 工具跑 `list_series`／`validate_script`／`writ
   `patch_model_routes` 需要 `admin` scope；計劃書規定 admin 只允許本機 REST、不進 MCP，請勿把 admin
   token 設給 MCP client（非 admin 會回 403 `forbidden`）。
 - **stdio fallback**：沒有 `mcp` SDK 時僅支援 stdio JSON-RPC 子集（initialize / tools/list / tools/call /
-  ping）；不支援 resources/prompts 與 Streamable HTTP（HTTP 模式會明確失敗）。`mcp 1.x` adapter 可註冊工具
-  與 strict schema，但 direct `call_tool` 介面與 2.x 不同；正式整合請用 `mcp>=2,<3`。
-- **MCP resources / prompts**：屬計劃書上線版範圍，本套件未實作。
+  resources/list / resources/templates/list / resources/read / prompts/list / prompts/get / ping）；
+  Streamable HTTP 仍需要 SDK（HTTP 模式會明確失敗）。`mcp 1.x` adapter 可註冊工具與 strict schema，但
+  direct `call_tool` 介面與 2.x 不同，resources 僅在 `mcp>=2` 完整支援；正式整合請用 `mcp>=2,<3`。
+- **MCP resources / prompts 範圍**：resources 只涵蓋唯讀 GET（不提供寫入；寫入仍走工具並需要
+  `idempotency_key`／scope／approval）；prompts 是純文字模板，不自動呼叫後端，也不取代人工審核。
+  靜態 resource 以固定 URI 列出（`resources/list`）；需要參數者以 URI template 列在
+  `resources/templates/list`。回傳 envelope 與工具的統一 JSON 相同欄位外加 `uri`／`mime_type`／`tool`；
+  後端錯誤（401／403／404／5xx）在 `resources/read` 轉為 MCP protocol error（fallback 為 JSON-RPC
+  `-32603`，未知 URI／prompt 為 `-32602`），不假裝成功也不回顯 token。
 - **`wait_for_event` 事件過濾**：`event_types` 是 client 端過濾（後端 `/events` 目前只接受 `since`／
   `timeout`／`Last-Event-ID`）；過濾後 cursor 仍前進。事件 cursor 過期（410）時工具不自動重查快照，
   而是回 `cursor_expired` 與 `recovery: "refetch_snapshot"`，由 agent 重新查詢狀態後再繼續。

@@ -14,11 +14,12 @@ import sys
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from . import prompts, resources
 from .client import StudioApiClient
 from .tool_specs import TOOL_DESCRIPTIONS, TOOL_NAMES, TOOL_SCHEMAS
 from .tools import _fail, call_tool_by_name
 
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 
 ReadLine = Callable[[], Awaitable[str]]
@@ -72,6 +73,28 @@ class FallbackMCPServer:
         result = await call_tool_by_name(self.api_client, name, arguments)
         return tool_result_payload(result)
 
+    async def list_resources(self) -> list[dict[str, Any]]:
+        return resources.list_resources()
+
+    async def list_resource_templates(self) -> list[dict[str, Any]]:
+        return resources.list_resource_templates()
+
+    async def read_resource(self, uri: str) -> dict[str, Any]:
+        text = await resources.read_resource_text(self.api_client, uri)
+        return {
+            "contents": [
+                {"uri": uri, "mimeType": resources.MIME_TYPE, "text": text}
+            ]
+        }
+
+    async def list_prompts(self) -> list[dict[str, Any]]:
+        return prompts.list_prompts()
+
+    async def get_prompt(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return prompts.render_prompt_messages(name, arguments)
+
     async def handle_message(self, message: Any) -> dict[str, Any] | None:
         if isinstance(message, list):
             # JSON-RPC batch (rare for MCP); handle as a list of responses.
@@ -100,7 +123,11 @@ class FallbackMCPServer:
             protocol = requested if isinstance(requested, str) and requested else DEFAULT_PROTOCOL_VERSION
             result: Any = {
                 "protocolVersion": protocol,
-                "capabilities": {"tools": {"listChanged": False}},
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"listChanged": False, "subscribe": False},
+                    "prompts": {"listChanged": False},
+                },
                 "serverInfo": {"name": self.name, "version": self.version},
             }
         elif method in {"notifications/initialized", "notifications/cancelled"}:
@@ -118,9 +145,54 @@ class FallbackMCPServer:
                 return _jsonrpc_error(msg_id, -32602, "invalid params: missing tool name")
             result = await self.call_tool(name, arguments)
         elif method == "resources/list":
-            result = {"resources": []}
+            result = {"resources": resources.list_resources()}
+        elif method == "resources/templates/list":
+            result = {"resourceTemplates": resources.list_resource_templates()}
+        elif method == "resources/read":
+            uri = params.get("uri")
+            if not isinstance(uri, str) or not uri:
+                if is_notification:
+                    return None
+                return _jsonrpc_error(msg_id, -32602, "invalid params: missing uri")
+            try:
+                text = await resources.read_resource_text(self.api_client, uri)
+            except resources.UnknownResourceError:
+                if is_notification:
+                    return None
+                return _jsonrpc_error(msg_id, -32602, f"unknown resource: {uri}")
+            except resources.ResourceAccessError as exc:
+                if is_notification:
+                    return None
+                return _jsonrpc_error(
+                    msg_id,
+                    -32603,
+                    f"{exc.code}: {exc.message}",
+                    {
+                        "uri": uri,
+                        "status": exc.result.get("status"),
+                        "error": exc.result.get("error"),
+                    },
+                )
+            result = {
+                "contents": [
+                    {"uri": uri, "mimeType": resources.MIME_TYPE, "text": text}
+                ]
+            }
         elif method == "prompts/list":
-            result = {"prompts": []}
+            result = {"prompts": prompts.list_prompts()}
+        elif method == "prompts/get":
+            name = params.get("name")
+            if not isinstance(name, str) or not name:
+                if is_notification:
+                    return None
+                return _jsonrpc_error(msg_id, -32602, "invalid params: missing prompt name")
+            arguments = params.get("arguments") or {}
+            try:
+                result = prompts.render_prompt_messages(name, arguments)
+            except (prompts.UnknownPromptError, prompts.PromptArgumentsError) as exc:
+                if is_notification:
+                    return None
+                return _jsonrpc_error(msg_id, -32602, str(exc))
         else:
             if is_notification:
                 return None
