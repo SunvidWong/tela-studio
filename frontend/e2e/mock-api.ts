@@ -1,4 +1,5 @@
 import type { Page, Request, Route } from '@playwright/test';
+import { readFileSync } from 'node:fs';
 
 /**
  * Deterministic in-test API fixtures for Tela Studio E2E.
@@ -13,6 +14,14 @@ const T = '2026-12-19T10:00:00Z';
 const T2 = '2026-12-19T11:00:00Z';
 
 type Json = Record<string, any>;
+
+const fixtureSamples = JSON.parse(
+  readFileSync(new URL('./fixture-samples.json', import.meta.url), 'utf8'),
+) as Record<string, any>;
+
+function cloneFixture<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
 
 export interface RecordedRequest {
   method: string;
@@ -346,6 +355,536 @@ function artifact(over: Json = {}): Json {
   };
 }
 
+function audioAsset(id: string, type: string, over: Json = {}): Json {
+  const provider = type === 'sfx' ? 'fake-sfx-step' : type === 'music' ? 'fake-ace-step' : 'fake-qwen3-tts';
+  const model =
+    type === 'sfx' ? 'sfx-step-fake' : type === 'music' ? 'ace-step-1.5-fake' : 'qwen3-tts-fake';
+  return {
+    id,
+    type,
+    version: 1,
+    path: `<tela-root>/library/${type}/${id}.wav`,
+    sha256: 'a'.repeat(64),
+    license_status: 'unverified',
+    status: 'ready',
+    voice_id: null,
+    voice_ids: [],
+    series_id: 'ollie',
+    episode_id: 'EP07',
+    shot_id: null,
+    provider,
+    model,
+    model_snapshot: null,
+    source_request_id: 'fixture-audio-req-1',
+    prompt: 'light acoustic ukulele, glockenspiel, storybook, warm',
+    lyrics: null,
+    language: 'en',
+    duration_sec: 12.25,
+    lufs: -19.4,
+    true_peak_db: -1.2,
+    metadata: { placeholder: true, local: true },
+    created_by: 'fixture',
+    created_at: T,
+    updated_at: T,
+    stale_at: null,
+    deliverable: false,
+    delivery_reasons: ['license_unverified'],
+    ...over,
+  };
+}
+
+function audioGeneration(id: string, kind: string, asset: Json, over: Json = {}): Json {
+  return {
+    id,
+    kind,
+    status: 'succeeded',
+    episode_id: asset.episode_id ?? 'EP07',
+    series_id: 'ollie',
+    provider: asset.provider,
+    model: asset.model,
+    model_snapshot: asset.model_snapshot,
+    request_id: 'fake-audio-req-1',
+    route: `${kind}.generate`,
+    asset_id: asset.id,
+    asset,
+    license_status: asset.license_status,
+    deliverable: asset.deliverable,
+    delivery_reasons: asset.delivery_reasons,
+    request: { prompt: asset.prompt, episode_id: asset.episode_id },
+    result: { asset_id: asset.id, placeholder: true },
+    error: null,
+    created_by: 'fixture',
+    created_at: T,
+    started_at: T,
+    finished_at: T,
+    updated_at: T,
+    ...over,
+  };
+}
+
+function voiceProfile(id: string, over: Json = {}): Json {
+  return {
+    id,
+    name: 'Ollie 聲音卡',
+    role: 'ollie',
+    language: 'en',
+    description: '明亮、慢速、清楚咬字的兒童英語教學旁白',
+    style: 'warm, clear, slow',
+    tags: ['ollie', 'narration'],
+    ref_audio_path: '<tela-root>/library/voices/ollie_ref.wav',
+    provider: 'fake-qwen3-tts',
+    model: 'qwen3-tts-fake',
+    model_snapshot: null,
+    status: 'active',
+    clone_status: null,
+    consent: {
+      hash: 'consent_hash_12345678',
+      scope: ['dubbing', 'clone'],
+      signed_at: T,
+      expires_at: '2027-12-31',
+      revoked_at: null,
+    },
+    consent_valid: {
+      dubbing: { valid: true, reasons: [] },
+      clone: { valid: true, reasons: [] },
+    },
+    voice_design: {},
+    metadata: {},
+    version: 1,
+    created_by: 'fixture',
+    created_at: T,
+    updated_at: T,
+    ...over,
+  };
+}
+
+function approvalRecord(id: string, over: Json = {}): Json {
+  return {
+    id,
+    type: 'voice_clone',
+    target: 'voice_1',
+    requested_by: 'agent-a',
+    status: 'pending',
+    decided_by: null,
+    reason: null,
+    payload: { voice_id: 'voice_1' },
+    created_at: T,
+    decided_at: null,
+    updated_at: T,
+    ...over,
+  };
+}
+
+function dubbingJob(id: string, episodeId: string, over: Json = {}): Json {
+  const output = audioAsset('dub_e2e_asset', 'dubbing', {
+    episode_id: episodeId,
+    metadata: { placeholder: true, voice_ids: ['voice_1'] },
+  });
+  return {
+    id,
+    episode_id: episodeId,
+    series_id: 'ollie',
+    script_version: 1,
+    target_language: 'en',
+    language: 'en',
+    voice_map: { ollie: 'voice_1' },
+    status: 'succeeded',
+    lip_sync: false,
+    version: 1,
+    lines: [
+      { index: 0, text: 'What color is it?', speaker: 'ollie', start_sec: 0.5, end_sec: 2.5, status: 'ok' },
+      { index: 1, text: "It's yellow!", speaker: 'pinch', start_sec: 2.8, end_sec: 4.8, status: 'ok' },
+    ],
+    results: [
+      { index: 0, text: 'What color is it?', status: 'ok', duration_sec: 1.8, stretch_pct: 0, fit_status: 'ok' },
+      { index: 1, text: "It's yellow!", status: 'ok', duration_sec: 1.6, stretch_pct: 0, fit_status: 'ok' },
+    ],
+    stems: [
+      {
+        kind: 'dialogue',
+        path: `projects/ollie/episodes/${episodeId}/audio/dub/stem_dialogue.wav`,
+        placeholder: true,
+      },
+    ],
+    metrics: { lines: 2, needs_human: 0, total_duration_sec: 3.4 },
+    provider: 'fake-qwen3-tts',
+    model: 'qwen3-tts-fake',
+    provider_request_id: 'fake-dub-req-1',
+    output_asset_id: output.id,
+    output,
+    error: null,
+    stale: false,
+    stale_at: null,
+    stale_reason: null,
+    voice_consent: { voice_1: { valid: true, reasons: [] } },
+    created_by: 'fixture',
+    created_at: T,
+    started_at: T,
+    finished_at: T,
+    updated_at: T,
+    ...over,
+  };
+}
+
+function trainingDataset(id: string, over: Json = {}): Json {
+  return {
+    id,
+    dataset_id: id,
+    name: 'Ollie 風格首幀資料集',
+    series_id: 'ollie',
+    kind: 'style',
+    type: 'style',
+    description: '只含 EP05–EP07 已核准首幀（排除 pass-flagged／重做過）',
+    license: 'internal-approved',
+    consent: null,
+    status: 'draft',
+    version: 1,
+    item_count: 0,
+    train_count: 0,
+    val_count: 0,
+    negative_count: 0,
+    manifest_hash: null,
+    manifest_path: null,
+    frozen_at: null,
+    manifest: null,
+    created_by: 'fixture',
+    created_at: T,
+    updated_at: T,
+    ...over,
+  };
+}
+
+function datasetItem(datasetId: string, over: Json = {}): Json {
+  return {
+    id: `dsi_${datasetId}_1`,
+    dataset_id: datasetId,
+    source_type: 'render',
+    source_id: 'r_ep07_01',
+    source_review_id: 'rv_pending_1',
+    path: '<tela-root>/projects/ollie/episodes/EP07/ff/ff01_v1.png',
+    sha256: 'b'.repeat(64),
+    split: 'train',
+    negative: false,
+    status: 'accepted',
+    caption: '3dsrx, Ollie yellow duck with teal scarf in a sunny garden',
+    tags: ['ollie', 'first_frame'],
+    license: 'internal-approved',
+    consent: null,
+    approved_by: 'fixture',
+    source_meta: {},
+    created_by: 'fixture',
+    created_at: T,
+    updated_at: T,
+    ...over,
+  };
+}
+
+function trainingJob(id: string, over: Json = {}): Json {
+  return {
+    id,
+    job_id: id,
+    dataset_id: 'ds_e2e_frozen',
+    manifest_hash: 'c'.repeat(64),
+    series_id: 'ollie',
+    skill_type: 'style',
+    skill_name: 'skill-ollie-style',
+    base_model: 'qwen-image-2.1',
+    base_checkpoint: null,
+    trainer_adapter: 'fake-trainer',
+    trainer_version: '0.1.0-fake',
+    env_lock: { pip_freeze: [], commit: 'fixture', cuda: 'fake-cuda' },
+    config: { rank: 8, alpha: 16, steps: 20, lr: 0.0001, batch: 1, epochs: 1 },
+    config_hash: 'd'.repeat(64),
+    priority: 0,
+    budget: null,
+    status: 'succeeded',
+    progress: 100,
+    current_step: 20,
+    total_steps: 20,
+    loss: 0.0412,
+    metrics: { final_loss: 0.0412, simulated: true },
+    result: { status: 'succeeded', simulated: true },
+    model_sha256: 'e'.repeat(64),
+    artifact: { path: '<tela-root>/models/loras/e2e.safetensors', placeholder: true },
+    error: null,
+    error_code: null,
+    gpu: { mode: 'exclusive', vram_mb: 80000, lease_id: null, lease_token: null, leased: false },
+    approval_id: null,
+    approval_status: 'not_required',
+    latest_checkpoint: `<tela-root>/training/runs/${id}/step-0020`,
+    checkpoint_count: 1,
+    retry_count: 0,
+    created_by: 'fixture',
+    created_at: T,
+    started_at: T,
+    finished_at: T2,
+    updated_at: T2,
+    version: 1,
+    ...over,
+  };
+}
+
+function trainingCheckpoint(jobId: string, over: Json = {}): Json {
+  return {
+    id: `ckpt_${jobId}_1`,
+    job_id: jobId,
+    step: 20,
+    epoch: 1,
+    path: `<tela-root>/training/runs/${jobId}/step-0020`,
+    sha256: 'f'.repeat(64),
+    metrics: { loss: 0.0412 },
+    size_bytes: 4096,
+    placeholder: true,
+    meta_path: null,
+    created_at: T,
+    ...over,
+  };
+}
+
+function trainingEval(jobId: string, over: Json = {}): Json {
+  return {
+    id: 'trev_e2e_1',
+    job_id: jobId,
+    skill_id: 'skill_e2e_evaluated',
+    eval_set: ['Ollie in a sunny garden', 'Pinch holding a shell'],
+    eval_set_hash: '1234abcd',
+    sample_count: 12,
+    seed: 12345,
+    metrics: { style_consistency: 0.82, character_consistency: 0.84, qa_pass_rate: 0.88 },
+    thresholds: { style_consistency: 0.75, character_consistency: 0.75, qa_pass_rate: 0.8 },
+    thresholds_met: true,
+    verdict: 'pass',
+    ab_blind_review: { required: true, blind: true, completed: false, flag: true, reviewer: 'owner（盲審）' },
+    ab_blind_review_required: true,
+    ab_blind_review_completed: false,
+    evaluator: {
+      name: 'fake-independent-evaluator',
+      version: '0.1.0-fake',
+      independent: true,
+      self_evaluated: false,
+    },
+    self_evaluated: false,
+    baseline_metrics: { style_consistency: 0.74, character_consistency: 0.7, qa_pass_rate: 0.79 },
+    baseline_comparison: null,
+    sample_path: null,
+    reviewer: 'owner（盲審）',
+    status: 'completed',
+    created_by: 'fixture',
+    created_at: T2,
+    ...over,
+  };
+}
+
+function trainingSkill(id: string, over: Json = {}): Json {
+  const status = over.status ?? 'evaluated';
+  return {
+    id,
+    skill_id: id,
+    name: 'skill-ollie-style',
+    kind: 'lora',
+    base_model: 'qwen-image-2.1',
+    training_job_id: 'trj_e2e_done',
+    job_id: 'trj_e2e_done',
+    dataset_id: 'ds_e2e_frozen',
+    config_hash: 'd'.repeat(64),
+    model_sha256: 'e'.repeat(64),
+    semver: '0.3.0',
+    trigger_word: '3dsrx_ollie',
+    trigger_word_conflict: false,
+    recommended_strength: 0.8,
+    compatible_engine_versions: ['tela 0.5.20'],
+    known_failures: ['雨天場景偶爾多餘雨滴'],
+    prohibited_uses: [],
+    tags: ['style', 'ollie'],
+    license: 'internal-approved',
+    status,
+    series_id: 'ollie',
+    last_eval_id: 'trev_e2e_1',
+    last_eval: {
+      id: 'trev_e2e_1',
+      verdict: 'pass',
+      metrics: { qa_pass_rate: 0.88 },
+      thresholds_met: true,
+      seed: 12345,
+      ab_blind_review: { required: true, blind: true, completed: false, flag: true, reviewer: null },
+    },
+    approval_id: null,
+    promoted_by: null,
+    promoted_at: null,
+    baked: null,
+    retired_at: null,
+    retire_reason: null,
+    notes: null,
+    model_card: {
+      name: 'skill-ollie-style',
+      semver: '0.3.0',
+      kind: 'lora',
+      base_model: 'qwen-image-2.1',
+      trigger_word: '3dsrx_ollie',
+      recommended_strength: 0.8,
+      compatible_engine_versions: ['tela 0.5.20'],
+      known_failures: ['雨天場景偶爾多餘雨滴'],
+      prohibited_uses: [],
+      tags: ['style', 'ollie'],
+      license: 'internal-approved',
+      dataset_id: 'ds_e2e_frozen',
+      dataset_manifest_hash: null,
+      training_job_id: 'trj_e2e_done',
+      config_hash: 'd'.repeat(64),
+      model_sha256: 'e'.repeat(64),
+      eval_summary: null,
+      approval_id: null,
+      promoted_by: null,
+      promoted_at: null,
+      status,
+    },
+    created_by: 'fixture',
+    created_at: T,
+    updated_at: T,
+    version: 1,
+    ...over,
+  };
+}
+
+function trainingBake(skillId: string, quant = 'int4', over: Json = {}): Json {
+  const path = `<tela-root>/models/loras/baked/${skillId}/${quant}.safetensors`;
+  return {
+    id: 'bake_e2e_1',
+    skill_id: skillId,
+    kind: 'baked_checkpoint',
+    quant,
+    base_checkpoint: 'h3-int4-fast8',
+    lora_sha256: 'e'.repeat(64),
+    model_sha256: '9'.repeat(64),
+    path,
+    checkpoint_path: path,
+    baked_checkpoint: path,
+    command: ['tela', 'quantize', '--lora', `skill:${quant}`, '--base', 'h3-int4-fast8'],
+    placeholder: true,
+    metadata: { method: 'fake_tela_quantize_lora' },
+    created_by: 'fixture',
+    created_at: T2,
+    ...over,
+  };
+}
+
+function licenseInfo(status = 'unverified'): Json {
+  return { status, evidence: null, notes: null, verified_by: null, verified_at: null };
+}
+
+function libraryCharacter(id: string, over: Json = {}): Json {
+  return {
+    id,
+    kind: 'character',
+    name: 'Ollie',
+    role: 'ollie',
+    description: '黃色小鴨，頭頂一撮毛，青綠色圍巾。',
+    appearance: 'yellow duckling, teal scarf, tuft of feathers on head',
+    prompt_tokens: ['3dsrx', 'ollie', 'teal scarf'],
+    reference_images: [
+      { path: 'library/characters/ollie/ref_01.png', caption: '正面全身' },
+      { path: 'library/characters/ollie/ref_02.png', caption: '側面' },
+    ],
+    voice_id: 'voice_1',
+    tags: ['主角', 'english-teaching'],
+    status: 'active',
+    notes: null,
+    series_id: 'ollie',
+    version: 1,
+    created_by: 'fixture',
+    updated_by: 'fixture',
+    created_at: T,
+    updated_at: T,
+    ...over,
+  };
+}
+
+function libraryScene(id: string, over: Json = {}): Json {
+  return {
+    id,
+    kind: 'scene',
+    name: '海邊花園',
+    location: 'seaside garden',
+    time_of_day: 'day',
+    lighting: 'bright sunny',
+    description: '晴天海邊花園，黃色小花與木柵欄。',
+    prompt_tokens: ['3dsrx', 'seaside garden'],
+    reference_images: [{ path: 'library/scenes/garden/ref_01.png', caption: '晴天全景' }],
+    tags: ['常設場景'],
+    status: 'active',
+    notes: null,
+    series_id: 'ollie',
+    version: 1,
+    created_by: 'fixture',
+    updated_by: 'fixture',
+    created_at: T,
+    updated_at: T,
+    ...over,
+  };
+}
+
+function libraryModel(id: string, kind: string, over: Json = {}): Json {
+  const isLora = kind === 'lora';
+  const licenseStatus = over.license_status ?? (isLora ? 'verified' : 'restricted');
+  return {
+    id,
+    kind,
+    name: isLora ? '3dsrx-v2' : 'h3-int4-fast8',
+    path: isLora ? 'models/loras/missing/3dsrx-v2.safetensors' : 'models/checkpoints/h3-int4-fast8.safetensors',
+    base_model: isLora ? 'qwen-image-2.1' : 'MiniMax H3',
+    sha256: isLora ? null : '1'.repeat(64),
+    size_bytes: isLora ? null : 12_884_901_888,
+    trigger_word: isLora ? '3dsrx' : null,
+    recommended_strength: isLora ? 0.8 : null,
+    license_status: licenseStatus,
+    license: { ...licenseInfo(licenseStatus), verified_by: licenseStatus === 'verified' ? 'fixture-admin' : null, verified_at: licenseStatus === 'verified' ? T : null },
+    status: 'registered',
+    notes: isLora ? 'fixture：檔案不存在，availability=false' : 'H3 檢查點',
+    tags: isLora ? ['3dsrx', 'style'] : ['h3', 'int4'],
+    metadata: {},
+    availability: !String(over.path ?? '').includes('missing'),
+    version: 1,
+    created_by: 'fixture',
+    updated_by: 'fixture',
+    created_at: T,
+    updated_at: T,
+    ...over,
+  };
+}
+
+function libraryAsset(id: string, over: Json = {}): Json {
+  const kind = over.kind ?? 'text';
+  const filename = over.filename ?? `${id}.txt`;
+  const sha256 = over.sha256 ?? 'a'.repeat(64);
+  return {
+    id,
+    kind,
+    filename,
+    content_type: over.content_type ?? 'text/plain',
+    size_bytes: over.size_bytes ?? 32,
+    sha256,
+    path: over.path ?? `library/uploads/aa/${sha256}/${filename}`,
+    content_url: `/api/v1/library/assets/${encodeURIComponent(id)}/content`,
+    thumb_url: `/api/v1/library/assets/${encodeURIComponent(id)}/thumb`,
+    source: 'upload',
+    license_status: 'unverified',
+    license: licenseInfo('unverified'),
+    episode_id: 'EP07',
+    series_id: 'ollie',
+    tags: ['ollie', 'reference'],
+    metadata: {},
+    notes: null,
+    status: 'active',
+    version: 1,
+    created_by: 'fixture',
+    updated_by: 'fixture',
+    created_at: T,
+    updated_at: T,
+    deleted_at: null,
+    ...over,
+  };
+}
+
 export class MockTelaApi {
   requests: RecordedRequest[] = [];
   unhandled: string[] = [];
@@ -502,6 +1041,66 @@ export class MockTelaApi {
   };
 
   promptTasks: Json[] = [
+    {
+      id: 'pt_open_1',
+      shot_id: 'EP07-01',
+      episode_id: 'EP07',
+      type: 'video',
+      status: 'open',
+      expected_version: 1,
+      prompt: null,
+      source: 'h3-prompt-writing',
+      skill_version: '2026-11',
+      nonce: null,
+      signature: null,
+      author_agent: null,
+      provider: null,
+      model: null,
+      request_id: null,
+      validation: null,
+      payload: {
+        mode: 'I2VA',
+        frame_count: 294,
+        fps: 24,
+        seconds: 12.25,
+        characters: ['ollie', 'pinch'],
+        rules: {
+          required_source: 'h3-prompt-writing',
+          required_skill_version: '2026-11',
+          trigger: '3dsrx',
+          fields: [
+            'integrated_multimodal_description',
+            'overall_soundscape',
+            'non_diegetic_music',
+          ],
+          music_instruction: 'low volume under the dialogue',
+        },
+        beats: [
+          {
+            order: 1,
+            start_frame: 0,
+            end_frame: 147,
+            characters: ['ollie'],
+            action_camera_zh: 'Ollie 指著黃色貝殼，鏡頭緩慢推近',
+            dialogue_en: 'What color is it?',
+            speaker: 'ollie',
+            translation_zh: '這是什麼顏色？',
+          },
+          {
+            order: 2,
+            start_frame: 147,
+            end_frame: 294,
+            characters: ['pinch'],
+            action_camera_zh: 'Pinch 舉起黃色貝殼',
+            dialogue_en: "It's yellow!",
+            speaker: 'pinch',
+            translation_zh: '是黃色的！',
+          },
+        ],
+      },
+      lease_expires_at: null,
+      created_at: T,
+    },
     {
       id: 'pt_1',
       shot_id: 'EP07-01',
@@ -836,7 +1435,52 @@ export class MockTelaApi {
       settled_records: 2,
       pending_records: 0,
     },
-    items: [],
+    items: [
+      {
+        call_id: 'pc_e2e_1',
+        task: 'review.vlm',
+        provider: 'ollama',
+        model: 'qwen3-vl:8b',
+        model_snapshot: 'qwen3-vl:8b@2026-12',
+        request_id: 'req_vlm_1',
+        episode: 'EP07',
+        series_id: 'ollie',
+        day: '2026-12-19',
+        status: 'settled',
+        usage: { input_tokens: 800, output_tokens: 200 },
+        estimate: null,
+        estimated_cost_microcredits: 250000,
+        actual_cost_microcredits: 250000,
+        cost_microcredits: 250000,
+        cost: 0.25,
+        data_types: ['review_image'],
+        content_hash: null,
+        latency_ms: 1500,
+        created_at: T,
+      },
+      {
+        call_id: 'pc_e2e_2',
+        task: 'prompt.write',
+        provider: 'fake',
+        model: 'fake-chat',
+        model_snapshot: 'fake-chat@1',
+        request_id: 'req_prompt_1',
+        episode: 'EP07',
+        series_id: 'ollie',
+        day: '2026-12-19',
+        status: 'settled',
+        usage: { input_tokens: 400, output_tokens: 100 },
+        estimate: null,
+        estimated_cost_microcredits: 0,
+        actual_cost_microcredits: 0,
+        cost_microcredits: 0,
+        cost: 0,
+        data_types: [],
+        content_hash: null,
+        latency_ms: 50,
+        created_at: T2,
+      },
+    ],
   };
 
   tracks: Record<string, Json> = {
@@ -920,6 +1564,52 @@ export class MockTelaApi {
     active_count: 1,
     checked_at: T,
   };
+
+  audioAssets: Json[] = cloneFixture(fixtureSamples.audio_tracks);
+
+  generations: Record<string, Json> = {};
+
+  audioGate: Json = cloneFixture(fixtureSamples.delivery_gate);
+
+  voices: Json[] = cloneFixture(fixtureSamples.voices);
+
+  dubbingJobs: Record<string, Json> = {
+    dub_e2e_running: dubbingJob('dub_e2e_running', 'EP07', { status: 'running', progress: 40 }),
+  };
+
+  trainingDatasets: Json[] = cloneFixture(fixtureSamples.training_datasets);
+
+  datasetItems: Record<string, Json[]> = {
+    ds_e2e_draft: [datasetItem('ds_e2e_draft')],
+    ds_e2e_frozen: [
+      datasetItem('ds_e2e_frozen', { source_id: 'r_ep07_01', source_review_id: 'rv_pending_1' }),
+      datasetItem('ds_e2e_frozen', {
+        id: 'dsi_ds_e2e_frozen_2',
+        source_id: 'r_ep07_02',
+        source_review_id: 'rv_decided_1',
+        split: 'val',
+        caption: '3dsrx, Pinch blue shell on the beach',
+      }),
+    ],
+  };
+
+  trainingJobs: Json[] = cloneFixture(fixtureSamples.training_jobs);
+
+  trainingSkills: Json[] = cloneFixture(fixtureSamples.training_skills);
+
+  libraryCharacters: Json[] = cloneFixture(fixtureSamples.library_characters);
+
+  libraryScenes: Json[] = cloneFixture(fixtureSamples.library_scenes);
+
+  libraryModels: Json[] = cloneFixture(fixtureSamples.library_models);
+
+  libraryAssets: Json[] = cloneFixture(fixtureSamples.library_assets);
+
+  deletedCharacters: Set<string> = new Set();
+  deletedScenes: Set<string> = new Set();
+  deletedModels: Set<string> = new Set();
+  deletedLibraryAssets: Set<string> = new Set();
+  uploadCounter = 0;
 
   /** Queue a one-shot failure (e.g. 409/500) consumed by the next matching request. */
   failNext(method: string, path: string | RegExp, status: number, body?: unknown, headers?: Record<string, string>): void {
@@ -1243,6 +1933,112 @@ export class MockTelaApi {
           const tasks = this.promptTasks.filter((t) => t.episode_id === epId);
           return json({ episode_id: epId, count: tasks.length, tasks });
         }
+        if (seg[2] === 'prompt-tasks' && method === 'POST') {
+          if (body?.expected_script_version !== undefined && body.expected_script_version !== 4) {
+            return apiError(409, 'stale_version', '劇本版本已更新', { current_version: 4 });
+          }
+          const shotIds: string[] = Array.isArray(body?.shot_ids) && body.shot_ids.length > 0 ? body.shot_ids : ['EP07-01'];
+          const created = shotIds.map((shotId, index) => ({
+            id: `pt_new_${index + 1}`,
+            shot_id: shotId,
+            episode_id: epId,
+            type: body?.type ?? 'video',
+            status: 'open',
+            expected_version: 1,
+            prompt: null,
+            source: 'h3-prompt-writing',
+            skill_version: '2026-11',
+            nonce: null,
+            signature: null,
+            author_agent: null,
+            provider: null,
+            model: null,
+            request_id: null,
+            validation: null,
+            payload: this.promptTasks.find((t) => t.id === 'pt_open_1')?.payload ?? {},
+            lease_expires_at: null,
+            created_at: T2,
+          }));
+          this.promptTasks.unshift(...created);
+          return json(
+            {
+              episode_id: epId,
+              script_version: 4,
+              type: body?.type ?? 'video',
+              count: created.length,
+              tasks: created,
+            },
+            201,
+          );
+        }
+        if (seg[2] === 'music:select' && method === 'POST') {
+          const asset = this.audioAssets.find((item) => item.id === body?.asset_id);
+          if (!asset) return apiError(404, 'not_found', `找不到音訊資產 ${body?.asset_id}`);
+          const trackType = body?.track_type ?? 'music';
+          if (asset.type !== 'music' && asset.type !== 'sfx') {
+            return apiError(422, 'invalid_asset_type', `asset type ${asset.type} 不可選用為音軌`);
+          }
+          if (trackType !== asset.type) {
+            return apiError(422, 'invalid_asset_type', `track_type ${trackType} 與 asset type ${asset.type} 不符`);
+          }
+          const current = this.tracks[epId] ?? {
+            episode_id: epId,
+            series_id: 'ollie',
+            audio_policy: 'native',
+            tracks: [],
+            tracks_fingerprint: 'fp_e2e_tracks',
+            version: 1,
+            source: 'default',
+            updated_by: null,
+            updated_at: null,
+          };
+          const previousTracks = current.tracks ?? [];
+          const nextTrack = {
+            type: trackType,
+            asset_id: asset.id,
+            version: asset.version,
+            path: asset.path,
+            meta: { license_status: asset.license_status },
+          };
+          const tracks = [
+            ...(previousTracks as Json[]).filter((track) => track.type !== trackType),
+            nextTrack,
+          ];
+          this.tracks[epId] = {
+            ...current,
+            tracks,
+            version: (current.version ?? 1) + 1,
+            tracks_fingerprint: `fp_e2e_tracks_v${(current.version ?? 1) + 1}`,
+            source: 'episode',
+            updated_by: 'web-ui',
+            updated_at: T2,
+            stale_cuts: [],
+            updated_drafts: [],
+          };
+          return json({
+            id: 'sel_e2e_1',
+            episode_id: epId,
+            asset_id: asset.id,
+            track_type: trackType,
+            cut_id: 'cut_ep07_v1',
+            cut_version: 2,
+            cut_status: 'draft',
+            tracks,
+            previous_tracks: previousTracks,
+            license_status: asset.license_status,
+            deliverable: asset.deliverable,
+            delivery_reasons: asset.delivery_reasons,
+            warnings: asset.deliverable ? [] : asset.delivery_reasons,
+            created_by: 'web-ui',
+            created_at: T2,
+          });
+        }
+        if (seg[2] === 'dub' && method === 'POST') {
+          const jobId = `dub_e2e_${Object.keys(this.dubbingJobs).length + 1}`;
+          const job = this.buildDubbingJob(jobId, epId, body ?? {});
+          this.dubbingJobs[jobId] = job;
+          return json(job, 201);
+        }
         if (seg[2] === 'audit-report' && method === 'GET') {
           return json(buildAuditReport(epId, this.reviews));
         }
@@ -1513,6 +2309,1300 @@ export class MockTelaApi {
         }
         return null;
       }
+      case 'audio': {
+        if (seg[1] === 'music:generate' && method === 'POST') {
+          return this.handleAudioGenerate('music', body);
+        }
+        if (seg[1] === 'sfx:generate' && method === 'POST') {
+          return this.handleAudioGenerate('sfx', body);
+        }
+        if (seg[1] === 'generations' && seg[2] && method === 'GET') {
+          const found = this.generations[seg[2]];
+          if (!found) return apiError(404, 'not_found', `找不到 generation ${seg[2]}`);
+          return json(found);
+        }
+        if (seg[1] === 'tracks' && method === 'GET') {
+          let rows = [...this.audioAssets];
+          if (query.type) rows = rows.filter((asset) => asset.type === query.type);
+          if (query.episode) rows = rows.filter((asset) => asset.episode_id === query.episode);
+          if (query.license_status) {
+            rows = rows.filter((asset) => asset.license_status === query.license_status);
+          }
+          return json(rows);
+        }
+        if (seg[1] === 'delivery-gate' && method === 'GET') {
+          const gate = {
+            ...this.audioGate,
+            episode_id: query.episode_id ?? this.audioGate.episode_id,
+          };
+          if (query.informative !== 'true' && !gate.ok) {
+            return apiError(409, 'delivery_blocked', '音訊交付 gate 阻擋', gate);
+          }
+          return json(gate);
+        }
+        if (seg[1] === 'dialogue-strategy' && method === 'POST') {
+          const retries = Number(body?.retries ?? 0);
+          const hasWhisperIssues = Array.isArray(body?.whisper_issues)
+            ? body.whisper_issues.length > 0
+            : Boolean(body?.whisper_issues);
+          const replace = hasWhisperIssues && retries >= 2;
+          const policy = body?.audio_policy ?? 'native';
+          return json({
+            audio_policy: policy,
+            default_policy: 'native',
+            retries,
+            min_retries_before_replace: 2,
+            should_replace: replace,
+            recommended_action: replace ? 'replace_with_tts_or_external_dub' : 'keep_native_audio',
+            tela_audio_args: ['--audio', 'generate'],
+            reason: replace
+              ? 'dialogue check failed after >=2 retries; replace with TTS or external dub'
+              : 'native audio preferred; replacement only after >=2 retries and a Whisper dialogue-check failure',
+          });
+        }
+        if (seg[1] === 'lipsync' && method === 'POST') {
+          return apiError(501, 'lipsync_planned', 'lipsync is planned for P1', {
+            planned: true,
+            milestone: 'P1',
+            route: 'POST /api/v1/audio/lipsync',
+          });
+        }
+        return null;
+      }
+      case 'voices': {
+        if (seg.length === 1 && method === 'GET') {
+          return json(
+            this.voices.filter((voice) => {
+              if (query.status && voice.status !== query.status) return false;
+              if (query.language && voice.language !== query.language) return false;
+              if (query.role && voice.role !== query.role) return false;
+              return true;
+            }),
+          );
+        }
+        if (seg.length === 1 && method === 'POST') {
+          if (!body?.name || !String(body.name).trim()) {
+            return apiError(422, 'invalid_input', 'invalid_input', { fields: [['body', 'name']] });
+          }
+          const consentHash = body.consent_hash ? String(body.consent_hash).trim() : null;
+          if (
+            consentHash &&
+            (!Array.isArray(body.consent_scope) || body.consent_scope.length === 0 || !body.expires_at)
+          ) {
+            return apiError(422, 'invalid_input', 'consent_hash 需 consent_scope 與 expires_at', {
+              fields: [['body', 'consent_scope']],
+            });
+          }
+          const created = voiceProfile(`voice_new_${this.voices.length + 1}`, {
+            name: String(body.name).trim(),
+            role: body.role ?? null,
+            language: body.language ?? 'en',
+            description: body.description ?? null,
+            style: body.style ?? null,
+            tags: Array.isArray(body.tags) ? body.tags : [],
+            ref_audio_path: body.ref_audio_path ?? null,
+            provider: body.provider ?? 'fake-qwen3-tts',
+            model: body.provider ? 'provider-voice' : 'qwen3-tts-fake',
+            status: consentHash ? 'active' : 'draft',
+            consent: consentHash
+              ? {
+                  hash: consentHash,
+                  scope: body.consent_scope ?? [],
+                  signed_at: body.consent_signed_at ?? T,
+                  expires_at: body.expires_at ?? null,
+                  revoked_at: null,
+                }
+              : { hash: null, scope: [], signed_at: null, expires_at: null, revoked_at: null },
+            consent_valid: consentHash
+              ? {
+                  dubbing: { valid: true, reasons: [] },
+                  clone: { valid: true, reasons: [] },
+                }
+              : {
+                  dubbing: { valid: false, reasons: ['voice_consent_missing'] },
+                  clone: { valid: false, reasons: ['voice_consent_missing'] },
+                },
+          });
+          this.voices.unshift(created);
+          return json(created, 201);
+        }
+        const voice = this.voices.find((item) => item.id === seg[1]);
+        if (!voice) return apiError(404, 'not_found', `找不到聲音卡 ${seg[1]}`);
+        if (seg.length === 2 && method === 'GET') return json(voice);
+        if (seg.length === 2 && method === 'PATCH') {
+          if (
+            body &&
+            ['consent_hash', 'consent_scope', 'expires_at', 'revoked_at'].some((key) => key in body)
+          ) {
+            return apiError(422, 'invalid_input', '同意欄位不可由 PATCH 修改', {
+              fields: [['body', 'consent_hash']],
+            });
+          }
+          if (
+            body?.expected_version !== undefined &&
+            body.expected_version !== voice.version
+          ) {
+            return apiError(409, 'stale_version', '版本已更新', { current_version: voice.version });
+          }
+          if (body?.name !== undefined && !String(body.name).trim()) {
+            return apiError(422, 'invalid_input', 'invalid_input', { fields: [['body', 'name']] });
+          }
+          if (body?.language !== undefined && String(body.language).trim().length < 2) {
+            return apiError(422, 'invalid_input', 'invalid_input', { fields: [['body', 'language']] });
+          }
+          for (const key of ['name', 'role', 'language', 'description', 'style', 'tags']) {
+            if (body && key in body) voice[key] = body[key];
+          }
+          voice.version += 1;
+          voice.updated_at = T2;
+          return json(voice);
+        }
+        if (seg[2] === 'clone' && method === 'POST') {
+          if (!voice.consent_valid?.clone?.valid) {
+            return apiError(409, 'voice_consent_missing', '聲音卡缺少有效 clone 同意');
+          }
+          const approval = approvalRecord(`apr_clone_${this.approvals.length + 1}`, {
+            type: 'voice_clone',
+            target: voice.id,
+            payload: { voice_id: voice.id },
+          });
+          this.approvals.unshift(approval);
+          return json(
+            { status: 'pending_approval', approval_id: approval.id, approval, voice },
+            202,
+          );
+        }
+        if (seg[2] === 'consent' && method === 'POST') {
+          if (voice.status === 'revoked' || voice.consent?.revoked_at) {
+            return apiError(409, 'voice_consent_revoked', '同意已撤銷', { voice_id: voice.id });
+          }
+          if (
+            body?.expected_version !== undefined &&
+            body.expected_version !== voice.version
+          ) {
+            return apiError(409, 'stale_version', '版本已更新', { current_version: voice.version });
+          }
+          const hash = String(body?.consent_hash ?? '');
+          if (!/^[A-Za-z0-9+/=_-]{8,256}$/.test(hash)) {
+            return apiError(422, 'invalid_input', 'invalid consent_hash', {
+              fields: [['body', 'consent_hash']],
+            });
+          }
+          const scopes: string[] = Array.isArray(body?.consent_scope) ? body.consent_scope : [];
+          const allowedScopes = ['dubbing', 'clone', 'training', 'marketing', 'all'];
+          if (scopes.length === 0 || scopes.some((scope) => !allowedScopes.includes(scope))) {
+            return apiError(422, 'invalid_input', 'invalid consent_scope', {
+              fields: [['body', 'consent_scope']],
+            });
+          }
+          if (!body?.expires_at || Number.isNaN(Date.parse(String(body.expires_at)))) {
+            return apiError(422, 'invalid_input', 'invalid expires_at', {
+              fields: [['body', 'expires_at']],
+            });
+          }
+          if (
+            body?.attachment?.sha256 &&
+            !/^[0-9a-fA-F]{64}$/.test(String(body.attachment.sha256))
+          ) {
+            return apiError(422, 'invalid_input', 'invalid attachment.sha256', {
+              fields: [['body', 'attachment', 'sha256']],
+            });
+          }
+          const signedAt = body.consent_signed_at ?? T2;
+          const consentRecord = {
+            id: `vc_e2e_${voice.id}`,
+            voice_id: voice.id,
+            consent_hash: hash,
+            consent_scope: scopes,
+            purpose: body.purpose ?? null,
+            signed_at: signedAt,
+            expires_at: body.expires_at,
+            document_path: null,
+            attachment: body.attachment ?? null,
+            granted_by: 'e2e-admin',
+            created_by: 'e2e-admin',
+            created_at: T2,
+            revoked_at: null,
+          };
+          voice.consent = {
+            hash,
+            scope: scopes,
+            signed_at: signedAt,
+            expires_at: body.expires_at,
+            revoked_at: null,
+          };
+          voice.consent_valid = {
+            dubbing: { valid: true, reasons: [] },
+            clone: { valid: true, reasons: [] },
+          };
+          if (voice.status === 'draft' || voice.status === 'designed') voice.status = 'active';
+          voice.version += 1;
+          voice.updated_at = T2;
+          return json({ voice, consent: consentRecord, event: 'voice.consent_updated' });
+        }
+        if (seg[2] === 'revoke' && method === 'POST') {
+          voice.status = 'revoked';
+          voice.consent = { ...(voice.consent ?? {}), revoked_at: T2 };
+          voice.consent_valid = {
+            dubbing: { valid: false, reasons: ['voice_consent_revoked'] },
+            clone: { valid: false, reasons: ['voice_consent_revoked'] },
+          };
+          voice.version += 1;
+          voice.updated_at = T2;
+          const rejected: string[] = [];
+          for (const approval of this.approvals) {
+            if (approval.target === voice.id && approval.status === 'pending') {
+              approval.status = 'rejected';
+              approval.decided_by = 'system';
+              approval.reason = 'voice_consent_revoked';
+              approval.decided_at = T2;
+              approval.updated_at = T2;
+              rejected.push(approval.id);
+            }
+          }
+          return json({
+            voice,
+            revoked_at: T2,
+            cascade: {
+              dubbing_jobs: ['dub_e2e_1'],
+              audio_assets: ['dub_e2e_asset'],
+              rejected_approvals: rejected,
+            },
+            event: 'voice.consent_revoked',
+          });
+        }
+        return null;
+      }
+      case 'voices:design': {
+        if (method !== 'POST') return null;
+        if (!body?.name || !String(body.name).trim() || !body?.description) {
+          return apiError(422, 'invalid_input', '聲音設計需要 name 與 description', {
+            fields: [['body', 'name'], ['body', 'description']],
+          });
+        }
+        const voice = voiceProfile(`voice_design_${this.voices.length + 1}`, {
+          name: String(body.name).trim(),
+          role: body.role ?? null,
+          language: body.language ?? 'en',
+          description: body.description,
+          style: body.style ?? null,
+          status: 'designed',
+          provider: 'fake-voice-design',
+          model: 'voice-design-fake',
+          consent: { hash: null, scope: [], signed_at: null, expires_at: null, revoked_at: null },
+          consent_valid: {
+            dubbing: { valid: false, reasons: ['voice_consent_missing'] },
+            clone: { valid: false, reasons: ['voice_consent_missing'] },
+          },
+          voice_design: { ...body, provider: 'fake-voice-design', model: 'voice-design-fake' },
+        });
+        this.voices.unshift(voice);
+        return json({ voice, design: voice.voice_design }, 201);
+      }
+      case 'dubbing': {
+        if (seg[1] === 'jobs' && seg.length === 2 && method === 'POST') {
+          if (!body?.episode_id) {
+            return apiError(422, 'invalid_input', 'episode_id 必填', {
+              fields: [['body', 'episode_id']],
+            });
+          }
+          if (!body?.voice_map || Object.keys(body.voice_map).length === 0) {
+            return apiError(422, 'invalid_input', 'voice_map 不可為空', {
+              fields: [['body', 'voice_map']],
+            });
+          }
+          const jobId = `dub_e2e_${Object.keys(this.dubbingJobs).length + 1}`;
+          const job = this.buildDubbingJob(jobId, String(body.episode_id), body);
+          this.dubbingJobs[jobId] = job;
+          return json(job, 201);
+        }
+        if (seg[1] === 'jobs' && seg[2]) {
+          const job = this.dubbingJobs[seg[2]];
+          if (!job) return apiError(404, 'not_found', `找不到配音工單 ${seg[2]}`);
+          if (seg.length === 3 && method === 'GET') return json(job);
+          if (seg[3] === 'cancel' && method === 'POST') {
+            if (
+              body?.expected_version !== undefined &&
+              body.expected_version !== job.version
+            ) {
+              return apiError(409, 'stale_version', '版本已更新', {
+                current_version: job.version,
+              });
+            }
+            if (!['queued', 'started', 'pending', 'running'].includes(String(job.status))) {
+              return apiError(409, 'invalid_state', `狀態 ${job.status} 不可取消`);
+            }
+            job.status = 'cancelled';
+            job.version += 1;
+            job.updated_at = T2;
+            return json(job);
+          }
+        }
+        return null;
+      }
+      case 'training': {
+        if (seg[1] === 'datasets') {
+          if (seg.length === 2 && method === 'GET') return json(this.trainingDatasets);
+          if (seg.length === 2 && method === 'POST') {
+            if (!body?.name || !String(body.name).trim()) {
+              return apiError(422, 'invalid_input', 'invalid_input', {
+                fields: [['body', 'name']],
+              });
+            }
+            const dataset = trainingDataset(`ds_e2e_${this.trainingDatasets.length + 1}`, {
+              name: String(body.name).trim(),
+              kind: body.kind ?? 'style',
+              type: body.kind ?? 'style',
+              series_id: body.series_id ?? null,
+              description: body.description ?? '',
+              license: body.license ?? null,
+              created_at: T2,
+              updated_at: T2,
+            });
+            this.trainingDatasets.unshift(dataset);
+            this.datasetItems[dataset.id] = [];
+            return json(dataset, 201);
+          }
+          const dataset = this.trainingDatasets.find((item) => item.id === seg[2]);
+          if (!dataset) return apiError(404, 'not_found', `找不到資料集 ${seg[2]}`);
+          if (seg.length === 3 && method === 'GET') {
+            return json({ ...dataset, items: this.datasetItems[dataset.id] ?? [] });
+          }
+          if (seg[3] === 'items' && method === 'POST') {
+            if (dataset.status === 'frozen') {
+              return apiError(409, 'dataset_frozen', '資料集已凍結，不可再加 item');
+            }
+            if (!body?.source_id || !String(body.source_id).trim()) {
+              return apiError(422, 'invalid_input', 'source_id 必填', {
+                fields: [['body', 'source_id']],
+              });
+            }
+            const list = this.datasetItems[dataset.id] ?? (this.datasetItems[dataset.id] = []);
+            const item = datasetItem(dataset.id, {
+              id: `dsi_${dataset.id}_${list.length + 1}`,
+              source_type: body.source_type ?? 'render',
+              source_id: String(body.source_id).trim(),
+              source_review_id: body.source_review_id ?? null,
+              split: body.split ?? (body.negative ? 'val' : 'train'),
+              negative: Boolean(body.negative),
+              caption: body.caption ?? null,
+              tags: Array.isArray(body.tags) ? body.tags : [],
+              path: body.path ?? null,
+            });
+            list.push(item);
+            dataset.item_count = list.length;
+            dataset.train_count = list.filter((entry) => entry.split === 'train').length;
+            dataset.val_count = list.filter((entry) => entry.split === 'val').length;
+            dataset.negative_count = list.filter((entry) => entry.negative).length;
+            dataset.version += 1;
+            dataset.updated_at = T2;
+            return json(item, 201);
+          }
+          if (seg[3] === 'snapshot' && method === 'POST') {
+            if (
+              body?.expected_version !== undefined &&
+              body.expected_version !== dataset.version
+            ) {
+              return apiError(409, 'stale_version', '版本已更新', {
+                current_version: dataset.version,
+              });
+            }
+            if ((dataset.item_count ?? 0) === 0) {
+              return apiError(409, 'dataset_empty', '資料集沒有 items');
+            }
+            const manifest = {
+              dataset_id: dataset.id,
+              manifest_hash: 'c'.repeat(64),
+              item_count: dataset.item_count,
+              train_count: dataset.train_count,
+              val_count: dataset.val_count,
+              negative_count: dataset.negative_count,
+              note: body?.note ?? null,
+            };
+            Object.assign(dataset, {
+              status: 'frozen',
+              manifest_hash: manifest.manifest_hash,
+              manifest_path: `<tela-root>/training/datasets/${dataset.id}/manifest.json`,
+              manifest,
+              frozen_at: T2,
+              version: dataset.version + 1,
+              updated_at: T2,
+            });
+            return json(dataset);
+          }
+          if (seg[3] === 'manifest' && method === 'GET') {
+            if (dataset.status !== 'frozen') {
+              return apiError(409, 'dataset_not_frozen', '資料集尚未凍結');
+            }
+            return json(dataset.manifest ?? { dataset_id: dataset.id, manifest_hash: dataset.manifest_hash });
+          }
+          return null;
+        }
+        if (seg[1] === 'jobs') {
+          if (seg.length === 2 && method === 'GET') {
+            return json(
+              this.trainingJobs.filter((job) => {
+                if (query.status && job.status !== query.status) return false;
+                if (query.dataset_id && job.dataset_id !== query.dataset_id) return false;
+                return true;
+              }),
+            );
+          }
+          if (seg.length === 2 && method === 'POST') {
+            const dataset = this.trainingDatasets.find((item) => item.id === body?.dataset_id);
+            if (!dataset) return apiError(404, 'not_found', `找不到資料集 ${body?.dataset_id}`);
+            if (dataset.status !== 'frozen') {
+              return apiError(409, 'dataset_not_frozen', '資料集尚未凍結');
+            }
+            if (body?.gpu?.mode && body.gpu.mode !== 'exclusive') {
+              return apiError(422, 'exclusive_required', 'training 需要 exclusive GPU', {
+                fields: [['body', 'gpu', 'mode']],
+              });
+            }
+            let approvalId: string | null = null;
+            let approvalStatus = 'not_required';
+            if (body?.require_approval) {
+              const approval = approvalRecord(`apr_train_${this.approvals.length + 1}`, {
+                type: 'training',
+                target: body?.dataset_id,
+                payload: { dataset_id: body?.dataset_id },
+              });
+              this.approvals.unshift(approval);
+              approvalId = approval.id;
+              approvalStatus = 'pending';
+            }
+            const autoStart = body?.auto_start !== false;
+            const job = trainingJob(`trj_e2e_${this.trainingJobs.length + 1}`, {
+              dataset_id: body.dataset_id,
+              manifest_hash: dataset.manifest_hash,
+              skill_type: body.skill_type ?? null,
+              skill_name: body.skill_name ?? null,
+              base_model: body.base_model ?? null,
+              base_checkpoint: body.base_checkpoint ?? null,
+              trainer_adapter: body.trainer_adapter ?? 'fake-trainer',
+              config: body.config ?? {},
+              priority: body.priority ?? 0,
+              gpu: {
+                mode: body.gpu?.mode ?? 'exclusive',
+                vram_mb: body.gpu?.vram_mb ?? 80000,
+                lease_id: null,
+                lease_token: null,
+                leased: false,
+              },
+              status: autoStart ? 'succeeded' : 'queued',
+              progress: autoStart ? 100 : 0,
+              approval_id: approvalId,
+              approval_status: approvalStatus,
+              created_at: T2,
+              started_at: autoStart ? T2 : null,
+              finished_at: autoStart ? T2 : null,
+              updated_at: T2,
+            });
+            this.trainingJobs.unshift(job);
+            return json(job, 202);
+          }
+          const job = this.trainingJobs.find((item) => item.id === seg[2]);
+          if (!job) return apiError(404, 'not_found', `找不到訓練 job ${seg[2]}`);
+          if (seg.length === 3 && method === 'GET') {
+            return json({ ...job, checkpoints: [trainingCheckpoint(job.id)] });
+          }
+          if (seg[3] === 'cancel' && method === 'POST') {
+            if (
+              body?.expected_version !== undefined &&
+              body.expected_version !== job.version
+            ) {
+              return apiError(409, 'stale_version', '版本已更新', {
+                current_version: job.version,
+              });
+            }
+            if (!['queued', 'running', 'checkpointing'].includes(String(job.status))) {
+              return apiError(409, 'invalid_state', `狀態 ${job.status} 不可取消`);
+            }
+            Object.assign(job, {
+              status: 'cancelled',
+              version: job.version + 1,
+              updated_at: T2,
+              finished_at: T2,
+            });
+            return json(job);
+          }
+          if (seg[3] === 'retry' && method === 'POST') {
+            if (
+              body?.expected_version !== undefined &&
+              body.expected_version !== job.version
+            ) {
+              return apiError(409, 'stale_version', '版本已更新', {
+                current_version: job.version,
+              });
+            }
+            if (!['failed', 'cancelled'].includes(String(job.status))) {
+              return apiError(409, 'invalid_state', `狀態 ${job.status} 不可重試`);
+            }
+            Object.assign(job, {
+              status: body?.auto_start === false ? 'queued' : 'succeeded',
+              retry_count: (job.retry_count ?? 0) + 1,
+              error: null,
+              error_code: null,
+              version: job.version + 1,
+              updated_at: T2,
+            });
+            return json(job);
+          }
+          if (seg[3] === 'eval' && method === 'POST') {
+            if (job.status !== 'succeeded') {
+              return apiError(409, 'job_not_succeeded', 'job 尚未 succeeded');
+            }
+            const result = trainingEval(job.id, {
+              skill_id: body?.skill_id ?? null,
+              seed: body?.seed ?? 12345,
+              reviewer: body?.reviewer ?? 'owner（盲審）',
+              baseline_metrics: body?.baseline_metrics ?? null,
+            });
+            return json(result);
+          }
+          if (seg[3] === 'checkpoints' && method === 'GET') {
+            return json([trainingCheckpoint(job.id)]);
+          }
+          return null;
+        }
+        if (seg[1] === 'skills') {
+          if (seg.length === 2 && method === 'GET') {
+            return json(
+              this.trainingSkills.filter((skill) => {
+                if (query.status && skill.status !== query.status) return false;
+                if (query.kind && skill.kind !== query.kind) return false;
+                if (query.trigger_word && skill.trigger_word !== query.trigger_word) return false;
+                return true;
+              }),
+            );
+          }
+          if (seg.length === 2 && method === 'POST') {
+            if (!body?.name || !body?.semver || !body?.trigger_word) {
+              return apiError(422, 'invalid_input', 'skill 需 name、semver 與 trigger_word', {
+                fields: [['body', 'name']],
+              });
+            }
+            if (body.trigger_word === '3dsrx') {
+              return apiError(409, 'trigger_word_conflict', 'trigger_word 3dsrx 已存在', {
+                trigger_word: body.trigger_word,
+              });
+            }
+            const skill = trainingSkill(`skill_e2e_${this.trainingSkills.length + 1}`, {
+              name: String(body.name).trim(),
+              kind: body.kind ?? 'lora',
+              base_model: body.base_model ?? null,
+              training_job_id: body.training_job_id ?? null,
+              job_id: body.training_job_id ?? null,
+              dataset_id: body.dataset_id ?? null,
+              semver: String(body.semver),
+              trigger_word: String(body.trigger_word),
+              recommended_strength: body.recommended_strength ?? 0.8,
+              compatible_engine_versions: body.compatible_engine_versions ?? ['tela 0.5.20'],
+              known_failures: body.known_failures ?? [],
+              prohibited_uses: body.prohibited_uses ?? [],
+              license: body.license ?? null,
+              status: body.status ?? 'draft',
+              last_eval_id: body.eval_id ?? null,
+              last_eval: body.status === 'evaluated' ? trainingSkill('x').last_eval : null,
+              notes: body.notes ?? null,
+              created_at: T2,
+              updated_at: T2,
+            });
+            this.trainingSkills.unshift(skill);
+            return json(skill, 201);
+          }
+          const skill = this.trainingSkills.find((item) => item.id === seg[2]);
+          if (!skill) return apiError(404, 'not_found', `找不到 Skill ${seg[2]}`);
+          if (seg.length === 3 && method === 'GET') return json(skill);
+          if (seg.length === 3 && method === 'PATCH') {
+            if (
+              body?.expected_version !== undefined &&
+              body.expected_version !== skill.version
+            ) {
+              return apiError(409, 'stale_version', '版本已更新', {
+                current_version: skill.version,
+              });
+            }
+            if (body?.trigger_word === '3dsrx') {
+              return apiError(409, 'trigger_word_conflict', 'trigger_word 與系列 style_lora 衝突', {
+                trigger_word: body.trigger_word,
+                conflict: { type: 'series', series_id: 'ollie' },
+              });
+            }
+            for (const key of [
+              'trigger_word',
+              'recommended_strength',
+              'compatible_engine_versions',
+              'known_failures',
+              'prohibited_uses',
+              'notes',
+              'tags',
+              'license',
+            ]) {
+              if (body && key in body) skill[key] = body[key];
+            }
+            skill.version += 1;
+            skill.updated_at = T2;
+            return json(skill);
+          }
+          if (seg[3] === 'promote' && method === 'POST') {
+            if (skill.status === 'retired') {
+              return apiError(409, 'invalid_state', '已退役的 Skill 不可 promote');
+            }
+            if (!skill.last_eval || skill.last_eval.verdict !== 'pass') {
+              return apiError(409, 'evaluation_required', '需要通過的留出集評估');
+            }
+            if (skill.trigger_word_conflict) {
+              return apiError(409, 'trigger_word_conflict', 'trigger_word 衝突');
+            }
+            Object.assign(skill, {
+              status: 'promoted',
+              promoted_by: 'e2e-admin',
+              promoted_at: T2,
+              approval_id: body?.approval_request_id ?? skill.approval_id ?? null,
+              version: skill.version + 1,
+              updated_at: T2,
+            });
+            return json(skill);
+          }
+          if (seg[3] === 'bake' && method === 'POST') {
+            if (skill.status !== 'promoted') {
+              return apiError(409, 'skill_not_promoted', '只有 promoted Skill 可以 bake');
+            }
+            const result = trainingBake(skill.id, body?.quant ?? 'int4', {
+              base_checkpoint: body?.base_checkpoint ?? 'h3-int4-fast8',
+            });
+            skill.baked = {
+              quant: result.quant,
+              path: result.path,
+              placeholder: result.placeholder,
+              created_at: result.created_at,
+            };
+            return json(result);
+          }
+          if (seg[3] === 'retire' && method === 'POST') {
+            if (skill.status === 'retired') {
+              return apiError(409, 'invalid_state', 'Skill 已退役');
+            }
+            Object.assign(skill, {
+              status: 'retired',
+              retired_at: T2,
+              retire_reason: body?.reason ?? null,
+              version: skill.version + 1,
+              updated_at: T2,
+            });
+            return json(skill);
+          }
+          if (seg[3] === 'export' && method === 'GET') {
+            if (!query.approval_request_id) {
+              return apiError(409, 'approval_required', 'export 需要已通過的 approval_request');
+            }
+            return json({
+              export_version: 1,
+              export_id: `exp_e2e_${skill.id}`,
+              generated_at: T2,
+              generated_by: 'e2e-admin',
+              skill,
+              dataset: { id: skill.dataset_id ?? 'ds_e2e_frozen', manifest_hash: 'c'.repeat(64) },
+              training_job: null,
+              artifacts: [
+                { name: 'model_card.json', sha256: '1'.repeat(64), size_bytes: 512 },
+                { name: 'training_config.json', sha256: '2'.repeat(64), size_bytes: 256 },
+              ],
+              approval: approvalRecord(query.approval_request_id, {
+                type: 'external_export',
+                target: skill.id,
+                status: 'approved',
+                decided_by: 'fixture-admin',
+                decided_at: T2,
+              }),
+              external_gpu: { required: true, owner_approval_required: true },
+              redactions: { secrets_removed: true },
+              approved: true,
+              contains_secrets: false,
+              metadata_only: true,
+            });
+          }
+          return null;
+        }
+        return null;
+      }
+      case 'library': {
+        if (seg[1] === 'characters') {
+          if (seg.length === 2 && method === 'GET') {
+            const rows = this.libraryCharacters.filter((row) => {
+              if (this.deletedCharacters.has(row.id)) return false;
+              if (query.status && row.status !== query.status) return false;
+              if (query.tag && !(row.tags as string[]).includes(query.tag)) return false;
+              return true;
+            });
+            const offset = Number(query.offset ?? 0);
+            const limit = Number(query.limit ?? 100);
+            return json(rows.slice(offset, offset + limit));
+          }
+          if (seg.length === 2 && method === 'POST') {
+            if (!body?.name || !String(body.name).trim()) {
+              return apiError(422, 'invalid_input', 'invalid_input', {
+                fields: [['body', 'name']],
+              });
+            }
+            const name = String(body.name).trim();
+            const conflict = this.libraryCharacters.find(
+              (row) => !this.deletedCharacters.has(row.id) && String(row.name).toLowerCase() === name.toLowerCase(),
+            );
+            if (conflict) {
+              return apiError(409, 'name_conflict', '名稱重複', {
+                resource: 'character',
+                name,
+                existing_id: conflict.id,
+              });
+            }
+            const created = libraryCharacter(`char_e2e_${this.libraryCharacters.length + 1}`, {
+              name,
+              role: body.role ?? null,
+              description: body.description ?? null,
+              appearance: body.appearance ?? null,
+              prompt_tokens: body.prompt_tokens ?? [],
+              reference_images: body.reference_images ?? [],
+              voice_id: body.voice_id ?? null,
+              tags: body.tags ?? [],
+              status: body.status ?? 'active',
+              notes: body.notes ?? null,
+              series_id: body.series_id ?? null,
+              version: 1,
+              created_by: 'web-ui',
+              updated_by: 'web-ui',
+              created_at: T2,
+              updated_at: T2,
+            });
+            this.libraryCharacters.unshift(created);
+            return json(created, 201);
+          }
+          const row = this.libraryCharacters.find(
+            (item) => item.id === seg[2] && !this.deletedCharacters.has(item.id),
+          );
+          if (!row) {
+            if (this.deletedCharacters.has(seg[2]) && method === 'DELETE') {
+              return json({
+                id: seg[2],
+                deleted: true,
+                already_deleted: true,
+                deleted_at: T2,
+                event: 'library.character.deleted',
+              });
+            }
+            return apiError(404, 'not_found', `找不到角色卡 ${seg[2]}`);
+          }
+          if (seg.length === 3 && method === 'GET') return json(row);
+          if (seg.length === 3 && method === 'PATCH') {
+            if (
+              body?.expected_version !== undefined &&
+              body.expected_version !== row.version
+            ) {
+              return apiError(409, 'stale_version', '版本已更新', {
+                current_version: row.version,
+              });
+            }
+            if (body?.name !== undefined) {
+              const nextName = String(body.name).trim();
+              if (!nextName) {
+                return apiError(422, 'invalid_input', 'invalid_input', {
+                  fields: [['body', 'name']],
+                });
+              }
+              const conflict = this.libraryCharacters.find(
+                (item) =>
+                  item.id !== row.id &&
+                  !this.deletedCharacters.has(item.id) &&
+                  String(item.name).toLowerCase() === nextName.toLowerCase(),
+              );
+              if (conflict) {
+                return apiError(409, 'name_conflict', '名稱重複', {
+                  resource: 'character',
+                  name: nextName,
+                  existing_id: conflict.id,
+                });
+              }
+              row.name = nextName;
+            }
+            for (const key of [
+              'role',
+              'description',
+              'appearance',
+              'prompt_tokens',
+              'reference_images',
+              'voice_id',
+              'tags',
+              'status',
+              'notes',
+            ]) {
+              if (body && key in body) row[key] = body[key];
+            }
+            row.version += 1;
+            row.updated_by = 'web-ui';
+            row.updated_at = T2;
+            return json(row);
+          }
+          if (seg.length === 3 && method === 'DELETE') {
+            this.deletedCharacters.add(String(row.id));
+            return json({
+              id: row.id,
+              deleted: true,
+              already_deleted: false,
+              deleted_at: T2,
+              event: 'library.character.deleted',
+            });
+          }
+          return null;
+        }
+        if (seg[1] === 'scenes') {
+          if (seg.length === 2 && method === 'GET') {
+            const rows = this.libraryScenes.filter((row) => {
+              if (this.deletedScenes.has(row.id)) return false;
+              if (query.status && row.status !== query.status) return false;
+              if (query.tag && !(row.tags as string[]).includes(query.tag)) return false;
+              return true;
+            });
+            const offset = Number(query.offset ?? 0);
+            const limit = Number(query.limit ?? 100);
+            return json(rows.slice(offset, offset + limit));
+          }
+          if (seg.length === 2 && method === 'POST') {
+            if (!body?.name || !String(body.name).trim()) {
+              return apiError(422, 'invalid_input', 'invalid_input', {
+                fields: [['body', 'name']],
+              });
+            }
+            const name = String(body.name).trim();
+            const conflict = this.libraryScenes.find(
+              (row) => !this.deletedScenes.has(row.id) && String(row.name).toLowerCase() === name.toLowerCase(),
+            );
+            if (conflict) {
+              return apiError(409, 'name_conflict', '名稱重複', {
+                resource: 'scene',
+                name,
+                existing_id: conflict.id,
+              });
+            }
+            const created = libraryScene(`scene_e2e_${this.libraryScenes.length + 1}`, {
+              name,
+              location: body.location ?? null,
+              time_of_day: body.time_of_day ?? null,
+              lighting: body.lighting ?? null,
+              description: body.description ?? null,
+              prompt_tokens: body.prompt_tokens ?? [],
+              reference_images: body.reference_images ?? [],
+              tags: body.tags ?? [],
+              status: body.status ?? 'active',
+              notes: body.notes ?? null,
+              series_id: body.series_id ?? null,
+              version: 1,
+              created_by: 'web-ui',
+              updated_by: 'web-ui',
+              created_at: T2,
+              updated_at: T2,
+            });
+            this.libraryScenes.unshift(created);
+            return json(created, 201);
+          }
+          const row = this.libraryScenes.find(
+            (item) => item.id === seg[2] && !this.deletedScenes.has(item.id),
+          );
+          if (!row) {
+            if (this.deletedScenes.has(seg[2]) && method === 'DELETE') {
+              return json({
+                id: seg[2],
+                deleted: true,
+                already_deleted: true,
+                deleted_at: T2,
+                event: 'library.scene.deleted',
+              });
+            }
+            return apiError(404, 'not_found', `找不到場景卡 ${seg[2]}`);
+          }
+          if (seg.length === 3 && method === 'GET') return json(row);
+          if (seg.length === 3 && method === 'PATCH') {
+            if (
+              body?.expected_version !== undefined &&
+              body.expected_version !== row.version
+            ) {
+              return apiError(409, 'stale_version', '版本已更新', {
+                current_version: row.version,
+              });
+            }
+            if (body?.name !== undefined) {
+              const nextName = String(body.name).trim();
+              if (!nextName) {
+                return apiError(422, 'invalid_input', 'invalid_input', {
+                  fields: [['body', 'name']],
+                });
+              }
+              const conflict = this.libraryScenes.find(
+                (item) =>
+                  item.id !== row.id &&
+                  !this.deletedScenes.has(item.id) &&
+                  String(item.name).toLowerCase() === nextName.toLowerCase(),
+              );
+              if (conflict) {
+                return apiError(409, 'name_conflict', '名稱重複', {
+                  resource: 'scene',
+                  name: nextName,
+                  existing_id: conflict.id,
+                });
+              }
+              row.name = nextName;
+            }
+            for (const key of [
+              'location',
+              'time_of_day',
+              'lighting',
+              'description',
+              'prompt_tokens',
+              'reference_images',
+              'tags',
+              'status',
+              'notes',
+            ]) {
+              if (body && key in body) row[key] = body[key];
+            }
+            row.version += 1;
+            row.updated_by = 'web-ui';
+            row.updated_at = T2;
+            return json(row);
+          }
+          if (seg.length === 3 && method === 'DELETE') {
+            this.deletedScenes.add(String(row.id));
+            return json({
+              id: row.id,
+              deleted: true,
+              already_deleted: false,
+              deleted_at: T2,
+              event: 'library.scene.deleted',
+            });
+          }
+          return null;
+        }
+        if (seg[1] === 'uploads' && seg.length === 2 && method === 'POST') {
+          const raw = String(body?.data_base64 ?? '').trim();
+          if (!raw) {
+            return apiError(422, 'invalid_input', 'data_base64 必填', {
+              fields: [['body', 'data_base64']],
+            });
+          }
+          const filename = String(body?.filename ?? '').trim();
+          if (!filename) {
+            return apiError(422, 'invalid_input', 'filename 必填', {
+              fields: [['body', 'filename']],
+            });
+          }
+          const mediaHint = raw.startsWith('data:') ? raw.slice(5).split(';')[0] : '';
+          const contentType = String(body?.content_type ?? '').trim() || mediaHint || 'application/octet-stream';
+          const ext = filename.includes('.') ? filename.slice(filename.lastIndexOf('.') + 1).toLowerCase() : '';
+          const kind = contentType.startsWith('image/')
+            ? 'image'
+            : contentType.startsWith('audio/')
+              ? 'audio'
+              : contentType.startsWith('video/')
+                ? 'video'
+                : contentType.startsWith('text/') || ['json', 'txt', 'md', 'srt'].includes(ext)
+                  ? 'text'
+                  : 'other';
+          this.uploadCounter += 1;
+          const created = libraryAsset(`asset_upload_${this.uploadCounter}`, {
+            kind,
+            filename,
+            content_type: contentType,
+            size_bytes: Math.max(8, Math.floor((raw.length * 3) / 4)),
+            sha256: 'c'.repeat(64),
+            path: `library/uploads/cc/${'c'.repeat(64)}/${filename}`,
+            source: body?.source ?? 'upload',
+            episode_id: body?.episode_id ?? null,
+            series_id: body?.episode_id ? 'ollie' : null,
+            tags: Array.isArray(body?.tags) ? body.tags : [],
+            notes: body?.notes ?? null,
+            created_at: T2,
+            updated_at: T2,
+            reused: false,
+          });
+          this.libraryAssets.unshift(created);
+          return json(created, 201);
+        }
+        if (seg[1] === 'assets') {
+          if (seg.length === 2 && method === 'GET') {
+            const rows = this.libraryAssets.filter((row) => {
+              if (this.deletedLibraryAssets.has(row.id)) return false;
+              if (query.kind && row.kind !== query.kind) return false;
+              if (query.license_status && row.license_status !== query.license_status) return false;
+              if (query.status && row.status !== query.status) return false;
+              if (query.source && row.source !== query.source) return false;
+              if (query.episode_id && row.episode_id !== query.episode_id) return false;
+              return true;
+            });
+            const limit = Number(query.limit ?? 24);
+            const offset = Number(query.offset ?? 0);
+            const page = rows.slice(offset, offset + limit);
+            const next = offset + page.length < rows.length ? offset + page.length : '';
+            return json(page, 200, {
+              'X-Total-Count': String(rows.length),
+              'X-Limit': String(limit),
+              'X-Offset': String(offset),
+              ...(next !== '' ? { 'X-Next-Offset': String(next) } : {}),
+            });
+          }
+          const row = this.libraryAssets.find((item) => item.id === seg[2]);
+          if (!row) return apiError(404, 'not_found', `找不到 library asset ${seg[2]}`);
+          if (seg[3] === 'thumb' && method === 'GET') {
+            return {
+              status: 200,
+              text: `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#111827"/><text x="160" y="96" fill="#9ca3af">${row.id}</text></svg>`,
+              contentType: 'image/svg+xml',
+            };
+          }
+          if (seg[3] === 'content' && method === 'GET') {
+            if (row.kind === 'image') {
+              return {
+                status: 200,
+                text: `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#1f2937"/><text x="160" y="96" fill="#e5e7eb">${row.filename}</text></svg>`,
+                contentType: 'image/svg+xml',
+              };
+            }
+            return text(`fixture library content ${row.id}\n`);
+          }
+          if (seg.length === 3 && method === 'GET') {
+            if (this.deletedLibraryAssets.has(row.id)) {
+              return apiError(404, 'not_found', `找不到 library asset ${seg[2]}`);
+            }
+            return json(row);
+          }
+          if (seg.length === 3 && method === 'DELETE') {
+            const purge = query.purge === 'true';
+            if (this.deletedLibraryAssets.has(row.id)) {
+              return json({
+                id: row.id,
+                deleted: true,
+                already_deleted: true,
+                purged: purge,
+                status: 'deleted',
+                deleted_at: T2,
+                event: 'library.asset.deleted',
+              });
+            }
+            this.deletedLibraryAssets.add(String(row.id));
+            row.status = 'deleted';
+            row.deleted_at = T2;
+            row.version += 1;
+            return json({
+              id: row.id,
+              deleted: true,
+              already_deleted: false,
+              purged: purge,
+              status: 'deleted',
+              deleted_at: T2,
+              event: 'library.asset.deleted',
+            });
+          }
+          if (seg[3] === 'license' && method === 'POST') {
+            const allowed = ['unverified', 'verified', 'restricted', 'rejected'];
+            if (!allowed.includes(String(body?.license_status))) {
+              return apiError(422, 'invalid_input', 'invalid license_status', {
+                fields: [['body', 'license_status']],
+              });
+            }
+            if (
+              body?.expected_version !== undefined &&
+              body.expected_version !== row.version
+            ) {
+              return apiError(409, 'stale_version', '版本已更新', {
+                current_version: row.version,
+              });
+            }
+            row.license_status = body.license_status;
+            row.license = {
+              status: body.license_status,
+              evidence: body.evidence ?? null,
+              notes: body.notes ?? null,
+              verified_by: 'e2e-admin',
+              verified_at: T2,
+            };
+            row.version += 1;
+            row.updated_by = 'e2e-admin';
+            row.updated_at = T2;
+            return json({
+              id: row.id,
+              license_status: body.license_status,
+              evidence: body.evidence ?? null,
+              notes: body.notes ?? null,
+              verified_by: 'e2e-admin',
+              verified_at: T2,
+              synced: ['library_asset'],
+              skipped: [],
+              asset: row,
+              model: null,
+              event: 'library.license.updated',
+            });
+          }
+          return null;
+        }
+        if (seg[1] === 'models') {
+          if (seg.length === 2 && method === 'GET') {
+            return json(
+              this.libraryModels.filter((row) => {
+                if (this.deletedModels.has(row.id)) return false;
+                if (query.kind && row.kind !== query.kind) return false;
+                if (query.status && row.status !== query.status) return false;
+                if (query.license_status && row.license_status !== query.license_status) return false;
+                return true;
+              }),
+            );
+          }
+          const row = this.libraryModels.find(
+            (item) => item.id === seg[2] && !this.deletedModels.has(item.id),
+          );
+          if (!row) return apiError(404, 'not_found', `找不到模型 ${seg[2]}`);
+          if (seg.length === 3 && method === 'GET') return json(row);
+          return null;
+        }
+        if (seg[1] === 'checkpoints' || seg[1] === 'loras') {
+          const kind = seg[1] === 'loras' ? 'lora' : 'checkpoint';
+          if (seg.length === 2 && method === 'GET') {
+            return json(
+              this.libraryModels.filter((row) => {
+                if (this.deletedModels.has(row.id)) return false;
+                if (row.kind !== kind) return false;
+                if (query.status && row.status !== query.status) return false;
+                if (query.license_status && row.license_status !== query.license_status) return false;
+                return true;
+              }),
+            );
+          }
+          if (seg.length === 2 && method === 'POST') {
+            const name = String(body?.name ?? '').trim();
+            const path = String(body?.path ?? '').trim();
+            if (!name || !path) {
+              return apiError(422, 'invalid_input', 'name 與 path 必填', {
+                fields: [['body', 'name']],
+              });
+            }
+            if (
+              path.startsWith('/') ||
+              path.startsWith('\\') ||
+              /^[A-Za-z]:/.test(path) ||
+              path.split(/[\\/]/).includes('..')
+            ) {
+              return apiError(422, 'invalid_path', 'path 必須是 data_root 內相對路徑', {
+                field: 'path',
+                reason: 'must_be_relative_inside_data_root',
+              });
+            }
+            const conflict = this.libraryModels.find(
+              (row) =>
+                !this.deletedModels.has(row.id) &&
+                row.kind === kind &&
+                (String(row.name).toLowerCase() === name.toLowerCase() ||
+                  String(row.path).toLowerCase() === path.toLowerCase()),
+            );
+            if (conflict) {
+              return apiError(409, 'model_conflict', '同名或同路徑模型已存在', {
+                field: String(conflict.name).toLowerCase() === name.toLowerCase() ? 'name' : 'path',
+                kind,
+                existing_id: conflict.id,
+                name,
+              });
+            }
+            const created = libraryModel(
+              `mdl_e2e_${kind}_${this.libraryModels.length + 1}`,
+              kind,
+              {
+                name,
+                path,
+                base_model: body.base_model ?? null,
+                trigger_word: body.trigger_word ?? null,
+                recommended_strength: body.recommended_strength ?? null,
+                license_status: body.license_status ?? 'unverified',
+                notes: body.notes ?? null,
+                tags: body.tags ?? [],
+                metadata: body.metadata ?? {},
+                availability: !path.includes('missing'),
+                status: 'registered',
+                version: 1,
+                created_by: 'web-ui',
+                updated_by: 'web-ui',
+                created_at: T2,
+                updated_at: T2,
+              },
+            );
+            created.license = licenseInfo(body.license_status ?? 'unverified');
+            this.libraryModels.unshift(created);
+            return json(created, 201);
+          }
+          const row = this.libraryModels.find(
+            (item) => item.id === seg[2] && item.kind === kind && !this.deletedModels.has(item.id),
+          );
+          if (!row) return apiError(404, 'not_found', `找不到模型 ${seg[2]}`);
+          if (seg.length === 3 && method === 'GET') return json(row);
+          if (seg.length === 3 && method === 'PATCH') {
+            if (
+              body?.expected_version !== undefined &&
+              body.expected_version !== row.version
+            ) {
+              return apiError(409, 'stale_version', '版本已更新', {
+                current_version: row.version,
+              });
+            }
+            if (body?.path !== undefined) {
+              const nextPath = String(body.path).trim();
+              if (
+                nextPath.startsWith('/') ||
+                /^[A-Za-z]:/.test(nextPath) ||
+                nextPath.split(/[\\/]/).includes('..')
+              ) {
+                return apiError(422, 'invalid_path', 'path 必須是 data_root 內相對路徑', {
+                  field: 'path',
+                });
+              }
+              row.path = nextPath;
+              row.availability = !nextPath.includes('missing');
+            }
+            for (const key of [
+              'name',
+              'base_model',
+              'trigger_word',
+              'recommended_strength',
+              'notes',
+              'tags',
+              'metadata',
+            ]) {
+              if (body && key in body) row[key] = body[key];
+            }
+            row.version += 1;
+            row.updated_by = 'web-ui';
+            row.updated_at = T2;
+            return json(row);
+          }
+          if (seg.length === 3 && method === 'DELETE') {
+            this.deletedModels.add(String(row.id));
+            return json({
+              id: row.id,
+              deleted: true,
+              already_deleted: false,
+              deleted_at: T2,
+              event: 'library.model.deleted',
+            });
+          }
+          return null;
+        }
+        if (seg[1] === 'music' && seg.length === 2 && method === 'GET') {
+          return json(
+            this.audioAssets.filter((asset) => {
+              if (asset.type !== 'music') return false;
+              if (query.episode && asset.episode_id !== query.episode) return false;
+              if (query.license_status && asset.license_status !== query.license_status) return false;
+              return true;
+            }),
+          );
+        }
+        return null;
+      }
       case 'reviews': {
         if (seg[1] === 'queue' && method === 'GET') {
           let rows = [...this.reviews];
@@ -1646,15 +3736,33 @@ export class MockTelaApi {
         if (!found) return apiError(404, 'not_found', `找不到工單 ${seg[1]}`);
         if (seg.length === 2 && method === 'GET') return json(found);
         if (seg[2] === 'claim' && method === 'POST') {
-          return json({ lease_token: 'lease_e2e', expires_at: 1790000300, expected_version: found.expected_version, nonce: 'nonce_e2e', signature: 'sig_e2e' });
+          return json({ lease_token: 'lease_e2e_token_123456', expires_at: 1790000300, expected_version: found.expected_version, nonce: 'nonce_e2e', signature: 'sig_e2e' });
         }
         if (seg[2] === 'heartbeat' && method === 'POST') {
-          return json({ lease_token: body?.lease_token ?? 'lease_e2e', expires_at: 1790000300 });
+          return json({ lease_token: body?.lease_token ?? 'lease_e2e_token_123456', expires_at: 1790000600 });
         }
         if (seg.length === 2 && method === 'PUT') {
-          found.prompt = body?.prompt ?? found.prompt;
-          found.status = 'submitted';
-          found.expected_version += 1;
+          if (body?.expected_version !== undefined && body.expected_version !== found.expected_version) {
+            return apiError(409, 'stale_version_or_lease_expired', 'expected_version 或 lease 已失效', {
+              current_version: found.expected_version,
+            });
+          }
+          if (body?.lease_token !== 'lease_e2e_token_123456') {
+            return apiError(409, 'lease_expired', 'lease_token 無效或已過期');
+          }
+          Object.assign(found, {
+            prompt: body?.prompt ?? found.prompt,
+            status: 'submitted',
+            expected_version: found.expected_version + 1,
+            source: body?.source ?? found.source,
+            skill_version: body?.skill_version ?? found.skill_version,
+            nonce: body?.nonce ?? found.nonce,
+            signature: body?.signature ?? found.signature,
+            author_agent: body?.provider ?? 'web-ui',
+            provider: body?.provider ?? found.provider,
+            model: body?.model ?? found.model,
+            lease_expires_at: null,
+          });
           return json(found);
         }
         return null;
@@ -1715,8 +3823,24 @@ export class MockTelaApi {
         }
         return null;
       }
-      case 'usage':
-        return json(this.usage);
+      case 'usage': {
+        let items = [...(this.usage.items as Json[])];
+        if (query.provider) items = items.filter((item) => item.provider === query.provider);
+        if (query.task) items = items.filter((item) => item.task === query.task);
+        if (query.episode) items = items.filter((item) => item.episode === query.episode);
+        if (query.status) items = items.filter((item) => item.status === query.status);
+        return json({
+          ...this.usage,
+          filters: {
+            provider: query.provider ?? null,
+            task: query.task ?? null,
+            episode: query.episode ?? null,
+            status: query.status ?? null,
+          },
+          count: items.length,
+          items,
+        });
+      }
       case 'cuts': {
         const cut = this.findCut(seg[1]);
         if (!cut) return apiError(404, 'not_found', `找不到 cut ${seg[1]}`);
@@ -1984,6 +4108,70 @@ export class MockTelaApi {
       default:
         return null;
     }
+  }
+
+  private handleAudioGenerate(kind: 'music' | 'sfx', body: any): ApiResult {
+    if (!body?.prompt || !String(body.prompt).trim()) {
+      return apiError(422, 'invalid_input', 'invalid_input', { fields: [['body', 'prompt']] });
+    }
+    const seq = Object.keys(this.generations).length + 1;
+    const generationId = `${kind === 'sfx' ? 'sfxgen' : 'musicgen'}_e2e_${seq}`;
+    const assetId = `${kind}_e2e_${seq}`;
+    const asset = audioAsset(assetId, kind, {
+      episode_id: body.episode_id ?? 'EP07',
+      prompt: String(body.prompt).trim(),
+      lyrics: body.lyrics ?? null,
+      language: body.language ?? 'en',
+      duration_sec: body.duration_sec ?? (kind === 'sfx' ? 2 : 12.25),
+      provider: kind === 'sfx' ? 'fake-sfx-step' : 'fake-ace-step',
+      model: kind === 'sfx' ? 'sfx-step-fake' : 'ace-step-1.5-fake',
+    });
+    const generation = audioGeneration(generationId, kind, asset, {
+      request: body,
+      route: kind === 'sfx' ? 'sfx.generate' : 'music.generate',
+    });
+    this.generations[generationId] = generation;
+    this.audioAssets.unshift(asset);
+    return json(generation, 201);
+  }
+
+  private buildDubbingJob(id: string, episodeId: string, body: any): Json {
+    const lines: Json[] =
+      Array.isArray(body?.lines) && body.lines.length > 0
+        ? body.lines
+        : [
+            { text: 'What color is it?', speaker: 'ollie', start_sec: 0.5, end_sec: 2.5 },
+            { text: "It's yellow!", speaker: 'pinch', start_sec: 2.8, end_sec: 4.8 },
+          ];
+    const results = lines.map((line, index) => {
+      const start = Number(line.start_sec ?? 0.5);
+      const end = Number(line.end_sec ?? 2.5);
+      const duration = Math.max(0.2, Math.min(Math.max(end - start, 0.2), 4));
+      return {
+        index,
+        text: line.text ?? '',
+        speaker: line.speaker ?? null,
+        status: 'ok',
+        duration_sec: Number(duration.toFixed(2)),
+        stretch_pct: 0,
+        fit_status: 'ok',
+      };
+    });
+    const total = results.reduce((sum: number, result) => sum + Number(result.duration_sec ?? 0), 0);
+    return dubbingJob(id, episodeId, {
+      script_version: body?.script_version ?? 1,
+      target_language: body?.target_language ?? 'en',
+      language: body?.target_language ?? 'en',
+      voice_map: body?.voice_map ?? { ollie: 'voice_1' },
+      lip_sync: Boolean(body?.lip_sync),
+      lines: lines.map((line, index) => ({ index, ...line, status: 'ok' })),
+      results,
+      metrics: {
+        lines: lines.length,
+        needs_human: 0,
+        total_duration_sec: Number(total.toFixed(2)),
+      },
+    });
   }
 
   private appendAudit(type: string, target: string, payload: Record<string, unknown>, seriesId: string | null): void {

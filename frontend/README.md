@@ -31,9 +31,9 @@ npm run preview                      # 預覽 dist/
 
 `npm run test:e2e` 會用 `playwright.config.ts` 的 `webServer` 以 `VITE_API_MODE=live` 啟動 Vite dev server（`http://127.0.0.1:4319`，避開 `vite preview` 預設的 4173；本機也不重用既有 server），再用 Chromium headless 開真實頁面；所有 `/api/v1/**` 請求由 `e2e/mock-api.ts` 的 `page.route` fixtures 直接回應（含可變狀態的寫入端點、一次性／持續錯誤注入），**不啟動後端、不發真 HTTP**。`e2e/test.ts` 的共用 fixture 會在載入前寫入 `localStorage` 的 token 與目前系列／集數（`ollie`／`EP07`），並在測試結束時斷言沒有未 fixture 的 `/api/v1` 請求、且所有實際送出的請求都在 `e2e/fixture-routes.json` 路由清單內。
 
-契約冒煙：`e2e/fixture-routes.json` 是 fixtures 的 method／path 清單（82 條，使用 backend OpenAPI 的 path 參數名）；`backend/tests/test_frontend_e2e_fixture_contract.py` 在 backend pytest 中呼叫 `app.openapi()`，檢查清單內每個 method/path 都真實存在，避免 fixture 與 backend 路由漂移。
+契約冒煙：`e2e/fixture-routes.json` 是 fixtures 的 method／path 清單（154 條，使用 backend OpenAPI 的 path 參數名）；`backend/tests/test_frontend_e2e_fixture_contract.py` 在 backend pytest 中呼叫 `app.openapi()`，檢查清單內每個 method/path 都真實存在，並檢查 15 個 live 頁都有 spec 以 `gotoRoute` 覆蓋，避免 fixture 與 backend 路由漂移。關鍵 GET 的初始 fixture 資料（voices／audio tracks／delivery gate／training datasets|jobs|skills／library characters|scenes|models|assets）抽到 `e2e/fixture-samples.json`，由 `e2e/mock-api.ts` 直接 import；backend contract test 以各模組的 response serializer（`serialize_voice`／`serialize_asset`／`serialize_dataset`／`serialize_job`／`serialize_skill`／`serialize_character`／`serialize_scene`／`serialize_model`／`serialize_library_asset`）驗證每筆 fixture 的頂層欄位集合與巢狀關鍵欄位形狀（例如 delivery gate 的 `{ok, episode_id, checked, allowed, blocked[]}`、voice consent／consent_valid、job gpu、skill model_card／last_eval、license），避免前端 mock 與真實 API 漂移而 E2E 仍綠。
 
-### 覆蓋頁面（8 個核心 live 頁，31 tests）
+### 覆蓋頁面（15 個 live 頁，68 tests）
 
 | 頁面 | 測試檔 | 覆蓋重點 |
 | --- | --- | --- |
@@ -43,12 +43,18 @@ npm run preview                      # 預覽 dist/
 | 生成任務 `jobs` | `e2e/jobs.spec.ts` | 任務列表與狀態統計、分頁篩選、任務詳情與事件、PATCH 優先級、POST cancel、自由生成表單驗證與 202 提交 |
 | 審核中心 `review` | `e2e/review.spec.ts` | 待審佇列／明細、gate 篩選、VLM 影子預審、送出判定（body／expected_version／Idempotency-Key）、409 衝突錯誤態、集數審計報告 |
 | 剪輯時間線 `timeline` | `e2e/timeline.spec.ts` | cuts／tracks／artifacts／audit-report 載入、artifact 文字內容預覽、新增 cut、clip trim PATCH、approve 凍結→assemble 狀態切換、tracks PATCH、`delivery_gate_failed` 409 錯誤態（backend 真實 `{gate, code, message}` reasons 物件形狀） |
+| 集數詳情 `episode` | `e2e/episode.spec.ts` | episodes／shots／renders／prompt-tasks／audit-report 載入；切換 shot 與空 shots 集數；render 詳情與 VLM 影子預審；POST render／retake 202（payload、gpu、base_render_id、Idempotency-Key）；404／500 錯誤態＋重試 |
+| 提示詞工坊 `prompts` | `e2e/prompts.spec.ts` | open 工單與三段式模板、local checks；claim／heartbeat／PUT 提交（lease_token／nonce／signature／expected_version／Idempotency-Key／provider/model）；本地 422 阻擋與 409 conflict；status chip 查詢；派發工單 POST 與 409 `script_missing` |
+| 音樂與音效 `music` | `e2e/music.spec.ts` | 音樂庫／音軌／delivery gate 統計與篩選；`music:select` 選用；music／sfx 生成 201（fake adapter 徽章、placeholder metadata）；generation 查詢；非 informative 409 `delivery_blocked`；列表錯誤態與重試 |
+| 配音與聲音 `voice` | `e2e/voice.spec.ts` | 聲音卡、同意狀態／badge 與篩選、GET 詳情；新增聲音卡、PATCH 聲音卡、POST consent metadata、聲音設計；clone→approval、approve／reject 409、POST approvals；撤銷同意級聯；dubbing jobs／episodes dub／查詢取消／dialogue-strategy／lipsync 501；錯誤態＋重試 |
+| 資產庫 `assets` | `e2e/assets.spec.ts` | GET /assets 列表／kind 篩選／AssetPreview blob 與文字內容；artifacts 內容／metadata；music／skills／voices 分頁與導航；角色卡 CRUD＋409 `name_conflict`；場景卡建立／篩選／刪除；模型註冊／`availability=false`／422 `invalid_path`；Library 上傳／blob 預覽／license／軟刪除／admin purge；錯誤態＋重試 |
+| 模型與路由 `models` | `e2e/models.spec.ts` | routes／providers／usage 統計；`local_only` toggle PATCH；路由 JSON 編輯器 PATCH／JSON 解析錯誤／POST 覆寫；providers 取得模型＋測試連線；usage 篩選查詢＋清除；500 錯誤態與 409 `stale_version` |
+| 訓練 Skill 工坊 `training` | `e2e/training.spec.ts` | 資料集 list／items／snapshot／manifest／create（空資料集 409 `dataset_empty`）；job 詳情／checkpoints／eval／建立 job／failed job retry；Skill metadata PATCH／promote／bake／export／retire；建立 Skill＋409 `trigger_word_conflict`；錯誤態＋重試 |
 | Agent 與 API `agent-api` | `e2e/agent-api.spec.ts` | API keys／connections／audit／approvals 統計、建立 API key 一次性明文（不進 localStorage、關閉後消失）、二次確認撤銷、audit type 前綴查詢與 payload、批准審批 |
 | 設定 `settings` | `e2e/settings.spec.ts` | API 連線面板、token 遮罩／儲存／清除（localStorage）、健康檢查與連線測試、Operations 磁碟／C: 掃描 unknown／備份 none／GPU 租約、音訊政策切換與授權分頁 |
 
 ### 尚未覆蓋
 
-- 其餘 7 個 live 頁：提示詞工坊、集數詳情、音樂與音效、配音與聲音、資產庫、模型與路由、訓練 Skill 工坊（`npm run smoke` 仍覆蓋其 SSR loading／mock 形狀／fake fetch client 形狀）。
 - mock 模式頁面的視覺與互動、SSE 串流（`GET /events`）、真實後端網路整合（CORS／真 token scope／真裝置渲染）、視覺回歸截圖、mobile／responsive、Chromium 以外的瀏覽器。
 - 目前只跑 Chromium headless；fixtures 的資料形狀以 `src/lib/backendTypes.ts` 為準，若後端 schema 變更需同步更新 `e2e/mock-api.ts`。
 
@@ -256,15 +262,15 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 | `npm --prefix frontend run typecheck`（`tsc --noEmit`） | 成功，**0 錯誤** |
 | `npm --prefix frontend run build` | 成功（`tsc --noEmit` **0 錯誤**）：`dist/index.html` 0.59 kB、CSS 47.77 kB、JS 1,008.54 kB（gzip 270.90 kB）；Vite 提示 JS chunk > 500 kB 非錯誤 |
 | `npm --prefix frontend run smoke`（Vite SSR renderToString，不發 HTTP） | 成功：15 頁 mock + Shell + ApiConnectionPanel（共 17）、**14 頁 live**（loading 狀態）、`MockTelaApi` 全部新舊端點形狀（W4 新增：角色卡／場景卡 CRUD 與 409 stale／name_conflict、模型註冊 kind 篩選／availability=false／invalid_path 422／model_conflict 409、uploads 413/reused、library assets 分頁／kind 篩選／thumb+content blob、license verified 同步與 stale 409、voice PATCH／consent metadata（含 revoked 409／validation 422／無文件內容外洩）、skill PATCH／trigger_word_conflict、system disk／c-scan unknown／backups none／gpu leases 篩選）、角色卡／場景卡／模型／uploads／license／voice PATCH／consent／skill PATCH／ops 的 `HttpTelaApi` fake fetch（URL／method／Idempotency-Key／query／base64 body／Authorization header 無 token in URL）、`LibraryAssetPreview` 與 `LiveOperationsPanel` SSR、`BlobUrlRegistry` 生命週期、`AssetPreview` SSR、既有 api-keys／agents／audit／assets 檢查、`describeApiError`（含 413／name_conflict／model_conflict／voice_consent_revoked／invalid_path）全部通過；mock 與 fake fetch 呼叫皆確認 **0 次真 HTTP** |
-| `npm --prefix frontend run test:e2e`（Playwright 1.61.1、Chromium headless 1228、route fixtures） | 成功：**31 passed in 13.8s**（8 個核心 live 頁：總覽／系列／劇本與分鏡／生成任務／審核中心／剪輯時間線／Agent 與 API／設定；0 次真 HTTP，無未 fixture 的 `/api/v1` 請求，所有請求符合 `fixture-routes.json`）；flake check `CI=1 --repeat-each=3 --retries=0 --workers=2` **93 passed in 34.9s** |
-| `backend` pytest `tests/test_frontend_e2e_fixture_contract.py`（`app.openapi()` 對 `frontend/e2e/fixture-routes.json`） | 成功：**1 passed**（82 條 fixture method/path 全部存在於 backend OpenAPI；ruff 0 issues） |
+| `npm --prefix frontend run test:e2e`（Playwright 1.61.1、Chromium headless 1228、route fixtures） | 成功：**68 passed (27.8s)**（15 個 live 頁：總覽／系列／劇本與分鏡／集數詳情／提示詞工坊／生成任務／審核中心／剪輯時間線／音樂與音效／配音與聲音／資產庫／模型與路由／Agent 與 API／訓練 Skill 工坊／設定；0 次真 HTTP，無未 fixture 的 `/api/v1` 請求，所有請求符合 `fixture-routes.json`）；flake check `CI=1 --repeat-each=3 --retries=0 --workers=2` **204 passed (1.2m)** |
+| `backend` pytest `tests/test_frontend_e2e_fixture_contract.py`（`app.openapi()` 對 `frontend/e2e/fixture-routes.json`＋15 頁 spec 覆蓋＋`fixture-samples.json` 響應形狀） | 成功：**3 passed**（154 條 fixture method/path 全部存在於 backend OpenAPI；15 個 live 頁皆有 spec 以 `gotoRoute` 拜訪；10 組關鍵 fixture 響應與 backend serializer 欄位形狀一致） |
 
 另以 `loadConfigFromFile` 驗證 Vite proxy target：預設 `http://127.0.0.1:8000`、`VITE_BACKEND_TARGET` 覆寫為 7860、`TELA_PORT=8123` 覆寫為 `http://127.0.0.1:8123`。本次驗證沒有啟動後端、沒有發送任何真實 HTTP 請求；live API 行為以 integration branch 的實際 router schema／tests 對照與 TypeScript 型別檢查驗證。
 
 ## 已知限制
 
 - 沒有真實後端整合測試（依指示不發真 HTTP）：`npm run smoke` 只驗 SSR／import／mock 形狀、fake fetch 的 Http client 路徑／header／body 與純函式；`npm run test:e2e` 用 Playwright route fixtures 跑真實瀏覽器與 live wiring，但同樣不啟動後端、不驗證真實後端回應。
-- **瀏覽器 E2E 覆蓋範圍有限**：目前只覆蓋 8 個核心 live 頁（31 tests，Chromium headless）；其餘 7 個 live 頁（提示詞工坊、集數詳情、音樂與音效、配音與聲音、資產庫、模型與路由、訓練 Skill 工坊）、mock UI、SSE、視覺回歸與跨瀏覽器尚未覆蓋（詳見上節「真實瀏覽器 E2E」）。
+- **瀏覽器 E2E 覆蓋範圍**：已覆蓋全部 15 個 live 頁（68 tests，Chromium headless）；mock 模式 UI、SSE、真實後端整合、視覺回歸與跨瀏覽器尚未覆蓋（詳見上節「真實瀏覽器 E2E」）。
 - 瀏覽器跨來源打後端需後端 CORS 允許（`TELA_CORS_ORIGINS`，預設只允許 localhost:5173／127.0.0.1:5173）；建議使用同源 `/api/v1`（Vite dev proxy 或後端直接提供 dist）。跨來源時 `GET /assets` 的分頁 headers 未 expose（見上節）。
 - `EventSource` 不能帶 `Authorization` header，因此 live SSE 以 fetch stream 實作；若後端需要在反向代理層終止 SSE，請確認 proxy 不緩衝 `text/event-stream`。
 - artifact 內容下載需要 `Authorization`；`<a href>` 直連不會帶 token，剪輯 artifacts 只提供路徑提示與 fetch 文字預覽；`/assets` 與 W4 `/library/assets` 的縮圖／內容皆為 fetch + Authorization → blob URL 預覽（含影片／音檔／圖片／文字／二進位下載），blob URL 生命週期由 `BlobUrlRegistry` 管理；token 永不放 URL。

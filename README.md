@@ -8,7 +8,7 @@
 
 ## 專案定位
 
-- **一個本地服務**：FastAPI 後端（`backend/app`，前綴 `/api/v1`、OpenAPI 3.1 共 133 paths、SSE）、React + Vite + TypeScript 前端工作台（`frontend`，15 頁）、MCP server（`tela-studio`，stdio + Streamable HTTP，90 個工具＝7 MVP＋83 REST）。
+- **一個本地服務**：FastAPI 後端（`backend/app`，前綴 `/api/v1`、OpenAPI 3.1 共 133 paths、SSE）、React + Vite + TypeScript 前端工作台（`frontend`，15 頁）、MCP server（`tela-studio`，stdio + Streamable HTTP，90 個工具＝7 MVP＋83 REST，另加 13 靜態＋13 URI template 唯讀 `tela://` resources 與 4 個 prompt 模板）。
 - **一條完整流程**：系列／集數 → 劇本與分鏡（結構化生成＋規則校驗）→ 提示詞工單（lease／nonce／簽名）→ 首幀／影片生成（tela 0.5.20 adapter、mock 引擎、GPU lease、任務佇列）→ 審核中心（Q0–Q3＋Q1a，自動建立 Q1／Q1a／pending Q2，VLM 影子預審）→ 剪輯（cuts／tracks／assemble／subtitles／dialogue-check）→ 音訊／配音（音樂音效、聲音卡／同意、配音、審批）→ 交付（deliverables、audit report、Resolve FCPXML／EDL 匯出）→ 訓練 Skill → 一鍵製作 `produce`。
 - **一個本地工作室**：部署主機為 `gpu-host`（`127.0.0.1`，Windows 11 Pro for Workstations，SSH 使用者 `gpu-host\user`），專案根目錄 `<tela-root>`，tela `0.5.20 (abi v5)`，Ollama 0.40.21（模型 `qwen3-vl:8b`、`qwen3.5:27b`、`qwen38-uncensored:27b`）。M0 final 已補齊 H3 text encoder 與 checkpoint／LoRA（P: 自包含、無 symlink），`tela doctor --json` 回 `ok=true`、`missing_components=[]`。
 
@@ -67,7 +67,9 @@ npm ci
 npm run dev          # http://127.0.0.1:5173；/api 代理到後端（預設 127.0.0.1:8000）
 npm run typecheck    # tsc --noEmit
 npm run build        # tsc --noEmit + vite build → dist/
-npm run smoke        # Vite SSR 冒煙（不發真 HTTP；目前無瀏覽器 E2E／Playwright 測試）
+npm run smoke        # Vite SSR 冒煙（不發真 HTTP）
+npx playwright install chromium
+npm run test:e2e     # Playwright 真實瀏覽器 E2E（15 個 live 頁／68 tests；route fixtures，不需後端）
 ```
 
 - 預設 `VITE_API_MODE=mock`（不發任何網路請求）。要連後端時在 `frontend/.env.local` 設 `VITE_API_MODE=live`、`VITE_API_BASE_URL=/api/v1`，token 於「設定」或「Agent 與 API」頁輸入（只存 localStorage，顯示遮罩）。詳見 [`frontend/README.md`](frontend/README.md)。
@@ -176,9 +178,9 @@ docs/                  # 開發計劃書 v4.7、拓撲圖、運維／API／狀�
 - **真實 adapters**：TTS／音樂／音效／聲音克隆與訓練 trainer／evaluator／baker 預設仍是 deterministic fake；W5 已提供可配置 `http`／`command` adapter 層（env 與契約見 `docs/OPERATIONS-P-WORKBENCH.md` §3.3），但 **ACE-Step 1.5、Qwen3-TTS、VoxCPM2、外部 trainer（miles-diffusion／ai-toolkit／musubi／Unsloth）、`tela quantize --lora` 尚未安裝／未真跑**；`ProviderRuntime` 預設只註冊 `FakeProvider`，本地 Ollama 真機 chat/vision 已以 `OllamaProvider` 直連驗證但尚未做開機自動註冊；`OllamaProvider` 尚無 `think`／`options`（`qwen3.5:27b` thinking 會 timeout）。
 - **交付**：`resolve_bridge.status=planned`（目前提供 FCPXML／EDL 匯出＋讀回驗證）；ffmpeg 無 libass 時不燒錄字幕，`full_subs` 退回字幕 sidecar＋複製影片並在回應標明 `subtitle_burn_in_unsupported`。
 - **VLM／Whisper**：VLM 僅影子模式；本地 Ollama `qwen3-vl:8b` vision 已在 real smoke 直連驗證（166.99s），但 `/renders/{id}/vlm-review` 預設未配置 route／env 時仍回 503 `vlm_not_configured`；線上 VLM 未用真 key（需白名單）。Whisper 需 `TELA_WHISPER_CMD` 或注入 provider，預設未配置，字幕／台詞核對會明確回報「無 transcript 來源」。
-- **P1**：口型同步（`POST /audio/lipsync` 固定 501 `lipsync_planned`）、多語言翻譯配音與時間重排、線上音樂／TTS／Dubbing 供應商實際 key 接入、Webhook、MCP resources/prompts、多卡 GPU、角色 embedding、A/B 盲審提交端點、artifact／render 刪除等。
+- **P1**：口型同步（`POST /audio/lipsync` 固定 501 `lipsync_planned`）、多語言翻譯配音與時間重排、線上音樂／TTS／Dubbing 供應商實際 key 接入、Webhook、多卡 GPU、角色 embedding、A/B 盲審提交端點、artifact／render 刪除等。（MCP resources/prompts 已補：唯讀 `tela://` resources 13＋13 與 4 個 prompt 模板，見 `docs/API_AND_MCP.md` §6.2.1／§6.2.2。）
 - **Windows 維運**：`TelaOllama` 的 AtStartup 尚未經實機 reboot 驗證；無每日自動備份／還原驗證（Operations API 唯讀）；C: 仍保留桌面 App 與 Agent A Agent C runtime（`C:\Users\user\AppData\Local\agent-c` 10.67 GB）、`.agent-b`、Agent B、C:\Python314 等（allowlist 28 entries 記錄，未停用）；全域 `TELA_*`／`TMP` 等未重導（專案指令須 dot-source `env.ps1`）。
-- **CI**：`backend`（Python 3.12：`ruff check .` gating lint＋安裝 ffmpeg＋compileall＋pytest）、`frontend`（Node 22：npm ci＋build）、`detect-windows-scripts`＋`windows-scripts`（PowerShell 語法＋YAML）；沒有 coverage 上傳、沒有 Windows backend/frontend 測試、**沒有瀏覽器 E2E job**（前端目前僅 TypeScript／build／SSR smoke（假 fetch），無 Playwright／Cypress 依賴）。PR #44／#45 與 merge 後 `main` @ `e682e0e` 的 CI run 皆成功（`gh run list`，2026-12-20）。
+- **CI**：`backend`（Python 3.12：`ruff check .` gating lint＋安裝 ffmpeg＋compileall＋pytest）、`frontend`（Node 22：npm ci＋build＋`npx playwright install --with-deps chromium`＋`npm run test:e2e`，Chromium headless／route fixtures，15 頁／68 tests）、`detect-windows-scripts`＋`windows-scripts`（PowerShell 語法＋YAML）；沒有 coverage 上傳、沒有 Windows backend/frontend 測試。PR #44／#45 與 merge 後 `main` @ `e682e0e` 的 CI run 皆成功（`gh run list`，2026-12-20）。
 
 ## 注意事項
 

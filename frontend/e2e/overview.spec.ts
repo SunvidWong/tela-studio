@@ -1,7 +1,7 @@
 import { expect, gotoRoute, statTile, test } from './test';
 
 test.describe('總覽（Live）', () => {
-  test('renders dashboard data from /api/v1 fixtures and navigates', async ({ page }) => {
+  test('renders dashboard data from /api/v1 fixtures and navigates', async ({ page, api }) => {
     await gotoRoute(page, 'overview');
 
     await expect(page.locator('h1.page-title')).toContainText('總覽（Live）');
@@ -11,9 +11,15 @@ test.describe('總覽（Live）', () => {
     await expect(healthTile).toContainText('Linux · x86_64 · Python 3.12.8');
 
     await expect(statTile(page, '佇列').locator('.stat-value')).toHaveText('2');
+    await expect(statTile(page, '引擎').locator('.stat-value')).toHaveText('1/2 啟用');
+    await expect(statTile(page, '引擎')).toContainText('1 個健康 · 1 provisional');
+    await expect(statTile(page, '用量成本').locator('.stat-value')).toHaveText('$0.25');
     await expect(statTile(page, /待審$/).locator('.stat-value')).toHaveText('2');
     await expect(statTile(page, '待審批').locator('.stat-value')).toHaveText('1');
     await expect(statTile(page, 'API keys').locator('.stat-value')).toHaveText('1/2');
+    await expect(statTile(page, 'Agent 連線').locator('.stat-value')).toHaveText('2');
+    await expect(statTile(page, '全部資產').locator('.stat-value')).toHaveText('2');
+    await expect(statTile(page, '最近 Audit').locator('.stat-value')).toHaveText('5');
 
     await expect(page.locator('.content')).toContainText('deterministic mock engine (e2e fixture)');
     await expect(page.locator('.content')).toContainText('verified');
@@ -28,6 +34,25 @@ test.describe('總覽（Live）', () => {
     await expect(statTile(page, 'C: 掃描 baseline')).toContainText('尚無 baseline／尚未執行');
     await expect(statTile(page, '備份（GET /system/backups）').locator('.stat-value')).toHaveText('none');
     await expect(statTile(page, 'GPU 租約').locator('.stat-value')).toHaveText('1 active');
+
+    expect(
+      api.requests.some(
+        (r) => r.method === 'GET' && r.path === '/audit/events' && r.query.limit === '5',
+      ),
+    ).toBe(true);
+    expect(
+      api.requests.some(
+        (r) =>
+          r.method === 'GET' &&
+          r.path === '/assets' &&
+          r.query.limit === '1' &&
+          r.query.offset === '0',
+      ),
+    ).toBe(true);
+    expect(
+      api.requests.some((r) => r.method === 'GET' && r.path === '/agents/connections'),
+    ).toBe(true);
+    expect(api.requests.some((r) => r.method === 'GET' && r.path === '/api-keys')).toBe(true);
 
     await page.locator('.page-header').getByRole('button', { name: '生成任務 →' }).click();
     await expect(page).toHaveURL(/#\/jobs$/);
