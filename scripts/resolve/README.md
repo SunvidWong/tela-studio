@@ -49,9 +49,9 @@ python scripts\resolve\resolve_bridge.py --export ... --project ... --timeline .
 
 ## 回執格式
 
-`ok`、`verified`、`status`（`pushed`／`pushed_unverified`／`failed`／`probe_ok`）、`resolve`（version／launch_nogui／connect_wait_sec）、`export`（path／format／sha256／size_bytes）、`project`（created／saved／exported／deleted／delete_skipped_reason）、`timeline`（start/end/reported_frames、track_counts、tracks、settings）、`subtitles`、`verification`（expected/reported frames、duration.matches、`checks{expected_frames_provided,frame_count_matches,project_saved,subtitle_import_ok}`、`verified`）、`warnings`、`error{code,message,details}`。
+`ok`、`verified`、`subtitles_imported`、`status`（`pushed`／`pushed_unverified`／`failed`／`probe_ok`）、`resolve`（version／launch_nogui／connect_wait_sec）、`export`（path／format／sha256／size_bytes）、`project`（created／saved／exported／deleted／delete_skipped_reason）、`timeline`（start/end/reported_frames、track_counts、tracks、settings）、`subtitles`、`verification`（expected/reported frames、duration.matches、`checks{expected_frames_provided,frame_count_matches,project_saved,subtitle_import_ok,subtitles_content_imported}`、`verified`）、`warnings`、`error{code,message,details}`。
 
-`ok=true` 只表示匯入流程完成；**`verified` 才是檢查結果**：frame 數必須有 `--expected-frames` 且相符、`SaveProject()` 必須成功、SRT 若觸發 rollback 必須成功還原 timeline 長度。任一不符 → `verified=false`、`status=pushed_unverified`（程序 exit code 仍 0，供 API 寫回降級回執）。連線／匯入失敗時 exit code 非 0（`resolve_not_running`／`resolve_script_api_missing` 等為 2）。
+`ok=true` 只表示匯入流程完成；**`verified` 才是檢查結果**：frame 數必須有 `--expected-frames` 且相符、`SaveProject()` 必須成功、SRT 若觸發 rollback 必須成功還原 timeline 長度，且若指定了 `--subtitle`，SRT 內容必須真的匯入（`subtitles_content_imported=true`，被 rollback 則 `subtitles_imported=false`）。任一不符 → `verified=false`、`status=pushed_unverified`（程序 exit code 仍 0，供 API 寫回降級回執）。連線／匯入失敗時 exit code 非 0（`resolve_not_running`／`resolve_script_api_missing` 等為 2）。
 
 ## 已知限制
 

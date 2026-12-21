@@ -895,6 +895,7 @@ def _failure_receipt(
         "schema": SCHEMA,
         "ok": False,
         "verified": False,
+        "subtitles_imported": False,
         "status": "failed",
         "generated_at": now_iso(),
         "resolve": None,
@@ -1083,13 +1084,24 @@ def run_bridge(
             subtitle_ok = _as_int(subtitles.get("track_count_after")) >= 1
         if not subtitle_ok and not any("subtitle" in warning for warning in warnings):
             warnings.append("subtitle track/import verification failed")
+        subtitles_imported = bool(subtitles.get("srt_imported"))
+        subtitles_content_imported = True if sub_file is None else subtitles_imported
+        if sub_file is not None and not subtitles_content_imported:
+            if not any("subtitle content" in warning for warning in warnings):
+                warnings.append(
+                    "subtitle content was not imported into Resolve; "
+                    "only an empty subtitle track was left"
+                )
         checks = {
             "expected_frames_provided": expected_provided,
             "frame_count_matches": frame_ok,
             "project_saved": saved_ok,
             "subtitle_import_ok": subtitle_ok,
+            "subtitles_content_imported": subtitles_content_imported,
         }
-        verified = bool(frame_ok and saved_ok and subtitle_ok)
+        verified = bool(
+            frame_ok and saved_ok and subtitle_ok and subtitles_content_imported
+        )
         verification["expected_frames_provided"] = expected_provided
         verification["checks"] = checks
         verification["verified"] = verified
@@ -1097,6 +1109,7 @@ def run_bridge(
             "schema": SCHEMA,
             "ok": True,
             "verified": verified,
+            "subtitles_imported": subtitles_imported,
             "status": "pushed" if verified else "pushed_unverified",
             "generated_at": now_iso(),
             "duration_sec": round(max(0.0, clock() - started), 2),

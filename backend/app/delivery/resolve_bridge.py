@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import sys
+import tempfile
 import threading
 from functools import lru_cache
 from pathlib import Path
@@ -328,20 +329,37 @@ def resolve_bridge_block(
     cut_version: int | None = None,
     fmt: str | None = None,
     export_sha256: str | None = None,
+    require_export_sha: bool = False,
 ) -> dict[str, Any]:
     """Availability + last receipt block embedded in resolve-export/deliver."""
 
     status = resolve_bridge_status(settings)
-    last = latest_bridge_receipt(
-        db,
-        episode_id,
-        cut_id=cut_id,
-        cut_version=cut_version,
-        fmt=fmt,
-        export_sha256=export_sha256,
-    )
+    if require_export_sha and export_sha256 is None:
+        last = latest_bridge_receipt(
+            db,
+            episode_id,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            fmt=fmt,
+        )
+        if last is not None:
+            last["verified"] = False
+            last["export_sha256_matches"] = False
+    else:
+        last = latest_bridge_receipt(
+            db,
+            episode_id,
+            cut_id=cut_id,
+            cut_version=cut_version,
+            fmt=fmt,
+            export_sha256=export_sha256,
+        )
+        if last is not None:
+            last["export_sha256_matches"] = True
     status["last_receipt"] = last
-    status["verified"] = bool(last and last.get("verified"))
+    status["verified"] = bool(
+        last and last.get("verified") and last.get("export_sha256_matches", True)
+    )
     return status
 
 
@@ -359,6 +377,88 @@ def bridge_lock_for(settings: Settings | None) -> threading.Lock:
             lock = threading.Lock()
             _BRIDGE_LOCKS[root] = lock
         return lock
+
+
+class BridgeLockHandle:
+    """Held process + cross-process file lock for a Resolve bridge run."""
+
+    def __init__(self, thread_lock: threading.Lock, fd: int | None):
+        self._thread_lock = thread_lock
+        self._fd = fd
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        try:
+            if self._fd is not None:
+                if os.name == "nt":
+                    try:
+                        import msvcrt
+
+                        os.lseek(self._fd, 0, os.SEEK_SET)
+                        msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        import fcntl
+
+                        fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    os.close(self._fd)
+                except OSError:
+                    pass
+        finally:
+            try:
+                self._thread_lock.release()
+            except RuntimeError:
+                pass
+
+
+def _bridge_lock_file(settings: Settings | None) -> Path:
+    if settings is not None:
+        root = Path(settings.data_root).resolve()
+    else:
+        root = Path(tempfile.gettempdir()) / "tela-resolve-bridge"
+    path = root / "temp" / "resolve-bridge" / "bridge.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def try_acquire_bridge_lock(settings: Settings | None) -> BridgeLockHandle | None:
+    """Acquire the process + data_root file lock; return None when busy."""
+
+    thread_lock = bridge_lock_for(settings)
+    if not thread_lock.acquire(blocking=False):
+        return None
+    path = _bridge_lock_file(settings)
+    fd: int | None = None
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        if os.name == "nt":
+            import msvcrt
+
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return BridgeLockHandle(thread_lock, fd)
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        thread_lock.release()
+        return None
 
 
 def _tokenize_command(raw: str) -> list[str]:
@@ -705,6 +805,7 @@ def public_receipt(receipt: dict[str, Any] | None) -> dict[str, Any] | None:
         "schema": receipt.get("schema"),
         "ok": bool(receipt.get("ok")),
         "verified": bool(receipt.get("verified")),
+        "subtitles_imported": bool(receipt.get("subtitles_imported")),
         "status": receipt.get("status"),
         "generated_at": receipt.get("generated_at"),
         "duration_sec": receipt.get("duration_sec"),
@@ -808,6 +909,7 @@ __all__ = [
     "BRIDGE_STATUS_NEEDS_RESOLVE",
     "BRIDGE_STATUS_UNAVAILABLE",
     "RECEIPT_ARTIFACT_KIND",
+    "BridgeLockHandle",
     "bridge_failure_error",
     "bridge_lock_for",
     "default_project_name",
@@ -822,4 +924,5 @@ __all__ = [
     "resolve_script_api_path",
     "resolve_script_lib_path",
     "sanitize_text",
+    "try_acquire_bridge_lock",
 ]

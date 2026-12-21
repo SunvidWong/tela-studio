@@ -216,12 +216,14 @@ def test_webhook_payload_signature_and_secret_not_logged(monkeypatch, caplog):
     assert payload["delivery"]["deliverables"]["stems"][0]["relative"] == "stems/dialogue.wav"
     assert payload["delivery"]["checksums"]["file_count"] == 2
     assert payload["audit"]["artifact"]["sha256"] == "a"
-    timestamp = request.headers["X-Tela-Timestamp"]
-    assert timestamp == payload["timestamp"]
+    sent_at = request.headers["X-Tela-Timestamp"]
+    assert sent_at == receipt["sent_at"]
+    assert sent_at.endswith("Z")
+    assert payload["timestamp"].endswith("Z")
     expected_signature = hmac.new(
-        secret.encode("utf8"), f"{timestamp}.".encode() + body, hashlib.sha256
+        secret.encode("utf8"), f"{sent_at}.".encode() + body, hashlib.sha256
     ).hexdigest()
-    assert request.headers["X-Tela-Signature"] == f"t={timestamp},v1={expected_signature}"
+    assert request.headers["X-Tela-Signature"] == f"t={sent_at},v1={expected_signature}"
     assert request.headers["X-Tela-Event"] == "episode.delivered"
     assert request.headers["X-Tela-Delivery"] == "dlv_123"
     assert secret not in json.dumps(receipt)
@@ -539,6 +541,19 @@ def test_deliver_webhook_failure_persisted_to_outbox_and_resend(dclient, monkeyp
     assert listed["items"][0]["episode_id"] == EP
     assert "outbox-secret" not in json.dumps(listed)
 
+    # Simulate a stale outbox payload timestamp (old event) before resending.
+    with dclient.app.state.db.write() as db:
+        row = db.execute(
+            "SELECT payload_json FROM webhook_outbox WHERE id=?", (outbox_id,)
+        ).fetchone()
+        stored_payload = json.loads(row["payload_json"])
+        original_id = stored_payload["id"]
+        stored_payload["timestamp"] = "2020-01-01T00:00:00Z"
+        db.execute(
+            "UPDATE webhook_outbox SET payload_json=? WHERE id=?",
+            (json.dumps(stored_payload), outbox_id),
+        )
+    received.clear()
     outcomes["status"] = 200
     resent = dclient.post(f"{BASE}/webhooks/outbox/{outbox_id}/resend")
     assert resent.status_code == 200, resent.text
@@ -546,6 +561,26 @@ def test_deliver_webhook_failure_persisted_to_outbox_and_resend(dclient, monkeyp
     assert resent_body["webhook"]["status"] == "delivered"
     assert resent_body["item"]["status"] == "delivered"
     assert resent_body["item"]["delivered_at"]
+    assert len(received) == 1
+    resend_request = received[0]
+    sent_at = resend_request.headers["X-Tela-Timestamp"]
+    assert sent_at != "2020-01-01T00:00:00Z"
+    assert resent_body["webhook"]["sent_at"] == sent_at
+    resent_payload = json.loads(resend_request.content)
+    assert resent_payload["id"] == original_id
+    assert resent_payload["timestamp"] == "2020-01-01T00:00:00Z"
+    assert resend_request.headers["X-Tela-Delivery"] == original_id
+    parts = dict(
+        item.split("=", 1)
+        for item in resend_request.headers["X-Tela-Signature"].split(",")
+    )
+    assert parts["t"] == sent_at
+    expected = hmac.new(
+        b"outbox-secret",
+        f"{sent_at}.".encode() + resend_request.content,
+        hashlib.sha256,
+    ).hexdigest()
+    assert parts["v1"] == expected
     again = dclient.post(f"{BASE}/webhooks/outbox/{outbox_id}/resend")
     assert again.status_code == 409
     assert again.json()["code"] == "webhook_already_delivered"
@@ -562,6 +597,92 @@ def test_replay_webhook_receipt_unconfigured_matches_dispatch_shape(monkeypatch)
         "status": "not_configured",
         "delivered": False,
     }
+
+
+def _insert_outbox_row(client, row_id, episode_id, *, status="failed", payload=None):
+    from app.delivery.migrations import ensure_schema
+
+    ensure_schema(client.app.state.db)
+    payload = payload or {
+        "schema": "tela.webhook.delivery.v1",
+        "event": "episode.delivered",
+        "id": f"dlv_{row_id}",
+        "timestamp": "2020-01-01T00:00:00Z",
+        "episode": {"id": episode_id},
+    }
+    with client.app.state.db.write() as db:
+        db.execute(
+            """INSERT INTO webhook_outbox(
+                   id,episode_id,event,payload_json,status,attempts,last_status_code,
+                   last_error,receipt_json,created_at,updated_at,delivered_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                row_id,
+                episode_id,
+                "episode.delivered",
+                json.dumps(payload),
+                status,
+                1,
+                500,
+                "http_500",
+                "{}",
+                "2026-12-22T00:00:00Z",
+                "2026-12-22T00:00:00Z",
+                None,
+            ),
+        )
+
+
+def test_webhook_outbox_series_scope_and_resend_auth(dclient, monkeypatch):
+    _clear_webhook_env(monkeypatch)
+    monkeypatch.setenv("TELA_WEBHOOK_URL", "http://127.0.0.1:9999/hook")
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200)
+
+    dclient.app.state.webhook_transport = httpx.MockTransport(handler)
+    with dclient.app.state.db.write() as db:
+        db.execute(
+            "INSERT INTO series(id,name,width,height,frame_count,fps,audio_policy) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("s2", "Other", 1376, 768, 294, 24, "native"),
+        )
+        db.execute(
+            "INSERT INTO episode(id,series_id,status) VALUES(?,?,?)",
+            ("EP02", "s2", "planned"),
+        )
+    _insert_outbox_row(dclient, "whk_own", EP)
+    _insert_outbox_row(dclient, "whk_other", "EP02")
+
+    listed = dclient.get(f"{BASE}/webhooks/outbox").json()
+    ids = {item["id"] for item in listed["items"]}
+    assert "whk_own" in ids
+    assert "whk_other" not in ids
+    assert listed["count"] == 1
+
+    denied_list = dclient.get(
+        f"{BASE}/webhooks/outbox", params={"episode_id": "EP02"}
+    )
+    assert denied_list.status_code == 403
+    denied_resend = dclient.post(f"{BASE}/webhooks/outbox/whk_other/resend")
+    assert denied_resend.status_code == 403
+    assert calls == []
+
+    own = dclient.post(f"{BASE}/webhooks/outbox/whk_own/resend")
+    assert own.status_code == 200, own.text
+    assert own.json()["webhook"]["status"] == "delivered"
+    assert len(calls) == 1
+
+
+def test_webhook_outbox_resend_in_progress_guard(dclient, monkeypatch):
+    _clear_webhook_env(monkeypatch)
+    monkeypatch.setenv("TELA_WEBHOOK_URL", "http://127.0.0.1:9999/hook")
+    _insert_outbox_row(dclient, "whk_sending", EP, status="sending")
+    response = dclient.post(f"{BASE}/webhooks/outbox/whk_sending/resend")
+    assert response.status_code == 409
+    assert response.json()["code"] == "webhook_resend_in_progress"
 
 
 def test_resolve_bridge_webhook_builder_shape():

@@ -471,7 +471,7 @@ def dispatch_webhook(
     body_payload.setdefault("timestamp", now_iso())
     if "id" not in body_payload:
         body_payload["id"] = new_event_id()
-    timestamp = str(body_payload.get("timestamp") or "")
+    sent_at = now_iso()
     body = json.dumps(
         body_payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     ).encode("utf8")
@@ -480,10 +480,10 @@ def dispatch_webhook(
         "User-Agent": "tela-studio-webhook/1",
         "X-Tela-Event": event[: _MAX_EVENT_LEN],
         "X-Tela-Delivery": str(body_payload.get("id") or ""),
-        "X-Tela-Timestamp": timestamp,
+        "X-Tela-Timestamp": sent_at,
     }
     if config.secret:
-        headers["X-Tela-Signature"] = _sign_body(config.secret, timestamp, body)
+        headers["X-Tela-Signature"] = _sign_body(config.secret, sent_at, body)
     attempts: list[dict[str, Any]] = []
     total_attempts = config.retries + 1
     started = time.monotonic()
@@ -566,6 +566,7 @@ def dispatch_webhook(
             "error": final_error,
             "max_total_sec": config.max_total_sec,
             "budget_exhausted": budget_exhausted,
+            "sent_at": sent_at,
         }
     )
     if final_status == "delivered":
@@ -729,19 +730,27 @@ def get_webhook_outbox(db, outbox_id: str) -> dict[str, Any] | None:
 def list_webhook_outbox(
     db,
     *,
+    user=None,
     status: str | None = None,
     episode_id: str | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
-    query = "SELECT * FROM webhook_outbox WHERE 1=1"
+    query = (
+        "SELECT o.* FROM webhook_outbox o "
+        "LEFT JOIN episode e ON e.id = o.episode_id WHERE 1=1"
+    )
     params: list[Any] = []
     if status:
-        query += " AND status=?"
+        query += " AND o.status=?"
         params.append(status)
     if episode_id:
-        query += " AND episode_id=?"
+        query += " AND o.episode_id=?"
         params.append(episode_id)
-    query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+    series_scope = getattr(user, "series", None) if user is not None else None
+    if series_scope is not None:
+        query += " AND e.series_id IN (SELECT value FROM json_each(?))"
+        params.append(series_scope)
+    query += " ORDER BY o.created_at DESC, o.rowid DESC LIMIT ?"
     params.append(max(1, min(int(limit), 200)))
     rows = db.execute(query, tuple(params)).fetchall()
     return [_outbox_dict(row) for row in rows]

@@ -268,7 +268,9 @@ def test_bridge_imports_export_and_returns_receipt(tmp_path):
         "frame_count_matches": True,
         "project_saved": True,
         "subtitle_import_ok": True,
+        "subtitles_content_imported": True,
     }
+    assert receipt["subtitles_imported"] is False
     assert receipt["error"] is None
     assert receipt["resolve"]["version"] == "21.2.0.0005"
     assert receipt["export"]["sha256"] == bridge.sha256_file(export)
@@ -324,6 +326,8 @@ def test_bridge_optional_subtitle_track_and_srt_import(tmp_path):
     )
     assert receipt["ok"] is True
     assert receipt["verified"] is True
+    assert receipt["subtitles_imported"] is True
+    assert receipt["verification"]["checks"]["subtitles_content_imported"] is True
     subtitles = receipt["subtitles"]
     assert subtitles["requested"] is True
     assert subtitles["srt_imported"] is True
@@ -381,7 +385,10 @@ def test_bridge_rolls_back_subtitle_import_that_extends_timeline(tmp_path):
         resolve=FakeResolve(FakeProjectManager({"proj": project})),
     )
     assert receipt["ok"] is True
-    assert receipt["verified"] is True
+    assert receipt["verified"] is False
+    assert receipt["status"] == "pushed_unverified"
+    assert receipt["subtitles_imported"] is False
+    assert receipt["verification"]["checks"]["subtitles_content_imported"] is False
     subtitles = receipt["subtitles"]
     assert subtitles["timeline_extended"] is True
     assert subtitles["rolled_back"] is True
@@ -476,6 +483,7 @@ def test_bridge_verification_fails_on_srt_rollback_failure(tmp_path):
     assert receipt["subtitles"]["rolled_back"] is False
     assert receipt["subtitles"]["timeline_end_restored"] is False
     assert receipt["verification"]["checks"]["subtitle_import_ok"] is False
+    assert receipt["verification"]["checks"]["subtitles_content_imported"] is False
     assert any("rollback failed" in item for item in receipt["warnings"])
 
 
@@ -716,6 +724,7 @@ def _success_receipt(receipt_path: Path, *, verified: bool = True):
         "schema": "tela.resolve_bridge.receipt.v1",
         "ok": True,
         "verified": verified,
+        "subtitles_imported": False,
         "status": "pushed" if verified else "pushed_unverified",
         "generated_at": "2026-12-22T00:00:00Z",
         "duration_sec": 1.2,
@@ -967,6 +976,23 @@ def test_deliver_response_includes_resolve_bridge_status_and_receipt(dclient, tm
     assert body["resolve_bridge"]["last_receipt"]["timeline_name"] == "EP01_tl"
     assert body["webhook"]["status"] == "not_configured"
 
+    # Re-exporting different fcpxml content must invalidate the old receipt on deliver.
+    new_clip = make_file(dclient, "clips/r1-deliver-new.mp4")
+    with dclient.app.state.db.write() as db:
+        db.execute("UPDATE render SET path=? WHERE id=?", (new_clip, "r1"))
+    forced = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export",
+        params={"format": "fcpxml", "force": "true"},
+    )
+    assert forced.status_code == 200, forced.text
+    replay_deliver = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver", json={"cut_id": cut["id"]}
+    )
+    assert replay_deliver.status_code == 200, replay_deliver.text
+    replay_bridge = replay_deliver.json()["resolve_bridge"]
+    assert replay_bridge["verified"] is False
+    assert replay_bridge["last_receipt"] is None
+
 def test_resolve_bridge_idempotency_replay_and_webhook_skip(
     dclient, tmp_path, monkeypatch
 ):
@@ -1038,6 +1064,34 @@ def test_resolve_bridge_idempotency_replay_and_webhook_skip(
     assert conflict.status_code == 409
     assert conflict.json()["code"] == "idempotency_conflict"
     assert len(runner.calls) == 1
+
+
+def test_bridge_file_lock_blocks_second_acquire(tmp_path):
+    import os
+
+    settings = bridge_api.Settings(data_root=tmp_path)
+    handle = bridge_api.try_acquire_bridge_lock(settings)
+    assert handle is not None
+    try:
+        assert bridge_api.try_acquire_bridge_lock(settings) is None
+        lock_path = tmp_path / "temp" / "resolve-bridge" / "bridge.lock"
+        assert lock_path.is_file()
+        if os.name != "nt":
+            import fcntl
+
+            fd = os.open(lock_path, os.O_RDWR)
+            try:
+                # process thread lock is held; release only thread lock is not
+                # exposed, so verify the file lock via a second raw fd.
+                with pytest.raises(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+    finally:
+        handle.release()
+    handle2 = bridge_api.try_acquire_bridge_lock(settings)
+    assert handle2 is not None
+    handle2.release()
 
 
 def test_resolve_bridge_busy_returns_409(dclient, tmp_path, monkeypatch):

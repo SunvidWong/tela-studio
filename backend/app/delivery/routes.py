@@ -60,11 +60,11 @@ from .repo import (
 from .resolve_bridge import (
     RECEIPT_ARTIFACT_KIND,
     bridge_failure_error,
-    bridge_lock_for,
     default_project_name,
     execute_bridge,
     public_receipt,
     resolve_bridge_block,
+    try_acquire_bridge_lock,
 )
 from .resolve_export import resolve_export
 from .storage import file_info, now_iso, output_root, safe_segment
@@ -514,8 +514,8 @@ def resolve_bridge_route(
     body = body or ResolveBridgeRequest()
     settings = _settings(request)
     database = _db(request)
-    lock = bridge_lock_for(settings)
-    if not lock.acquire(blocking=False):
+    lock = try_acquire_bridge_lock(settings)
+    if lock is None:
         raise Error(
             "resolve_bridge_busy",
             409,
@@ -749,8 +749,14 @@ def webhook_outbox_list_route(
 ):
     database = _db(request)
     with database.connect() as db:
+        if episode_id:
+            episode_row(db, episode_id, user)
         rows = list_webhook_outbox(
-            db, status=status, episode_id=episode_id, limit=limit
+            db,
+            user=user,
+            status=status,
+            episode_id=episode_id,
+            limit=limit,
         )
     return {"count": len(rows), "items": rows}
 
@@ -759,16 +765,46 @@ def webhook_outbox_list_route(
 def webhook_outbox_resend_route(request: Request, outbox_id: str, user: Producer):
     database = _db(request)
     settings = _settings(request)
-    with database.connect() as db:
+    with database.write() as db:
         row = get_webhook_outbox(db, outbox_id)
-    if row is None:
-        raise Error("not_found", 404, outbox_id=outbox_id)
-    if row["status"] == "delivered":
-        raise Error("webhook_already_delivered", 409, outbox_id=outbox_id)
+        if row is None:
+            raise Error("not_found", 404, outbox_id=outbox_id)
+        if row.get("episode_id"):
+            episode_row(db, row["episode_id"], user)
+        elif getattr(user, "series", None) is not None:
+            raise Error("forbidden", 403)
+        if row["status"] == "delivered":
+            raise Error("webhook_already_delivered", 409, outbox_id=outbox_id)
+        if row["status"] == "sending":
+            raise Error("webhook_resend_in_progress", 409, outbox_id=outbox_id)
+        claimed = db.execute(
+            "UPDATE webhook_outbox SET status='sending', updated_at=? "
+            "WHERE id=? AND status NOT IN ('delivered','sending')",
+            (now_iso(), outbox_id),
+        ).rowcount
+        if not claimed:
+            raise Error("webhook_resend_in_progress", 409, outbox_id=outbox_id)
     transport = getattr(request.app.state, "webhook_transport", None)
-    receipt = dispatch_webhook(
-        settings, row["event"], row["payload"], transport=transport
-    )
+    try:
+        receipt = dispatch_webhook(
+            settings, row["event"], row["payload"], transport=transport
+        )
+    except Exception:
+        with database.write() as db:
+            update_webhook_outbox(
+                db,
+                outbox_id,
+                {
+                    "status": "failed",
+                    "delivered": False,
+                    "event": row["event"],
+                    "attempts": [],
+                    "attempt_count": 0,
+                    "duration_ms": 0,
+                    "error": "resend_exception",
+                },
+            )
+        raise
     with database.write() as db:
         update_webhook_outbox(db, outbox_id, receipt)
         updated = get_webhook_outbox(db, outbox_id)
