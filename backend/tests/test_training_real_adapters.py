@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 
 import pytest
+from test_training_support import same_path
 
 from app.core.config import Settings
 from app.core.gpu_lease import GpuLeaseManager
@@ -46,31 +46,15 @@ def proc(
     )
 
 
-def _same_path(actual: str | Path, expected: Path) -> bool:
-    """True when *actual* names *expected*, even through a Windows ASCII alias."""
-
-    actual_path = Path(actual)
-    expected_path = Path(expected)
-    try:
-        if os.path.samefile(actual_path, expected_path):
-            return True
-    except OSError:
-        pass
-    try:
-        return actual_path.resolve() == expected_path.resolve()
-    except OSError:
-        return actual_path == expected_path
-
-
 def _assert_baker_argv(argv: list[str], *, base: Path, output: Path, lora: Path) -> None:
     assert argv[:3] == ["tela", "quantize", "--in"]
-    assert _same_path(argv[3], base)
+    assert same_path(argv[3], base)
     assert argv[4] == "-o"
-    assert _same_path(argv[5], output)
+    assert same_path(argv[5], output)
     assert argv[6:8] == ["--format", "int4"]
     assert argv[8] == "--lora"
     lora_arg, strength, mode = argv[9].rsplit(":", 2)
-    assert _same_path(lora_arg, lora)
+    assert same_path(lora_arg, lora)
     assert (strength, mode) == ("1", "fold")
     assert len(argv) == 10
 
@@ -744,7 +728,7 @@ def test_command_baker_dry_run_execute_argv_and_failures(tmp_path, monkeypatch):
     )
     models_plan = models_ok.bake(skill, request)
     models_flag = models_plan["command"].index("--models")
-    assert _same_path(
+    assert same_path(
         models_plan["command"][models_flag + 1],
         (tmp_path / "models" / "h3").resolve(),
     )

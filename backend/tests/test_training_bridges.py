@@ -17,7 +17,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import shutil
 import struct
 import sys
 import time
@@ -250,7 +249,7 @@ def _make_fake_ai_toolkit(root: Path) -> Path:
         try:
             python_exe.symlink_to(Path(sys.executable))
         except OSError:
-            shutil.copy2(sys.executable, python_exe)
+            pytest.skip("Windows fake ai-toolkit venv needs symlink privileges")
         # A Windows venv python (redirector) needs the sibling pyvenv.cfg to
         # locate its base installation; without it the child exits 106.
         (root / ".venv" / "pyvenv.cfg").write_text(

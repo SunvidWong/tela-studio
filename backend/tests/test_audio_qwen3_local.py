@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import math
+import os
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -973,6 +974,12 @@ def test_run_bridge_voice_clone_sidecar(tmp_path, monkeypatch):
         "library/voices/ref.wav"
     )
     assert qwen.display_path("/elsewhere/outside.wav") == "outside.wav"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows POSIX-path fallback only")
+def test_display_path_treats_posix_absolute_path_as_external_on_windows():
+    assert qwen.display_path("/elsewhere/outside.wav") == "outside.wav"
+    assert qwen.display_path("/elsewhere/nested/voice.wav") == "voice.wav"
 
 
 def test_run_bridge_rejects_silent_output(tmp_path):

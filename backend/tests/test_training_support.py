@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -70,6 +72,33 @@ def headers(ctx, name: str, key: str | None = None) -> dict[str, str]:
     if key:
         result["Idempotency-Key"] = key
     return result
+
+
+def same_path(actual: str | Path, expected: str | Path) -> bool:
+    """Compare a command argv path against its expected resolved path.
+
+    POSIX and ASCII Windows paths must match literally (``actual == str(expected)``),
+    preserving the original strict assertion. Windows non-ASCII data roots route
+    through the ASCII alias layer, so only then accept an absolute ASCII alias
+    that names the same file/directory (``samefile`` or ``resolve``).
+    """
+
+    actual_text = os.fspath(actual)
+    expected_text = str(expected)
+    if os.name == "nt" and not expected_text.isascii():
+        actual_path = Path(actual_text)
+        if not actual_path.is_absolute() or not actual_text.isascii():
+            return False
+        try:
+            if os.path.samefile(actual_path, Path(expected_text)):
+                return True
+        except OSError:
+            pass
+        try:
+            return actual_path.resolve() == Path(expected_text).resolve()
+        except OSError:
+            return False
+    return actual_text == expected_text
 
 
 def dataset_body(**overrides):

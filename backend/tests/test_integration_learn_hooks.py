@@ -30,7 +30,7 @@ class FakeWinOps(PathOps):
 # --------------------------------------------------------------------------- P0-3
 
 
-def test_guards_ascii_paths_opt_in_is_posix_noop_and_non_mutating(tmp_path):
+def test_guards_ascii_paths_opt_in_platform_behavior_and_non_mutating(tmp_path):
     root = tmp_path / "工作台"
     root.mkdir()
     base = {"UNRELATED": "keep-me", "TMP": str(tmp_path / "暫存")}

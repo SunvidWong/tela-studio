@@ -31,6 +31,19 @@ LONG_LINE = (
     "Hello Ollie, today we are going to count the shiny shells on the sunny beach together."
 )
 
+_ISOLATED_HOST_ENV_VARS = (
+    "TELA_WHISPER_CMD",
+    "TELA_WHISPER_TIMEOUT",
+    "TELA_VOICE_CLONE_ADAPTER_MODE",
+    "TELA_VOICE_CLONE_CMD",
+    "TELA_QWEN_TTS_CLONE_LANGUAGE",
+    "TELA_QWEN_TTS_CLONE_X_VECTOR_ONLY",
+    "TELA_QWEN_TTS_CLONE_MODEL_DIR",
+    "TELA_QWEN_TTS_CLONE_CMD",
+    "TELA_TTS_CMD",
+    "TELA_VOICE_DESIGN_CMD",
+)
+
 
 def _set_storyboard(client, beats):
     with client.app.state.db.write() as db:
@@ -311,8 +324,13 @@ def test_subtitles_audio_path_defaults_to_latest_assembled_render(dclient):
     assert whisper["audio_exists"] is False
 
 
+def test_host_feature_env_is_cleared_by_conftest():
+    leaked = [name for name in _ISOLATED_HOST_ENV_VARS if name in os.environ]
+    assert leaked == []
+
+
 def test_conftest_isolates_host_whisper_env_from_delivery_tests():
-    """A host env.ps1 export of TELA_WHISPER_CMD must not leak into tests."""
+    """A host env.ps1 export of capability env must not leak into tests."""
 
     env = dict(os.environ)
     env["TELA_WHISPER_CMD"] = (
@@ -321,6 +339,12 @@ def test_conftest_isolates_host_whisper_env_from_delivery_tests():
     env["TELA_WHISPER_TIMEOUT"] = "5"
     env["TELA_VOICE_CLONE_ADAPTER_MODE"] = "command"
     env["TELA_VOICE_CLONE_CMD"] = "no-such-clone --out-path {out_path}"
+    env["TELA_QWEN_TTS_CLONE_LANGUAGE"] = "English"
+    env["TELA_QWEN_TTS_CLONE_X_VECTOR_ONLY"] = "1"
+    env["TELA_QWEN_TTS_CLONE_MODEL_DIR"] = "D:/fake-base"
+    env["TELA_QWEN_TTS_CLONE_CMD"] = "no-such-qwen-clone"
+    env["TELA_TTS_CMD"] = "no-such-tts"
+    env["TELA_VOICE_DESIGN_CMD"] = "no-such-voice-design"
     completed = subprocess.run(
         [
             sys.executable,
@@ -329,6 +353,8 @@ def test_conftest_isolates_host_whisper_env_from_delivery_tests():
             "-q",
             "-p",
             "no:cacheprovider",
+            "tests/test_delivery_transcript.py"
+            "::test_host_feature_env_is_cleared_by_conftest",
             "tests/test_delivery_transcript.py"
             "::test_subtitles_wrap_long_lines_and_render_chinese_gloss",
         ],
