@@ -418,6 +418,15 @@ def _checkpoint_diagnosis(
             block_count=len(block_indices),
             missing_block=missing_block,
         )
+        if family == FAMILY_COMFY_UNKNOWN:
+            # ``h3-comfy-unknown`` is only the generic ``model.diffusion_model.*``
+            # fallback (it does not prove H3); keep the trim guidance but flag
+            # that a non-H3 Comfy DiT with a matching block layout lands here.
+            error += (
+                "（注意：family 'h3-comfy-unknown' 只是 "
+                "`model.diffusion_model.*` 前缀的兜底，不一定是 H3；非 H3 的 "
+                "Comfy DiT 若剛好是這種連續 block 佈局，也會收到同樣的 trim 提示。）"
+            )
         explanation = explain(error)
         hints = tuple(explanation.hints) if explanation.known else ()
         return PreflightResult(

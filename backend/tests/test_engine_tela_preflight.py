@@ -249,6 +249,8 @@ def test_preflight_rejects_missing_middle_block_and_trim_without_adaln(tmp_path)
     assert trim_result.block_count == 42
     assert trim_result.missing_block == 42
     assert "no tensor blocks.42" in (trim_result.error or "")
+    assert "h3-comfy-unknown" in (trim_result.error or "")
+    assert "兜底" in (trim_result.error or "")
 
 
 @pytest.mark.parametrize("block_count", [4, 42, 49])

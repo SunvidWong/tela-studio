@@ -660,6 +660,7 @@ def test_deliver_include_stems_false_omits_stems_and_persists_note(dclient):
     assert license_info["skipped_no_assets"] is False
     assert license_info["audio_expected"] is True
     assert license_info["assets_checked"] == 2
+    assert license_info["referenced_assets_checked"] == 2
     assert license_info["assets_table_rows"] == 2
     deliverables = body["deliverables"]
     assert deliverables["stems"] == []
@@ -706,6 +707,72 @@ def test_deliver_include_stems_false_omits_stems_and_persists_note(dclient):
     doc = dclient.get(f"{BASE}/episodes/{EP}/delivery-audit").json()
     assert doc["delivery"]["checksum_verification"]["ok"] is True
     assert doc["delivery"]["checksum_verification"]["checked"] == len(checksum_files)
+
+
+def test_deliver_strict_allows_native_only_and_mixed_verified_native_lane(dclient):
+    require_ffmpeg(dclient.tmp_path)
+    # Native-only cut with no lanes: strict delivery succeeds with an explicit
+    # skipped_no_assets marker and native_engine_audio note.
+    cut = _prepare_real_episode(dclient, with_tracks=False)
+    strict = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": cut["id"], "mode": "strict", "burn_in": False},
+    )
+    assert strict.status_code == 200, strict.text
+    body = strict.json()
+    license_info = body["license"]
+    assert license_info["passed"] is True
+    assert license_info["skipped_no_assets"] is True
+    assert license_info["audio_expected"] is True
+    assert license_info["audio_expected_reason"] == "native_engine_audio"
+    assert license_info["assets_checked"] == 0
+    assert license_info["referenced_assets_checked"] == 0
+    assert "native engine audio" in license_info["note"]
+
+    # Replaying the same strict request returns the existing receipt (no
+    # gate-before-receipt regression).
+    replay = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": cut["id"], "mode": "strict", "burn_in": False},
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["idempotent_replay"] is True
+    assert replay.json()["delivery_id"] == body["delivery_id"]
+
+    # An unregistered native lane does not block when a verified dialogue lane
+    # is the one that requires license verification.
+    dialogue = make_wav(dclient, "audio/d2.wav", freq=330)
+    native = make_wav(dclient, "audio/n2.wav", freq=440)
+    seed_audio_asset(dclient, "d2", license_status="verified", type="dialogue")
+    cut2 = create_approved_cut(
+        dclient,
+        ("r1",),
+        tracks=[
+            {"type": "dialogue", "asset_id": "d2", "version": 1, "path": dialogue},
+            {
+                "type": "native",
+                "asset_id": "native-mix",
+                "version": 1,
+                "path": native,
+            },
+        ],
+    )
+    add_review(dclient, cut2["id"], cut2["version"], verdict="pass", reviewer="alice")
+    mixed = dclient.post(
+        f"{BASE}/episodes/{EP}/deliver",
+        json={"cut_id": cut2["id"], "mode": "strict", "burn_in": False},
+    )
+    assert mixed.status_code == 200, mixed.text
+    mixed_license = mixed.json()["license"]
+    assert mixed_license["passed"] is True
+    assert mixed_license["skipped_no_assets"] is False
+    assert mixed_license["audio_expected"] is True
+    assert mixed_license["audio_expected_reason"] == "lanes:dialogue"
+    assert mixed_license["assets_checked"] == 1
+    assert mixed_license["referenced_assets_checked"] == 1
+    assert {
+        item["asset_id"] for item in mixed_license["unresolved"]
+    } == {"native-mix"}
 
 
 def test_deliver_reuses_assembled_artifact_and_detects_checksum_drift(dclient):
