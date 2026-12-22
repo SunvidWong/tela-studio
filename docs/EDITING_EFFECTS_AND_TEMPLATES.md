@@ -116,7 +116,7 @@ delivery_template: "1080p"   # 或 4k / 9:16 / default；env: TELA_DELIVERY_TEMP
 ### 2.4 畫面修飾（`unsharp`／`eq`）
 
 - `video_effects`：`sharpen`（0–1.5，`unsharp=5:5:<amt>:5:5:0`）、`brightness`（-1–1）、`contrast`（0.1–3）、`saturation`（0–3）、`gamma`（0.1–10），後四者進 `eq=...`；全為預設值時不輸出 filter。套用順序：主畫面拼接／轉場 → `eq`／`unsharp` → overlays → `-16 LUFS` 母帶。
-- 未做：`vidstab` 穩定（需要 libvidstab 且兩遍分析）、LUT／調色曲線、逐片段效果、轉場以外的 NLE 特效。
+- `vidstab` 穩定與 LUT 見 §2.5；逐片段效果見 §2.8；其餘調色曲線、轉場以外的 NLE 特效仍未做。
 
 ### 2.5 影像穩定（vidstab 兩遍）與 3D LUT
 
@@ -179,6 +179,32 @@ delivery_template: "1080p"   # 或 4k / 9:16 / default；env: TELA_DELIVERY_TEMP
 - **快取布局版本與舊快取相容（PR #88 P0-1 修正＋本 PR 版本 3）**：export artifact metadata／relink manifest 新增 `layout_version=EXPORT_LAYOUT_VERSION`（目前 **3**，本 PR 因非 Cross Dissolve 映射與 EDL dissolve 語義變更而升版），`_find_cached_export` 只在 metadata 的 `export_layout` 與目前 ctx 一致（且若有 `layout_version` 必須等於目前版本）時才視為快取命中；若快取檔讀回驗證失敗（例如舊版近似 hard-cut 檔案 vs 新 transition ctx、或檔案損毀），只記 `logger.warning` 並落到重新生成分支（新 artifact version，回 `cached=false`），不再丟 500 `export_validation_failed`。回應頂層新增 `layout_version`；`tests/test_delivery_resolve_export.py` 保留 `test_fcpxml_cache_invalidated_when_transition_layout_changes`（模擬舊版 `FCPXML_TRANSITION_MAP={}` 先匯出 approximate，再恢復映射不帶 force 重匯出 → 200、`cached=false`、`export_layout=fcpxml_transitions`）與 `test_fcpxml_cached_validation_failure_regenerates_instead_of_500`（竄改快取檔內容 → 200 重新生成、不 500）。
 - **在 DaVinci Resolve 補非支援特效的步驟**（文件化）：1) Import FCPXML → 檢查 timeline 上 Cross Dissolve 是否出現；2) 其他轉場（dip to colour／wipes）在 Edit page 的 Effects → Transitions 手動加在同一位址（Resolve FCP X XML 支援 Dip to Color Dissolve、Edge Wipe、Clock Wipe 等；本匯出只自動送 Cross Dissolve）；3) 速度：點選片段 → Change Clip Speed 依 cut 的 `clips[].speed`；4) overlays：把 watermark PNG／PiP 影片放上 V2 並用 Inspector 的 Transform／Opacity 對齊 `overlays[]` 的 position／width_pct／start/end；5) video_effects（sharpen／eq／LUT）在 Color page 或用 Fusion/OFX；6) 用 relink manifest／checksums 驗證媒體。
 - 其他影響：`approve` 會驗 timeline；`impact` 計算 clips 時使用新的 `duration_sec`；`subtitles` retime 已按速度與重疊調整。
+
+### 2.8 逐片段效果（per-clip video_effects／overlays）
+
+除了全域 `video_effects`／`overlays`，`POST /episodes/{ep}/cuts`、`PATCH /cuts/{id}` 的 `clips[]`（`ClipEdit`）現在可直接帶：
+
+```json
+{
+  "clips": [
+    {
+      "render_id": "r1",
+      "video_effects": {"brightness": 0.1, "contrast": 1.2, "lut": {"path": "<data_root>/luts/look.cube", "intensity": 0.5}},
+      "overlays": [
+        {"kind": "watermark", "path": "<data_root>/assets/logo.png", "position": "top_right",
+         "width_pct": 0.15, "opacity": 0.8, "start_sec": 0.25, "end_sec": 1.5}
+      ]
+    },
+    {"render_id": "r2", "video_effects": {"saturation": 1.3, "sharpen": 0.2}}
+  ]
+}
+```
+
+- **video_effects**：與全域相同 schema（`sharpen`／`brightness`／`contrast`／`saturation`／`gamma`／`lut`），但只套在該 clip 的 filter chain（`trim`→速度→逐片段 eq/unsharp/LUT→fade→`format=yuv420p`）；`lut.intensity < 1` 只在該片段做 `split`/`blend` 分支。**clip 級 `stabilize` 不支援**：`_parse_clip_effects`／`Clip` 明確拒絕（422 `clip_stabilize_unsupported`／`invalid_timeline`），不做靜默丟棄；防抖仍用全域 `video_effects.stabilize`。clip 級 LUT 也納入 assemble preflight：缺檔或 ffmpeg 無 `lut3d` 回結構化 `lut_missing`／`lut_filter_unavailable`（reason 帶 `render_id`／`scope="clip"`，`probes.video_effects.clip_luts[render_id]` 有明細）。全域 `video_effects` 仍在 concat/轉場後套用，兩者可同時使用。
+- **overlays**：`start_sec`／`end_sec` 是**相對該片段在 timeline 的 placement 起點**（秒；`end_sec=null` 到片段結尾），assemble 會換算成全域 `enable='between(t,start,end)'` 時間窗（`Timeline.effective_overlays()`）；路徑仍限 `data_root`、`x_px`／`y_px` 仍驗畫面範圍、`start_sec` 必須小於片段有效時長（approve/assemble 驗證 422 `invalid_timeline`），缺檔／壞檔 preflight 仍回 `overlay_missing`／`overlay_not_decodable`。註：與 `xfade` 轉場重疊的片段，placement 區間包含重疊段，逐片段 overlay 在重疊段會延伸到相鄰畫面（需要精確邊界時請用全域 overlay）。
+- **manifest／回應**：`assemble` 回應與 `assemble_manifest.json` 的 `effects` 新增 `clip_video_effects{render_id: {...}}`、`clip_overlays{render_id: [...]}`、`effective_overlays[]`（換算後的全域時間窗）；`timeline.clips[]` 含逐片段 `video_effects`／`overlays`。
+- **resolve-export**：FCPXML／EDL 不表示逐片段完稿效果，含 `clip_video_effects`／`clip_overlays` 的 cut 會落近似 hard-cut 1x 佈局並在 `effects_not_exported[]` 明列 `clip_video_effects`／`clip_overlays`；回應 `timeline.clips[]` 保留各片段設定值（`video_effects`／`overlays`）供手動重做。
+- **測試**：`backend/tests/test_delivery_per_clip_effects.py`（純 filter graph／per-clip partial LUT／placement 換算、cut API＋approve 驗證、缺失逐片段 overlay preflight、resolve-export 近似回退與 `clip_video_effects`／`clip_overlays`、真實 ffmpeg 逐片段 eq/unsharp/overlay assemble 與 manifest）。
 
 ## 3. 測試與冒煙
 

@@ -341,7 +341,7 @@ def test_character_reference_image_path_sandbox(lib):
     root = lib.root
     outside = write(lib.tmp_path, "outside-secret.png", b"OUTSIDE")
     write(root, "secrets/creds.txt", b"TOP-SECRET")
-    write(root, "library/inside.png", b"INSIDE")
+    write(root, "library/refs/inside.png", b"INSIDE")
     link = root / "library" / "link-out.png"
     try:
         link.symlink_to(outside)
@@ -375,7 +375,7 @@ def test_character_reference_image_path_sandbox(lib):
         BASE + "/library/characters",
         json={
             "name": "Bad Shape",
-            "reference_images": [{"path": "library/inside.png", "content": "x"}],
+            "reference_images": [{"path": "library/refs/inside.png", "content": "x"}],
         },
         headers=auth(lib, "producer"),
     )
@@ -383,11 +383,11 @@ def test_character_reference_image_path_sandbox(lib):
 
     good = lib.client.post(
         BASE + "/library/characters",
-        json={"name": "Good Path", "reference_images": ["library/inside.png"]},
+        json={"name": "Good Path", "reference_images": ["library/refs/inside.png"]},
         headers=auth(lib, "producer"),
     )
     assert good.status_code == 201, good.text
-    assert good.json()["reference_images"] == [{"path": "library/inside.png"}]
+    assert good.json()["reference_images"] == [{"path": "library/refs/inside.png"}]
 
     bad_patch = lib.client.patch(
         BASE + f"/library/characters/{good.json()['id']}",
@@ -399,7 +399,7 @@ def test_character_reference_image_path_sandbox(lib):
         BASE + f"/library/characters/{good.json()['id']}", headers=auth(lib, "reader")
     ).json()
     assert untouched["version"] == 1
-    assert untouched["reference_images"] == [{"path": "library/inside.png"}]
+    assert untouched["reference_images"] == [{"path": "library/refs/inside.png"}]
 
 
 def test_scene_crud_versions_conflicts_and_sandbox(lib):

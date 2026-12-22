@@ -426,6 +426,11 @@ def build_export_context(
     has_video_effects = (
         timeline.video_effects is not None and not timeline.video_effects.is_noop
     )
+    has_clip_video_effects = any(
+        clip.video_effects is not None and not clip.video_effects.is_noop
+        for clip in timeline.clips
+    )
+    has_clip_overlays = any(bool(clip.overlays) for clip in timeline.clips)
     transition_types = sorted(
         {
             transition.type
@@ -475,6 +480,10 @@ def build_export_context(
         other_non_exported.append("overlays")
     if has_video_effects:
         other_non_exported.append("video_effects")
+    if has_clip_video_effects:
+        other_non_exported.append("clip_video_effects")
+    if has_clip_overlays:
+        other_non_exported.append("clip_overlays")
     native_transitions = (
         has_transitions
         and not unsupported_transition_types
@@ -511,6 +520,10 @@ def build_export_context(
             effects_not_exported.append("overlays")
         if has_video_effects:
             effects_not_exported.append("video_effects")
+        if has_clip_video_effects:
+            effects_not_exported.append("clip_video_effects")
+        if has_clip_overlays:
+            effects_not_exported.append("clip_overlays")
         export_layout = (
             "approximate_hard_cut_1x" if effects_not_exported else "source_hard_cut"
         )
@@ -560,6 +573,12 @@ def build_export_context(
         if clip.speed != 1.0:
             entry["configured_speed"] = clip.speed
             entry["exported_speed"] = 1.0
+        if clip.video_effects is not None and not clip.video_effects.is_noop:
+            entry["configured_video_effects"] = clip.video_effects.to_dict()
+        if clip.overlays:
+            entry["configured_overlays"] = [
+                overlay.to_dict() for overlay in clip.overlays
+            ]
         entries.append(entry)
         cursor = entry_offset + visible_frames
         if outgoing:
@@ -1983,6 +2002,8 @@ def resolve_export(
                     "path": entry["path"],
                     "offset_frames": entry["offset_frames"],
                     "effective_frames": entry["effective_frames"],
+                    "video_effects": entry.get("configured_video_effects"),
+                    "overlays": entry.get("configured_overlays", []),
                 }
                 for entry in ctx["entries"]
             ],

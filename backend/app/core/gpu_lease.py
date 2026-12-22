@@ -1,10 +1,16 @@
-"""Single GPU, single scheduler. Exclusive callers retry while draining."""
+"""GPU lease manager. Exclusive callers retry while draining.
+
+One manager tracks leases for all GPUs; admission is evaluated per
+``gpu_index`` (``None`` == GPU 0) with one capacity budget per device.
+"""
 
 import time
+from collections.abc import Collection
 from threading import RLock
 
 from . import lease
 from .errors import Error
+from .gpu_devices import allowed_gpu_indices, gpu_key
 from .models import GpuLeaseGrant, GpuLeaseRequest
 
 
@@ -30,7 +36,13 @@ class GpuLeaseManager:
             if self.draining and self.draining[1] <= now:
                 self.draining = None
 
-    def acquire(self, req: GpuLeaseRequest, ttl: float | None = None):
+    def acquire(
+        self,
+        req: GpuLeaseRequest,
+        ttl: float | None = None,
+        *,
+        allowed_gpus: Collection[int] | None = None,
+    ):
         with self.lock:
             self.reap()
             if req.vram_mb > self.capacity:
@@ -43,8 +55,29 @@ class GpuLeaseManager:
             drain_ttl = float(self.ttl)
             if drain_ttl != drain_ttl or drain_ttl <= 0:
                 drain_ttl = 60.0
-            running = [g.request for g in self.active.values()]
-            if self.draining and self.draining[0] != req:
+            gpu = gpu_key(req.gpu_index)
+            allowed = (
+                tuple(allowed_gpus)
+                if allowed_gpus is not None
+                else allowed_gpu_indices()
+            )
+            if gpu not in allowed:
+                raise Error(
+                    "gpu_index_unavailable",
+                    422,
+                    gpu_index=req.gpu_index,
+                    allowed=list(allowed),
+                )
+            running = [
+                g.request
+                for g in self.active.values()
+                if gpu_key(g.request.gpu_index) == gpu
+            ]
+            if (
+                self.draining
+                and gpu_key(self.draining[0].gpu_index) == gpu
+                and self.draining[0] != req
+            ):
                 raise Error("gpu_busy")
             if req.mode == "exclusive":
                 if running:
@@ -56,7 +89,8 @@ class GpuLeaseManager:
                         draining=True,
                         preemptible=[r.target for r in running if r.preemptible],
                     )
-                self.draining = None
+                if self.draining and gpu_key(self.draining[0].gpu_index) == gpu:
+                    self.draining = None
             elif any(r.mode == "exclusive" for r in running):
                 raise Error("gpu_busy")
             tasks = [*running, req]

@@ -8,6 +8,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
+from app.core.gpu_devices import allowed_gpu_indices, gpu_key
+
 DEFAULT_TOTAL_VRAM_MB = 85651  # RTX 6000D
 LIGHT_LIMIT_MB = 12 * 1024  # while rendering only <12GB tasks may run alongside
 RENDER_TAG = "render"
@@ -20,6 +22,7 @@ class LeaseRequest:
     mode: str = "shared"  # shared | exclusive
     preemptible: bool = False
     tag: str = ""  # e.g. "render", "vlm", "tts"
+    gpu_index: int | None = None  # None = default GPU 0
 
 
 @dataclass(frozen=True)
@@ -44,19 +47,25 @@ def check_admission(
     total_mb: int = DEFAULT_TOTAL_VRAM_MB,
     light_limit_mb: int = LIGHT_LIMIT_MB,
     render_tag: str = RENDER_TAG,
+    allowed_gpus: Sequence[int] | None = None,
 ) -> tuple[bool, str]:
     """Pure gate: returns (allowed, reason)."""
     if req.vram_mb < 0 or req.mode not in ("shared", "exclusive"):
         return False, "invalid request"
-    if any(a.mode == "exclusive" for a in active):
+    gpu = gpu_key(req.gpu_index)
+    allowed = set(allowed_gpus) if allowed_gpus is not None else set(allowed_gpu_indices())
+    if gpu not in allowed:
+        return False, "gpu_index_unavailable"
+    same_gpu = [a for a in active if gpu_key(a.gpu_index) == gpu]
+    if any(a.mode == "exclusive" for a in same_gpu):
         return False, "exclusive lease held"
     if req.mode == "exclusive":
-        return (False, "exclusive requires an idle GPU") if active else (True, "ok")
-    if sum(a.vram_mb for a in active) + req.vram_mb > total_mb:
+        return (False, "exclusive requires an idle GPU") if same_gpu else (True, "ok")
+    if sum(a.vram_mb for a in same_gpu) + req.vram_mb > total_mb:
         return False, "vram budget exceeded"
-    if any(a.tag == render_tag for a in active) and req.vram_mb >= light_limit_mb:
+    if any(a.tag == render_tag for a in same_gpu) and req.vram_mb >= light_limit_mb:
         return False, f"render active: only <{light_limit_mb}MB tasks may run concurrently"
-    if req.tag == render_tag and any(a.tag == render_tag for a in active):
+    if req.tag == render_tag and any(a.tag == render_tag for a in same_gpu):
         return False, "one render at a time"
     return True, "ok"
 

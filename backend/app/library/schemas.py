@@ -494,6 +494,7 @@ class GpuLeaseCreateRequest(BaseModel):
     mode: Literal["shared", "exclusive"] = "shared"
     preemptible: bool = False
     ttl_sec: int = Field(default=60, ge=1, le=3600)
+    gpu_index: int | None = Field(default=None, ge=0, le=31)
 
 
 class LicenseUpdate(BaseModel):

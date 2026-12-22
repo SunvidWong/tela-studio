@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = "0003_gpu_lease_origin"
+SCHEMA_VERSION = "0004_gpu_lease_gpu_index"
 
 # Additional metadata added to the core ``gpu_lease`` table so HTTP-created
 # leases can be distinguished from render/training leases and released only by
@@ -18,6 +18,7 @@ SCHEMA_VERSION = "0003_gpu_lease_origin"
 GPU_LEASE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("origin", "TEXT"),
     ("owner", "TEXT"),
+    ("gpu_index", "INTEGER"),
 )
 
 NEW_TABLES: tuple[str, ...] = (

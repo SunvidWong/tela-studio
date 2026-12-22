@@ -172,6 +172,25 @@ def get_character(request: Request, character_id: str, user: Reader):
         return service.get_character(db, user, character_id)
 
 
+@router.get("/library/characters/{character_id}/refs/{ref_index}/content")
+def get_character_ref_content(
+    request: Request, character_id: str, ref_index: int, user: Reader
+):
+    with request.app.state.db.connect() as db:
+        path, media_type, filename = service.reference_image_content(
+            db, _data_root(request), user, "character", character_id, ref_index
+        )
+    return FileResponse(
+        str(path),
+        media_type=media_type,
+        filename=filename,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=60",
+        },
+    )
+
+
 @router.patch("/library/characters/{character_id}")
 def patch_character(
     request: Request,
@@ -276,6 +295,25 @@ def create_scene(
 def get_scene(request: Request, scene_id: str, user: Reader):
     with request.app.state.db.connect() as db:
         return service.get_scene(db, user, scene_id)
+
+
+@router.get("/library/scenes/{scene_id}/refs/{ref_index}/content")
+def get_scene_ref_content(
+    request: Request, scene_id: str, ref_index: int, user: Reader
+):
+    with request.app.state.db.connect() as db:
+        path, media_type, filename = service.reference_image_content(
+            db, _data_root(request), user, "scene", scene_id, ref_index
+        )
+    return FileResponse(
+        str(path),
+        media_type=media_type,
+        filename=filename,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=60",
+        },
+    )
 
 
 @router.patch("/library/scenes/{scene_id}")
@@ -904,6 +942,7 @@ def gpu_lease_acquire(
             mode=body.mode,
             preemptible=body.preemptible,
             ttl_sec=body.ttl_sec,
+            gpu_index=body.gpu_index,
             actor=getattr(user, "agent", None),
         )
 

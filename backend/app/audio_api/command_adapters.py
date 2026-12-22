@@ -657,6 +657,8 @@ class CommandTTSProvider(_CommandAudioBase):
             "speed": self.config.speed,
             "audio_format": self.config.audio_format,
         }
+        if request.seed is not None:
+            payload["seed"] = request.seed
         substitutions = {
             "text": request.text,
             "voice_id": request.voice_id,
@@ -669,6 +671,7 @@ class CommandTTSProvider(_CommandAudioBase):
                 else f"{float(request.target_duration_sec):.3f}".rstrip("0").rstrip(".")
             ),
             "speed": "" if self.config.speed is None else str(self.config.speed),
+            "seed": "" if request.seed is None else str(request.seed),
             "audio_format": self.config.audio_format,
         }
         outcome = self._run_command(payload, substitutions=substitutions)
@@ -681,6 +684,7 @@ class CommandTTSProvider(_CommandAudioBase):
                 "language": request.language,
                 "speaker": request.speaker,
                 "text": request.text,
+                **({"seed": request.seed} if request.seed is not None else {}),
                 "words": outcome.sidecar.get(
                     "words",
                     outcome.sidecar.get("word_timestamps", outcome.sidecar.get("cues")),
