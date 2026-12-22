@@ -51,6 +51,7 @@ from ..providers.ollama import OllamaProvider, read_ollama_env
 from ..providers.openai_compatible import OpenAICompatibleProvider
 from ..providers.routing import SeriesPolicy, Target, TaskRoute
 from ..providers.secrets import SecretRef
+from ..providers.strata import build_strata_provider
 from .media import assert_not_c_drive, find_binary, path_within_root, run_command
 from .models import (
     CheckStatus,
@@ -1071,8 +1072,10 @@ class LazyVlmRunner:
     3. a request-level provider/model override for an already registered
        provider.
 
-    External providers are blocked unless ``TELA_VLM_ALLOW_ONLINE=1`` and the
-    provider is listed in ``TELA_VLM_ALLOWED_PROVIDERS`` (default deny).
+    Local providers (Ollama and Strata on loopback/LAN hosts) are allowed by
+    the local-only route policy.  External providers are blocked unless
+    ``TELA_VLM_ALLOW_ONLINE=1`` and the provider is listed in
+    ``TELA_VLM_ALLOWED_PROVIDERS`` (default deny).
     """
 
     def __init__(self, app_state: Any, *, task: str = "review.vlm") -> None:
@@ -1176,6 +1179,15 @@ class LazyVlmRunner:
                     api_key_ref=SecretRef(key_name),
                     provider_id=provider_id,
                     vision_models=[model],
+                )
+            except ProviderError:
+                return None
+        if provider_id == "strata":
+            try:
+                return build_strata_provider(
+                    models=[model],
+                    vision_models=[model],
+                    provider_id=provider_id,
                 )
             except ProviderError:
                 return None

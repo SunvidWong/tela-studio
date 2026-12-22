@@ -21,6 +21,16 @@ Configuration (all optional; when none is set the startup probe is a no-op):
   or the single-provider ``TELA_OPENAI_COMPATIBLE_BASE_URL`` +
   ``TELA_OPENAI_COMPATIBLE_MODELS`` (+ ``_API_KEY_ENV`` / ``_PROVIDER_ID`` /
   ``_VISION_MODELS`` / ``_TIMEOUT``) shorthand.
+* Strata — local Strata LLM (gpu-host): ``TELA_STRATA_BASE_URL`` (aliases
+  ``TELA_STRATA_PROVIDER_URL`` / ``TELA_PROVIDER_STRATA_BASE_URL`` /
+  ``TELA_STRATA_URL``; default engine port ``127.0.0.1:8083`` or the newest
+  ``native-instances/*.json`` port), credential from
+  ``TELA_STRATA_API_KEY`` / ``TELA_STRATA_API_KEY_FILE`` /
+  ``TELA_STRATA_STATE_FILE`` (``serving.apiKey``) /
+  ``TELA_STRATA_INSTANCE_DIR`` (newest instance ``api_key``), model allowlist
+  ``TELA_STRATA_MODELS``, vision override ``TELA_STRATA_VISION_MODELS`` and
+  ``TELA_STRATA_PROBE_TIMEOUT`` / ``_TIMEOUT`` / ``_RETRIES`` /
+  ``_RETRY_BACKOFF``.  Registered as a local ``StrataProvider``.
 * ``TELA_PROVIDER_AUTOREGISTER=off`` disables all startup probing.
 """
 
@@ -46,6 +56,12 @@ from .ollama import (
 )
 from .openai_compatible import OpenAICompatibleProvider
 from .secrets import SecretRef
+from .strata import (
+    StrataProvider,
+    probe_strata_models,
+    read_strata_env,
+    strata_configured,
+)
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 AUTOREGISTER_ENV = "TELA_PROVIDER_AUTOREGISTER"
@@ -322,6 +338,94 @@ def _online_specs() -> list[dict[str, Any]]:
     return specs
 
 
+def _strata_plan(transport) -> list[tuple[dict[str, Any], ModelProvider | None]]:
+    configured, source = strata_configured()
+    if not configured:
+        return []
+    started = time.monotonic()
+    source = source or "env:TELA_STRATA_BASE_URL"
+    try:
+        config = read_strata_env()
+        discovered = probe_strata_models(
+            config["base_url"],
+            config["api_key"],
+            transport=transport,
+            timeout=config["probe_timeout"],
+        )
+        available = [item["id"] for item in discovered]
+        allowlist = list(config["models"])
+        if allowlist:
+            models = [name for name in allowlist if name in available]
+            if not models:
+                raise ProviderError(
+                    "configured Strata models are not available on the endpoint"
+                )
+        else:
+            models = list(available)
+            if not models:
+                raise ProviderError("no Strata models discovered")
+        vision_env = list(config["vision_models"])
+        if vision_env:
+            vision_models = [name for name in vision_env if name in models]
+        else:
+            vision_models = [
+                item["id"]
+                for item in discovered
+                if item["vision"] and item["id"] in models
+            ]
+        provider = StrataProvider(
+            models,
+            base_url=config["base_url"],
+            api_key_ref=config["api_key"],
+            provider_id="strata",
+            vision_models=vision_models,
+            timeout=config["timeout"],
+            retries=config["retries"],
+            retry_backoff=config["retry_backoff"],
+            transport=transport,
+        )
+        entry = _entry(
+            provider_id="strata",
+            kind="StrataProvider",
+            source=source,
+            started=started,
+            ok=True,
+            models=list(models),
+            vision_models=list(vision_models),
+            discovered_models=list(available),
+            api_key_source=config["api_key"].describe(),
+        )
+        return [(entry, provider)]
+    except ProviderError as exc:
+        return [
+            (
+                _entry(
+                    provider_id="strata",
+                    kind="StrataProvider",
+                    source=source,
+                    started=started,
+                    ok=False,
+                    error=str(exc),
+                ),
+                None,
+            )
+        ]
+    except Exception as exc:  # pragma: no cover - defensive
+        return [
+            (
+                _entry(
+                    provider_id="strata",
+                    kind="StrataProvider",
+                    source=source,
+                    started=started,
+                    ok=False,
+                    error=type(exc).__name__,
+                ),
+                None,
+            )
+        ]
+
+
 def _online_plan_for_spec(
     spec: dict[str, Any], transport, probe_timeout: float
 ) -> tuple[dict[str, Any], ModelProvider | None]:
@@ -476,7 +580,7 @@ def discover_providers(transport=None) -> list[tuple[dict[str, Any], ModelProvid
                 return []
     except ProviderError:
         pass
-    for builder in (_ollama_plan, _online_plans):
+    for builder in (_ollama_plan, _strata_plan, _online_plans):
         try:
             plans.extend(builder(transport))
         except Exception as exc:  # pragma: no cover - defensive
