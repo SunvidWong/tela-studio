@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -838,6 +839,7 @@ def test_external_scripting_macos_preference_candidates(tmp_path, monkeypatch):
     (prefs / "config.dat").write_text(
         "ExternalScripting = local\n", encoding="utf8"
     )
+    monkeypatch.setattr(os, "name", "posix")
     monkeypatch.setattr(sys, "platform", "darwin")
     candidates = bridge.external_scripting_config_candidates({"HOME": str(home)})
     assert prefs / "config.dat" in candidates
