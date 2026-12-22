@@ -180,7 +180,7 @@ STATIC_RESOURCES: tuple[StaticResource, ...] = (
         description=(
             "Aggregate read-only snapshot (GET /system/status): service status, disk, GPU "
             "metrics with per-process memory, C: scan history/alerts, backups and jobs with "
-            "recent renders/failures."
+            "recent renders/failures. May append one throttled GPU history sample."
         ),
         tool="get_system_status",
     ),
@@ -197,7 +197,7 @@ STATIC_RESOURCES: tuple[StaticResource, ...] = (
         title="Live GPU metrics",
         description=(
             "Live nvidia-smi GPU utilization/memory/temperature plus per-process compute "
-            "app memory (GET /system/gpu)."
+            "app memory (GET /system/gpu). May append one throttled history sample (>=10s)."
         ),
         tool="get_system_gpu",
     ),
@@ -219,7 +219,10 @@ STATIC_RESOURCES: tuple[StaticResource, ...] = (
         uri="tela://system/c-scan/history",
         name="system_c_scan_history",
         title="C: scan history and alerts",
-        description="Stored C: scan history entries with findings diff and alerts (GET /system/c-scan/history).",
+        description=(
+            "Stored C: scan history entries with findings diff and alerts "
+            "(GET /system/c-scan/history); finding paths omitted by default."
+        ),
         tool="list_c_scan_history",
     ),
     StaticResource(

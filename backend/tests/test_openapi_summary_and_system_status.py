@@ -228,3 +228,43 @@ def test_system_status_aggregates_sections_and_recent_activity(lib, monkeypatch)
     ]
     assert all(item["series_id"] == "s1" for item in scoped["jobs"]["recent_renders"])
     assert all(item["id"] != "job_s2" for item in scoped["jobs"]["recent_failures"])
+
+
+def test_system_status_does_not_hold_db_while_collecting_gpu(lib, monkeypatch):
+    """P2-5 regression: GPU/scan snapshot is collected before the DB is opened."""
+
+    monkeypatch.setattr(ops, "_find_nvidia_smi", lambda: None)
+    events: list[str] = []
+    in_snapshot = {"value": False}
+    original_status = ops.system_status
+    original_jobs = ops.system_jobs_summary
+    db = lib.app.state.db
+    original_connect = db.connect
+
+    def status_spy(*args, **kwargs):
+        in_snapshot["value"] = True
+        events.append("snapshot_start")
+        result = original_status(*args, **kwargs)
+        events.append("snapshot_end")
+        in_snapshot["value"] = False
+        return result
+
+    def jobs_spy(*args, **kwargs):
+        events.append("jobs")
+        return original_jobs(*args, **kwargs)
+
+    def connect_spy():
+        if in_snapshot["value"]:
+            events.append("db_inside_snapshot")
+        return original_connect()
+
+    monkeypatch.setattr(ops, "system_status", status_spy)
+    monkeypatch.setattr(ops, "system_jobs_summary", jobs_spy)
+    monkeypatch.setattr(db, "connect", connect_spy)
+    response = lib.client.get(BASE + "/system/status", headers=auth(lib, "reader"))
+    assert response.status_code == 200, response.text
+    assert "db_inside_snapshot" not in events
+    assert events.index("snapshot_start") < events.index("snapshot_end") < events.index("jobs")
+    body = response.json()
+    assert body["jobs"]["total"] == 0
+    assert body["status"] == "ok"

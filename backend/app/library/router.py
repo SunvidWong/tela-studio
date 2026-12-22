@@ -737,14 +737,16 @@ def system_status(
 ):
     """Aggregate read-only system/ops snapshot (disk, GPU, scans, backups, jobs)."""
 
+    # Collect disk/GPU/scan/backup sections before opening SQLite: GPU probing
+    # may spawn nvidia-smi (up to two timeouts) and must not hold a DB handle.
+    snapshot = ops.system_status(_data_root(request), state=request.app.state)
     with request.app.state.db.connect() as db:
-        return ops.system_status(
+        snapshot["jobs"] = ops.system_jobs_summary(
             db,
-            _data_root(request),
-            state=request.app.state,
             series_scope=user.series,
             recent_limit=recent_limit,
         )
+    return snapshot
 
 
 @router.get("/system/principal")

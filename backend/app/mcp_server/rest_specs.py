@@ -1560,7 +1560,8 @@ add(
     "/system/status",
     "Aggregate read-only system snapshot: service status, disk, live GPU metrics with "
     "per-process memory and history summary, C: scan baseline/history/alerts, backups, and "
-    "the job queue with recent renders and recent failures.",
+    "the job queue with recent renders and recent failures. A successful GPU probe may also "
+    "append one throttled sample to the local GPU metrics history file.",
     [
         Q(
             "recent_limit",
@@ -1584,7 +1585,9 @@ add(
     "GET",
     "/system/gpu",
     "Read-only live GPU utilization/memory/temperature (nvidia-smi) with per-process "
-    "compute-app memory; returns status=unknown instead of fabricating readings.",
+    "compute-app memory; returns status=unknown instead of fabricating readings. A successful "
+    "probe may append one throttled sample (default >=10s apart) to the local GPU metrics "
+    "history file.",
 )
 
 add(
@@ -1612,7 +1615,9 @@ add(
     "GET",
     "/system/c-scan/history",
     "Stored C: scan history entries (newest first) with findings diff vs the previous scan "
-    "and alert evaluation (threshold / new findings / scan failure).",
+    "and alert evaluation (threshold / new findings / scan failure / missing finding count). "
+    "By default (include_findings=false) finding paths are omitted from findings, diff lists "
+    "and alert samples; counts and diffs are still returned.",
     [
         Q("limit", "Entries to return (1-100, default 20).", kind="integer", minimum=1, maximum=100),
         Q("include_findings", "Include the stored findings list in each entry.", kind="boolean"),

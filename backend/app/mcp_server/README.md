@@ -306,12 +306,12 @@ header），完整參數 schema 以 `tools/list` 回傳的 JSON schema 為準；
 
 | 工具 | 對應 REST | 必填參數（其餘選填） | 寫入冪等鍵 |
 | --- | --- | --- | --- |
-| `get_system_status` | `GET /system/status` | —（可選 `recent_limit` 0–50，預設 5） | —（讀取／動作）彙總服務狀態、磁碟、GPU 即時指標（含 per-process）＋歷史摘要、C: 掃描 baseline／歷史／告警、備份與任務佇列（含 `recent_renders`／`recent_failures`） |
+| `get_system_status` | `GET /system/status` | —（可選 `recent_limit` 0–50，預設 5） | —（讀取／動作）彙總服務狀態、磁碟、GPU 即時指標（含 per-process）＋歷史摘要、C: 掃描 baseline／歷史／告警（預設不含 finding 路徑）、備份與任務佇列（含 `recent_renders`／`recent_failures`）；成功 GPU probe 可能節流 append 一筆 GPU 歷史（>=10s） |
 | `get_system_disk` | `GET /system/disk` | — | —（讀取／動作） |
-| `get_system_gpu` | `GET /system/gpu` | — | —（讀取／動作）即時 `nvidia-smi` GPU 指標＋`--query-compute-apps` per-process 顯存；無 GPU／逾時回 `status=unknown` 不偽造 |
+| `get_system_gpu` | `GET /system/gpu` | — | —（讀取／動作）即時 `nvidia-smi` GPU 指標＋`--query-compute-apps` per-process 顯存；無 GPU／逾時回 `status=unknown` 不偽造；成功 probe 可能節流 append 一筆 GPU 歷史（`TELA_GPU_HISTORY_MIN_INTERVAL_SEC` 預設 10s） |
 | `get_gpu_history` | `GET /system/gpu/history` | —（可選 `hours` 0.05–720、`limit` 1–5000、`gpu_index` 0–64） | —（讀取／動作）GPU 取樣時間序列＋每卡／每 process 摘要 |
 | `get_c_scan_status` | `GET /system/c-scan` | — | —（讀取／動作）只讀 baseline／allowlist 摘要，永不執行掃描 |
-| `list_c_scan_history` | `GET /system/c-scan/history` | —（可選 `limit` 1–100、`include_findings`、`alerts_only`） | —（讀取／動作）掃描歷史（新到舊）＋與上次的 finding diff＋告警評估 |
+| `list_c_scan_history` | `GET /system/c-scan/history` | —（可選 `limit` 1–100、`include_findings`、`alerts_only`） | —（讀取／動作）掃描歷史（新到舊）＋與上次的 finding diff＋告警評估；`include_findings=false`（預設）不含 findings 明細與 diff／告警範例路徑（只回 counts） |
 | `get_system_backups` | `GET /system/backups` | — | —（讀取／動作） |
 | `get_openapi_summary` | `GET /system/openapi-summary` | — | —（讀取／動作）OpenAPI paths／operations 計數、分組、tags、schema digest |
 
@@ -346,7 +346,7 @@ MCP protocol error（不洩漏 token／`Bearer ...`），未知 URI 回 `-32602`
 | `tela://system/gpu` | `GET /system/gpu`（`get_system_gpu`） | GPU 即時指標與 per-process 顯存 |
 | `tela://system/gpu/history` | `GET /system/gpu/history`（`get_gpu_history`） | GPU 指標歷史（保留視窗） |
 | `tela://system/c-scan` | `GET /system/c-scan`（`get_c_scan_status`） | C: 掃描 baseline／allowlist 摘要 |
-| `tela://system/c-scan/history` | `GET /system/c-scan/history`（`list_c_scan_history`） | C: 掃描歷史、diff 與告警 |
+| `tela://system/c-scan/history` | `GET /system/c-scan/history`（`list_c_scan_history`） | C: 掃描歷史、diff 與告警（預設不含 finding 路徑） |
 | `tela://system/backups` | `GET /system/backups`（`get_system_backups`） | 備份回執摘要 |
 | `tela://openapi/summary` | `GET /system/openapi-summary`（`get_openapi_summary`） | OpenAPI 摘要 |
 
@@ -528,6 +528,7 @@ resources／prompts 測試）；完整 backend pytest 結果見 `docs/IMPLEMENTA
 
 ## 7. 已知限制與主線整合點
 
+- **系統狀態工具是唯讀 REST GET，但 GPU 歷史有節流寫入副作用**：`get_system_gpu`／`get_system_status` 成功 probe 時可能 append 一筆 GPU 歷史（同一 `data_root` 至少間隔 `TELA_GPU_HISTORY_MIN_INTERVAL_SEC` 預設 10s，檔案 2 MiB 位元組上限＋75% 低水位壓縮）；`list_c_scan_history` 的 `include_findings=false`（預設）不含 finding 路徑（diff 只回 counts、`paths_omitted`）；JSONL 歷史為單一 process 寫入假設（多 uvicorn worker 不支援）。
 - **未新增／不存在的 REST 端點**（依 `SunvidWong/w2-integration` 為準）：
   - `lipsync`（`POST /audio/lipsync` 目前固定回 501 `lipsync_planned`，P1）未暴露成工具。
   - `POST /api-keys`、`GET /agents/connections`、`GET /assets/{id}`（admin／二進位）、`POST /webhooks`、

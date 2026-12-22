@@ -181,7 +181,9 @@ def test_c_scan_history_alerts_diff_events_and_receipt(lib, monkeypatch):
     diff = entry["diff"]
     assert diff["first_scan"] is True and diff["baseline"] is True
     assert diff["new_findings"] == [] and diff["resolved_findings"] == []
+    assert diff["paths_omitted"] is True
     assert diff["findings_delta"] is None
+    assert body["paths_included"] is False
     assert body["latest"]["run_id"] == first["run_id"]
     assert body["latest_diff"]["first_scan"] is True
     assert [alert["code"] for alert in body["latest_alerts"]] == [
@@ -236,8 +238,8 @@ def test_c_scan_history_alerts_diff_events_and_receipt(lib, monkeypatch):
     assert diff["first_scan"] is False and diff["baseline"] is False
     assert diff["complete"] is True
     assert diff["findings_delta"] == 1
-    assert diff["new_findings"] == ["C:\\a\\four.txt", "C:\\a\\three.txt"]
-    assert diff["resolved_findings"] == ["C:\\a\\two.txt"]
+    assert diff["new_findings"] == [] and diff["resolved_findings"] == []
+    assert diff["paths_omitted"] is True
     assert diff["new_findings_count"] == 2
     assert diff["resolved_findings_count"] == 1
     assert diff["retained_findings_count"] == 1
@@ -247,6 +249,25 @@ def test_c_scan_history_alerts_diff_events_and_receipt(lib, monkeypatch):
     new_alert = entries["latest_alerts"][1]
     assert new_alert["code"] == "new_findings"
     assert new_alert["details"]["count"] == 2
+    assert "sample" not in new_alert["details"]
+    assert new_alert["details"]["sample_omitted"] is True
+    # Without include_findings, no finding path leaks anywhere in the payload.
+    assert "C:\\a\\" not in json.dumps(entries)
+    # include_findings=true exposes the stored paths and diff path lists.
+    with_paths = lib.client.get(
+        BASE + "/system/c-scan/history",
+        params={"include_findings": "true"},
+        headers=auth(lib, "reader"),
+    ).json()
+    assert with_paths["paths_included"] is True
+    diff_paths = with_paths["latest_diff"]
+    assert diff_paths["new_findings"] == ["C:\\a\\four.txt", "C:\\a\\three.txt"]
+    assert diff_paths["resolved_findings"] == ["C:\\a\\two.txt"]
+    assert diff_paths["paths_omitted"] is False
+    assert with_paths["latest_alerts"][1]["details"]["sample"] == [
+        "C:\\a\\four.txt",
+        "C:\\a\\three.txt",
+    ]
     assert len(events_of(lib, "ops.c_scan.alert")) == 2
 
 
@@ -358,6 +379,8 @@ def test_c_scan_history_preview_limits_and_scope(lib):
     ).json()
     assert status["c_scan_history"]["status"] == "available"
     assert status["c_scan_history"]["latest"]["run_id"] == second["run_id"]
+    assert status["c_scan_history"]["latest_diff"]["paths_omitted"] is True
+    assert "C:\\a\\" not in json.dumps(status)
 
 
 def test_c_scan_history_retention_and_byte_cap(tmp_path, monkeypatch):
@@ -414,3 +437,86 @@ def test_c_scan_history_retention_and_byte_cap(tmp_path, monkeypatch):
     body = ops.c_scan_history(root, limit=5)
     assert body["status"] == "available"
     assert body["entries"][0]["run_id"] == "big-3"
+
+
+def test_parse_c_scan_output_prefers_machine_result_json():
+    stdout = (
+        "Tela Studio M0：zero-c-scan\n"
+        "  Since    : 2026-12-21 00:00:00  (上次 baseline)\n"
+        "  Mode     : MONITOR（自上次 baseline）\n"
+        "Scan: 1 dirs, 2 files, 0 errors, elapsed=0.1s\n"
+        "--- 掃描視窗內檔案（前 100 筆，依時間新到舊）---\n"
+        "  2026-12-22 08:00:00           10  C:\\a\\x.txt\n"
+        'RESULT_JSON: {"verdict":"FOUND","recent":7,"dirs_scanned":123,'
+        '"files_scanned":456,"errors":1,"elapsed_sec":2.5,"baseline_updated":true,'
+        '"mode":"MONITOR","since":"2026-12-21 00:00:00",'
+        '"scanned_at":"2026-12-22 00:00:00","max_list":50,"truncated":true}\n'
+        "VERDICT: FOUND — 1 個檔案\n"
+    )
+    parsed = ops.parse_c_scan_output(stdout)
+    assert parsed["verdict"] == "found"
+    # RESULT_JSON wins over the human-readable fragment.
+    assert parsed["findings_count"] == 7
+    assert parsed["dirs_scanned"] == 123
+    assert parsed["files_scanned"] == 456
+    assert parsed["errors"] == 1
+    assert parsed["elapsed_sec"] == 2.5
+    assert parsed["baseline_updated"] is True
+    assert parsed["mode"] == "MONITOR"
+    assert parsed["since"] == "2026-12-21 00:00:00"
+    assert parsed["scanned_at"] == "2026-12-22 00:00:00"
+    assert [item["path"] for item in parsed["findings"]] == ["C:\\a\\x.txt"]
+
+    # An invalid RESULT_JSON line is ignored and text parsing is used.
+    fallback = ops.parse_c_scan_output(
+        "RESULT_JSON: {not json}\nVERDICT: FOUND — 3 個檔案\n"
+    )
+    assert fallback["verdict"] == "found"
+    assert fallback["findings_count"] == 3
+
+
+def test_c_scan_info_only_errors_do_not_emit_event(lib):
+    stdout = (
+        "Scan: 5 dirs, 10 files, 2 errors, elapsed=1.0s\n"
+        "VERDICT: CLEAN — 沒有新檔\n"
+    )
+    done = _run_scan(lib, _result(returncode=0, stdout=stdout))
+    assert done["outcome"] == "clean"
+    assert done["c_scan_history"]["alert"] is False
+    assert done["c_scan_history"]["alerts"] == ["scan_errors"]
+    body = lib.client.get(
+        BASE + "/system/c-scan/history", headers=auth(lib, "reader")
+    ).json()
+    entry = body["entries"][0]
+    assert entry["alert"] is False
+    assert [alert["code"] for alert in entry["alerts"]] == ["scan_errors"]
+    assert entry["alerts"][0]["severity"] == "info"
+    assert body["alert_entries"] == 0
+    # info-only alerts must not emit ops.c_scan.alert events.
+    assert events_of(lib, "ops.c_scan.alert") == []
+    filtered = lib.client.get(
+        BASE + "/system/c-scan/history",
+        params={"alerts_only": "true"},
+        headers=auth(lib, "reader"),
+    ).json()
+    assert filtered["count"] == 0 and filtered["entries"] == []
+
+
+def test_c_scan_missing_finding_count_warns_and_emits_event(lib):
+    done = _run_scan(lib, _result(returncode=2, stdout="VERDICT: FOUND — gibberish\n"))
+    assert done["c_scan"]["verdict"] == "found"
+    assert done["c_scan"]["findings_count"] is None
+    assert done["c_scan_history"]["alert"] is True
+    assert done["c_scan_history"]["alerts"] == ["findings_count_missing"]
+    body = lib.client.get(
+        BASE + "/system/c-scan/history", headers=auth(lib, "reader")
+    ).json()
+    entry = body["entries"][0]
+    assert entry["alert"] is True
+    assert [alert["code"] for alert in entry["alerts"]] == [
+        "findings_count_missing"
+    ]
+    assert entry["alerts"][0]["severity"] == "warning"
+    events = events_of(lib, "ops.c_scan.alert")
+    assert len(events) == 1
+    assert events[0]["payload"]["alerts"][0]["code"] == "findings_count_missing"

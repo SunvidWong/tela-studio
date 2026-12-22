@@ -27,6 +27,8 @@ from .training import include_training_router
 
 DEFAULT_EVENT_CLEANUP_INTERVAL_SEC = 3600.0
 DEFAULT_GPU_HISTORY_INTERVAL_SEC = 0.0
+MIN_GPU_HISTORY_INTERVAL_SEC = 10.0
+MAX_GPU_HISTORY_INTERVAL_SEC = 3600.0
 logger = logging.getLogger("tela.events")
 
 
@@ -186,6 +188,11 @@ def create_app(settings: Settings | None = None):
             DEFAULT_GPU_HISTORY_INTERVAL_SEC,
             minimum=0.0,
         )
+        if gpu_history_interval > 0:
+            gpu_history_interval = min(
+                MAX_GPU_HISTORY_INTERVAL_SEC,
+                max(MIN_GPU_HISTORY_INTERVAL_SEC, gpu_history_interval),
+            )
         app.state.gpu_history_interval = gpu_history_interval
         app.state.gpu_history_task = None
         try:

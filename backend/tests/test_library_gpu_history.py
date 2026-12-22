@@ -13,6 +13,7 @@ from test_library_support import (
     lib,  # noqa: F401 (pytest fixture)
 )
 
+from app import main as main_module
 from app.core.config import Settings
 from app.library import ops
 from app.main import create_app
@@ -61,6 +62,7 @@ class FakeGpu:
 def _gpu_env(monkeypatch):
     ops.clear_gpu_metrics_cache()
     monkeypatch.setenv("TELA_GPU_METRICS_TTL", "0")
+    monkeypatch.setenv("TELA_GPU_HISTORY_MIN_INTERVAL_SEC", "0")
     yield
     ops.clear_gpu_metrics_cache()
 
@@ -317,6 +319,69 @@ def test_gpu_history_compaction_keeps_bounded_file(tmp_path, monkeypatch):
     assert ops.record_gpu_sample(root, {"status": "unknown"}) is None
 
 
+def test_gpu_history_byte_cap_enforced_with_hysteresis(tmp_path, monkeypatch):
+    """P1-1 regression: 2 MiB cap is enforced by bytes and not rewritten per append."""
+
+    root = tmp_path / "gpu-bytes"
+    root.mkdir()
+    monkeypatch.setenv("TELA_GPU_HISTORY_MIN_INTERVAL_SEC", "0")
+    sample = _sample(time.time())
+    sample["processes"] = [
+        {
+            "pid": index,
+            "process_name": (
+                rf"C:\Program Files\Very Long Application Name\app{index}.exe"
+            ),
+            "used_memory_mb": 100.0 + index,
+        }
+        for index in range(ops.MAX_GPU_HISTORY_PROCESSES)
+    ]
+    rewrites: list[int] = []
+    original_write = ops._write_jsonl_atomic
+
+    def counting_write(path, entries):
+        rewrites.append(len(entries))
+        original_write(path, entries)
+
+    monkeypatch.setattr(ops, "_write_jsonl_atomic", counting_write)
+    base = time.time() - 1000.0
+    for index in range(400):
+        assert (
+            ops.record_gpu_sample(root, sample, now=base + index) is not None
+        )
+    path = root / "logs" / "gpu-metrics-history.jsonl"
+    size = path.stat().st_size
+    assert size <= ops.MAX_GPU_HISTORY_BYTES
+    # The cap actually shrinks the file (no permanent "always >2 MiB" state);
+    # between compactions the file lives in (75%, 100%] of the cap.
+    assert size > int(ops.MAX_GPU_HISTORY_BYTES * ops.GPU_HISTORY_COMPACT_RATIO) - 16 * 1024
+    lines = [line for line in path.read_text(encoding="utf8").splitlines() if line.strip()]
+    assert 0 < len(lines) < 400
+    assert json.loads(lines[-1])["epoch"] == round(base + 399, 3)
+    # Compactions are amortized by the 75% low-water target, not per append.
+    assert 1 <= len(rewrites) <= 12
+
+
+def test_gpu_history_min_interval_throttles_writes(tmp_path, monkeypatch):
+    root = tmp_path / "gpu-throttle"
+    root.mkdir()
+    monkeypatch.setenv("TELA_GPU_HISTORY_MIN_INTERVAL_SEC", "10")
+    base = time.time() - 100.0
+    assert ops.record_gpu_sample(root, _sample(base), now=base) is not None
+    assert ops.record_gpu_sample(root, _sample(base + 5), now=base + 5) is None
+    assert ops.record_gpu_sample(root, _sample(base + 9.9), now=base + 9.9) is None
+    assert ops.record_gpu_sample(root, _sample(base + 10.1), now=base + 10.1) is not None
+    body = ops.gpu_history(root)
+    assert body["count"] == 2
+    # 0 (or non-numeric) disables the throttle.
+    monkeypatch.setenv("TELA_GPU_HISTORY_MIN_INTERVAL_SEC", "0")
+    assert ops.record_gpu_sample(root, _sample(base + 10.2), now=base + 10.2) is not None
+    monkeypatch.setenv("TELA_GPU_HISTORY_MIN_INTERVAL_SEC", "bad")
+    assert ops._gpu_history_min_interval() == ops.DEFAULT_GPU_HISTORY_MIN_INTERVAL_SEC
+    monkeypatch.setenv("TELA_GPU_HISTORY_MIN_INTERVAL_SEC", "999999")
+    assert ops._gpu_history_min_interval() == ops.MAX_GPU_HISTORY_MIN_INTERVAL_SEC
+
+
 def test_gpu_history_env_clamps_and_unknown_not_recorded(lib, monkeypatch):
     monkeypatch.setenv("TELA_GPU_HISTORY_RETENTION_HOURS", "not-a-number")
     monkeypatch.setenv("TELA_GPU_HISTORY_MAX_SAMPLES", "-5")
@@ -343,6 +408,7 @@ def test_lifespan_gpu_history_sampler_records_and_stops(tmp_path, monkeypatch):
     ops.clear_gpu_metrics_cache()
     monkeypatch.setenv("TELA_GPU_METRICS_TTL", "0")
     monkeypatch.setenv("TELA_GPU_HISTORY_INTERVAL_SEC", "0.05")
+    monkeypatch.setattr(main_module, "MIN_GPU_HISTORY_INTERVAL_SEC", 0.02)
     fake = FakeGpu()
     monkeypatch.setattr(ops.shutil, "which", lambda name: "/usr/bin/nvidia-smi")
     monkeypatch.setattr(ops.subprocess, "run", fake)
@@ -364,3 +430,30 @@ def test_lifespan_gpu_history_sampler_records_and_stops(tmp_path, monkeypatch):
     # Shutdown cancelled the sampler task cleanly.
     assert app.state.gpu_history_task is None
     ops.clear_gpu_metrics_cache()
+
+
+def test_lifespan_gpu_history_interval_has_minimum_and_maximum(tmp_path, monkeypatch):
+    monkeypatch.setenv("TELA_GPU_METRICS_TTL", "0")
+    monkeypatch.setenv("TELA_GPU_HISTORY_INTERVAL_SEC", "0.01")
+    app = create_app(Settings(data_root=tmp_path / "interval-min"))
+    with TestClient(app) as client:
+        assert app.state.gpu_history_interval == main_module.MIN_GPU_HISTORY_INTERVAL_SEC
+        assert app.state.gpu_history_interval == 10.0
+        assert app.state.gpu_history_task is not None
+        assert client.get("/api/v1/health").status_code == 200
+    assert app.state.gpu_history_task is None
+
+    monkeypatch.setenv("TELA_GPU_HISTORY_INTERVAL_SEC", "999999")
+    app_max = create_app(Settings(data_root=tmp_path / "interval-max"))
+    with TestClient(app_max) as client:
+        assert app_max.state.gpu_history_interval == main_module.MAX_GPU_HISTORY_INTERVAL_SEC
+        assert app_max.state.gpu_history_interval == 3600.0
+        assert client.get("/api/v1/health").status_code == 200
+    assert app_max.state.gpu_history_task is None
+
+    monkeypatch.setenv("TELA_GPU_HISTORY_INTERVAL_SEC", "0")
+    app_off = create_app(Settings(data_root=tmp_path / "interval-off"))
+    with TestClient(app_off) as client:
+        assert app_off.state.gpu_history_interval == 0.0
+        assert app_off.state.gpu_history_task is None
+        assert client.get("/api/v1/health").status_code == 200

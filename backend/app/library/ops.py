@@ -87,6 +87,7 @@ MAX_GPU_PROCESSES = 128
 GPU_HISTORY_FILE = "logs/gpu-metrics-history.jsonl"
 GPU_HISTORY_RETENTION_ENV = "TELA_GPU_HISTORY_RETENTION_HOURS"
 GPU_HISTORY_MAX_SAMPLES_ENV = "TELA_GPU_HISTORY_MAX_SAMPLES"
+GPU_HISTORY_MIN_INTERVAL_ENV = "TELA_GPU_HISTORY_MIN_INTERVAL_SEC"
 DEFAULT_GPU_HISTORY_RETENTION_HOURS = 24.0
 MIN_GPU_HISTORY_RETENTION_HOURS = 0.05
 MAX_GPU_HISTORY_RETENTION_HOURS = 720.0
@@ -94,6 +95,9 @@ DEFAULT_GPU_HISTORY_MAX_SAMPLES = 5000
 MAX_GPU_HISTORY_MAX_SAMPLES = 50000
 MAX_GPU_HISTORY_LIMIT = 5000
 MAX_GPU_HISTORY_BYTES = 2 * 1024 * 1024
+GPU_HISTORY_COMPACT_RATIO = 0.75
+DEFAULT_GPU_HISTORY_MIN_INTERVAL_SEC = 10.0
+MAX_GPU_HISTORY_MIN_INTERVAL_SEC = 3600.0
 MAX_GPU_HISTORY_PROCESSES = 64
 CSCAN_HISTORY_FILE = "logs/c-scan-history.jsonl"
 MAX_CSCAN_HISTORY_ENTRIES = 200
@@ -114,6 +118,7 @@ MAX_GPU_LEASE_TTL = 3600
 _GPU_CACHE: dict[str, Any] = {}
 _GPU_CACHE_LOCK = threading.Lock()
 _GPU_HISTORY_LOCK = threading.Lock()
+_GPU_HISTORY_LAST: dict[str, float] = {}
 _CSCAN_HISTORY_LOCK = threading.Lock()
 
 
@@ -1171,6 +1176,15 @@ def _gpu_history_settings() -> tuple[float, int]:
     return retention, max_samples
 
 
+def _gpu_history_min_interval() -> float:
+    return _env_float_clamped(
+        GPU_HISTORY_MIN_INTERVAL_ENV,
+        DEFAULT_GPU_HISTORY_MIN_INTERVAL_SEC,
+        0.0,
+        MAX_GPU_HISTORY_MIN_INTERVAL_SEC,
+    )
+
+
 def _history_file_path(
     root: Path, relative: str, field: str, *, create: bool = True
 ) -> Path:
@@ -1263,19 +1277,36 @@ def record_gpu_sample(
     *,
     now: float | None = None,
 ) -> dict[str, Any] | None:
-    """Append one successful GPU probe to the bounded JSONL history file."""
+    """Append one successful GPU probe to the bounded JSONL history file.
+
+    Writes are throttled to ``TELA_GPU_HISTORY_MIN_INTERVAL_SEC`` (default 10s,
+    ``0`` disables) so `/system/gpu` polling cannot flood the history.  When the
+    file exceeds ``MAX_GPU_HISTORY_BYTES`` it is compacted by retention window,
+    max samples and **bytes** (down to ``GPU_HISTORY_COMPACT_RATIO`` of the cap
+    so the next appends do not re-trigger a full rewrite every time).
+    """
 
     if not isinstance(result, dict) or result.get("status") != "available":
         return None
     root = Path(data_root).resolve()
     epoch = time.time() if now is None else float(now)
     retention_hours, max_samples = _gpu_history_settings()
+    min_interval = _gpu_history_min_interval()
     sample = _gpu_sample_from_result(result, epoch=epoch)
     cutoff = epoch - retention_hours * 3600.0
     with _GPU_HISTORY_LOCK:
         path = _history_file_path(root, GPU_HISTORY_FILE, "gpu_history")
+        key = str(path)
+        last_epoch = _GPU_HISTORY_LAST.get(key)
+        if (
+            min_interval > 0
+            and last_epoch is not None
+            and 0 <= epoch - last_epoch < min_interval
+        ):
+            return None
         with path.open("a", encoding="utf8") as handle:
             handle.write(json.dumps(sample, ensure_ascii=False, separators=(",", ":")) + "\n")
+        _GPU_HISTORY_LAST[key] = epoch
         try:
             too_big = path.stat().st_size > MAX_GPU_HISTORY_BYTES
         except OSError:
@@ -1292,6 +1323,19 @@ def record_gpu_sample(
                 kept = kept[-max_samples:]
             if not kept:
                 kept = [sample]
+            # Enforce the byte cap with hysteresis: drop the oldest samples
+            # until the file is at most 75% of MAX_GPU_HISTORY_BYTES so the
+            # next several appends stay under the cap without a rewrite.
+            target_bytes = max(1, int(MAX_GPU_HISTORY_BYTES * GPU_HISTORY_COMPACT_RATIO))
+            lines = [
+                json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+                for entry in kept
+            ]
+            total_bytes = sum(len(line.encode("utf8")) + 1 for line in lines)
+            while len(kept) > 1 and total_bytes > target_bytes:
+                dropped = lines.pop(0)
+                kept.pop(0)
+                total_bytes -= len(dropped.encode("utf8")) + 1
             _write_jsonl_atomic(path, kept)
     return sample
 
@@ -1863,6 +1907,17 @@ def parse_c_scan_output(stdout: str) -> dict[str, Any]:
         "baseline_updated": False,
     }
     text = stdout or ""
+    machine: dict[str, Any] = {}
+    for raw_line in text.splitlines():
+        stripped_line = raw_line.strip()
+        if stripped_line.startswith("RESULT_JSON:"):
+            try:
+                doc = json.loads(stripped_line[len("RESULT_JSON:") :].strip())
+            except ValueError:
+                doc = None
+            if isinstance(doc, dict):
+                machine = doc
+            break
     scan_match = _CSCAN_SCAN_RE.search(text)
     if scan_match:
         parsed["dirs_scanned"] = _parse_int_text(scan_match.group(1))
@@ -1922,6 +1977,28 @@ def parse_c_scan_output(stdout: str) -> dict[str, Any]:
                 continue
         if "baseline 已更新" in stripped:
             parsed["baseline_updated"] = True
+    if machine:
+        verdict = machine.get("verdict")
+        if isinstance(verdict, str) and verdict.strip():
+            parsed["verdict"] = verdict.strip().lower()
+        for key in ("dirs_scanned", "files_scanned", "errors"):
+            value = machine.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                parsed[key] = value
+        for key in ("findings_count", "recent"):
+            value = machine.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                parsed["findings_count"] = value
+                break
+        elapsed_machine = _safe_number(machine.get("elapsed_sec"))
+        if elapsed_machine is not None:
+            parsed["elapsed_sec"] = elapsed_machine
+        if isinstance(machine.get("baseline_updated"), bool):
+            parsed["baseline_updated"] = machine["baseline_updated"]
+        for key, limit in (("mode", 120), ("since", 160), ("scanned_at", 80)):
+            value = machine.get(key)
+            if isinstance(value, str) and value.strip():
+                parsed[key] = value.strip()[:limit]
     if len(finding_rows) > MAX_CSCAN_HISTORY_FINDINGS:
         parsed["findings_truncated"] = True
         finding_rows = finding_rows[:MAX_CSCAN_HISTORY_FINDINGS]
@@ -2044,6 +2121,21 @@ def _cscan_alerts(entry: dict[str, Any], diff: dict[str, Any]) -> list[dict[str,
                     "details": {"findings_count": count, "threshold": threshold},
                 }
             )
+        if entry.get("verdict") == "found" and count is None:
+            alerts.append(
+                {
+                    "code": "findings_count_missing",
+                    "severity": "warning",
+                    "message": (
+                        "C: scan verdict was FOUND but no finding count could be "
+                        "parsed (script output format changed?)"
+                    ),
+                    "details": {
+                        "verdict": entry.get("verdict"),
+                        "verdict_line": entry.get("verdict_line"),
+                    },
+                }
+            )
         if alert_on_new and not diff.get("baseline") and diff.get("new_findings_count", 0) > 0:
             alerts.append(
                 {
@@ -2151,6 +2243,41 @@ def record_c_scan_result(
     return entry
 
 
+def _cscan_public_view(
+    item: dict[str, Any], *, include_findings: bool
+) -> dict[str, Any]:
+    """Sanitize one history entry; without ``include_findings`` omit paths."""
+
+    view = scrub(copy.deepcopy(item))
+    if include_findings:
+        view["findings_included"] = True
+        diff = view.get("diff")
+        if isinstance(diff, dict):
+            diff["paths_omitted"] = False
+        return view
+    view.pop("findings", None)
+    view["findings_included"] = False
+    diff = view.get("diff")
+    if isinstance(diff, dict):
+        diff["new_findings"] = []
+        diff["resolved_findings"] = []
+        diff["paths_omitted"] = True
+    alerts = view.get("alerts")
+    if isinstance(alerts, list):
+        for alert in alerts:
+            if not isinstance(alert, dict):
+                continue
+            details = alert.get("details")
+            if not isinstance(details, dict):
+                continue
+            if "sample" in details:
+                details.pop("sample", None)
+                details["sample_omitted"] = True
+            for key in ("new_findings", "resolved_findings", "paths"):
+                details.pop(key, None)
+    return view
+
+
 def c_scan_history(
     data_root: Path | str,
     *,
@@ -2177,6 +2304,7 @@ def c_scan_history(
             "alert_on_new_findings": alert_on_new,
         },
         "include_findings": bool(include_findings),
+        "paths_included": bool(include_findings),
         "alerts_only": bool(alerts_only),
         "checked_at": now_iso(),
     }
@@ -2196,15 +2324,10 @@ def c_scan_history(
     alert_entries = sum(1 for item in entries if item.get("alert"))
     filtered = [item for item in entries if item.get("alert")] if alerts_only else entries
     selected = filtered[:limit]
-    output: list[dict[str, Any]] = []
-    for item in selected:
-        view = scrub(copy.deepcopy(item))
-        if not include_findings:
-            view.pop("findings", None)
-            view["findings_included"] = False
-        else:
-            view["findings_included"] = True
-        output.append(view)
+    output = [
+        _cscan_public_view(item, include_findings=include_findings)
+        for item in selected
+    ]
     base.update(
         {
             "status": "available",
@@ -2215,9 +2338,9 @@ def c_scan_history(
             "latest": output[0] if output else None,
         }
     )
-    latest_full = entries[0]
-    base["latest_diff"] = copy.deepcopy(latest_full.get("diff"))
-    base["latest_alerts"] = copy.deepcopy(latest_full.get("alerts") or [])
+    latest_view = _cscan_public_view(entries[0], include_findings=include_findings)
+    base["latest_diff"] = latest_view.get("diff")
+    base["latest_alerts"] = latest_view.get("alerts") or []
     return base
 
 
@@ -2242,13 +2365,17 @@ def _job_view(row) -> dict[str, Any]:
     }
 
 
-def _system_jobs_summary(
+def system_jobs_summary(
     db,
     *,
     series_scope: str | None = None,
     recent_limit: int = 5,
 ) -> dict[str, Any]:
-    """Job queue counts plus recent render/failure slices (series scoped)."""
+    """Job queue counts plus recent render/failure slices (series scoped).
+
+    Uses aggregate SQL (``GROUP BY status`` + two indexed-order ``LIMIT``
+    queries) instead of loading every job row into Python.
+    """
 
     empty = {
         "total": 0,
@@ -2259,37 +2386,46 @@ def _system_jobs_summary(
     }
     if db is None:
         return empty
+    limit = max(0, int(recent_limit))
     try:
         if not repository.table_exists(db, "job"):
             return empty
-        rows = db.execute(
-            "SELECT id,series_id,type,target,priority,status,retry_count,error,"
-            "created_at,started_at,finished_at FROM job WHERE "
-            "(? IS NULL OR series_id IN (SELECT value FROM json_each(?))) "
-            "ORDER BY COALESCE(finished_at, started_at, created_at) DESC, id DESC",
-            (series_scope, series_scope),
+        where = "(? IS NULL OR series_id IN (SELECT value FROM json_each(?)))"
+        params: tuple[Any, ...] = (series_scope, series_scope)
+        count_rows = db.execute(
+            f"SELECT COALESCE(status,'unknown') AS status, COUNT(*) AS n FROM job "
+            f"WHERE {where} GROUP BY COALESCE(status,'unknown')",
+            params,
         ).fetchall()
+        by_status = {str(row["status"]): int(row["n"]) for row in count_rows}
+        renders: list[dict[str, Any]] = []
+        failures: list[dict[str, Any]] = []
+        if limit > 0:
+            columns = (
+                "id,series_id,type,target,priority,status,retry_count,error,"
+                "created_at,started_at,finished_at"
+            )
+            order = "ORDER BY COALESCE(finished_at, started_at, created_at) DESC, id DESC"
+            render_rows = db.execute(
+                f"SELECT {columns} FROM job WHERE {where} "
+                f"AND lower(COALESCE(type,'')) LIKE 'render%' {order} LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+            renders = [_job_view(row) for row in render_rows]
+            placeholders = ",".join("?" for _ in _FAILED_JOB_STATES)
+            failure_rows = db.execute(
+                f"SELECT {columns} FROM job WHERE {where} "
+                f"AND COALESCE(status,'') IN ({placeholders}) {order} LIMIT ?",
+                (*params, *_FAILED_JOB_STATES, limit),
+            ).fetchall()
+            failures = [_job_view(row) for row in failure_rows]
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("failed to read job summary: %s", exc)
         return empty
-    by_status: dict[str, int] = {}
-    active = 0
-    renders: list[dict[str, Any]] = []
-    failures: list[dict[str, Any]] = []
-    limit = max(0, int(recent_limit))
-    for row in rows:
-        data = dict(row)
-        status = str(data.get("status") or "unknown")
-        by_status[status] = by_status.get(status, 0) + 1
-        if status in _ACTIVE_JOB_STATES:
-            active += 1
-        job_type = str(data.get("type") or "").lower()
-        if len(renders) < limit and (job_type == "render" or job_type.startswith("render")):
-            renders.append(_job_view(row))
-        if len(failures) < limit and status in _FAILED_JOB_STATES:
-            failures.append(_job_view(row))
+    total = sum(by_status.values())
+    active = sum(by_status.get(state, 0) for state in _ACTIVE_JOB_STATES)
     return {
-        "total": len(rows),
+        "total": total,
         "by_status": by_status,
         "active": active,
         "recent_renders": renders,
@@ -2298,14 +2434,16 @@ def _system_jobs_summary(
 
 
 def system_status(
-    db,
     data_root: Path | str,
     *,
     state=None,
-    series_scope: str | None = None,
-    recent_limit: int = 5,
 ) -> dict[str, Any]:
-    """Aggregate read-only system/ops snapshot for dashboards and MCP clients."""
+    """Aggregate read-only system/ops snapshot (no DB access, no open connection).
+
+    Disk/GPU/C: scan/backups collection can spawn ``nvidia-smi`` (up to two
+    timeouts); callers add the DB-backed ``jobs`` section afterwards with
+    :func:`system_jobs_summary` so no SQLite connection is held while probing.
+    """
 
     root = Path(data_root).resolve()
     disk = disk_usage(root, state=state)
@@ -2359,9 +2497,13 @@ def system_status(
             "latest": backup_entries[0] if backup_entries else None,
             "names": [item.get("name") for item in backup_entries[:10]],
         },
-        "jobs": _system_jobs_summary(
-            db, series_scope=series_scope, recent_limit=recent_limit
-        ),
+        "jobs": {
+            "total": 0,
+            "by_status": {},
+            "active": 0,
+            "recent_renders": [],
+            "recent_failures": [],
+        },
     }
 
 
@@ -2371,7 +2513,11 @@ def _emit_c_scan_alert_event(state, entry: dict[str, Any]) -> None:
     db = getattr(state, "db", None) if state is not None else None
     if db is None:
         return
-    alerts = entry.get("alerts") or []
+    alerts = [
+        alert
+        for alert in entry.get("alerts") or []
+        if alert.get("severity") in ("warning", "error", "critical")
+    ]
     if not alerts:
         return
     payload = {
@@ -2473,7 +2619,7 @@ def _execute_ops_run(
                         alert.get("code") for alert in entry.get("alerts") or []
                     ],
                 }
-                if entry.get("alerts"):
+                if entry.get("alert"):
                     try:
                         _emit_c_scan_alert_event(state, entry)
                     except Exception as exc:  # pragma: no cover - defensive

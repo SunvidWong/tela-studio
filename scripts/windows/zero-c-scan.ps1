@@ -287,6 +287,7 @@ if ($allRecent.Count -gt 0) {
 
 # 更新 baseline
 $baselineNote = ''
+$baselineUpdated = $false
 if (-not $NoBaselineUpdate) {
     try {
         if (-not (Test-Path -LiteralPath $configDir)) { New-Item -ItemType Directory -Force -Path $configDir | Out-Null }
@@ -299,12 +300,37 @@ if (-not $NoBaselineUpdate) {
             last_recent_count = $totalRecent
         }
         $obj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $baselineFile -Encoding UTF8
+        $baselineUpdated = $true
         $baselineNote = ("baseline 已更新: {0}" -f $baselineFile)
     }
     catch {
         $baselineNote = ("[WARN] baseline 寫入失敗: {0}" -f $_.Exception.Message)
     }
 }
+
+# 機器可讀摘要（後端 parse_c_scan_output 優先解析；不影響人可讀輸出）
+$verdictCode = 'CLEAN'
+if ($Baseline) { $verdictCode = 'BASELINE_RECORDED' }
+elseif ($totalRecent -gt 0) { $verdictCode = 'FOUND' }
+$modeCode = 'SCAN'
+if ($Baseline) { $modeCode = 'BASELINE' }
+elseif ($NoBaselineUpdate) { $modeCode = 'NO-BASELINE-UPDATE' }
+elseif ($baselineUsed) { $modeCode = 'MONITOR' }
+$resultJson = [ordered]@{
+    verdict          = $verdictCode
+    recent           = $totalRecent
+    dirs_scanned     = $totalDirs
+    files_scanned    = $totalFiles
+    errors           = $totalErrors
+    elapsed_sec      = [math]::Round($sw.Elapsed.TotalSeconds, 3)
+    baseline_updated = $baselineUpdated
+    mode             = $modeCode
+    since            = $since.ToString('yyyy-MM-dd HH:mm:ss')
+    scanned_at       = $now.ToString('yyyy-MM-dd HH:mm:ss')
+    max_list         = $MaxList
+    truncated        = ($allRecent.Count -gt $MaxList)
+}
+Write-Output ('RESULT_JSON: ' + ($resultJson | ConvertTo-Json -Compress -Depth 4))
 
 if ($Baseline) {
     if ($totalRecent -gt 0) {
