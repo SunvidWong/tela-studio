@@ -1,10 +1,13 @@
 """Backend serves the built Vite frontend (``frontend/dist``) on the same origin."""
 from __future__ import annotations
 
+import os
+
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
-from app.core.frontend import _safe_file, resolve_frontend_dist
+from app.core.frontend import _safe_file, media_type_for, resolve_frontend_dist
 from app.main import create_app
 
 
@@ -22,6 +25,14 @@ def _write_dist(root):
     (root / "assets" / "index-abc123.css").write_text(
         "body{margin:0}", encoding="utf8"
     )
+    (root / "assets" / "module-abc123.mjs").write_text(
+        "export const x = 1;", encoding="utf8"
+    )
+    (root / "assets" / "logo-abc123.svg").write_text(
+        "<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf8"
+    )
+    (root / "assets" / "font-abc123.woff2").write_bytes(b"wOF2fake")
+    (root / "assets" / "data-abc123.json").write_text("{}", encoding="utf8")
     (root / "sw.js").write_text("self.addEventListener('fetch', () => {});", encoding="utf8")
     (root / "manifest.webmanifest").write_text(
         '{"name":"Tela Studio","start_url":"/"}', encoding="utf8"
@@ -59,7 +70,7 @@ def test_get_root_serves_built_frontend_and_assets(tmp_path, monkeypatch):
         sw = client.get("/sw.js")
         assert sw.status_code == 200
         assert sw.headers["cache-control"] == "no-cache"
-        assert "application/javascript" in sw.headers["content-type"]
+        assert "javascript" in sw.headers["content-type"]
 
         manifest = client.get("/manifest.webmanifest")
         assert manifest.status_code == 200
@@ -87,16 +98,19 @@ def test_static_routes_do_not_shadow_api_docs_or_unknown_api_paths(tmp_path, mon
         assert missing_asset.json()["code"] == "not_found"
 
 
-def test_missing_dist_returns_structured_503_with_hint(tmp_path, monkeypatch):
+def test_missing_dist_returns_structured_503_with_hint(tmp_path, monkeypatch, caplog):
     missing = tmp_path / "not-built"
     monkeypatch.setenv("TELA_FRONTEND_DIST", str(missing))
     with TestClient(create_app(Settings(data_root=tmp_path / "data"))) as client:
-        response = client.get("/")
+        with caplog.at_level("WARNING", logger="tela.frontend"):
+            response = client.get("/")
         assert response.status_code == 503
         body = response.json()
         assert body["code"] == "frontend_not_built"
-        assert body["details"]["dist"] == str(missing.resolve())
+        assert "dist" not in body["details"]
+        assert str(missing.resolve()) not in response.text
         assert "npm run build" in body["details"]["hint"]
+        assert any(str(missing.resolve()) in record.getMessage() for record in caplog.records)
         # API remains available even before the frontend is built.
         assert client.get("/api/v1/health").status_code == 200
 
@@ -125,3 +139,88 @@ def test_resolve_frontend_dist_env_overrides_and_defaults(tmp_path, monkeypatch)
     deployed = data_root / "app" / "frontend" / "dist"
     deployed.mkdir(parents=True)
     assert resolve_frontend_dist(data_root=data_root, env={}) == deployed.resolve()
+
+
+def test_explicit_mime_table_wins_over_windows_registry(tmp_path, monkeypatch):
+    import mimetypes
+
+    dist = tmp_path / "dist"
+    _write_dist(dist)
+    monkeypatch.setenv("TELA_FRONTEND_DIST", str(dist))
+    # Simulate a Windows registry mapping that would make module scripts fail.
+    monkeypatch.setattr(mimetypes, "guess_type", lambda name: ("text/plain", None))
+    assert media_type_for("app.js") == "text/javascript; charset=utf-8"
+    assert media_type_for("app.mjs") == "text/javascript; charset=utf-8"
+    assert media_type_for("style.css") == "text/css; charset=utf-8"
+    assert media_type_for("app.svg") == "image/svg+xml"
+    assert media_type_for("font.woff2") == "font/woff2"
+    with TestClient(create_app(Settings(data_root=tmp_path / "data"))) as client:
+        js = client.get("/assets/index-abc123.js")
+        assert js.status_code == 200
+        assert js.headers["content-type"] == "text/javascript; charset=utf-8"
+        mjs = client.get("/assets/module-abc123.mjs")
+        assert mjs.headers["content-type"] == "text/javascript; charset=utf-8"
+        css = client.get("/assets/index-abc123.css")
+        assert css.headers["content-type"] == "text/css; charset=utf-8"
+        svg = client.get("/assets/logo-abc123.svg")
+        assert svg.headers["content-type"] == "image/svg+xml"
+        font = client.get("/assets/font-abc123.woff2")
+        assert font.headers["content-type"] == "font/woff2"
+        data = client.get("/assets/data-abc123.json")
+        assert data.headers["content-type"] == "application/json; charset=utf-8"
+
+
+def test_head_requests_supported_for_frontend_and_assets(tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    _write_dist(dist)
+    monkeypatch.setenv("TELA_FRONTEND_DIST", str(dist))
+    with TestClient(create_app(Settings(data_root=tmp_path / "data"))) as client:
+        for path in ("/", "/index.html", "/sw.js", "/manifest.webmanifest", "/assets/index-abc123.js"):
+            response = client.head(path)
+            assert response.status_code == 200, path
+            assert response.content == b"", path
+            assert int(response.headers["content-length"]) > 0, path
+        head_asset = client.head("/assets/index-abc123.js")
+        assert "immutable" in head_asset.headers["cache-control"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/assets/..%2f..%2fsecret.txt",
+        "/assets/%2e%2e/%2e%2e/secret.txt",
+        "/assets/..%5c..%5csecret.txt",
+        "/assets//etc/passwd",
+        "/assets/",
+        "/assets",
+        "/favicon.ico",
+        "/some-client-route",
+    ],
+)
+def test_http_traversal_and_unknown_paths_rejected(tmp_path, monkeypatch, path):
+    dist = tmp_path / "dist"
+    _write_dist(dist)
+    (tmp_path / "secret.txt").write_text("top secret", encoding="utf8")
+    monkeypatch.setenv("TELA_FRONTEND_DIST", str(dist))
+    with TestClient(create_app(Settings(data_root=tmp_path / "data"))) as client:
+        response = client.get(path)
+        assert response.status_code == 404, (path, response.text)
+        assert "top secret" not in response.text
+
+
+def test_http_symlink_escaping_dist_is_rejected(tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    _write_dist(dist)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("outside secret", encoding="utf8")
+    link = dist / "assets" / "link.txt"
+    try:
+        os.symlink(secret, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not available on this platform")
+    monkeypatch.setenv("TELA_FRONTEND_DIST", str(dist))
+    with TestClient(create_app(Settings(data_root=tmp_path / "data"))) as client:
+        response = client.get("/assets/link.txt")
+        assert response.status_code == 404
+        assert response.json()["code"] == "not_found"
+        assert "outside secret" not in response.text

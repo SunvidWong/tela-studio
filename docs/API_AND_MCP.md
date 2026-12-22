@@ -9,7 +9,7 @@
 | 項目 | 值 |
 | --- | --- |
 | Base URL | `http://127.0.0.1:8000/api/v1`（`backend/app/core/config.py` 的 `Settings.port` 預設 **8000**，`TELA_PORT` 可覆寫；MCP client 預設 base URL 已對齊 **8000**，見 §6；計劃書舊值 7860 未採用） |
-| 服務進入點 | `backend/app/main.py` `create_app()`；`uvicorn app.main:app`（需在 `backend/` 或設 `PYTHONPATH`）；同一 origin 也提供建置好的前端 `frontend/dist`（`GET /`、`/index.html`、`/assets/*`、`/icons/*`、`/sw.js`、`/manifest.webmanifest`）。dist 目錄優先序：`TELA_FRONTEND_DIST` env → `<data_root>/app/frontend/dist`（存在時）→ repo 根 `frontend/dist`；未建置時 `GET /` 回 503 `frontend_not_built`（含 `dist`／`hint`），API 不受影響；`/api/*`、`/docs`、`/openapi.json` 與未知 API 路徑不會被靜態路由攔截 |
+| 服務進入點 | `backend/app/main.py` `create_app()`；`uvicorn app.main:app`（需在 `backend/` 或設 `PYTHONPATH`）；同一 origin 也提供建置好的前端 `frontend/dist`（`GET`/`HEAD`：`/`、`/index.html`、`/assets/*`、`/icons/*`、`/sw.js`、`/manifest.webmanifest`；已知副檔名用固定 MIME 表，不依賴 Windows 登錄檔）。dist 目錄優先序：`TELA_FRONTEND_DIST` env → `<data_root>/app/frontend/dist`（存在時）→ repo 根 `frontend/dist`；未建置時 `GET`/`HEAD` `/` 回 503 `frontend_not_built`（回應只含 `hint`，絕對 dist 路徑只寫 server log），API 不受影響；`/api/*`、`/docs`、`/openapi.json` 與未知 API 路徑不會被靜態路由攔截 |
 | 資料根目錄 | `Settings.data_root`：Windows 預設 `<tela-root>`，其他 OS 預設 `~/.tela`；`TELA_DATA_ROOT` 覆寫；`C:` 會被 validator 拒絕；DB 為 `<data_root>/studio.db` |
 | OpenAPI | FastAPI 預設 `/docs`、`/openapi.json`（Windows smoke 實測 OpenAPI 3.1.0，title `Tela Studio`，version `0.1.0`，**133 paths**） |
 | 免認證端點 | 僅 `GET /api/v1/health` 回 `{"status":"ok"}`；其餘皆需 `Authorization: Bearer <token>` |
@@ -462,7 +462,7 @@
 | `TELA_ONLINE_PROVIDERS`／`TELA_ONLINE_PROBE_TIMEOUT`／`TELA_ONLINE_PROVIDER_TIMEOUT` | 無／`2`／`30` | 開機自動註冊線上 provider：`TELA_ONLINE_PROVIDERS` 為 JSON list／mapping（每筆 `id`／`base_url`／`models`／`vision_models`／`api_key_env`／`timeout`）；探測 `/v1/models` 逾時與預設 chat timeout；secret 只記 env 名稱 |
 | `TELA_OPENAI_COMPATIBLE_BASE_URL`／`TELA_OPENAI_COMPATIBLE_MODELS`／`TELA_OPENAI_COMPATIBLE_VISION_MODELS`／`TELA_OPENAI_COMPATIBLE_API_KEY_ENV`／`TELA_OPENAI_COMPATIBLE_PROVIDER_ID`／`TELA_OPENAI_COMPATIBLE_TIMEOUT` | 無／無／無／`TELA_OPENAI_COMPATIBLE_API_KEY`／`openai-compatible`／`30` | 單一線上 provider 簡寫（自動註冊 `OpenAICompatibleProvider`）；`MODELS`／`VISION_MODELS` 逗號分隔 |
 | `TELA_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 逗號分隔完整 origin；`*`／`null`／格式錯誤被忽略，全部無效時 fallback 預設 |
-| `TELA_FRONTEND_DIST` | 無（自動找 `<data_root>/app/frontend/dist` 或 repo 根 `frontend/dist`） | 後端靜態服務的前端建置目錄（`index.html`／`assets/`／`icons/`／`sw.js`／`manifest.webmanifest`）；相對路徑以 repo 根解析；未建置時 `GET /` 回 503 `frontend_not_built` |
+| `TELA_FRONTEND_DIST` | 無（自動找 `<data_root>/app/frontend/dist` 或 repo 根 `frontend/dist`） | 後端靜態服務的前端建置目錄（`index.html`／`assets/`／`icons/`／`sw.js`／`manifest.webmanifest`，GET/HEAD）；相對路徑以 repo 根解析；固定 MIME 表優先於 OS `mimetypes`；未建置時 `GET`/`HEAD` `/` 回 503 `frontend_not_built`（只含 hint） |
 | `TELA_REVIEWS_AUTOMATION` | on | render 成功後自動建立／重用 Q1／Q1a／pending Q2 |
 | `TELA_REVIEWS_AUTO_VLM_SHADOW` | off | 自動附加影子 VLM 建議（永不改判定） |
 | `TELA_GENERATION_WORKER` | off | 在 FastAPI lifespan 啟動背景 generation worker |

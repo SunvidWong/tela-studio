@@ -12,13 +12,16 @@ Resolution order for the dist directory:
 3. ``<repo root>/frontend/dist`` (local worktree / editable install).
 
 When the dist is missing ``GET /`` returns a structured 503
-``frontend_not_built`` with a hint instead of a cryptic 404; asset misses stay
-404.  The service worker and ``index.html`` are served ``Cache-Control:
+``frontend_not_built`` with a hint instead of a cryptic 404 (the absolute dist
+path is logged server-side only); asset misses stay 404.  GET and HEAD are
+supported.  The service worker and ``index.html`` are served ``Cache-Control:
 no-cache`` so a new deploy with hashed assets is picked up immediately, while
-hashed ``/assets/*`` files are immutable.
+hashed ``/assets/*`` files are immutable.  Known extensions use an explicit
+MIME table (Windows registry entries cannot turn ``.js`` into ``text/plain``).
 """
 from __future__ import annotations
 
+import logging
 import mimetypes
 import os
 from collections.abc import Mapping
@@ -29,11 +32,41 @@ from fastapi.responses import FileResponse
 
 from .errors import Error
 
+logger = logging.getLogger("tela.frontend")
+
 FRONTEND_DIST_ENV = "TELA_FRONTEND_DIST"
 
 _NO_CACHE = "no-cache"
 _IMMUTABLE = "public, max-age=31536000, immutable"
 _ONE_DAY = "public, max-age=86400"
+
+# Explicit table wins over ``mimetypes.guess_type``: on Windows Python reads
+# HKCR registry mappings where ``.js`` can be registered as ``text/plain``,
+# which combined with ``nosniff`` would make <script type="module"> fail and
+# the app render blank.  Unknown extensions fall back to mimetypes.
+_MIME_TYPES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".wasm": "application/wasm",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+}
 
 
 def repo_root() -> Path:
@@ -85,7 +118,7 @@ def _file_response(
     media_type: str | None = None,
 ) -> FileResponse:
     if media_type is None:
-        media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        media_type = media_type_for(path.name)
     return FileResponse(
         path,
         media_type=media_type,
@@ -94,6 +127,14 @@ def _file_response(
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+def media_type_for(filename: str) -> str:
+    """Pick a deterministic MIME type, independent of OS registry state."""
+    suffix = Path(filename).suffix.lower()
+    if suffix in _MIME_TYPES:
+        return _MIME_TYPES[suffix]
+    return mimetypes.guess_type(filename)[0] or "application/octet-stream"
 
 
 def install_frontend(
@@ -112,37 +153,41 @@ def install_frontend(
 
     def _require_index() -> FileResponse:
         if not index_file.is_file():
+            logger.warning(
+                "frontend dist not built: %s (set %s or run npm run build)",
+                dist,
+                FRONTEND_DIST_ENV,
+            )
             raise Error(
                 "frontend_not_built",
                 503,
-                dist=str(dist),
                 hint=(
                     "build the frontend (cd frontend && npm ci && npm run build) "
                     "or set TELA_FRONTEND_DIST to the built dist directory"
                 ),
             )
         return _file_response(
-            index_file, cache_control=_NO_CACHE, media_type="text/html; charset=utf-8"
+            index_file, cache_control=_NO_CACHE, media_type=media_type_for("index.html")
         )
 
-    @app.get("/", include_in_schema=False)
+    @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     def frontend_root():
         return _require_index()
 
-    @app.get("/index.html", include_in_schema=False)
+    @app.api_route("/index.html", methods=["GET", "HEAD"], include_in_schema=False)
     def frontend_index():
         return _require_index()
 
-    @app.get("/sw.js", include_in_schema=False)
+    @app.api_route("/sw.js", methods=["GET", "HEAD"], include_in_schema=False)
     def frontend_service_worker():
         target = _safe_file(dist, "sw.js")
         if target is None:
             raise Error("not_found", 404, resource="sw.js")
         return _file_response(
-            target, cache_control=_NO_CACHE, media_type="application/javascript; charset=utf-8"
+            target, cache_control=_NO_CACHE, media_type=media_type_for("sw.js")
         )
 
-    @app.get("/manifest.webmanifest", include_in_schema=False)
+    @app.api_route("/manifest.webmanifest", methods=["GET", "HEAD"], include_in_schema=False)
     def frontend_manifest():
         target = _safe_file(dist, "manifest.webmanifest")
         if target is None:
@@ -150,17 +195,17 @@ def install_frontend(
         return _file_response(
             target,
             cache_control=_NO_CACHE,
-            media_type="application/manifest+json; charset=utf-8",
+            media_type=media_type_for("manifest.webmanifest"),
         )
 
-    @app.get("/assets/{asset_path:path}", include_in_schema=False)
+    @app.api_route("/assets/{asset_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     def frontend_asset(asset_path: str):
         target = _safe_file(dist / "assets", asset_path)
         if target is None:
             raise Error("not_found", 404, resource="assets/" + asset_path)
         return _file_response(target, cache_control=_IMMUTABLE)
 
-    @app.get("/icons/{asset_path:path}", include_in_schema=False)
+    @app.api_route("/icons/{asset_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     def frontend_icon(asset_path: str):
         target = _safe_file(dist / "icons", asset_path)
         if target is None:
