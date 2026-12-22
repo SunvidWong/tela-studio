@@ -162,7 +162,10 @@ class GenerationService:
     def _render_row(self, db, render_id: str | None) -> dict[str, Any] | None:
         if not render_id:
             return None
-        row = db.execute("SELECT * FROM gen_render WHERE id=?", (render_id,)).fetchone()
+        row = db.execute(
+            "SELECT * FROM gen_render WHERE id=? AND deleted_at IS NULL",
+            (render_id,),
+        ).fetchone()
         return render_dict(row)
 
     @staticmethod
@@ -1886,12 +1889,35 @@ class GenerationService:
         user.check(render["series_id"])
         return self._with_file_flags(render)
 
+    def delete_render(
+        self,
+        user: Principal,
+        render_id: str,
+        *,
+        force: bool = False,
+        cascade: bool = False,
+    ) -> dict[str, Any]:
+        self._ready()
+        from .deletion import delete_render as _delete_render
+
+        with self.db.write() as db:
+            return _delete_render(
+                db,
+                self.rt.settings,
+                user,
+                render_id,
+                force=force,
+                cascade=cascade,
+            )
+
     def list_shot_renders(self, user: Principal, shot_id: str) -> list[dict[str, Any]]:
         self._ready()
         shot = self._shot(shot_id)
         user.check(shot["series_id"])
         with self.db.connect() as db:
             rows = db.execute(
-                "SELECT * FROM gen_render WHERE shot_id=? ORDER BY rowid", (shot_id,)
+                "SELECT * FROM gen_render WHERE shot_id=? AND deleted_at IS NULL "
+                "ORDER BY rowid",
+                (shot_id,),
             ).fetchall()
             return [render_dict(row) for row in rows]

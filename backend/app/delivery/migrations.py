@@ -42,6 +42,11 @@ EPISODE_CUT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("author_model", "TEXT"),
 )
 
+ARTIFACT_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("deleted_at", "TEXT"),
+    ("deleted_by", "TEXT"),
+)
+
 TABLES: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS delivery_schema (
         name TEXT PRIMARY KEY,
@@ -67,7 +72,9 @@ TABLES: tuple[str, ...] = (
         size_bytes INTEGER,
         metadata_json TEXT NOT NULL DEFAULT '{}',
         created_by TEXT,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        deleted_at TEXT,
+        deleted_by TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS delivery_receipt (
         id TEXT PRIMARY KEY,
@@ -175,12 +182,33 @@ def _columns(db, table: str) -> set[str]:
     return {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
 
 
-def _pending(db) -> tuple[list[tuple[str, str]], list[str], list[str]]:
+def _pending(
+    db,
+) -> tuple[
+    list[tuple[str, str]],
+    list[tuple[str, str]],
+    list[str],
+    list[str],
+]:
     tables = _table_names(db)
     if "episode_cut" not in tables:
         raise sqlite3.OperationalError("core episode_cut table is missing")
     cols = _columns(db, "episode_cut")
     missing_cols = [(name, ddl) for name, ddl in EPISODE_CUT_COLUMNS if name not in cols]
+    artifact_cols = (
+        _columns(db, "delivery_artifact")
+        if "delivery_artifact" in tables
+        else set()
+    )
+    missing_artifact_cols = (
+        [
+            (name, ddl)
+            for name, ddl in ARTIFACT_COLUMNS
+            if name not in artifact_cols
+        ]
+        if "delivery_artifact" in tables
+        else []
+    )
     missing_tables = []
     for statement in TABLES:
         # Extract table name cheaply from the CREATE TABLE statement.
@@ -196,21 +224,28 @@ def _pending(db) -> tuple[list[tuple[str, str]], list[str], list[str]]:
         name = statement.split("EXISTS", 1)[1].split("ON", 1)[0].strip()
         if name not in existing_indexes:
             missing_indexes.append(statement)
-    return missing_cols, missing_tables, missing_indexes
+    return missing_cols, missing_artifact_cols, missing_tables, missing_indexes
 
 
 def ensure_schema(database) -> bool:
     """Apply Delivery schema additions if needed; return True when changed."""
 
     with database.connect() as db:
-        missing_cols, missing_tables, missing_indexes = _pending(db)
-    if not missing_cols and not missing_tables and not missing_indexes:
+        missing_cols, missing_artifact_cols, missing_tables, missing_indexes = _pending(db)
+    if (
+        not missing_cols
+        and not missing_artifact_cols
+        and not missing_tables
+        and not missing_indexes
+    ):
         return False
     with database.write() as db:
         # Re-check inside the single-writer transaction for race safety.
-        missing_cols, missing_tables, missing_indexes = _pending(db)
+        missing_cols, missing_artifact_cols, missing_tables, missing_indexes = _pending(db)
         for name, ddl in missing_cols:
             db.execute(f"ALTER TABLE episode_cut ADD COLUMN {name} {ddl}")
+        for name, ddl in missing_artifact_cols:
+            db.execute(f"ALTER TABLE delivery_artifact ADD COLUMN {name} {ddl}")
         for statement in missing_tables:
             db.execute(statement)
         for statement in missing_indexes:

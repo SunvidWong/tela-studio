@@ -44,11 +44,11 @@ logger = logging.getLogger(__name__)
 
 # Bump when the FCPXML/EDL layout semantics change (e.g. transition layout);
 # cached export artifacts with an older layout version are regenerated.
-EXPORT_LAYOUT_VERSION = 2
+EXPORT_LAYOUT_VERSION = 3
 
 _FCPXML_TIME_RE = re.compile(r"^(0s|\d+/\d+s)$")
 _EDL_EVENT_RE = re.compile(
-    r"^(\d{3})\s+(\S+)\s+([VA]\S*)\s+C\s+"
+    r"^(\d{3})\s+(\S+)\s+([VA]\S*)\s+([CD])\s+(?:(\d{3})\s+)?"
     r"(\d{2}:\d{2}:\d{2}:\d{2})\s+(\d{2}:\d{2}:\d{2}:\d{2})\s+"
     r"(\d{2}:\d{2}:\d{2}:\d{2})\s+(\d{2}:\d{2}:\d{2}:\d{2})\s*$"
 )
@@ -61,11 +61,156 @@ FCPXML_EFFECT_CROSS_DISSOLVE = {
     "name": "Cross Dissolve",
     "uid": "FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265",
 }
-# ffmpeg xfade types that map cleanly to an FCPXML cross dissolve.
-FCPXML_TRANSITION_MAP: dict[str, str] = {
-    "fade": "fade",
-    "dissolve": "dissolve",
+
+# FCP X built-in transitions (display name + FxPlug UID) used for mapping the
+# ffmpeg xfade types. The UIDs come from Final Cut Pro's own Filters.bundle
+# plugin list (every built-in FxTransition); Final Cut writes them with the
+# ``FxPlug:`` prefix. Only Cross Dissolve has been verified end-to-end in
+# DaVinci Resolve Studio 21.2.0.5 headless (gpu-host, 2026-12-22); the other
+# built-ins are emitted as *closest built-in* mappings and flagged unverified.
+FCPXML_EFFECTS: dict[str, dict[str, Any]] = {
+    "cross_dissolve": {
+        "name": FCPXML_EFFECT_CROSS_DISSOLVE["name"],
+        "uid": FCPXML_EFFECT_CROSS_DISSOLVE["uid"],
+        "mapping": "exact",
+        "verified_in_nle": True,
+        "note": (
+            "FCP built-in Cross Dissolve; imported and inspected in DaVinci "
+            "Resolve Studio 21.2.0.5 headless (Final Cut Pro not tested)"
+        ),
+    },
+    "fade_to_color": {
+        "name": "Fade To Color",
+        "uid": "FxPlug:F779C565-486D-4633-8035-0374B4DB8F5C",
+        "mapping": "closest_builtin",
+        "verified_in_nle": False,
+        "note": (
+            "FCP built-in Fade To Color (dip through colour; defaults to "
+            "black). fadeblack is the closest match; fadewhite colour "
+            "parameter is not encoded and NLE import is unverified"
+        ),
+    },
+    "wipe": {
+        "name": "Wipe",
+        "uid": "FxPlug:857E2FBA-98DB-411B-A88C-CE6ABC1F65D8",
+        "mapping": "closest_builtin",
+        "verified_in_nle": False,
+        "note": (
+            "FCP built-in Wipe (edge wipe). wipeleft/wiperight/wipeup/"
+            "wipedown and smoothleft/smoothright direction and softness "
+            "parameters are not encoded; NLE import is unverified"
+        ),
+    },
+    "slide": {
+        "name": "Slide",
+        "uid": "FxPlug:6AAB0D54-FCD8-4EBD-A62D-D352A5ED1648",
+        "mapping": "closest_builtin",
+        "verified_in_nle": False,
+        "note": (
+            "FCP built-in Slide. slideleft/slideright direction parameters "
+            "are not encoded; NLE import is unverified"
+        ),
+    },
 }
+# Backwards-compatible aliases accepted when resolving a mapping value.
+FCPXML_EFFECT_ALIASES: dict[str, str] = {
+    "fade": "cross_dissolve",
+    "dissolve": "cross_dissolve",
+    "cross_dissolve": "cross_dissolve",
+    "fade_to_color": "fade_to_color",
+    "dip_to_color": "fade_to_color",
+    "wipe": "wipe",
+    "edge_wipe": "wipe",
+    "slide": "slide",
+}
+
+# ffmpeg xfade types -> FCPXML effect registry key. All currently supported
+# xfade transitions have a closest FCP built-in mapping; if a mapping is
+# removed/unknown at runtime the exporter keeps the truthful approximate
+# hard-cut fallback and records the type in
+# ``transition_export.unsupported_types`` / ``effects_not_exported``.
+FCPXML_TRANSITION_MAP: dict[str, str] = {
+    "fade": "cross_dissolve",
+    "dissolve": "cross_dissolve",
+    "fadeblack": "fade_to_color",
+    "fadewhite": "fade_to_color",
+    "wipeleft": "wipe",
+    "wiperight": "wipe",
+    "wipeup": "wipe",
+    "wipedown": "wipe",
+    "slideleft": "slide",
+    "slideright": "slide",
+    "smoothleft": "wipe",
+    "smoothright": "wipe",
+}
+
+# CMX 3600 EDL only has a dissolve transition (``D NNN``); ffmpeg's dip-to-
+# colour transitions are represented as dissolves with an EFFECT NAME comment.
+# Wipes/slides have no faithful CMX 3600 mapping here and keep the approximate
+# hard-cut fallback with ``effects_not_exported``.
+EDL_DISSOLVE_TRANSITION_TYPES = frozenset(
+    {"fade", "dissolve", "fadeblack", "fadewhite"}
+)
+EDL_EFFECT_NAMES: dict[str, str] = {
+    "fade": "CROSS DISSOLVE",
+    "dissolve": "CROSS DISSOLVE",
+    "fadeblack": "DIP TO BLACK",
+    "fadewhite": "DIP TO WHITE",
+}
+EDL_MAX_DISSOLVE_FRAMES = 999
+RESOLVE_VERIFIED_WITH = (
+    "DaVinci Resolve Studio 21.2.0.5 headless FCPXML import "
+    "(gpu-host, 2026-12-22; Final Cut Pro not tested)"
+)
+
+
+def _fcpxml_effect_spec(mapping_value: Any) -> dict[str, Any] | None:
+    if not isinstance(mapping_value, str):
+        return None
+    key = FCPXML_EFFECT_ALIASES.get(mapping_value, mapping_value)
+    return FCPXML_EFFECTS.get(key)
+
+
+def _transition_mapping_entry(fmt: str, transition_type: str) -> dict[str, Any]:
+    if fmt == "fcpxml":
+        spec = _fcpxml_effect_spec(FCPXML_TRANSITION_MAP.get(transition_type))
+        if spec is None:
+            return {
+                "type": transition_type,
+                "effect_name": None,
+                "effect_uid": None,
+                "mapping": "unsupported",
+                "verified_in_nle": False,
+                "note": "no FCPXML transition mapping; approximate hard-cut fallback",
+            }
+        return {
+            "type": transition_type,
+            "effect_name": spec["name"],
+            "effect_uid": spec["uid"],
+            "mapping": spec["mapping"],
+            "verified_in_nle": spec["verified_in_nle"],
+            "note": spec["note"],
+        }
+    if transition_type in EDL_DISSOLVE_TRANSITION_TYPES:
+        return {
+            "type": transition_type,
+            "effect_name": EDL_EFFECT_NAMES[transition_type],
+            "effect_uid": None,
+            "mapping": "cmx3600_dissolve",
+            "verified_in_nle": False,
+            "note": (
+                "CMX 3600 DISSOLVE (D NNN) event with EFFECT NAME comment; "
+                "not yet verified in DaVinci Resolve / Final Cut Pro"
+            ),
+        }
+    return {
+        "type": transition_type,
+        "effect_name": None,
+        "effect_uid": None,
+        "mapping": "unsupported",
+        "verified_in_nle": False,
+        "note": "CMX 3600 dissolve export does not map this transition type",
+    }
 
 
 def _fps_fraction(fps: float) -> Fraction:
@@ -132,20 +277,48 @@ def build_export_context(
     has_video_effects = (
         timeline.video_effects is not None and not timeline.video_effects.is_noop
     )
-    unsupported_transition_types = sorted(
+    transition_types = sorted(
         {
             transition.type
             for transition in timeline.transitions
             if transition.type != "cut"
-            and transition.type not in FCPXML_TRANSITION_MAP
         }
     )
-    # FCPXML can represent cross dissolves as <transition> elements with the
-    # real overlapping timeline (outgoing clip is shortened by the overlap and
-    # its trimmed tail becomes the transition handle).  Anything else (speed,
-    # overlays, finishing filters, wipes/slides) keeps the truthful approximate
-    # hard-cut 1x layout with ``effects_not_exported``.  EDL stays on the
-    # approximate layout too (EDL dissolve export is not implemented).
+    if fmt == "fcpxml":
+        unsupported_transition_types = sorted(
+            {
+                transition_type
+                for transition_type in transition_types
+                if _fcpxml_effect_spec(FCPXML_TRANSITION_MAP.get(transition_type))
+                is None
+            }
+        )
+    else:
+        unsupported_transition_types = sorted(
+            {
+                transition_type
+                for transition_type in transition_types
+                if transition_type not in EDL_DISSOLVE_TRANSITION_TYPES
+            }
+        )
+    transition_mappings = [
+        _transition_mapping_entry(fmt, transition_type)
+        for transition_type in transition_types
+    ]
+    edl_duration_overflow = [
+        transition.duration_frames
+        for transition in timeline.transitions
+        if transition.type != "cut"
+        and int(transition.duration_frames) > EDL_MAX_DISSOLVE_FRAMES
+    ]
+    # FCPXML can represent transitions as <transition> elements with the real
+    # overlapping timeline (outgoing clip is shortened by the overlap and its
+    # trimmed tail becomes the transition handle). EDL can represent dissolve
+    # transitions as CMX 3600 ``D NNN`` events (see
+    # ``EDL_DISSOLVE_TRANSITION_TYPES``). Anything else (speed, overlays,
+    # finishing filters, unsupported transition types, or an EDL dissolve longer
+    # than 999 frames) keeps the truthful approximate hard-cut 1x layout with
+    # ``effects_not_exported``.
     other_non_exported: list[str] = []
     if has_speed:
         other_non_exported.append("speed")
@@ -154,10 +327,10 @@ def build_export_context(
     if has_video_effects:
         other_non_exported.append("video_effects")
     native_transitions = (
-        fmt == "fcpxml"
-        and has_transitions
+        has_transitions
         and not unsupported_transition_types
         and not other_non_exported
+        and not (fmt == "edl" and edl_duration_overflow)
     )
     overlap_by_boundary: dict[int, int] = {}
     if native_transitions:
@@ -177,7 +350,9 @@ def build_export_context(
     transition_items: list[dict[str, Any]] = []
     if native_transitions:
         effects_not_exported = []
-        export_layout = "fcpxml_transitions"
+        export_layout = (
+            "fcpxml_transitions" if fmt == "fcpxml" else "edl_dissolves"
+        )
     else:
         if has_speed:
             effects_not_exported.append("speed")
@@ -239,15 +414,23 @@ def build_export_context(
         cursor = entry_offset + visible_frames
         if outgoing:
             transition = timeline.transitions[index]
-            effect_name = FCPXML_EFFECT_CROSS_DISSOLVE["name"]
+            mapping = _transition_mapping_entry(fmt, transition.type)
             transition_items.append(
                 {
                     "boundary_index": index,
                     "after_clip": clip.render_id,
                     "before_clip": timeline.clips[index + 1].render_id,
                     "type": transition.type,
-                    "effect_name": effect_name,
-                    "effect_uid": FCPXML_EFFECT_CROSS_DISSOLVE["uid"],
+                    "effect_name": mapping["effect_name"],
+                    "effect_uid": mapping["effect_uid"],
+                    "mapping": mapping["mapping"],
+                    "mapping_note": mapping["note"],
+                    "verified_in_nle": mapping["verified_in_nle"],
+                    "edl_effect_name": (
+                        EDL_EFFECT_NAMES.get(transition.type)
+                        if fmt == "edl"
+                        else None
+                    ),
                     "offset_frames": cursor,
                     "duration_frames": outgoing,
                 }
@@ -272,6 +455,59 @@ def build_export_context(
     total_frames = cursor
     width = int(col(series, "width", 1376) or 1376)
     height = int(col(series, "height", 768) or 768)
+    exported_effects = []
+    seen_effects: set[tuple[Any, Any]] = set()
+    for item in transition_items:
+        key = (item.get("effect_name"), item.get("effect_uid"))
+        if key in seen_effects:
+            continue
+        seen_effects.add(key)
+        exported_effects.append(
+            {
+                "effect_name": item.get("effect_name"),
+                "effect_uid": item.get("effect_uid"),
+                "verified_in_nle": bool(item.get("verified_in_nle")),
+            }
+        )
+    verified_exported = sorted(
+        {
+            str(effect["effect_name"])
+            for effect in exported_effects
+            if effect["verified_in_nle"] and effect["effect_name"]
+        }
+    )
+    unverified_exported = sorted(
+        {
+            str(effect["effect_name"])
+            for effect in exported_effects
+            if not effect["verified_in_nle"] and effect["effect_name"]
+        }
+    )
+    all_exported_verified = bool(
+        native_transitions
+        and fmt == "fcpxml"
+        and exported_effects
+        and all(effect["verified_in_nle"] for effect in exported_effects)
+    )
+    if native_transitions and fmt == "fcpxml":
+        transition_mode = "fcpxml_transition"
+        transition_note = (
+            "FCPXML transitions export video transitions; audio acrossfades "
+            "are not represented (audio is hard-cut). Only Cross Dissolve is "
+            "verified in DaVinci Resolve Studio 21.2.0.5; other effects are "
+            "closest FCP built-in mappings (see mappings) and unverified."
+        )
+    elif native_transitions and fmt == "edl":
+        transition_mode = "edl_dissolve"
+        transition_note = (
+            "CMX 3600 EDL dissolve export: incoming clip events use 'D NNN' "
+            "with record-in at the transition offset and an EFFECT NAME "
+            "comment; audio acrossfades are not represented. Not yet verified "
+            "in DaVinci Resolve / Final Cut Pro."
+        )
+    else:
+        transition_mode = "approximate_hard_cut" if has_transitions else "none"
+        transition_note = None
     return {
         "timeline": timeline,
         "clip_infos": clip_infos,
@@ -285,33 +521,32 @@ def build_export_context(
         "export_layout": export_layout,
         "transitions": transition_items,
         "transition_export": {
-            "mode": (
-                "fcpxml_transition"
-                if native_transitions
-                else ("approximate_hard_cut" if has_transitions else "none")
-            ),
+            "format": fmt,
+            "mode": transition_mode,
             "video_transitions_exported": bool(native_transitions),
             # Cross Dissolve placement (offset at the cut, duration = outgoing
             # overlap) was imported and inspected in DaVinci Resolve Studio
             # 21.2.0.5 (gpu-host headless): transitions appeared between the
             # clips at the exact offsets/durations and with the expected frame
             # count and no warnings. Final Cut Pro itself was not exercised.
-            "nle_import_verified": bool(native_transitions),
+            # Any export containing an unverified effect is reported as not
+            # NLE-import-verified overall (see nle_import_verified_effects).
+            "nle_import_verified": all_exported_verified,
             "nle_import_verified_with": (
-                "DaVinci Resolve Studio 21.2.0.5 headless FCPXML import "
-                "(gpu-host, 2026-12-22; Final Cut Pro not tested)"
-                if native_transitions
+                RESOLVE_VERIFIED_WITH
+                if all_exported_verified
                 else None
             ),
+            "nle_import_verified_effects": verified_exported,
+            "nle_unverified_effects": unverified_exported,
             "count": len(transition_items),
             "audio_crossfades_exported": False,
+            "edl_dissolve_exported": bool(native_transitions and fmt == "edl"),
+            "edl_standard": "CMX 3600" if fmt == "edl" else None,
+            "edl_duration_overflow_frames": edl_duration_overflow,
             "unsupported_types": unsupported_transition_types,
-            "note": (
-                "FCPXML transitions export video cross dissolves; audio "
-                "acrossfades are not represented (audio is hard-cut)"
-                if native_transitions
-                else None
-            ),
+            "mappings": transition_mappings,
+            "note": transition_note,
         },
         "width": width,
         "height": height,
@@ -382,18 +617,24 @@ def render_fcpxml(ctx: dict[str, Any], ep_row, cut_row) -> str:
             "media-rep",
             {"kind": "original-media", "src": _file_uri(track["path"])},
         )
-    effect_ref: str | None = None
     transitions = list(ctx.get("transitions") or [])
-    if transitions:
+    effect_refs: dict[tuple[str, str], str] = {}
+    for transition in transitions:
+        effect_name = str(transition.get("effect_name") or "")
+        effect_uid = str(transition.get("effect_uid") or "")
+        key = (effect_name, effect_uid)
+        if not effect_name or not effect_uid or key in effect_refs:
+            continue
         effect_ref = f"r{next_ref}"
         next_ref += 1
+        effect_refs[key] = effect_ref
         ET.SubElement(
             resources,
             "effect",
             {
                 "id": effect_ref,
-                "name": FCPXML_EFFECT_CROSS_DISSOLVE["name"],
-                "uid": FCPXML_EFFECT_CROSS_DISSOLVE["uid"],
+                "name": effect_name,
+                "uid": effect_uid,
             },
         )
     transitions_by_after: dict[str, dict[str, Any]] = {
@@ -436,7 +677,17 @@ def render_fcpxml(ctx: dict[str, Any], ep_row, cut_row) -> str:
         if first_clip is None:
             first_clip = element
         transition = transitions_by_after.get(entry["name"])
-        if transition is not None and effect_ref is not None:
+        transition_effect_ref = (
+            effect_refs.get(
+                (
+                    str(transition.get("effect_name") or ""),
+                    str(transition.get("effect_uid") or ""),
+                )
+            )
+            if transition is not None
+            else None
+        )
+        if transition is not None and transition_effect_ref is not None:
             transition_el = ET.SubElement(
                 spine,
                 "transition",
@@ -449,7 +700,7 @@ def render_fcpxml(ctx: dict[str, Any], ep_row, cut_row) -> str:
             ET.SubElement(
                 transition_el,
                 "filter-video",
-                {"ref": effect_ref, "name": transition["effect_name"]},
+                {"ref": transition_effect_ref, "name": transition["effect_name"]},
             )
     parent = first_clip if first_clip is not None else spine
     for ref, name in audio_refs:
@@ -581,8 +832,8 @@ def validate_fcpxml(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
                         "actual": len(transition_els),
                     },
                 )
-                effect_ids = {
-                    eff.get("id")
+                effect_elements = {
+                    eff.get("id"): eff
                     for eff in (
                         resources.findall("effect")
                         if resources is not None
@@ -592,6 +843,7 @@ def validate_fcpxml(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
                 transition_times_ok = True
                 transitions_match = True
                 transitions_resolve = True
+                effect_uids_match = True
                 boundaries_match = True
                 handles_ok = True
                 by_name = {entry["name"]: entry for entry in ctx["entries"]}
@@ -615,12 +867,24 @@ def validate_fcpxml(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
                     ):
                         transitions_match = False
                     filter_video = element.find("filter-video")
+                    effect_el = (
+                        effect_elements.get(filter_video.get("ref"))
+                        if filter_video is not None
+                        else None
+                    )
                     if (
                         filter_video is None
-                        or filter_video.get("ref") not in effect_ids
+                        or effect_el is None
                         or filter_video.get("name") != expected["effect_name"]
+                        or effect_el.get("name") != expected["effect_name"]
                     ):
                         transitions_resolve = False
+                    expected_uid = expected.get("effect_uid")
+                    if (
+                        effect_el is None
+                        or (expected_uid is not None and effect_el.get("uid") != expected_uid)
+                    ):
+                        effect_uids_match = False
                     index = spine_children.index(element)
                     previous = (
                         spine_children[index - 1] if index > 0 else None
@@ -661,6 +925,7 @@ def validate_fcpxml(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
                 add("transition_times_parse", transition_times_ok)
                 add("transition_fields_match", transitions_match)
                 add("transition_effects_resolve", transitions_resolve)
+                add("transition_effect_uids_match", effect_uids_match)
                 add("transition_boundaries_match", boundaries_match)
                 add("transition_handles_fit", handles_ok)
     passed = all(check["passed"] for check in checks)
@@ -680,6 +945,9 @@ def render_edl(ctx: dict[str, Any], ep_row, cut_row) -> str:
         "",
     ]
     lines = list(header)
+    transitions_by_before = {
+        item["before_clip"]: item for item in (ctx.get("transitions") or [])
+    }
     for index, entry in enumerate(ctx["entries"], start=1):
         src_in = _edl_tc(entry["start_frames"], fps)
         src_out = _edl_tc(
@@ -687,10 +955,25 @@ def render_edl(ctx: dict[str, Any], ep_row, cut_row) -> str:
         )
         rec_in = _edl_tc(entry["offset_frames"], fps)
         rec_out = _edl_tc(entry["offset_frames"] + entry["effective_frames"], fps)
-        lines.append(
-            f"{index:03d}  AX       V     C        {src_in} {src_out} {rec_in} {rec_out}"
-        )
+        transition = transitions_by_before.get(entry["name"])
+        if transition is not None:
+            duration = int(transition["duration_frames"])
+            lines.append(
+                f"{index:03d}  AX       V     D    {duration:03d} "
+                f"{src_in} {src_out} {rec_in} {rec_out}"
+            )
+        else:
+            lines.append(
+                f"{index:03d}  AX       V     C        {src_in} {src_out} {rec_in} {rec_out}"
+            )
         lines.append(f"* FROM CLIP NAME: {entry['name']}")
+        if transition is not None:
+            effect_name = (
+                transition.get("edl_effect_name")
+                or transition.get("effect_name")
+                or "CROSS DISSOLVE"
+            )
+            lines.append(f"* EFFECT NAME: {effect_name}")
         lines.append(f"* SOURCE FILE: {entry['path']}")
     for track in ctx["resolved_tracks"]:
         lines.append(
@@ -714,14 +997,15 @@ def validate_edl(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
     )
     events = []
     names = []
-    last_event_by_index: dict[str, int] = {}
+    effect_names: list[str] = []
     for line in lines:
         match = _EDL_EVENT_RE.match(line.strip())
         if match:
             events.append(match.groups())
-            last_event_by_index[match.group(1)] = len(events) - 1
         elif line.startswith("* FROM CLIP NAME:"):
             names.append(line.split(":", 1)[1].strip())
+        elif line.startswith("* EFFECT NAME:"):
+            effect_names.append(line.split(":", 1)[1].strip())
     add(
         "event_count_matches",
         len(events) == len(ctx["entries"]),
@@ -736,9 +1020,16 @@ def validate_edl(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
     fps = ctx["fps"]
     time_ok = True
     continuity = True
+    duration_fields_ok = True
     previous_out = "00:00:00:00"
     for event in events:
-        src_in, src_out, rec_in, rec_out = event[3], event[4], event[5], event[6]
+        code = event[3]
+        duration_field = event[4]
+        src_in, src_out, rec_in, rec_out = event[5], event[6], event[7], event[8]
+        if code == "C" and duration_field is not None:
+            duration_fields_ok = False
+        if code == "D" and not (duration_field and duration_field.isdigit()):
+            duration_fields_ok = False
         if not all(_EDL_TC_RE.match(tc) for tc in (src_in, src_out, rec_in, rec_out)):
             time_ok = False
         if rec_in != previous_out:
@@ -746,6 +1037,7 @@ def validate_edl(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
         previous_out = rec_out
     add("timecodes_parse", time_ok)
     add("record_timecodes_continuous", continuity)
+    add("transition_duration_fields_valid", duration_fields_ok)
     expected_end = _edl_tc(ctx["total_frames"], fps)
     add(
         "total_duration_matches",
@@ -761,6 +1053,72 @@ def validate_edl(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
             "actual": audio_comment_count,
         },
     )
+    expected_transitions = list(ctx.get("transitions") or [])
+    if expected_transitions:
+        event_by_name = (
+            {
+                expected_names[index]: events[index]
+                for index in range(min(len(expected_names), len(events)))
+            }
+            if len(names) == len(expected_names) == len(events)
+            else {}
+        )
+        dissolves_match = True
+        detected_dissolves = [event for event in events if event[3] == "D"]
+        if len(detected_dissolves) != len(expected_transitions):
+            dissolves_match = False
+        expected_effect_names = []
+        for expected in expected_transitions:
+            event = event_by_name.get(expected["before_clip"])
+            expected_duration = f"{int(expected['duration_frames']):03d}"
+            expected_effect_name = (
+                expected.get("edl_effect_name")
+                or expected.get("effect_name")
+                or "CROSS DISSOLVE"
+            )
+            expected_effect_names.append(expected_effect_name)
+            if event is None:
+                dissolves_match = False
+                continue
+            code = event[3]
+            duration_field = event[4]
+            src_in, src_out, rec_in, rec_out = (
+                event[5],
+                event[6],
+                event[7],
+                event[8],
+            )
+            if (
+                code != "D"
+                or duration_field != expected_duration
+                or rec_in != _edl_tc(expected["offset_frames"], fps)
+                or not _EDL_TC_RE.match(src_in)
+                or not _EDL_TC_RE.match(src_out)
+                or not _EDL_TC_RE.match(rec_out)
+            ):
+                dissolves_match = False
+        add(
+            "dissolve_events_match",
+            dissolves_match,
+            {
+                "expected": [
+                    {
+                        "before_clip": item["before_clip"],
+                        "duration_frames": item["duration_frames"],
+                        "offset_frames": item["offset_frames"],
+                    }
+                    for item in expected_transitions
+                ],
+                "actual_dissolve_count": len(detected_dissolves),
+            },
+        )
+        add(
+            "dissolve_effect_names_match",
+            effect_names == expected_effect_names,
+            {"expected": expected_effect_names, "actual": effect_names},
+        )
+    elif any(event[3] == "D" for event in events):
+        add("dissolve_events_match", False, {"reason": "unexpected_dissolve_event"})
     passed = all(check["passed"] for check in checks)
     return {"passed": passed, "checks": checks, "format": "edl"}
 
@@ -894,7 +1252,9 @@ def _artifact_by_id(db, episode_id: str, artifact_id: str | None):
         "SELECT * FROM delivery_artifact WHERE id=? AND episode_id=?",
         (artifact_id, episode_id),
     ).fetchone()
-    return artifact_row_to_dict(row) if row is not None else None
+    if row is None or col(row, "deleted_at") is not None:
+        return None
+    return artifact_row_to_dict(row)
 
 
 def resolve_export(

@@ -19,7 +19,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Mapping
 
-SCHEMA_VERSION = "0002_training_skill_patch"
+SCHEMA_VERSION = "0003_training_blind_review"
 
 NEW_TABLES: tuple[str, ...] = (
     """
@@ -79,6 +79,52 @@ NEW_TABLES: tuple[str, ...] = (
         applied_at TEXT DEFAULT CURRENT_TIMESTAMP
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS blind_review_session (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        job_id TEXT,
+        skill_id TEXT,
+        series_id TEXT,
+        salt TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        item_count INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT,
+        created_at TEXT,
+        updated_at TEXT,
+        closed_by TEXT,
+        closed_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS blind_review_item (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        pair_id TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        prompt TEXT,
+        base_image TEXT NOT NULL,
+        candidate_image TEXT NOT NULL,
+        base_sha256 TEXT NOT NULL,
+        candidate_sha256 TEXT NOT NULL,
+        a_is_candidate INTEGER NOT NULL,
+        created_at TEXT,
+        UNIQUE(session_id, pair_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS blind_review_vote (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        reviewer_id TEXT NOT NULL,
+        reviewer TEXT,
+        vote TEXT NOT NULL CHECK(vote IN ('a','b','tie','both_bad','skip')),
+        created_at TEXT,
+        updated_at TEXT,
+        UNIQUE(session_id, item_id, reviewer_id)
+    )
+    """,
 )
 
 INDEXES: tuple[str, ...] = (
@@ -93,6 +139,10 @@ INDEXES: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS skill_trigger_idx ON skill(trigger_word)",
     "CREATE INDEX IF NOT EXISTS skill_status_idx ON skill(status)",
     "CREATE INDEX IF NOT EXISTS skill_bake_skill_idx ON skill_bake(skill_id)",
+    "CREATE INDEX IF NOT EXISTS blind_review_session_status_idx ON blind_review_session(status, created_at)",
+    "CREATE INDEX IF NOT EXISTS blind_review_item_session_idx ON blind_review_item(session_id, position)",
+    "CREATE INDEX IF NOT EXISTS blind_review_vote_session_idx ON blind_review_vote(session_id, item_id)",
+    "CREATE INDEX IF NOT EXISTS blind_review_vote_reviewer_idx ON blind_review_vote(session_id, reviewer_id)",
 )
 
 # table -> {column: sqlite type/default fragment}

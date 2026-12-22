@@ -212,6 +212,37 @@ class CharacterUpdate(BaseModel):
         return self
 
 
+class CharacterSimilarityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    candidate_ids: list[Tiny] | None = Field(default=None, max_length=50)
+    threshold: float | None = Field(default=None, ge=0, le=1)
+    mode: str = Field(default="auto")
+    include_details: bool = True
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _mode(cls, value):
+        text = str(value or "auto").strip().lower()
+        if text not in ("auto", "hybrid", "text", "image"):
+            raise ValueError("mode must be one of auto, hybrid, text, image")
+        return "auto" if text == "hybrid" else text
+
+    @field_validator("candidate_ids")
+    @classmethod
+    def _candidate_ids(cls, value):
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for item in value:
+            text = item.strip()
+            if text not in cleaned:
+                cleaned.append(text)
+        if any(not item for item in cleaned):
+            raise ValueError("candidate_ids entries must not be empty")
+        return cleaned
+
+
 class SceneCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

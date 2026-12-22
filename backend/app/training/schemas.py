@@ -514,3 +514,52 @@ class RetireRequest(BaseModel):
 
     expected_version: int | None = Field(default=None, ge=1)
     reason: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = None
+
+
+class BlindReviewPairIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True,
+            min_length=1,
+            max_length=64,
+            pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+        ),
+    ] | None = None
+    prompt: Annotated[str, StringConstraints(max_length=4000)] = ""
+    base_image: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1024)]
+    candidate_image: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1024)
+    ]
+
+
+class BlindReviewCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)] = (
+        "Tela training A/B blind review"
+    )
+    job_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)] | None = None
+    skill_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)] | None = None
+    series_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)] | None = None
+    pairs: list[BlindReviewPairIn] = Field(min_length=1, max_length=64)
+
+    @field_validator("pairs")
+    @classmethod
+    def _pair_ids(cls, value):
+        pair_ids: list[str] = []
+        for index, pair in enumerate(value):
+            pair_id = pair.id or f"pair_{index + 1:03d}"
+            if pair_id in pair_ids:
+                raise ValueError(f"duplicate pair id: {pair_id}")
+            pair_ids.append(pair_id)
+        return value
+
+
+class BlindReviewVoteIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    vote: Literal["a", "b", "tie", "both_bad", "skip"]
