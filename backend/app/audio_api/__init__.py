@@ -67,6 +67,15 @@ from .http_adapters import (
     HttpVoiceDesigner,
     load_http_config,
 )
+from .lipsync_backends import (
+    CommandLipSyncProvider,
+    FakeLipSyncProvider,
+    LipSyncProvider,
+    LipSyncRequest,
+    LipSyncResult,
+    build_lipsync_adapter,
+    resolve_lipsync_mode,
+)
 from .migrations import apply as apply_audio_migrations
 from .router import router
 from .translation import (
@@ -110,12 +119,14 @@ __all__ = [
     "AdapterTimeout",
     "AudioAdapters",
     "CommandAdapterConfig",
+    "CommandLipSyncProvider",
     "CommandMusicProvider",
     "CommandTTSProvider",
     "CommandVoiceCloner",
     "CommandVoiceDesigner",
     "DeliveryDecision",
     "FakeLLMShortener",
+    "FakeLipSyncProvider",
     "FakeMusicProvider",
     "FakeTTSProvider",
     "FakeTranslator",
@@ -126,6 +137,9 @@ __all__ = [
     "HttpTTSProvider",
     "HttpVoiceCloner",
     "HttpVoiceDesigner",
+    "LipSyncProvider",
+    "LipSyncRequest",
+    "LipSyncResult",
     "MusicProvider",
     "MusicRequest",
     "MusicResult",
@@ -139,6 +153,7 @@ __all__ = [
     "UnconfiguredTranslator",
     "apply_audio_migrations",
     "build_audio_adapters",
+    "build_lipsync_adapter",
     "build_translation_adapter",
     "can_deliver",
     "default_command_runner",
@@ -151,6 +166,7 @@ __all__ = [
     "referenced_voice_ids",
     "require_consent",
     "resolve_audio_modes",
+    "resolve_lipsync_mode",
     "resolve_translation_mode",
     "router",
     "verify_assets_for_delivery",

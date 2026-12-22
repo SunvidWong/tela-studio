@@ -36,6 +36,7 @@ from .http_adapters import (
     HttpVoiceDesigner,
     load_http_config,
 )
+from .lipsync_backends import build_lipsync_adapter
 from .translation import build_translation_adapter
 
 AUDIO_ADAPTER_MODES = ("mock", "http", "command")
@@ -167,6 +168,7 @@ def build_audio_adapters(
         voice_designer=designer,
         voice_cloner=cloner,
         translator=build_translation_adapter(settings, transport=transport),
+        lipsync=build_lipsync_adapter(settings),
     )
 
 

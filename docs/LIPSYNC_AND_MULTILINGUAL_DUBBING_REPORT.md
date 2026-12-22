@@ -127,3 +127,116 @@
 | P2 lipsync 硬編碼主機路徑 | `lipsync.py` 的 `missing_components`／`install_options`／`detail` 改為通用文字（無 `D:\`／`D:\`／`gpu-host`）；主機掃描證據只保留本報告 §1.1；測試斷言回應不含主機路徑。 |
 | P2 `str(exc)` 外洩 | `/audio/translate` 通用例外只回 `type(exc).__name__` 並 `logger.exception`；dubbing 翻譯失敗也只記類型（`AdapterError` 用既有結構化 `code`／固定 `detail`）。測試 `test_translate_endpoint_generic_error_detail_is_sanitized`。 |
 | P2 其他 | `auto_register` 加 `threading.Lock`；`llm_shorten` 目前 repo 只有 deterministic `FakeLLMShortener`（無真 LLM prompt）列為限制；測試缺口（mock 翻譯+真 TTS、線上+local_only、413、`0.0.0.0`、啟動不阻塞、重試、think 兼容、series_id）已補。 |
+
+---
+
+## 5. Follow-up（`tela-i18n-lipsync`）：術語表、字幕 retiming、回聽 QA 與 Wav2Lip 真接
+
+- 分支：`SunvidWong/tela-i18n-lipsync`（rebase 到 `origin/main` @ `09bbccc`，已含 PR #92／#93／#94／#96）
+- 執行日期：2026-12-22（主機本地 UTC+08:00）
+- 約束遵守：未修改 `<tela-root>\app` 部署、未佔用 8765／17860／8188、未動 Ollama `127.0.0.1:11434`（真翻譯只讀 `/api/chat`）；真機驗證用分支程式複本在 `D:\tela-i18n-verify`＋隔離 data root（以 deploy `.venv` Python 3.14.7 的 FastAPI `TestClient` 跑真端點，未另起常駐服務）；Wav2Lip 模型裝在 `D:\AI-Models\lipsync\wav2lip`（未寫 C:）；驗證證據另存 `D:\AI-Models\lipsync\verify\`（`summary.json`、`followup.json`、2 支 lipsync 成片＋sidecar），`D:\tela-i18n-verify` 驗證完已清理。
+
+### 5.0 摘要
+
+| 項目 | 狀態 | 重點 |
+| --- | --- | --- |
+| 翻譯 glossary（術語表） | **已完成（單元／端點測試＋gpu-host 真 Ollama）** | 新增 `series_glossary` 表與 `GET/PUT/DELETE /series/{id}/glossary`、request `glossary` / `glossary_mode` / `backcheck`；`ProviderTranslator` prompt 注入、逐行驗證固定譯法、缺漏自動修復一次、可選回譯一致性；真跑 `en→zh`（`Ollie→奥利`、`Stella→斯特拉`）：`你好，奥利！`／`斯特拉和奥利来了。`／`看！一只小海星。`，`glossary.consistent=true`、4 term hits、0 violations、`repair_attempts=0`、回譯 mean 0.8413／retention 1.0（53.55s、2 次 LLM calls）。 |
+| 字幕 retiming | **已完成（純運算／端點／dubbing 整合測試＋真 TTS 配音）** | 新增 `audio/subtitle_retime.py` 與 `POST /audio/subtitles:retime`；dubbing 自動依每句 TTS 實際時長重排 cue（保持原時間線總長 12.25s；超出按比例縮放；剩餘時間按原 gap 權重分配；可選 Whisper segments 對時），輸出 `subtitles` 文件＋SRT；真跑 3 句中文配音（0.856875／1.576875／2.456875s）→ 3 cues、`duration_source=tts`、`duration_scale=1.0`、`gap_total_sec=7.359375`、SRT 179 B。 |
+| 回聽 QA | **已完成（fake 測試＋真 whisper medium 中文回聽）** | 新增 `audio_api/listen_qa.py`＋`POST /audio/listen-qa`：ASR 文本相似度／WER、逐行匹配、語速（英文 words/s、CJK chars/s）、靜音／clipping／true peak／響度、截斷偵測、0–100 分與 issues；`D:\T8\hf\hub` 已有 faster-whisper `medium` 多語模型（`small.en` 只能英文）。真跑 3 句 TTS 中文：line 0 被 Whisper 聽成「你好嘞」→ `text_mismatch` fail（similarity 0.571，score 80.7，僅此一項；其餘音訊檢查全 pass），line 1 pass（0.7692／89.6），line 2 pass（1.0／100）；音訊 LUFS −17.19／−20.74／−18.13、true peak −6.26／−5.05／−5.49、無 clipping／silence。 |
+| lip-sync 後端 | **已安裝 Wav2Lip 並真跑（Ollie 12.25s 成片，2 個 `/audio/lipsync` job 全 pass）** | 模型放 `D:\AI-Models\lipsync\wav2lip`（`wav2lip_gan.pth` 435,801,865 B、`s3fd.pth` 89,843,225 B；授權為個人／研究／非商用，asset 記 `license_status=unverified` 走 delivery gate）；新增 `scripts/adapters/wav2lip_lipsync.py`＋command adapter；`POST /audio/lipsync` 預設仍 501，設 `TELA_LIPSYNC_ADAPTER_MODE=command` 後回 202＋async job／回執／`audio_asset(type=lipsync)`／結構化 QA；真跑原音軌與 TTS 音軌（0.857s→補靜音至 12.25s）均產出 294 幀／1376×768／12.25s mp4（7,812,297 B 與 7,665,028 B），QA 8 項全 pass、臉部 294/294、嘴部變動 294/294。**注意**：Ollie 是黃色卡通小雞，SFD／YuNet 人臉偵測在該片幾乎全失敗（285/294 未檢出），真跑用人工 `box [120,410,440,900]`；卡通臉自動偵測仍需另解。 |
+
+### 5.1 翻譯 glossary（`backend/app/audio_api/glossary.py`）
+
+- 資料模型／解析：`GlossaryEntry(source, target, aliases, case_sensitive, notes)`；接受 mapping（`{"Ollie":"奥利"}`）或 entry list（`[{source,target,aliases?,case_sensitive?,notes?}]`），最多 200 條、term ≤100 字、每條 ≤8 aliases；重複 source 以最後一筆覆蓋。拉丁詞用 word-boundary 比對（`Ollie` 不誤中 `collie`／`ollies`），CJK 用子字串；預設 case-sensitive，可設 `case_sensitive=false`。
+- Series 持久化：`audio_api.migrations` 新增 `series_glossary(series_id PK, entries_json, version, updated_by, updated_at)`；`GET/PUT/DELETE /api/v1/series/{series_id}/glossary`（read／produce；`schema="tela.audio.glossary.v1"`；PUT 版本 +1；空表 GET 回 `count=0, version=0`；不存在系列 404、錯系列 token 403）。request `glossary` 與 series glossary 合併（**request 優先**），`/audio/translate`、`POST /dubbing/jobs`、`POST /episodes/{ep}/dub` 共用同一解析。
+- Prompt 注入：只把該 batch 命中到的條目（source/alias 出現在輸入）放進 system prompt（`Ollie -> 奥利 (aliases: ...) [notes]`）與 JSON body `glossary`；`repair` 時另加 `glossary_repair[{line_index, source_term, required_target, message}]` 指示模型逐行修正。
+- 一致性檢查：`validate_glossary_translation()` 逐行檢查「來源出現 glossary source/alias → 譯文必須包含固定 target」；`ProviderTranslator` 每批未命中先自動修復一次（`TELA_TRANSLATION_GLOSSARY_REPAIR_ATTEMPTS` 預設 1、0–3），仍缺：`glossary_mode=enforce`（預設，`TELA_TRANSLATION_GLOSSARY_MODE`）→ `AdapterBadOutput`（502 `adapter_invalid_output`）；`warn` → 只記 `glossary.violations`；`off` → 不驗證。`FakeTranslator` 用同一驗證函式（測試 mock 翻譯也受檢）。
+- 回譯檢查：`backcheck: true`（或 `TELA_TRANSLATION_BACKCHECK=1`）會把譯文以反向 prompt 回譯（最多 40 行，支援 `source_language` 反推），計算 normalized SequenceMatcher `mean_similarity`／`min_similarity`、逐行相似度、glossary source 詞保留率與 `glossary_violations`；預設只回報，`TELA_TRANSLATION_BACKCHECK_ENFORCE=1` 才因此回 502；`TELA_TRANSLATION_BACKCHECK_MIN_SIMILARITY` 預設 0.45。
+- 回應欄位：`/audio/translate` 與 dubbing `translation` 新增 `glossary{mode,term_count,entries,matched_lines,term_hits,violation_count,violations,consistent,repair_attempts}`、`backcheck{...}`；`content_hash` 納入 glossary／mode／backcheck，避免不同 glossary 命中同 cache；request／series glossary 也寫入 job sidecar／asset metadata。
+- 測試：`backend/tests/test_audio_glossary.py`（6 tests）涵蓋解析／alias／word boundary／限制、prompt 注入＋repair、enforce／warn／off、回譯成功與失敗、series 端點權限與版本、series+request merge／override、dubbing translate glossary；真跑證據見 §5.0／`summary.json`。
+
+### 5.2 字幕 retiming（`backend/app/audio/subtitle_retime.py`、`audio_api/routes_subtitles.py`）
+
+- 純運算 API `retime_cues_to_durations(cues, durations, total_duration_sec=..., min_cue_sec=0.12, duration_padding_sec=0, segments=None, match_threshold=0.4)`：
+  1. 每句取 TTS 實測時長（缺量測時 fallback 原 cue 長度；`duration_padding_sec` 可加 padding；低於 `min_cue_sec` 補齊）；
+  2. 新語音總長 > 時間線總長時按比例縮放（`duration_scale`），確保總長不變且不重疊；
+  3. 剩餘自由時間按原 cue 佈局的 lead-in／inter-cue／tail gap 權重分配（原 gap 全為 0 時平均分配到句間與 tail）；
+  4. 可選 `segments`（Whisper 或 request transcript）以 normalized 文本相似度配對，命中時改用 ASR 起止（clamp 在 `total_duration_sec` 內、非重疊、不足最小長度時回退排程）；
+  5. 回傳每 cue 的 `original_start_sec`／`original_end_sec`／`target_duration_sec`／`applied_duration_sec`／`aligned` 與整體 `speech_before_sec`／`speech_after_sec`／`gap_total_sec`。
+- 端點 `POST /api/v1/audio/subtitles:retime`（produce，`schema=tela.audio.subtitles.retime.v1`）：`cues` 1..500、`durations` 可為數列／`{index|line_index,duration_sec?,audio_path?}` 陣列／mapping（`audio_path` 限 data_root 內，ffprobe 量長度）、`transcript` 或 `whisper:true`＋`audio_path`（注入 `app.state.transcriber`／`whisper` 或 `TELA_WHISPER_CMD`）、`language`、`match_threshold`；無 transcriber 且要求 whisper 回 422 `transcriber_unavailable`；回應含完整 `cues` 與 `whisper{used,segments,matched,source}`。
+- Dubbing 自動整合：`POST /dubbing/jobs`／`/episodes/{ep}/dub` 新增 `retime_subtitles: bool=true` 與可選 `subtitle_segments`；結果每行多 `subtitle{start_sec,end_sec,text,aligned}`，job 頂層／sidecar 多 `subtitles`（schema `tela.audio.subtitles.retime.v1`、`cues`、`duration_source=tts`、`total_duration_sec`、`duration_scale`、`whisper_matched`、`srt_path`／`srt_sha256`／`srt_size_bytes`）與 `artifacts.subtitles`；另寫 `{job_id}.srt` 於 job `audio` 目錄；既有 `stems[]` 長度契約不變（3 句仍 3 line stems＋1 dialogue）；`dubbing.done` 加 `subtitles_retimed`／`subtitle_cue_count`。
+- 真跑（§5.0 dubbing job）：原 lines 3 句時間窗 `[0–72]/[72–168]/[168–294]` frames，原時間線 12.25s；TTS 實際 0.856875／1.576875／2.456875s → retimed cues `0–0.856875`、`3.31–4.886875`、`7.34–9.796875`（tail 留 2.453125s），`total_duration_sec=12.25`、`speech_after_sec=4.890625`、`gap_total_sec=7.359375`、`duration_scale=1.0`、SRT 179 B；Whisper 對時以 fake transcriber／request transcript／dubbing `subtitle_segments` 測試（真跑未用 Whisper 重排，只做回聽 QA）。
+- 測試：`backend/tests/test_audio_subtitles_retime.py`（6 tests）涵蓋正常縮放／保持總長／超長比例縮放／mapping 與 fallback／Whisper segments 覆寫／端點（含音檔量長度、transcript、注入 whisper、權限、錯誤）／dubbing 自動 retiming＋SRT＋`subtitle_segments`＋停用。
+
+### 5.3 回聽 QA（`backend/app/audio_api/listen_qa.py`、`audio_api/routes_qa.py`）
+
+- Whisper 模型盤點：`D:\T8\hf\hub` 已有 `models--Systran--faster-whisper-small.en`（英文專用，request 帶 `zh` 會 exit 2）與 **`models--Systran--faster-whisper-medium`（多語）**；因此中文回聽以 `TELA_WHISPER_CMD="<ComfyUI venv python>" "<whisper_faster.py>" --model medium --audio {audio}`，`language=zh` 由 provider 自動追加；本分支未下載新 Whisper 模型。
+- 端點 `POST /api/v1/audio/listen-qa`（produce，`schema=tela.audio.listen_qa.v1`）：body `audio_path`（data_root 內）、`lines[{index?,text,duration_sec?,start_sec?,end_sec?}]`、`language?`、`transcript?`、`thresholds?`、`expected_total_duration_sec?`。ASR 來源：request `transcript` → `app.state.whisper`／`transcriber` → `TELA_WHISPER_CMD`；均無回 422 `transcriber_unavailable`；未偽造結果。
+- 檢查與輸出：
+  - `text`：normalized SequenceMatcher `similarity`、word/char `word_error_rate`、expected／recognized 文本與 unit；低於 `min_similarity`（預設 0.65）→ `text_mismatch` fail。
+  - `lines[]`：逐行以相似度配對 ASR segments（`matched`、`similarity`、`recognized_text`、`asr_start_sec/end_sec`、`duration_used_sec`、`speech_rate`）；缺行 `line_missing` warn、最後一行缺 `truncation_suspected` fail、ASR 空 `no_speech_recognized` fail。
+  - `speech_rate`：英文 `words_per_sec`（0.8–4.5）、CJK／zh/ja/ko `chars_per_sec`（1.2–8.5），逐行與 overall；過快／過慢記 `speech_rate_fast`／`speech_rate_slow` warn（thresholds 可覆寫）。
+  - `audio`：`AudioMeasurements`（ffprobe／loudnorm／silencedetect／volumedetect，可注入 probe）：audio stream、duration、integrated LUFS（−26..−9）、true peak（≤0 dBTP）、silence（最大段 >2s 或比例 >0.5）、clipping_samples>0；任何探針失敗記 probe errors 而不是假 pass。
+  - `truncation`：若總時長／逐句時長總和 > 音檔長度（>max(0.15s,3%)）→ `audio_truncated` fail；ASR 語音結尾距音檔尾過遠 → `trailing_silence` warn。
+  - `score`：text 45%＋coverage 20%＋rate 15%＋audio 20%；`status=fail`（任何 fail 或 score<55）／`warn`（任何 warn 或 score<80）／`pass`；`passed`、`needs_human_review`、`checks{text,coverage,speech_rate,audio,truncation}`、`issues[]` 完整輸出。
+- 真跑（whisper medium CPU，3 句 TTS 中文）：
+  - line 0 `你好，奥利！`（0.856875s）：ASR `你好嘞`（0.76s）→ similarity 0.5714、WER 0.5、`issues=[text_mismatch fail]`、`status=fail`、score 80.7；audio checks 全 pass（LUFS −17.19、TP −6.26、0 silence／clipping）、rate 4.668 chars/s 正常。
+  - line 1 `看！一只小海星。`（1.576875s）：ASR `看看,一隻小海星` → similarity 0.7692、score 89.6、`status=pass`、issues 空；rate 3.805 chars/s。
+  - line 2 `斯特拉说：跟我念！海星！`（2.456875s）：ASR `斯特拉说 跟我念海星` → similarity 1.0、score 100、`status=pass`、rate 3.663 chars/s。
+  - 結論：QA 真實抓出第 0 句可能咬字／短句 ASR 辨識問題（需人耳回聽或重配）；其餘兩句與所有音訊技術指標正常。
+- 測試：`backend/tests/test_audio_listen_qa.py`（5 tests）：fake transcriber／probe 的 pass、mismatch＋截斷＋靜音／clipping／peak／響度、語速過快／過慢／CJK、門檻覆寫、錯誤與端點權限／路徑／transcript；全部 fake，不需 GPU／Ollama／外網。
+
+### 5.4 Lip-sync 後端：調查、下載安裝與真跑
+
+#### 5.4.1 安裝內容（gpu-host，2026-12-22）
+
+- 調查結論與 PR #94 一致：`S:`／`P:` 沒有任何 Wav2Lip／LatentSync／MuseTalk／SyncNet 權重或 ComfyUI lip-sync 節點；`<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\.venv` 只有 `insightface 2.1`／`mediapipe 1.0.1`／`cv2 5.0` 等，不含 lip-sync 模型。HF（huggingface.co）可連；選擇**小而成熟**的 Wav2Lip（`camenduru/Wav2Lip` HF mirror：上游 Rudrabha/Wav2Lip code＋官方 `wav2lip_gan.pth`／`s3fd.pth`），未下載 LatentSync／MuseTalk／InfiniteTalk。
+- 安裝位置（全部在 P:，未放 C:）：`D:\AI-Models\lipsync\wav2lip\`：
+  - `checkpoints/wav2lip_gan.pth` **435,801,865 B**，sha256 `ca9ab7b7b812c0e80a6e70a5977c545a1e8a365a6c49d5e533023c034d7ac3d8`
+  - `face_detection/detection/sfd/s3fd.pth` **89,843,225 B**，sha256 `619a31681264d3f7f7fc7a16a42cbbe8b23f31a256f75a366e5a1bcd59b33543`
+  - 上游 code（`models/`、`face_detection/`、`audio.py`、`hparams.py`、`inference.py`、README，共 22 檔 / ~1.1 MB）與 `checkpoints/README.md`。
+  - 沒有對 ComfyUI `.venv` 執行 pip install／改動；`wav2lip_lipsync.py` 直接以現有 ComfyUI venv Python 3.13.12（torch 2.12.1+cu130、numpy 2.3.2、cv2 5.0.0、librosa 1.0.0、scipy 1.18.0）跑，臨時檔全在輸出目錄旁（data_root 內），跑完刪除。
+- **授權（重要）**：上游 Wav2Lip README 明載「can only be used for personal/research/non-commercial purposes」，`wav2lip_gan.pth` 亦沿用該限制；本分支所有 lipsync `audio_asset` 一律 `license_status=unverified`（`delivery gate` 回 `deliverable=false`、`license_unverified`），sidecar 寫 `license_notes`。商用交付前必須取得授權（Sync Labs 商用版／LatentSync 等另行評估）或替換模型。
+- 顯存：RTX 6000D 85.6 GiB（使用中 0 MiB）；真跑用 `cuda`，單支 12.25s 成片約 17.8–20.8s（含模型載入；另 header 外層 job 量測 24.3s／21.6s，含前後處理與 QA）；同時有 GTX 1660 Ti 但未使用。
+
+#### 5.4.2 接法（`scripts/adapters/wav2lip_lipsync.py`＋`audio_api/lipsync_backends.py`）
+
+- Script：argv 明確傳參（不 shell）、ffmpeg 抽 16k mono WAV→依影片時長補／切音訊並**回寫 padded wav**（TTS 音軌短於影片時保持完整 12.25s 時間線）→ librosa 1.0 相容 mel（與上游 hparams 相同公式）→ 逐幀臉部裁切（SFD／YuNet／人工 box）→ Wav2Lip batch 推論→OpenCV 寫無聲 mp4→ffmpeg libx264+AAC mux→寫 `<out_path>.json` sidecar（duration／frames／fps／detector／device／`face_detected_ratio`／`mouth_changed_frames`／`face_region_mean_abs_diff`／`mouth_region_mean_abs_diff`／`checkpoint_sha256`／license notes）。
+- 臉部偵測限制：Ollie 是黃色卡通小雞（非真人臉），SFD 在 294 幀中 285 幀未檢出（auto fallback YuNet 也不足）；本次真跑以人工 `--box top bottom left right = 120 410 440 900`（由畫面顏色分析＋qwen3-vl:8b 描述輔助定出頭部範圍）。script 保留 `--detector auto|sfd|yunet|box` 與 `--yunet-model`（`<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\custom_nodes\comfyui-vrgamedevgirl\assets\face_detection_yunet_2023mar.onnx`），真人臉短片可走 auto；卡通角色需 per-character box 或更好卡通偵測器。
+- Command adapter：`TELA_LIPSYNC_ADAPTER_MODE=command`＋`TELA_LIPSYNC_CMD=<JSON argv>`（必含 `{out_path}`；支援 `{video_path}`／`{audio_path}`／`{out_dir}`／`{request_json}`／`{repo_dir}`／`{checkpoint}`／`{device}`／`{detector}`／`{box}`／`{pads}`／`{resize_factor}`／`{yunet_model}`；`box`／`pads` 由 request `options` 傳入並驗證數字列）；timeout `TELA_LIPSYNC_CMD_TIMEOUT=900`、max bytes、輸出需在 data_root 且為 video container（`ftyp`／webm／avi）；工作目錄 `temp/lipsync-adapters`（data_root 內）；sidecar／stdout／stderr log 保留在 run dir。
+- 非同步 job／回執／AA：新增 `lipsync_job` 表；`POST /audio/lipsync` 以 idempotency＋`run_write` 建 queued job 回 **202**（response snapshot queued），FastAPI `BackgroundTasks` 在背景跑 `execute_lipsync_job`（DB 寫事務外執行推論，避免長鎖）→ 成功寫最終 mp4＋sidecar（`tela.audio.lipsync.v1`，含輸入／輸出 sha256）→ 建 `audio_asset(type=lipsync, path=sidecar, license_status=unverified, metadata json)` → 更新 job `succeeded`／`needs_review`（QA fail）；失敗 `failed`＋`error`；`GET /audio/lipsync/jobs/{id}` 回 job＋asset＋QA；`GET /audio/lipsync/status` 回 adapter 狀態；事件 `lipsync.queued/started/done|failed`。背景 job 只在行程存活期間執行（非持久化佇列／無 cancel 端點），重啟後 queued／started job 不自動續跑（列為遺留）。
+- QA（`lipsync_qa.py`）：`method="structural"`，檢查 output 可讀、source/output 時長（容差 max(0.15s,2%)）、解析度、幀數、音軌存在、音軌時長與影片一致、輸出音訊與輸入音訊（允許依影片長度 pad）、`lip_sync_structural`（需 `face_detected_ratio≥0.8` 且 `mouth_changed_frames>0`；數字來自 script 每幀比較 generated face 下半部與原圖的 pixel diff）；輸出 `status`／`passed`／`verified`／`checks[]`／`metrics`／`issues[]`／`syncnet{available:false, reason}`。**不是 SyncNet LSE-C/LSE-D 學習式分數**（無 SyncNet 權重），真人口型品質仍需人工 QC；placeholder fake 輸出記 `status=unknown, placeholder=true, simulated=true`。
+
+#### 5.4.3 真跑證據（`POST /api/v1/audio/lipsync`，gpu-host 隔離 data root）
+
+| 測試 | 影片／音訊 | 結果 |
+| --- | --- | --- |
+| 原音軌 | `renders/ollie_12.25s.mp4`（Ollie `r_23495959c506`，1376×768／24fps／294 幀／12.25s）＋同一影片音軌 | `POST` 202（`ls_5168a165b79f4cf7b824e3f6cf6c217c`），**最終 job `succeeded`、QA `pass`（8/8）**；輸出 12.25s／294 幀／1376×768／7,812,297 B，sha256 `4eefa6b2e3e1941a76f7bd52051116874df02d318585a9849e1a56b270a26151`；sidecar sha256 `08acaaff33afee853bb7f4e3f2db588ba539ceb36e8a31ffda1dd5dbacce45ba`；script 20.823s（外層 POST 量測 24.301s）；`face_detected_ratio=1.0`（294/294）、`mouth_changed_frames=294`、face diff 9.4348／mouth diff 14.78；asset `lipsync_d95951bf804042cc8fcaced116f72755`（license unverified、deliverable false） |
+| TTS 音軌（修正後） | 同影片＋dubbing job line 0 `你好，奥利！` WAV（0.856875s、41,174 B、sha256 `cb81f500…`） | `POST` 202（`ls_1add927fc7bc4d0fa4b5344eb300cece`），**job `succeeded`、QA `pass`（8/8）**；script 將 0.857s 音訊補靜音至 12.25s 後輸出 12.25s／294 幀／1376×768／7,665,028 B，sha256 `81b208e6d8997113d25070c830f37fa3102a4863a0373f8d8a5d7e8ea1da4d03`；sidecar sha256 `61cc5c3252385b78965c68c157e731f292e5bfbddcc492d5d86110996fbb1252`；script 17.794s（POST 21.579s）；sidecar `audio_input_duration_sec=0.856875`、`audio_padded_trimmed_to_video_sec=12.25`；mouth_changed 294/294、mouth diff 15.0762；asset `lipsync_fb5885a1cd354de1a0584d091ad4dc9f`（license unverified、deliverable false） |
+| 修正前 bug（QA 抓出） | 同 TTS 音軌（未回寫 padded wav，ffmpeg `-shortest` 按原 0.857s 截斷） | job `needs_review`、QA `fail`（`duration_matches_source` fail：0.857 vs 12.250；`frames_match_source` fail：20 vs 294），asset 仍寫但不可交付；QA 正確阻止錯誤成片通過 → 修正 script 回寫 padded wav 後重跑變 pass |
+
+- 事件序列（真跑）：`voice.created → dubbing.queued → dubbing.started → dubbing.translated → voice.synthesized ×3 → dubbing.done → lipsync.queued → lipsync.started → lipsync.done → lipsync.queued → lipsync.started → lipsync.done`；`provider_call`：`dialogue.translate`×2（translate 端點含 backcheck 1 筆＋dubbing 1 筆）、`tts.synthesize`×3；`audio_asset`：dubbing×1（duration 4.890625s）＋lipsync×2（12.25s，license unverified）。
+- 證據檔：`D:\AI-Models\lipsync\verify\{summary.json, followup.json, ollie_lipsync_original_audio.mp4/.json, ollie_lipsync_tts_audio.mp4/.json}`。
+
+### 5.5 其他真跑摘要（Ollie 翻譯＋配音＋retiming）
+
+- Series glossary 端點：PUT `s1` 2 條（Ollie→奥利 alias `Ollie!`、Stella→斯特拉）200、version 1；GET 200（0.029s）。
+- `POST /audio/translate`（`qwen38-uncensored:27b`，`en→zh`，`backcheck=true`）：200、**53.551s**、usage calls 2（input 385／output 85）、3 句：`你好，奥利！`／`斯特拉和奥利来了。`／`看！一只小海星。`；`glossary.consistent=true`、`term_count=2`、`matched_lines=[0,1]`、`term_hits=4`、`violation_count=0`、`repair_attempts=0`；`backcheck.mean_similarity=0.8413`、`min=0.5238`、`glossary_retention=1.0`、`passed=true`。
+- `POST /dubbing/jobs`（`translate=true`、3 句含 Ollie／Stella、series glossary、Qwen3-TTS command adapter、`TELA_QWEN_TTS_VOICE_MAP` ollie instruction+seed 12345）：201、**264.8s**、job `dub_8d1b2b5c542c4f64a47308f81298cc0b`、`status=succeeded`、`translated=true`、`translation.glossary.consistent=true`（term_hits 3、violations 0、repair 0）、3/3 ok；TTS 實際 0.856875／1.576875／2.456875s、WAV 41,174／75,734／117,974 B（sha256 `cb81f500…`／`b01627ed…`／`f16be30c…`）、每句 audio path 寫入 `results[].audio`；`subtitles` total_duration 12.25s、3 cues、SRT 179 B（sha256 `23c449d9…`）；`audio_asset` dubbing sha `…`、license unverified；`provider_call` 3 筆 tts ok。
+- 回聽 QA 3 句結果見 §5.3（1 fail＋2 pass）；OpenAPI（gpu-host 分支複本 `create_app().openapi()`）：**176 paths／216 method-path pairs**，含新 paths `/api/v1/audio/lipsync`、`/audio/lipsync/jobs/{job_id}`、`/audio/lipsync/status`、`/audio/listen-qa`、`/audio/subtitles:retime`、`/audio/translate`、`/series/{series_id}/glossary`。
+
+### 5.6 測試與 lint
+
+- 本機：`ruff check . ../sdk ../scripts/adapters ../scripts/resolve` **0 issues**；`compileall`（含 scripts/adapters）OK；完整 `pytest -q` **1924 passed, 6 skipped in 256.58s**（新增 `test_audio_glossary.py` 6、`test_audio_subtitles_retime.py` 6、`test_audio_listen_qa.py` 5、`test_audio_lipsync_jobs.py` 6；6 skip 為既有平台／libass／opt-in 條件）。
+- 真機（gpu-host）：Ollie 12.25s 成片＋真 Ollama 翻譯／glossary／backcheck、Qwen3-TTS 中文配音＋字幕 retiming＋SRT、Whisper medium 回聽、Wav2Lip 真 `POST /audio/lipsync` ×2（原音軌＋TTS 音軌）全跑；驗證用 deploy `.venv` Python 3.14.7，無啟動常駐服務、無動部署 app、無用 8765／17860／8188、Ollama 只讀。
+
+### 5.7 遺留與限制
+
+1. **Wav2Lip 授權**：非商用（research/personal/non-commercial），asset 一律 `license_status=unverified`、deliverable=false；正式商用前需取得授權或改用有商用授權模型（LatentSync 等需另外審閱權重許可與下載量）。
+2. **卡通臉偵測**：SFD／YuNet 對 Ollie 卡通小雞幾乎全失敗，真跑用人工 `box [120,410,440,900]`；其他鏡頭／角色需重新給 box，或接入卡通臉偵測／Auto box 追蹤（目前無）。真人臉 auto SFD／YuNet 路徑未用真人樣片真跑（腳本保留）。
+3. **Lip-sync QA 非 SyncNet**：目前只有結構檢查＋face/mouth pixel-diff 啟發式；未安裝 SyncNet／LSE-C／LSE-D 權重，無法量化口型同步品質；真人口型仍需人工 QC；Wav2Lip 自身 96×96 生成解析度與原 1376×768 貼回，畫質有限。
+4. **回聽 QA 第 0 句 fail**：Whisper medium 將 TTS「你好，奥利！」聽成「你好嘞」（similarity 0.571）— 可能 TTS 短句咬字或 ASR 誤聽，需人耳回聽／重配；QA 只如實標記，不自動改稿。中文 `chars_per_sec` 與英文 `words_per_sec` 門檻為通用預設，專案可調 thresholds；Whisper medium 在 CPU 每短句 ~15–17s，整集量產建議 GPU／批次或先合成完整 mix 再轉寫。
+5. **dubbing 混音**：dubbing job 仍只產逐句 line WAV＋sidecar（無合併 dialogue mix）；`/audio/lipsync` 若只給 `dubbing_job_id` 且多句會回 422 `audio_path_required`，需明確傳 `audio_path`（單句或已混音音軌）。未來可在 dubbing 完自動產生 dialogue mix 再餵 lipsync。
+6. **非同步 job 持久性**：in-process `BackgroundTasks`；重啟後 queued/started job 不續跑、無 cancel API；正式部署建議接持久化 job queue／worker。
+7. **未做**：單句重跑、同意文件上傳內容、前端翻譯 glossary／retiming／listen QA／lipsync UI、LatentSync／MuseTalk／InfiniteTalk 安裝、SyncNet 評分、真人臉真跑、音訊混合（多聲軌）lipsync；`POST /audio/lipsync` 在沒有設定 `TELA_LIPSYNC_CMD` 的主機仍回結構化 501（不會假裝成功）。
+8. **驗證環境**：`D:\tela-i18n-verify` 驗證複本／data root／暫存已清理；保留 `D:\AI-Models\lipsync\wav2lip`（模型）與 `D:\AI-Models\lipsync\verify`（證據）；未改部署 app／Ollama 模型／ComfyUI 服務。

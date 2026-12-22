@@ -18,6 +18,7 @@ from ..providers.base import ProviderError, Usage
 from ..providers.ledger import Budget, Price, ProviderCallLedger
 
 if TYPE_CHECKING:  # pragma: no cover
+    from .lipsync_backends import LipSyncProvider
     from .translation import TranslationProvider
 
 
@@ -504,5 +505,6 @@ class AudioAdapters:
     voice_designer: VoiceDesigner = field(default_factory=FakeVoiceDesigner)
     voice_cloner: VoiceCloner = field(default_factory=FakeVoiceCloner)
     translator: TranslationProvider | None = None
+    lipsync: LipSyncProvider | None = None
     ledger: ProviderCallLedger | None = None
     budget: Budget = field(default_factory=Budget)
