@@ -16,11 +16,13 @@ from ..core.errors import Error
 from . import paths, repository
 from .models import (
     DEFAULT_MODEL_HASH_MAX_BYTES,
+    MEDIA_TYPES,
     MODEL_HASH_LIMIT_ENV,
     UPLOAD_DIR,
     default_content_type,
     derive_asset_kind,
     dumps,
+    load_json,
     now_iso,
     scrub,
 )
@@ -30,6 +32,16 @@ _MEDIA_TYPE_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$"
 )
 _REFERENCE_META_KEYS = ("caption", "kind", "label", "notes", "source")
+REFERENCE_MEDIA_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+}
 
 
 # -- shared helpers ------------------------------------------------------
@@ -280,6 +292,86 @@ def get_character(db, user: Principal, character_id: str) -> dict[str, Any]:
         raise Error("not_found", 404, resource="character", id=character_id)
     _check_series_visibility(user, row["series_id"])
     return repository.serialize_character(row)
+
+
+def reference_image_content(
+    db,
+    data_root: Path | str,
+    user: Principal,
+    kind: str,
+    record_id: str,
+    ref_index: int,
+) -> tuple[Path, str, str]:
+    """Resolve one character/scene reference image for the content endpoint."""
+
+    if kind == "character":
+        table = "library_character"
+    elif kind == "scene":
+        table = "library_scene"
+    else:  # pragma: no cover - internal programmer error
+        raise ValueError(f"unsupported reference kind {kind!r}")
+    row = repository.fetch_row(db, table, record_id)
+    if row is None:
+        raise Error("not_found", 404, resource=kind, id=record_id)
+    _check_series_visibility(user, row["series_id"])
+    items = load_json(row["reference_images_json"], [])
+    if not isinstance(items, list):
+        items = []
+    if ref_index < 0 or ref_index >= len(items):
+        raise Error(
+            "not_found",
+            404,
+            resource="reference_image",
+            kind=kind,
+            id=record_id,
+            ref_index=ref_index,
+            reference_count=len(items),
+        )
+    entry = items[ref_index]
+    raw_path = entry.get("path") if isinstance(entry, dict) else None
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise Error(
+            "not_found",
+            404,
+            resource="reference_image",
+            kind=kind,
+            id=record_id,
+            ref_index=ref_index,
+        )
+    try:
+        _, resolved = paths.resolve_inside(
+            data_root, raw_path, field="reference_images"
+        )
+    except Error:
+        raise Error(
+            "not_found",
+            404,
+            resource="reference_image",
+            kind=kind,
+            id=record_id,
+            ref_index=ref_index,
+        ) from None
+    if not resolved.is_file():
+        raise Error(
+            "not_found",
+            404,
+            resource="reference_image",
+            kind=kind,
+            id=record_id,
+            ref_index=ref_index,
+        )
+    media_type = REFERENCE_MEDIA_TYPES.get(resolved.suffix.lower())
+    if media_type is None:
+        raise Error(
+            "unsupported_media_type",
+            415,
+            kind=kind,
+            id=record_id,
+            ref_index=ref_index,
+            content_type=MEDIA_TYPES.get(resolved.suffix.lower(), "application/octet-stream"),
+            allowed=sorted(REFERENCE_MEDIA_TYPES),
+        )
+    return resolved, media_type, resolved.name
 
 
 # -- scenes --------------------------------------------------------------

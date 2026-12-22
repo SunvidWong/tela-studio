@@ -85,6 +85,19 @@ def _effects_summary(timeline) -> dict[str, Any]:
             for clip in timeline.clips
             if clip.speed != 1.0 or not clip.preserve_pitch
         },
+        "clip_video_effects": {
+            clip.render_id: clip.video_effects.to_dict()
+            for clip in timeline.clips
+            if clip.video_effects is not None and not clip.video_effects.is_noop
+        },
+        "clip_overlays": {
+            clip.render_id: [overlay.to_dict() for overlay in clip.overlays]
+            for clip in timeline.clips
+            if clip.overlays
+        },
+        "effective_overlays": [
+            overlay.to_dict() for overlay in timeline.effective_overlays()
+        ],
     }
 
 
@@ -706,7 +719,10 @@ def create_assemble_plan(
         issues: list[dict[str, Any]] = []
         # 1) media existence + decodability (existence never depends on ffmpeg)
         media_issues, probes = _preflight_media(
-            runner, clip_infos, resolved_tracks, list(timeline.overlays)
+            runner,
+            clip_infos,
+            resolved_tracks,
+            list(timeline.effective_overlays()),
         )
         execution["probes"] = probes
         issues.extend(media_issues)

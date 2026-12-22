@@ -1402,6 +1402,9 @@ def serve_profile_from_env(env: Mapping[str, str] | None = None) -> TelaServePro
     gpu_limit = _env_int(source, "TELA_SERVE_GPU_LIMIT")
     crf = _env_int(source, "TELA_SERVE_CRF")
     gpu_index = _env_int(source, "TELA_SERVE_GPU_INDEX")
+    if gpu_index is None:
+        # Global tela GPU selection fallback shared with render leases.
+        gpu_index = _env_int(source, "TELA_TELA_GPU_INDEX")
     vram_budget = text("TELA_SERVE_VRAM_BUDGET")
     if vram_budget is not None and not _VRAM_RE.match(vram_budget):
         vram_budget = None

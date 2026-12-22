@@ -598,6 +598,7 @@ def _gpu_lease_entry(row, now: float | None = None) -> dict[str, Any]:
         "vram_mb": data.get("vram_mb"),
         "mode": data.get("mode"),
         "preemptible": bool(data.get("preemptible")),
+        "gpu_index": data.get("gpu_index"),
         "origin": origin,
         "owner": data.get("owner"),
         "state": row_state or None,
@@ -643,6 +644,7 @@ def acquire_gpu_lease(
     mode: str = "shared",
     preemptible: bool = False,
     ttl_sec: int = DEFAULT_GPU_LEASE_TTL,
+    gpu_index: int | None = None,
     actor: str | None = None,
 ) -> dict[str, Any]:
     """Acquire an HTTP-requested GPU lease on the shared core manager.
@@ -661,6 +663,7 @@ def acquire_gpu_lease(
         vram_mb=int(vram_mb),
         mode=mode,
         preemptible=bool(preemptible),
+        gpu_index=gpu_index,
     )
     try:
         grant = manager.acquire(request, ttl=ttl)
@@ -676,7 +679,7 @@ def acquire_gpu_lease(
     try:
         if repository.table_exists(db, "gpu_lease"):
             columns = repository.table_columns(db, "gpu_lease")
-            if not {"origin", "owner"} <= columns:
+            if not {"origin", "owner", "gpu_index"} <= columns:
                 from . import migrations as library_migrations
 
                 library_migrations.ensure_gpu_lease_columns(db)
@@ -684,8 +687,8 @@ def acquire_gpu_lease(
                 """INSERT INTO gpu_lease(
                        id,job_type,target,vram_mb,mode,preemptible,state,
                        lease_token,lease_expires_at,heartbeat_at,created_at,
-                       origin,owner)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       origin,owner,gpu_index)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     lease_id,
                     request.job_type,
@@ -700,6 +703,7 @@ def acquire_gpu_lease(
                     stamp,
                     "http",
                     actor,
+                    request.gpu_index,
                 ),
             )
         _append_gpu_lease_event(
@@ -713,6 +717,7 @@ def acquire_gpu_lease(
                 "vram_mb": request.vram_mb,
                 "mode": request.mode,
                 "preemptible": request.preemptible,
+                "gpu_index": request.gpu_index,
                 "ttl_sec": ttl,
                 "origin": "http",
                 "owner": actor,
@@ -732,6 +737,7 @@ def acquire_gpu_lease(
         "vram_mb": request.vram_mb,
         "mode": request.mode,
         "preemptible": request.preemptible,
+        "gpu_index": request.gpu_index,
         "origin": "http",
         "owner": actor,
         "state": "active",

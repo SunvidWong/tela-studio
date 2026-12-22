@@ -361,6 +361,10 @@ class Clip:
     # audio pitch is preserved (``atempo``) or shifted (``asetrate``).
     speed: float = 1.0
     preserve_pitch: bool = True
+    # Per-clip effects (applied to this clip only; global ``Timeline.video_effects``
+    # still applies after concatenation).
+    video_effects: VideoEffects | None = None
+    overlays: tuple[Overlay, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -401,6 +405,27 @@ class Clip:
                 )
         if not isinstance(self.preserve_pitch, bool):
             raise TimelineError("preserve_pitch must be a bool")
+        if self.video_effects is not None and not isinstance(
+            self.video_effects, VideoEffects
+        ):
+            raise TimelineError("clip video_effects must be VideoEffects or None")
+        raw_overlays = self.overlays
+        if raw_overlays is None:
+            raw_overlays = ()
+        if isinstance(raw_overlays, (Overlay, str, bytes)) or not isinstance(
+            raw_overlays, Iterable
+        ):
+            raise TimelineError("clip overlays must be a sequence of Overlay")
+        overlays = tuple(raw_overlays)
+        for item in overlays:
+            if not isinstance(item, Overlay):
+                raise TimelineError("clip overlays must be Overlay instances")
+            if item.start_sec >= self.duration_sec - 1e-9:
+                raise TimelineError(
+                    f"clip overlay start_sec {item.start_sec}s is outside the clip "
+                    f"duration {self.duration_sec:.3f}s"
+                )
+        object.__setattr__(self, "overlays", overlays)
 
     # -- derived geometry ---------------------------------------------------
 
@@ -458,6 +483,10 @@ class Clip:
             "volume_db": self.volume_db,
             "speed": self.speed,
             "preserve_pitch": self.preserve_pitch,
+            "video_effects": (
+                self.video_effects.to_dict() if self.video_effects else None
+            ),
+            "overlays": [overlay.to_dict() for overlay in self.overlays],
         }
 
     @classmethod
@@ -477,6 +506,8 @@ class Clip:
             "volume_db",
             "speed",
             "preserve_pitch",
+            "video_effects",
+            "overlays",
         }
         unknown = set(data.keys()) - allowed
         if unknown:
@@ -484,7 +515,18 @@ class Clip:
                 f"unknown Clip field(s): {', '.join(sorted(unknown))}"
             )
         try:
-            return cls(**data)
+            payload = dict(data)
+            raw_effects = payload.get("video_effects")
+            if raw_effects is not None and not isinstance(raw_effects, VideoEffects):
+                if not isinstance(raw_effects, Mapping):
+                    raise TimelineError("clip video_effects must be an object")
+                payload["video_effects"] = VideoEffects.from_dict(raw_effects)
+            raw_overlays = payload.get("overlays") or ()
+            payload["overlays"] = tuple(
+                item if isinstance(item, Overlay) else Overlay.from_dict(item)
+                for item in raw_overlays
+            )
+            return cls(**payload)
         except TypeError as exc:
             raise TimelineError(f"invalid Clip: {exc}") from exc
 
@@ -1297,6 +1339,60 @@ class Timeline:
                 return placement
         return None
 
+    def effective_overlays(self) -> tuple[Overlay, ...]:
+        """Global overlays plus per-clip overlays translated to timeline seconds.
+
+        Per-clip overlay ``start_sec`` / ``end_sec`` are relative to the clip's
+        timeline placement; ``end_sec=None`` runs to the end of the clip.
+        """
+
+        if not any(clip.overlays for clip in self.clips):
+            return self.overlays
+        placements = {item.render_id: item for item in self.placements()}
+        total_duration = self.total_duration_sec
+        result = list(self.overlays)
+        for clip in self.clips:
+            if not clip.overlays:
+                continue
+            placement = placements[clip.render_id]
+            clip_duration = placement.duration_sec
+            for overlay in clip.overlays:
+                if overlay.start_sec >= clip_duration - 1e-9:
+                    raise TimelineError(
+                        f"clip {clip.render_id!r} overlay start_sec "
+                        f"{overlay.start_sec}s is outside the clip duration "
+                        f"{clip_duration:.3f}s"
+                    )
+                start = placement.start_sec + overlay.start_sec
+                relative_end = (
+                    min(overlay.end_sec, clip_duration)
+                    if overlay.end_sec is not None
+                    else clip_duration
+                )
+                end = placement.start_sec + relative_end
+                if total_duration > 0:
+                    end = min(end, total_duration)
+                if end <= start + 1e-9:
+                    raise TimelineError(
+                        f"clip {clip.render_id!r} overlay window collapses to zero "
+                        f"on the timeline (start={start:.3f}s, end={end:.3f}s)"
+                    )
+                result.append(
+                    Overlay(
+                        kind=overlay.kind,
+                        path=overlay.path,
+                        position=overlay.position,
+                        width_pct=overlay.width_pct,
+                        margin_px=overlay.margin_px,
+                        opacity=overlay.opacity,
+                        start_sec=start,
+                        end_sec=end,
+                        x_px=overlay.x_px,
+                        y_px=overlay.y_px,
+                    )
+                )
+        return tuple(result)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "fps": self.fps,
@@ -1555,8 +1651,40 @@ def build_concat_filter(
                 if clip.speed == 1.0:
                     v_chain.append(f"fps={_fmt(timeline.fps)}")
                 v_chain.append("settb=AVTB")
-            v_chain.extend([*fades_v, "format=yuv420p"])
-            parts.append(f"[{index}:v]{','.join(v_chain)}[v{index}]")
+            clip_effects = clip.video_effects
+            clip_effects_filter = ""
+            clip_partial_lut: LutEffect | None = None
+            if clip_effects is not None and not clip_effects.is_noop:
+                if (
+                    clip_effects.lut is not None
+                    and clip_effects.lut.intensity < 1.0
+                ):
+                    clip_effects_filter = clip_effects.base_filter_str()
+                    clip_partial_lut = clip_effects.lut
+                else:
+                    clip_effects_filter = clip_effects.filter_str()
+            if clip_partial_lut is not None:
+                pre_chain = [*v_chain, "format=yuv420p"]
+                if clip_effects_filter:
+                    pre_chain.append(clip_effects_filter)
+                parts.append(f"[{index}:v]{','.join(pre_chain)}[vpre{index}]")
+                parts.append(f"[vpre{index}]split[vl{index}a][vl{index}b]")
+                parts.append(
+                    f"[vl{index}b]{clip_partial_lut.filter_str()}[vl{index}lut]"
+                )
+                parts.append(
+                    f"[vl{index}a][vl{index}lut]blend=all_mode=normal:"
+                    f"all_opacity={_fmt(clip_partial_lut.intensity)}[vfx{index}]"
+                )
+                post_chain = [*fades_v, "format=yuv420p"]
+                parts.append(
+                    f"[vfx{index}]{','.join(post_chain)}[v{index}]"
+                )
+            else:
+                if clip_effects_filter:
+                    v_chain.extend(["format=yuv420p", clip_effects_filter])
+                v_chain.extend([*fades_v, "format=yuv420p"])
+                parts.append(f"[{index}:v]{','.join(v_chain)}[v{index}]")
             if clip.has_audio:
                 a_chain = [
                     f"atrim=start={_fmt(clip.source_start_sec)}:end={_fmt(clip.source_end_sec)}",
@@ -1627,7 +1755,7 @@ def build_concat_filter(
             lut_effect = effects.lut
         else:
             effects_filter = effects.filter_str()
-    overlays = timeline.overlays
+    overlays = timeline.effective_overlays()
     if effects_filter or overlays or lut_effect is not None:
         base_chain = "[vcat]format=yuv420p"
         if effects_filter:
@@ -1749,7 +1877,7 @@ def build_ffmpeg_concat_command(
     argv: list[str] = [ffmpeg_bin, "-hide_banner", "-nostdin", "-y"]
     for _, item in _concat_entries(timeline):
         argv.extend(["-i", item.path])
-    for overlay in timeline.overlays:
+    for overlay in timeline.effective_overlays():
         if overlay.kind == "watermark":
             # Loop a still image for the whole cut so ``overlay`` can enable it
             # on any time window.

@@ -861,6 +861,8 @@ class HttpTTSProvider(_HttpAudioBase):
                 "audio_format": self.config.audio_format,
                 "speed": self.config.speed,
             }
+            if request.seed is not None:
+                payload["seed"] = request.seed
         response = self._post_json(payload)
         parsed = self._parse_audio_response(
             response,
@@ -875,6 +877,8 @@ class HttpTTSProvider(_HttpAudioBase):
         metadata["language"] = request.language
         metadata["speaker"] = request.speaker
         metadata["text"] = request.text
+        if request.seed is not None:
+            metadata["seed"] = request.seed
         metadata["words"] = parsed.get("words")
         metadata["cues"] = parsed.get("words")
         return TTSResult(

@@ -1056,3 +1056,18 @@ def test_command_voice_cloner_with_qwen3_bridge(tmp_path, monkeypatch):
     with pytest.raises(Exception) as excinfo:
         cloner.clone(VoiceCloneRequest(voice_id="voice_ollie", ref_audio_path=None))
     assert getattr(excinfo.value, "code", None) == "reference_audio_required"
+
+
+def test_resolve_prompt_request_seed_override_wins_for_rerun():
+    prompt = qwen.resolve_prompt(
+        {"text": "Hi", "voice_id": "voice_ollie"},
+        voice_map={"voice_ollie": {"instruction": "Ollie.", "seed": 11}},
+        seed_override=77,
+    )
+    assert prompt["seed"] == 77
+    # Without an explicit override the voice-map seed still wins (existing rule).
+    from_map = qwen.resolve_prompt(
+        {"text": "Hi", "voice_id": "voice_ollie"},
+        voice_map={"voice_ollie": {"instruction": "Ollie.", "seed": 11}},
+    )
+    assert from_map["seed"] == 11

@@ -58,31 +58,6 @@ class TrackInput(BaseModel):
         return payload
 
 
-class ClipEdit(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    render_id: str
-    trim_head_frames: int = Field(default=0, ge=0)
-    trim_tail_frames: int = Field(default=0, ge=0)
-    fade_in_frames: int = Field(default=0, ge=0)
-    fade_out_frames: int = Field(default=0, ge=0)
-    has_audio: bool | None = None
-    volume_db: float = Field(default=0.0, ge=-60.0, le=24.0)
-    total_frames: int | None = Field(default=None, ge=1)
-    speed: float = Field(default=1.0, ge=0.25, le=4.0)
-    preserve_pitch: bool = True
-
-    @field_validator("render_id", mode="before")
-    @classmethod
-    def _clean_render_id(cls, value):
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError("render_id must be a non-empty string")
-        return value.strip()
-
-    def to_dict(self) -> dict[str, Any]:
-        return self.model_dump(exclude_none=True)
-
-
 class BookendInput(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -175,6 +150,37 @@ class VideoEffectsInput(BaseModel):
 
     def to_timeline_dict(self) -> dict[str, Any]:
         return self.model_dump()
+
+
+class ClipEdit(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    render_id: str
+    trim_head_frames: int = Field(default=0, ge=0)
+    trim_tail_frames: int = Field(default=0, ge=0)
+    fade_in_frames: int = Field(default=0, ge=0)
+    fade_out_frames: int = Field(default=0, ge=0)
+    has_audio: bool | None = None
+    volume_db: float = Field(default=0.0, ge=-60.0, le=24.0)
+    total_frames: int | None = Field(default=None, ge=1)
+    speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    preserve_pitch: bool = True
+    # Per-clip finishing effects and overlays (applied only to this clip).
+    video_effects: VideoEffectsInput | None = None
+    overlays: list[OverlayInput] | None = None
+
+    @field_validator("render_id", mode="before")
+    @classmethod
+    def _clean_render_id(cls, value):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("render_id must be a non-empty string")
+        return value.strip()
+
+    def to_dict(self) -> dict[str, Any]:
+        data = self.model_dump(exclude_none=True)
+        if data.get("overlays") == []:
+            data.pop("overlays")
+        return data
 
 
 class CutCreateRequest(BaseModel):

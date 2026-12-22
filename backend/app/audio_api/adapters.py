@@ -152,6 +152,7 @@ class TTSRequest:
     target_duration_sec: float | None = None
     provider_hint: str | None = None
     model_hint: str | None = None
+    seed: int | None = None
 
 
 @dataclass(frozen=True)
@@ -252,6 +253,8 @@ class FakeTTSProvider:
             "duration_sec": duration,
             "call": self.calls,
         }
+        if request.seed is not None:
+            payload["seed"] = request.seed
         audio = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf8")
         usage = Usage(seconds=max(1, math.ceil(duration)), calls=1)
         cost = (
@@ -273,6 +276,7 @@ class FakeTTSProvider:
                 "placeholder": True,
                 "real": False,
                 "adapter_mode": "mock",
+                **({"seed": request.seed} if request.seed is not None else {}),
             },
         )
 

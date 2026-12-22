@@ -84,6 +84,8 @@ class GpuLeaseRequest(BaseModel):
     vram_mb: PositiveInt
     mode: Literal["shared", "exclusive"] = "shared"
     preemptible: bool = False
+    # Optional physical GPU index (0-based, None means the default GPU 0).
+    gpu_index: int | None = Field(default=None, ge=0, le=31)
 
 
 class GpuLeaseGrant(Lease):

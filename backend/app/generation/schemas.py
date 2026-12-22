@@ -27,6 +27,8 @@ class GpuSpec(BaseModel):
     preemptible: bool = False
     # When true a denied admission returns 409 gpu_busy instead of queueing.
     require_immediate: bool = False
+    # Physical GPU index for this render (None = TELA_TELA_GPU_INDEX env or GPU 0).
+    gpu_index: int | None = Field(default=None, ge=0, le=31)
 
 
 class _RenderBase(BaseModel):

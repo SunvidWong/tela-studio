@@ -404,6 +404,7 @@ def resolve_prompt(
     design_text: str | None = None,
     language: str | None = None,
     seed: int | None = None,
+    seed_override: int | None = None,
     model_dir: str | None = None,
     base_model_dir: str | None = None,
     impl_dir: str | None = None,
@@ -550,6 +551,8 @@ def resolve_prompt(
         )
         instruction = voice["instruction"]
         resolved_seed_value = int(voice["seed"])
+        if seed_override is not None:
+            resolved_seed_value = int(seed_override)
         raw_language = (
             voice["language"]
             if voice["language"] is not None
@@ -935,6 +938,19 @@ def main(argv: list[str] | None = None) -> int:
         if out_path.suffix == "":
             out_path = out_path.with_suffix(".wav")
         request = load_request(args.request_json, use_stdin=args.stdin)
+        # Per-request seed from the command adapter payload (used by dubbing
+        # single-line rerun); an explicit CLI --seed always wins.
+        request_seed = request.get("seed")
+        seed_override: int | None = None
+        if args.seed is None and request_seed is not None:
+            if (
+                isinstance(request_seed, bool)
+                or not isinstance(request_seed, int)
+                or request_seed < 0
+            ):
+                raise BridgeError("request seed must be a non-negative integer")
+            seed_override = int(request_seed)
+        effective_seed = args.seed if args.seed is not None else seed_override
         voice_map, voice_map_source = load_voice_map(
             args.voice_map
             or _env("TELA_QWEN_TTS_VOICE_MAP")
@@ -944,7 +960,8 @@ def main(argv: list[str] | None = None) -> int:
             "voice_instruction": args.voice_instruction,
             "design_text": args.design_text,
             "language": args.language,
-            "seed": args.seed,
+            "seed": effective_seed,
+            "seed_override": seed_override,
             "model_dir": args.model_dir,
             "base_model_dir": args.base_model_dir,
             "impl_dir": args.impl_dir,

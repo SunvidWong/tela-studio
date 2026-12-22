@@ -90,6 +90,120 @@ def _parse_video_effects(timeline_data: Mapping[str, Any]) -> VideoEffects | Non
     return None if effects.is_noop else effects
 
 
+def _validate_effects_paths(
+    effects: VideoEffects | None, data_root_path: Path, *, render_id: str | None = None
+) -> None:
+    if effects is None or effects.lut is None:
+        return
+    lut = effects.lut
+    try:
+        resolved_lut = Path(lut.path).expanduser().resolve()
+    except OSError as exc:
+        raise Error("invalid_path", 422, path=lut.path, reason=str(exc)) from exc
+    if not is_path_within_roots(str(resolved_lut), [str(data_root_path)]):
+        details: dict[str, Any] = {
+            "path": lut.path,
+            "reason": "lut path must resolve inside data_root",
+        }
+        if render_id is not None:
+            details["render_id"] = render_id
+            details["scope"] = "clip"
+        raise Error("invalid_path", 422, **details)
+
+
+def _validate_overlay_entry(
+    overlay: Overlay,
+    data_root_path: Path,
+    width: int,
+    height: int,
+    *,
+    render_id: str | None = None,
+) -> None:
+    try:
+        resolved_overlay = Path(overlay.path).expanduser().resolve()
+    except OSError as exc:
+        raise Error("invalid_path", 422, path=overlay.path, reason=str(exc)) from exc
+    if not is_path_within_roots(str(resolved_overlay), [str(data_root_path)]):
+        details: dict[str, Any] = {
+            "path": overlay.path,
+            "reason": "overlay path must resolve inside data_root",
+        }
+        if render_id is not None:
+            details["render_id"] = render_id
+            details["scope"] = "clip"
+        raise Error("invalid_path", 422, **details)
+    if overlay.x_px is not None and overlay.x_px >= width:
+        raise Error(
+            "invalid_timeline",
+            422,
+            detail=f"overlay x_px={overlay.x_px} is outside frame width {width}",
+            **({"render_id": render_id} if render_id else {}),
+        )
+    if overlay.y_px is not None and overlay.y_px >= height:
+        raise Error(
+            "invalid_timeline",
+            422,
+            detail=f"overlay y_px={overlay.y_px} is outside frame height {height}",
+            **({"render_id": render_id} if render_id else {}),
+        )
+
+
+def _parse_clip_effects(
+    edit: Mapping[str, Any],
+    render_id: str,
+    data_root_path: Path,
+    width: int,
+    height: int,
+) -> tuple[VideoEffects | None, tuple[Overlay, ...]]:
+    raw_effects = edit.get("video_effects")
+    effects: VideoEffects | None = None
+    if raw_effects:
+        if not isinstance(raw_effects, Mapping):
+            raise Error(
+                "invalid_timeline",
+                422,
+                render_id=render_id,
+                detail="clip video_effects must be an object",
+            )
+        try:
+            parsed = VideoEffects.from_dict(raw_effects)
+        except TimelineError as exc:
+            raise Error(
+                "invalid_timeline", 422, render_id=render_id, detail=str(exc)
+            ) from exc
+        effects = None if parsed.is_noop else parsed
+        _validate_effects_paths(effects, data_root_path, render_id=render_id)
+    raw_overlays = edit.get("overlays")
+    overlays: list[Overlay] = []
+    if raw_overlays:
+        if not isinstance(raw_overlays, list):
+            raise Error(
+                "invalid_timeline",
+                422,
+                render_id=render_id,
+                detail="clip overlays must be a list",
+            )
+        for item in raw_overlays:
+            if not isinstance(item, Mapping):
+                raise Error(
+                    "invalid_timeline",
+                    422,
+                    render_id=render_id,
+                    detail="clip overlay entries must be objects",
+                )
+            try:
+                overlay = Overlay.from_dict(item)
+            except TimelineError as exc:
+                raise Error(
+                    "invalid_timeline", 422, render_id=render_id, detail=str(exc)
+                ) from exc
+            _validate_overlay_entry(
+                overlay, data_root_path, width, height, render_id=render_id
+            )
+            overlays.append(overlay)
+    return effects, tuple(overlays)
+
+
 def build_cut_timeline(
     db,
     settings,
@@ -113,6 +227,9 @@ def build_cut_timeline(
     frame_count = int(col(series, "frame_count", 294) or 294)
     if frame_count < 1:
         frame_count = 294
+    data_root_path = Path(settings.data_root).resolve()
+    width = int(col(series, "width", 1376) or 1376)
+    height = int(col(series, "height", 768) or 768)
     root_dir = episode_dir(settings.data_root, series_id, episode_id)
     render_ids = parse_render_ids(cut_row["render_ids_json"])
     timeline_data = parse_timeline(col(cut_row, "timeline_json"))
@@ -136,6 +253,9 @@ def build_cut_timeline(
         has_audio = edit.get("has_audio")
         if has_audio is None:
             has_audio = True
+        clip_effects, clip_overlays = _parse_clip_effects(
+            edit, rid, data_root_path, width, height
+        )
         try:
             clip = Clip(
                 render_id=rid,
@@ -150,6 +270,8 @@ def build_cut_timeline(
                 volume_db=float(edit.get("volume_db", 0.0) or 0.0),
                 speed=float(edit.get("speed", 1.0) or 1.0),
                 preserve_pitch=bool(edit.get("preserve_pitch", True)),
+                video_effects=clip_effects,
+                overlays=clip_overlays,
             )
         except TimelineError as exc:
             raise Error(
@@ -202,54 +324,10 @@ def build_cut_timeline(
     transitions = _parse_transitions(timeline_data)
     overlays = _parse_overlays(timeline_data)
     video_effects = _parse_video_effects(timeline_data)
-    data_root_path = Path(settings.data_root).resolve()
     if video_effects is not None and video_effects.lut is not None:
-        lut = video_effects.lut
-        try:
-            resolved_lut = Path(lut.path).expanduser().resolve()
-        except OSError as exc:
-            raise Error(
-                "invalid_path", 422, path=lut.path, reason=str(exc)
-            ) from exc
-        if not is_path_within_roots(str(resolved_lut), [str(data_root_path)]):
-            raise Error(
-                "invalid_path",
-                422,
-                path=lut.path,
-                reason="lut path must resolve inside data_root",
-            )
-    width = int(col(series, "width", 1376) or 1376)
-    height = int(col(series, "height", 768) or 768)
+        _validate_effects_paths(video_effects, data_root_path)
     for overlay in overlays:
-        try:
-            resolved_overlay = Path(overlay.path).expanduser().resolve()
-        except OSError as exc:
-            raise Error(
-                "invalid_path", 422, path=overlay.path, reason=str(exc)
-            ) from exc
-        if not is_path_within_roots(str(resolved_overlay), [str(data_root_path)]):
-            raise Error(
-                "invalid_path",
-                422,
-                path=overlay.path,
-                reason="overlay path must resolve inside data_root",
-            )
-        if overlay.x_px is not None and overlay.x_px >= width:
-            raise Error(
-                "invalid_timeline",
-                422,
-                detail=(
-                    f"overlay x_px={overlay.x_px} is outside frame width {width}"
-                ),
-            )
-        if overlay.y_px is not None and overlay.y_px >= height:
-            raise Error(
-                "invalid_timeline",
-                422,
-                detail=(
-                    f"overlay y_px={overlay.y_px} is outside frame height {height}"
-                ),
-            )
+        _validate_overlay_entry(overlay, data_root_path, width, height)
     try:
         timeline = Timeline(
             clips=tuple(clips),
@@ -260,6 +338,10 @@ def build_cut_timeline(
             overlays=overlays,
             video_effects=video_effects,
         )
+    except TimelineError as exc:
+        raise Error("invalid_timeline", 422, detail=str(exc)) from exc
+    try:
+        timeline.effective_overlays()
     except TimelineError as exc:
         raise Error("invalid_timeline", 422, detail=str(exc)) from exc
     return timeline, clip_infos, timeline_data

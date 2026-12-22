@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
+import os
+from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from ..core.auth import Principal, require
@@ -38,6 +43,19 @@ from .serializers import serialize_approval, serialize_voice, serialize_voice_co
 from .usage import content_hash, record_provider_call, run_provider_call
 
 router = APIRouter(dependencies=[Depends(ensure_ready)])
+
+DEFAULT_VOICE_CONSENT_MAX_BYTES = 10 * 1024 * 1024
+VOICE_CONSENT_LIMIT_ENV = "TELA_VOICE_CONSENT_MAX_BYTES"
+
+# Consent documents are signed PDFs, scans (PNG/JPEG/WebP) or plain text.
+CONSENT_DOCUMENT_TYPES = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".txt": "text/plain",
+}
 
 VoiceWriter = Annotated[Principal, Depends(require_any("voice", "train"))]
 Voicer = Annotated[Principal, Depends(require("voice"))]
@@ -253,6 +271,18 @@ class ConsentAttachment(BaseModel):
     notes: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] | None = None
 
 
+class VoiceConsentDocumentUpload(BaseModel):
+    """Upload the signed consent document bytes (base64 or data URI)."""
+
+    model_config = ConfigDict(extra="forbid")
+    filename: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    content_type: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
+    data_base64: Annotated[str, StringConstraints(min_length=1)]
+    signed_by: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
+    notes: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] | None = None
+    expected_version: int | None = Field(default=None, ge=1)
+
+
 class VoiceConsentUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     consent_hash: HashText
@@ -296,6 +326,110 @@ class VoiceConsentUpdate(BaseModel):
         except ValueError as exc:
             raise ValueError("consent_signed_at must be an ISO date/datetime") from exc
         return value
+
+
+def _consent_document_max_bytes(request: Request) -> int:
+    override = getattr(request.app.state, "voice_consent_max_bytes", None)
+    if override is not None:
+        return max(1, int(override))
+    raw = os.getenv(VOICE_CONSENT_LIMIT_ENV)
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_VOICE_CONSENT_MAX_BYTES
+
+
+def _decode_consent_document(body: VoiceConsentDocumentUpload, max_bytes: int) -> tuple[bytes, str | None]:
+    raw = body.data_base64.strip()
+    media_hint: str | None = None
+    if raw.startswith("data:"):
+        header, sep, payload = raw.partition(",")
+        if not sep or ";base64" not in header.lower():
+            raise Error("invalid_base64", 422, fields=["data_base64"])
+        media_hint = header[5:].split(";", 1)[0].strip() or None
+        raw = payload
+    compact = "".join(raw.split())
+    if not compact:
+        raise Error("invalid_input", 422, fields=["data_base64"])
+    if len(compact) > ((max_bytes + 2) // 3) * 4 + 16:
+        raise Error(
+            "payload_too_large",
+            413,
+            limit_bytes=max_bytes,
+            approximate_bytes=len(compact) * 3 // 4,
+        )
+    try:
+        data = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise Error("invalid_base64", 422, fields=["data_base64"]) from exc
+    if not data:
+        raise Error("invalid_input", 422, fields=["data_base64"])
+    if len(data) > max_bytes:
+        raise Error("payload_too_large", 413, limit_bytes=max_bytes, size_bytes=len(data))
+    return data, media_hint
+
+
+def _validate_consent_document_bytes(extension: str, data: bytes) -> None:
+    if extension == ".pdf":
+        ok = data.startswith(b"%PDF-")
+    elif extension == ".png":
+        ok = data.startswith(b"\x89PNG\r\n\x1a\n")
+    elif extension in (".jpg", ".jpeg"):
+        ok = data.startswith(b"\xff\xd8\xff")
+    elif extension == ".webp":
+        ok = len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    else:  # .txt
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise Error(
+                "invalid_document_type",
+                422,
+                fields=["data_base64"],
+                detail="plain text consent documents must be valid UTF-8",
+            ) from exc
+        ok = "\x00" not in text
+    if not ok:
+        raise Error(
+            "invalid_document_type",
+            422,
+            fields=["data_base64"],
+            detail=f"file bytes do not match the .{extension.lstrip('.')} document type",
+        )
+
+
+def _consent_document_media_type(
+    extension: str, provided: str | None, media_hint: str | None
+) -> str:
+    expected = CONSENT_DOCUMENT_TYPES[extension]
+    for candidate in (provided, media_hint):
+        if not candidate:
+            continue
+        media = candidate.split(";", 1)[0].strip().lower()
+        if media == expected or (
+            expected == "text/plain" and media.startswith("text/")
+        ):
+            return expected
+        if media == "application/octet-stream":
+            continue
+        raise Error(
+            "invalid_document_type",
+            422,
+            fields=["content_type"],
+            detail=f"content_type {media!r} does not match {extension}",
+            allowed=[expected],
+        )
+    return expected
+
+
+def _latest_consent_row(db, voice_id: str, *, require_document: bool):
+    query = "SELECT * FROM voice_consent WHERE voice_id=?"
+    if require_document:
+        query += " AND document_path IS NOT NULL AND document_path<>''"
+    query += " ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    return db.execute(query, (voice_id,)).fetchone()
 
 
 def _query_filter(value: str | None, field: str) -> str | None:
@@ -725,6 +859,196 @@ def update_voice_consent(
         )
 
     return run_write(request, user, key, content, action)
+
+
+@router.post("/voices/{voice_id}/consent/document")
+def upload_voice_consent_document(
+    request: Request,
+    voice_id: str,
+    user: Voicer,
+    body: VoiceConsentDocumentUpload,
+    key: OptionalKey = None,
+):
+    """Upload the signed consent document and attach it to the latest consent."""
+
+    payload = body.model_dump(mode="json")
+    content = ["POST", f"/api/v1/voices/{voice_id}/consent/document", payload]
+
+    def action(db):
+        from ..core import events
+        from ..library import paths as library_paths
+
+        voice = fetch_voice(db, voice_id)
+        if voice.get("revoked_at") or (voice.get("status") or "").lower() == "revoked":
+            raise Error("voice_consent_revoked", 409, voice_id=voice_id)
+        current_version = int(voice.get("version") or 1)
+        if (
+            body.expected_version is not None
+            and body.expected_version != current_version
+        ):
+            raise Error("stale_version", 409, current_version=current_version)
+        consent_row = _latest_consent_row(db, voice_id, require_document=False)
+        if consent_row is None:
+            raise Error(
+                "voice_consent_missing",
+                409,
+                voice_id=voice_id,
+                hint="record consent metadata via POST /voices/{id}/consent first",
+            )
+        if consent_row["revoked_at"]:
+            raise Error(
+                "voice_consent_revoked",
+                409,
+                voice_id=voice_id,
+                consent_id=consent_row["id"],
+            )
+        filename = library_paths.sanitize_filename(body.filename, field="filename")
+        extension = Path(filename).suffix.lower()
+        if extension not in CONSENT_DOCUMENT_TYPES:
+            raise Error(
+                "invalid_document_type",
+                422,
+                fields=["filename"],
+                allowed=sorted(CONSENT_DOCUMENT_TYPES),
+            )
+        data, media_hint = _decode_consent_document(
+            body, _consent_document_max_bytes(request)
+        )
+        _validate_consent_document_bytes(extension, data)
+        media_type = _consent_document_media_type(
+            extension, body.content_type, media_hint
+        )
+        sha256 = hashlib.sha256(data).hexdigest()
+        relative = (
+            f"library/voices/consent/{safe_component(voice_id, 'voice_id')}/"
+            f"{sha256}/{filename}"
+        )
+        target = library_paths.atomic_write_inside(
+            request.app.state.settings.data_root,
+            relative,
+            data,
+            field="data_base64",
+        )
+        now = now_iso()
+        attachment = load_json(consent_row["attachment_json"], {})
+        if not isinstance(attachment, dict):
+            attachment = {}
+        attachment.update(
+            {
+                "filename": filename,
+                "path": relative,
+                "sha256": sha256,
+                "content_type": media_type,
+                "size_bytes": len(data),
+                "uploaded_at": now,
+            }
+        )
+        if body.signed_by:
+            attachment["signed_by"] = body.signed_by
+        if body.notes:
+            attachment["notes"] = body.notes
+        granted_by = body.signed_by or consent_row["granted_by"] or user.agent
+        db.execute(
+            "UPDATE voice_consent SET document_path=?, attachment_json=?, granted_by=? WHERE id=?",
+            (relative, dumps(attachment), granted_by, consent_row["id"]),
+        )
+        db.execute(
+            "UPDATE voice_profile SET updated_at=?, version=COALESCE(version,1)+1 WHERE id=?",
+            (now, voice_id),
+        )
+        events.append(
+            db,
+            "voice.consent_document_uploaded",
+            voice_id,
+            {
+                "voice_id": voice_id,
+                "consent_id": consent_row["id"],
+                "filename": filename,
+                "content_type": media_type,
+                "size_bytes": len(data),
+                "sha256": sha256,
+                "document_path": relative,
+                "signed_by": granted_by,
+                "uploaded_by": user.agent,
+                "agent": user.agent,
+            },
+        )
+        updated_consent = db.execute(
+            "SELECT * FROM voice_consent WHERE id=?", (consent_row["id"],)
+        ).fetchone()
+        return (
+            {
+                "voice": serialize_voice(fetch_voice(db, voice_id)),
+                "consent": serialize_voice_consent(updated_consent),
+                "document": {
+                    "filename": filename,
+                    "content_type": media_type,
+                    "size_bytes": len(data),
+                    "sha256": sha256,
+                    "path": relative,
+                    "uploaded_at": now,
+                    "stored": target.is_file(),
+                    "url": f"/api/v1/voices/{voice_id}/consent/content",
+                },
+                "event": "voice.consent_document_uploaded",
+            },
+            201,
+        )
+
+    return run_write(request, user, key, content, action)
+
+
+@router.get("/voices/{voice_id}/consent/content")
+def get_voice_consent_content(request: Request, voice_id: str, user: Reader):
+    """Download the stored signed consent document for the latest consent."""
+
+    from ..library import paths as library_paths
+    from ..library.models import MEDIA_TYPES
+
+    with request.app.state.db.connect() as db:
+        fetch_voice(db, voice_id)
+        row = _latest_consent_row(db, voice_id, require_document=True)
+        if row is None:
+            raise Error("not_found", 404, resource="consent_document", voice_id=voice_id)
+        attachment = load_json(row["attachment_json"], {})
+        if not isinstance(attachment, dict):
+            attachment = {}
+        root = request.app.state.settings.data_root
+        try:
+            _, resolved = library_paths.resolve_inside(
+                root, row["document_path"], field="document_path"
+            )
+        except Error:
+            raise Error(
+                "not_found", 404, resource="consent_document", voice_id=voice_id
+            ) from None
+        if not resolved.is_file():
+            raise Error(
+                "not_found", 404, resource="consent_document", voice_id=voice_id
+            )
+        extension = resolved.suffix.lower()
+        media_type = (
+            attachment.get("content_type")
+            if isinstance(attachment.get("content_type"), str)
+            else None
+        ) or CONSENT_DOCUMENT_TYPES.get(extension) or MEDIA_TYPES.get(
+            extension, "application/octet-stream"
+        )
+        filename = (
+            attachment.get("filename")
+            if isinstance(attachment.get("filename"), str) and attachment.get("filename")
+            else resolved.name
+        )
+    return FileResponse(
+        str(resolved),
+        media_type=media_type,
+        filename=str(filename),
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "Content-Security-Policy": "sandbox",
+        },
+    )
 
 
 @router.post("/voices/{voice_id}/clone")

@@ -150,7 +150,14 @@ class Scheduler:
             if self.gpu is None or (job.vram_mb == 0 and job.gpu_mode == "shared"):
                 return job, None
             lease = self.gpu.acquire(
-                LeaseRequest(job.id, job.vram_mb, job.gpu_mode, job.preemptible, tag=RENDER_TAG if job.kind == "render" else job.kind),
+                LeaseRequest(
+                    job.id,
+                    job.vram_mb,
+                    job.gpu_mode,
+                    job.preemptible,
+                    tag=RENDER_TAG if job.kind == "render" else job.kind,
+                    gpu_index=job.payload.get("gpu_index"),
+                ),
                 ttl=self.config.gpu_lease_ttl,
             )
             if lease is not None:

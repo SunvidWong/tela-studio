@@ -20,6 +20,13 @@ class LeaseRequest:
     mode: str = "shared"  # shared | exclusive
     preemptible: bool = False
     tag: str = ""  # e.g. "render", "vlm", "tts"
+    gpu_index: int | None = None  # None = default GPU 0
+
+
+def gpu_key(gpu_index: int | None) -> int:
+    """Normalise ``gpu_index`` for per-device admission (None == GPU 0)."""
+
+    return 0 if gpu_index is None else int(gpu_index)
 
 
 @dataclass(frozen=True)
@@ -48,15 +55,17 @@ def check_admission(
     """Pure gate: returns (allowed, reason)."""
     if req.vram_mb < 0 or req.mode not in ("shared", "exclusive"):
         return False, "invalid request"
-    if any(a.mode == "exclusive" for a in active):
+    gpu = gpu_key(req.gpu_index)
+    same_gpu = [a for a in active if gpu_key(a.gpu_index) == gpu]
+    if any(a.mode == "exclusive" for a in same_gpu):
         return False, "exclusive lease held"
     if req.mode == "exclusive":
-        return (False, "exclusive requires an idle GPU") if active else (True, "ok")
-    if sum(a.vram_mb for a in active) + req.vram_mb > total_mb:
+        return (False, "exclusive requires an idle GPU") if same_gpu else (True, "ok")
+    if sum(a.vram_mb for a in same_gpu) + req.vram_mb > total_mb:
         return False, "vram budget exceeded"
-    if any(a.tag == render_tag for a in active) and req.vram_mb >= light_limit_mb:
+    if any(a.tag == render_tag for a in same_gpu) and req.vram_mb >= light_limit_mb:
         return False, f"render active: only <{light_limit_mb}MB tasks may run concurrently"
-    if req.tag == render_tag and any(a.tag == render_tag for a in active):
+    if req.tag == render_tag and any(a.tag == render_tag for a in same_gpu):
         return False, "one render at a time"
     return True, "ok"
 
