@@ -28,7 +28,7 @@ import os
 import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -51,6 +51,11 @@ from ..providers.ollama import OllamaProvider, read_ollama_env
 from ..providers.openai_compatible import OpenAICompatibleProvider
 from ..providers.routing import SeriesPolicy, Target, TaskRoute
 from ..providers.secrets import SecretRef
+from ..providers.strata import (
+    build_strata_provider,
+    probe_strata_models,
+    read_strata_env,
+)
 from .media import assert_not_c_drive, find_binary, path_within_root, run_command
 from .models import (
     CheckStatus,
@@ -1071,8 +1076,10 @@ class LazyVlmRunner:
     3. a request-level provider/model override for an already registered
        provider.
 
-    External providers are blocked unless ``TELA_VLM_ALLOW_ONLINE=1`` and the
-    provider is listed in ``TELA_VLM_ALLOWED_PROVIDERS`` (default deny).
+    Local providers (Ollama and Strata on loopback/LAN hosts) are allowed by
+    the local-only route policy.  External providers are blocked unless
+    ``TELA_VLM_ALLOW_ONLINE=1`` and the provider is listed in
+    ``TELA_VLM_ALLOWED_PROVIDERS`` (default deny).
     """
 
     def __init__(self, app_state: Any, *, task: str = "review.vlm") -> None:
@@ -1096,10 +1103,42 @@ class LazyVlmRunner:
             getattr(self.app_state, "vlm_model", None)
             or os.getenv("TELA_VLM_MODEL")
         )
-        return (
-            str(provider).strip() if provider else None,
-            str(model).strip() if model else None,
-        )
+        provider_id = str(provider).strip() if provider else None
+        model_id = str(model).strip() if model else None
+        if provider_id == "strata" and not model_id:
+            model_id = self._strata_default_model()
+        return provider_id, model_id
+
+    def _strata_default_model(self) -> str | None:
+        """Resolve the current Strata model from the registry or /v1/models."""
+
+        try:
+            providers = self._providers()
+            if "strata" in providers.ids():
+                provider = providers.provider("strata")
+                vision = sorted(getattr(provider, "vision_models", ()) or ())
+                if vision:
+                    return vision[0]
+                models = list(provider.list_models())
+                if models:
+                    return models[0]
+        except Exception:
+            pass
+        try:
+            config = read_strata_env()
+            found = probe_strata_models(
+                config["base_url"],
+                config["api_key"],
+                timeout=config["probe_timeout"],
+            )
+        except Exception:
+            return None
+        if not found:
+            return None
+        for item in found:
+            if item.get("vision"):
+                return item["id"]
+        return found[0]["id"]
 
     def is_configured(self) -> bool:
         try:
@@ -1179,6 +1218,30 @@ class LazyVlmRunner:
                 )
             except ProviderError:
                 return None
+        if provider_id == "strata":
+            try:
+                config = read_strata_env()
+                vision_models: list[str] = []
+                try:
+                    found = probe_strata_models(
+                        config["base_url"],
+                        config["api_key"],
+                        timeout=config["probe_timeout"],
+                    )
+                except ProviderError:
+                    found = []
+                if any(
+                    item["id"] == model and item["vision"] for item in found
+                ):
+                    vision_models = [model]
+                return build_strata_provider(
+                    models=[model],
+                    vision_models=vision_models,
+                    provider_id=provider_id,
+                    config=config,
+                )
+            except ProviderError:
+                return None
         return None
 
     def _build_runner(self, request: VlmReviewRequest) -> ProviderVlmRunner:
@@ -1249,6 +1312,28 @@ class LazyVlmRunner:
                     reason="provider_not_registered",
                 )
             registry[target.provider] = constructed
+
+        # VLM always sends frames: keep only targets whose model advertises
+        # vision input so a text-only model fails early with a clear 503.
+        vision_targets: list[Target] = []
+        for target in route.targets:
+            provider = registry.get(target.provider)
+            if provider is None:
+                continue
+            try:
+                capabilities = provider.capabilities(target.model)
+            except ModelNotAllowed:
+                continue
+            if capabilities.vision:
+                vision_targets.append(target)
+        if not vision_targets:
+            raise Error(
+                "provider_unavailable",
+                503,
+                reason="model_not_allowed",
+            )
+        if len(vision_targets) != len(route.targets):
+            route = replace(route, targets=tuple(vision_targets))
 
         settings = getattr(self.app_state, "settings", None)
         data_root = getattr(settings, "data_root", None)

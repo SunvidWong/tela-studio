@@ -118,9 +118,12 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
   `await asyncio.to_thread(generation.providers.auto_register)`
   (`app/providers/autoregister.py`) so blocking probes never run on the event
   loop: when configured via env (`OLLAMA_HOST`/`TELA_OLLAMA_URL`/`TELA_OLLAMA_MODELS`,
-  `TELA_ONLINE_PROVIDERS` JSON or `TELA_OPENAI_COMPATIBLE_*`) it probes
-  `/api/tags` / `/v1/models` (online specs probed concurrently) and registers
-  `OllamaProvider` / `OpenAICompatibleProvider`; bind-any Ollama hosts
+  `TELA_ONLINE_PROVIDERS` JSON or `TELA_OPENAI_COMPATIBLE_*`, or local Strata
+  `TELA_STRATA_*`) it probes `/api/tags` / `/v1/models` (online specs probed
+  concurrently) and registers `OllamaProvider` / `StrataProvider` /
+  `OpenAICompatibleProvider`; Strata resolves its key per request from
+  env/secrets/state.json/instance files (`docs/LOCAL_LLM_STRATA.md`) and marks
+  loopback/LAN hosts `local`; bind-any Ollama hosts
   (`0.0.0.0`/`::`) map to `127.0.0.1` and stay `local`. Failures never break
   startup and are exposed as
   `GET /providers` → `registration` (`entries[]` with `ok`/`error`/`models`/

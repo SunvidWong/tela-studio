@@ -12,7 +12,6 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import ipaddress
 import json
 import math
 import os
@@ -32,6 +31,7 @@ from ..core.config import (
     adapter_int,
     adapter_setting,
 )
+from ..providers._http import is_local_endpoint
 from ..providers.base import ProviderNotConfigured, Usage
 from ..providers.ledger import Price
 from ..providers.secrets import SecretRef
@@ -106,7 +106,6 @@ _SAFE_FORMAT = re.compile(r"^[a-z0-9_.-]{1,16}$")
 _SAFE_HEADER = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 _SAFE_BEARER = re.compile(r"^[A-Za-z0-9._~+/=-]{0,32}$")
 _DEFAULT_MAX_BYTES = 50 * 1024 * 1024
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 
 
 @dataclass(frozen=True)
@@ -321,24 +320,6 @@ def load_http_config(
         speed=speed,
         audio_format=audio_format,
         clone_inline_ref=clone_inline_ref,
-    )
-
-
-def is_local_endpoint(url: httpx.URL) -> bool:
-    host = (url.host or "").strip("[]").lower()
-    if not host:
-        return False
-    if host in _LOOPBACK_HOSTS or host.endswith(".localhost") or host.endswith(".local"):
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return bool(
-        address.is_loopback
-        or address.is_private
-        or address.is_link_local
-        or address.is_unspecified
     )
 
 

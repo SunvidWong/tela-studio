@@ -1,4 +1,5 @@
 import base64
+import ipaddress
 from time import sleep
 from uuid import uuid4
 
@@ -12,6 +13,51 @@ from .base import (
     normalize,
     read_frames,
 )
+
+
+def _host_text(host) -> str:
+    return str(host or "").strip("[]").lower()
+
+
+def is_loopback_host(host) -> bool:
+    """True for loopback (and unspecified) hosts; never for LAN/public hosts."""
+
+    text = _host_text(host)
+    if not text:
+        return False
+    if text == "localhost" or text.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return bool(address.is_loopback or address.is_unspecified)
+
+
+def is_local_host(host) -> bool:
+    """True for loopback, private/LAN, link-local and unspecified hosts."""
+
+    text = _host_text(host)
+    if not text:
+        return False
+    if text == "localhost" or text.endswith(".localhost") or text.endswith(".local"):
+        return True
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return bool(
+        address.is_loopback
+        or address.is_private
+        or address.is_link_local
+        or address.is_unspecified
+    )
+
+
+def is_local_endpoint(url) -> bool:
+    """Shared locality check for HTTP endpoints (providers and audio adapters)."""
+
+    return is_local_host(getattr(url, "host", url))
 
 
 class HttpProvider(AllowedModels):

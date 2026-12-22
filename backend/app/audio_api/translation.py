@@ -13,7 +13,7 @@ multilingual dubbing:
 * :class:`UnconfiguredTranslator` — explicit 503 ``adapter_not_configured``
   when a real mode is selected without the required model/endpoint settings.
 
-Selected by ``TELA_TRANSLATION_ADAPTER_MODE=mock|ollama|openai-compatible``
+Selected by ``TELA_TRANSLATION_ADAPTER_MODE=mock|ollama|openai-compatible|strata``
 (``Settings.translation_adapter_mode``); see ``docs/API_AND_MCP.md`` §4.7.
 """
 
@@ -43,6 +43,12 @@ from ..providers.ollama import (
 )
 from ..providers.openai_compatible import OpenAICompatibleProvider
 from ..providers.secrets import SecretRef
+from ..providers.strata import (
+    StrataProvider,
+    build_strata_provider,
+    probe_strata_models,
+    read_strata_env,
+)
 from .errors import (
     AdapterBadOutput,
     AdapterEgressBlocked,
@@ -64,7 +70,7 @@ from .glossary import (
     validate_glossary_translation,
 )
 
-TRANSLATION_ADAPTER_MODES = ("mock", "ollama", "openai-compatible")
+TRANSLATION_ADAPTER_MODES = ("mock", "ollama", "openai-compatible", "strata")
 MAX_TRANSLATION_LINES = 200
 MAX_TRANSLATION_CHARS = 4000
 MAX_TRANSLATION_TOTAL_CHARS = 20_000
@@ -509,6 +515,9 @@ class ProviderTranslator:
                 kwargs["think"] = self.think
             if self.options is not None:
                 kwargs["options"] = self.options
+        elif isinstance(self.provider, StrataProvider):
+            if self.think is not None:
+                kwargs["think"] = self.think
         try:
             return self.provider.chat(
                 messages,
@@ -886,6 +895,61 @@ def build_translation_adapter(
             think=think,
             options=env["options"],
             adapter_mode="ollama",
+            batch_max_lines=limits["batch_max_lines"],
+            batch_max_chars=limits["batch_max_chars"],
+            max_total_chars=limits["max_chars"],
+            max_batches=limits["max_batches"],
+            allow_online=allow_online,
+            local_only=local_only,
+            default_glossary_mode=glossary_defaults["mode"],
+            glossary_repair_attempts=glossary_defaults["repair_attempts"],
+            backcheck_enabled=glossary_defaults["backcheck"],
+            backcheck_min_similarity=glossary_defaults["backcheck_min_similarity"],
+            backcheck_enforce=glossary_defaults["backcheck_enforce"],
+        )
+    if mode == "strata":
+        try:
+            strata_config = read_strata_env()
+            model = adapter_setting(settings, "TELA_TRANSLATION_MODEL")
+            if not model and strata_config["models"]:
+                model = strata_config["models"][0]
+            if not model:
+                try:
+                    discovered = probe_strata_models(
+                        strata_config["base_url"],
+                        strata_config["api_key"],
+                        transport=transport,
+                        timeout=strata_config["probe_timeout"],
+                    )
+                except ProviderError as exc:
+                    return UnconfiguredTranslator(
+                        f"invalid translation Strata config: {exc}"
+                    )
+                model = discovered[0]["id"] if discovered else None
+            if not model:
+                return UnconfiguredTranslator(
+                    "translation model not configured (set TELA_TRANSLATION_MODEL "
+                    "or TELA_STRATA_MODELS, or load a Strata model)"
+                )
+            strata_timeout = _positive_timeout(
+                adapter_setting(settings, "TELA_TRANSLATION_TIMEOUT"),
+                default=strata_config["timeout"],
+            )
+            provider = build_strata_provider(
+                models=[model],
+                vision_models=[],
+                provider_id="strata",
+                timeout=strata_timeout,
+                transport=transport,
+                config=strata_config,
+            )
+        except ProviderError as exc:
+            return UnconfiguredTranslator(f"invalid translation Strata config: {exc}")
+        return ProviderTranslator(
+            provider,
+            model,
+            timeout=strata_timeout,
+            adapter_mode="strata",
             batch_max_lines=limits["batch_max_lines"],
             batch_max_chars=limits["batch_max_chars"],
             max_total_chars=limits["max_chars"],
