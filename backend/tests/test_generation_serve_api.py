@@ -780,8 +780,30 @@ def test_serve_preset_attribution_follows_active_manager_profile(admin_env, tmp_
     assert active["preset"] == "active-preset.txt"
     assert active["checkpoint"] == "active-model.safetensors"
     assert active["lora"] == [{"name": "active-lora.safetensors", "weight": 0.8}]
+    assert active["sources"]["lora"] == "serve_preset"
 
-    # A checkpoint-only serve has no preset to attribute.
+    # Explicit profile loras are merged with preset loras (profile wins on
+    # duplicates) and attributed to the serve profile.
+    ready_loras = post_start(
+        admin_env,
+        headers,
+        {
+            "preset": str(active_preset),
+            "loras": [{"name": "profile-lora.safetensors", "weight": 0.4}],
+            "ready_timeout": 5,
+        },
+    )
+    assert ready_loras["state"] == "ready"
+    merged = runtime.service._serve_preset_attribution(engine_id="tela")
+    assert merged["lora"] == [
+        {"name": "active-lora.safetensors", "weight": 0.8},
+        {"name": "profile-lora.safetensors", "weight": 0.4},
+    ]
+    assert merged["sources"]["preset"] == "serve_preset"
+    assert merged["sources"]["lora"] == "serve_profile"
+
+    # A checkpoint-only serve has no preset name, but its checkpoint file and
+    # explicit LoRA list are still attributed from the active profile.
     ready_ckpt = post_start(
         admin_env,
         headers,
@@ -789,7 +811,12 @@ def test_serve_preset_attribution_follows_active_manager_profile(admin_env, tmp_
     )
     assert ready_ckpt["state"] == "ready"
     assert runtime.tela_serve_preset is None
-    assert runtime.service._serve_preset_attribution(engine_id="tela") == {}
+    checkpoint_only = runtime.service._serve_preset_attribution(engine_id="tela")
+    assert checkpoint_only["preset"] is None
+    assert checkpoint_only["checkpoint"] == "active-model.safetensors"
+    assert checkpoint_only["lora"] == []
+    assert checkpoint_only["sources"]["checkpoint"] == "serve_profile"
+    assert checkpoint_only["sources"]["lora"] == "serve_profile"
 
     stopped = admin_env.client.post(BASE + "/engines/tela/serve/stop", headers=headers)
     assert stopped.status_code == 200

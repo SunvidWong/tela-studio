@@ -13,6 +13,7 @@ from .core import events as core_events
 from .core.config import Settings, load_settings
 from .core.db import Database
 from .core.errors import install
+from .core.frontend import install_frontend
 from .core.guards import build_env
 from .core.logging_config import configure_file_logging
 from .delivery import include_delivery_router
@@ -266,6 +267,7 @@ def create_app(settings: Settings | None = None):
     include_library_router(app)
     include_admin_router(app)
     include_production_router(app)
+    install_frontend(app, data_root=settings.data_root)
     return app
 
 

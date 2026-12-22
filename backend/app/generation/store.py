@@ -412,9 +412,21 @@ class CoreJobStore:
                 else {}
             )
             if attribution:
-                observed_checkpoint = attribution.get("checkpoint")
-                observed_preset = attribution.get("preset")
-                observed_lora = attribution.get("lora")
+                source = (
+                    attribution.get("source")
+                    if isinstance(attribution.get("source"), Mapping)
+                    else {}
+                )
+
+                def _observed(field: str, actual_sources: tuple[str, ...]):
+                    if source.get(field) not in actual_sources:
+                        return None
+                    return attribution.get(field)
+
+                actual_sources = ("engine", "serve_preset", "serve_profile")
+                observed_checkpoint = _observed("checkpoint", actual_sources)
+                observed_preset = _observed("preset", actual_sources)
+                observed_lora = _observed("lora", actual_sources)
                 observed_lora_json = (
                     json.dumps(observed_lora)
                     if isinstance(observed_lora, list)

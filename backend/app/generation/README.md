@@ -58,14 +58,21 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
   `observed_checkpoint`, `observed_lora_json`); retakes inherit only request
   values and never send an observed checkpoint back to the engine. Real tela
   0.5.20 `/v1/videos` jobs only report `model` (checkpoint filename) — preset
-  and LoRA must be request-provided or come from `TELA_SERVE_PRESET`
-  (`TELA_PRESET`) pointing at the serve preset file (applied only to engine
-  type `tela`, and skipped with a warning when the engine-reported checkpoint
-  disagrees with the preset file); otherwise sidecar
-  `preset: null` / `lora: null` mean **unknown** while an explicit `lora: []`
-  or preset `lora=none` means **known none**. Sidecar also records
-  `requested_*`, `observed_*` and `attribution_source`
-  (`request`/`engine`/`serve_preset`/`unknown`).
+  and LoRA come from (in order): engine metadata → the active
+  `TelaServeManager` profile (preset file `checkpoint=`/`lora=` plus explicit
+  profile `loras`, merged with profile winning on duplicate names; a
+  checkpoint-only profile attributes its checkpoint and LoRA list and
+  `preset: null`) → `TELA_SERVE_PRESET` (`TELA_PRESET`) preset file → the
+  request. Effective `preset`/`checkpoint`/`lora` and per-field
+  `attribution_source` (`engine`/`serve_preset`/`serve_profile`/`request`/
+  `unknown`) are written to the sidecar and job result `attribution`;
+  `requested_*` always keep the raw request (an explicit request `lora: []`
+  no longer hides the serve preset/profile LoRA). `observed_*` only contains
+  engine/serve-derived actual values (never request values); `preset: null` /
+  `lora: null` mean **unknown** while an explicit `lora: []` or preset
+  `lora=none` means **known none**. Applies only to engine type `tela`; a
+  preset whose checkpoint disagrees with the engine-reported checkpoint is
+  skipped with a warning.
   The engine's own sidecar `<render_id>.json` and output stay untouched.
   Retakes / new versions never overwrite old files; old records are flagged
   `stale` (`superseded`, or `first_frame_replaced` for videos when a new first
@@ -174,7 +181,8 @@ The scheduler runner is **off by default** (no infinite loop in tests).
 | `TELA_API_KEY` | unset | Optional tela API key (always redacted from responses and logs) |
 | `TELA_API_KEY_HEADER` | `bearer` | How the tela API key is sent: `bearer`/`authorization`/`auth` → `Authorization: Bearer`, `x-api-key` → `X-API-Key` |
 | `TELA_DOCTOR_EXECUTABLE` / `TELA_ENGINE_DOCTOR` | `<tela-root>\tools\tela\bin\tela.exe` (Windows only; unset on non-Windows) | `tela doctor` binary used by probe; values under `C:` are ignored |
-| `TELA_SERVE_PRESET` / `TELA_PRESET` | unset | Optional path/name of the preset currently served by `tela serve`; parsed for render attribution (`preset`, `checkpoint`, `lora`). Switching presets still requires restarting serve. |
+| `TELA_SERVE_PRESET` / `TELA_PRESET` | unset | Optional path/name of the preset currently served by `tela serve`; parsed for render attribution (`preset`, `checkpoint`, `lora`) when no active serve manager profile exists. Switching presets still requires restarting serve. |
+| `TELA_FRONTEND_DIST` | repo `frontend/dist` (or `<data_root>/app/frontend/dist`) | Built frontend directory served on the same origin (`GET`/`HEAD` `/`, `/index.html`, `/assets/*`, `/icons/*`, `/sw.js`, `/manifest.webmanifest`; explicit MIME table independent of Windows registry); missing dist returns 503 `frontend_not_built` with a hint (absolute path logged server-side only). |
 | `TELA_ALLOW_LEGACY_RENDER` | off | Opt in to the deprecated tela `POST /render` fallback (`/v1/videos` and `/v1/images/*` are used by default) |
 | `TELA_CONFIG` | unset | Optional YAML read by the settings loader; tela keys (`tela_url`/`tela_engine_url`/`tela_enabled`/… and the `tela:` section) are used when the matching env vars are unset |
 | `TELA_AUDIO_MASTERING` | on | Enable post-render audio loudness mastering (`off` disables it) |

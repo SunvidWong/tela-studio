@@ -113,7 +113,7 @@ final = client.wait_for_job(job["job_id"], timeout=300)
 
 ### 5. Windows `<tela-root>` 部署與運維
 
-部署腳本 `scripts/windows/deploy-app.ps1` 把 repo 封存檔安全部署到 `<tela-root>\app`（保留 `.venv`、不碰其他目錄、不寫 C:）。標準流程：`git archive` → `scp` 到 `<tela-root>\temp` → 遠端 `deploy-app.ps1 -Source ... -Branch ... -CommitSha ...` → 在 dot-source 過 `env.ps1` 的 PowerShell 內 `pip install -e ".[test,mcp]"`、`ruff check .`、`pytest`、uvicorn smoke、前端 `npm ci && npm run build`、`zero-c-scan.ps1`。完整步驟與實測紀錄見 [`scripts/windows/README-deploy.md`](scripts/windows/README-deploy.md)、[`scripts/windows/DEPLOY-VERIFY-FINAL.md`](scripts/windows/DEPLOY-VERIFY-FINAL.md) 與 [`scripts/windows/REAL-SMOKE-REPORT.md`](scripts/windows/REAL-SMOKE-REPORT.md)。
+部署腳本 `scripts/windows/deploy-app.ps1` 把 repo 封存檔安全部署到 `<tela-root>\app`（保留 `.venv`、不碰其他目錄、不寫 C:）。標準流程：`git archive` → `scp` 到 `<tela-root>\temp` → 遠端 `deploy-app.ps1 -Source ... -Branch ... -CommitSha ... -BuildFrontend`（先在 staging 建置 `frontend\dist` 成功才替換 `app`，失敗不動 Target；後端同源提供 `GET`/`HEAD` `/`、`/assets/*`、`/sw.js`、`/manifest.webmanifest`，未建置時回 503 `frontend_not_built`）→ 在 dot-source 過 `env.ps1` 的 PowerShell 內 `pip install -e ".[test,mcp]"`、`ruff check .`、`pytest`、uvicorn smoke（含 `GET /` 前端冒煙）、`zero-c-scan.ps1`。完整步驟與實測紀錄見 [`scripts/windows/README-deploy.md`](scripts/windows/README-deploy.md)、[`scripts/windows/DEPLOY-VERIFY-FINAL.md`](scripts/windows/DEPLOY-VERIFY-FINAL.md) 與 [`scripts/windows/REAL-SMOKE-REPORT.md`](scripts/windows/REAL-SMOKE-REPORT.md)。
 
 主機設定摘要：
 - 工作排程 `TelaOllama`（AtStartup／SYSTEM）以 `<tela-root>\tools\ollama\ollama.exe serve` 在 `127.0.0.1:11434` 提供 3 個模型；stop→start 循環已驗證，**AtStartup 實機 reboot 尚未驗證**。
