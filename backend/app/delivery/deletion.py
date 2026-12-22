@@ -8,7 +8,9 @@ the artifact ids/paths they delivered, deletion is guarded:
 
 * in-flight production / delivery / export jobs referencing the artifact or its
   episode always block deletion (409 ``artifact_in_use``, even for admin
-  ``force``);
+  ``force``); an explicit admin-only ``force=true&force_unblock=true`` with an
+  ``unblock_reason`` cancels exactly those referencing jobs and records the
+  reason in the response/event (see ``core.job_unblock``);
 * artifacts referenced by another active artifact (export ↔ relink ↔ checksums)
   require ``cascade=true`` (the dependent artifacts are soft-deleted/deleted
   together);
@@ -16,7 +18,8 @@ the artifact ids/paths they delivered, deletion is guarded:
   evidence are refused with 409 ``artifact_in_use`` unless an ``admin`` token
   passes ``force=true`` (the receipt itself is never rewritten);
 * files shared by another active artifact or outside ``data_root`` are never
-  unlinked.
+  unlinked; the shared-path check is repeated at purge time after the
+  soft-delete transaction commits.
 """
 
 from __future__ import annotations
@@ -29,6 +32,8 @@ from typing import Any
 from ..core import events
 from ..core.auth import Principal
 from ..core.errors import Error
+from ..core.job_unblock import unblock_active_jobs
+from ..core.resource_refs import path_shared_with_active_resource
 from .repo import artifact_row_to_dict
 from .storage import now_iso
 
@@ -470,6 +475,8 @@ def _soft_delete_artifact(
     *,
     cascade: bool = False,
     force: bool = False,
+    force_unblock: bool = False,
+    unblock_reason: str | None = None,
     expected_episode_id: str | None = None,
 ) -> dict[str, Any]:
     if force and not user.has_scope("admin"):
@@ -479,6 +486,28 @@ def _soft_delete_artifact(
             reason="force_requires_admin",
             hint="artifact force delete requires an admin token",
         )
+    if force_unblock:
+        if not user.has_scope("admin"):
+            raise Error(
+                "forbidden",
+                403,
+                reason="force_unblock_requires_admin",
+                hint="unblocking active jobs requires an admin token",
+            )
+        if not force:
+            raise Error(
+                "invalid_input",
+                422,
+                fields=["force"],
+                reason="force_required_with_force_unblock",
+            )
+        if len(str(unblock_reason or "").strip()) < 3:
+            raise Error(
+                "invalid_input",
+                422,
+                fields=["unblock_reason"],
+                reason="unblock_reason_required",
+            )
     row = _artifact_rows(db, artifact_id)
     episode_id = row["episode_id"]
     if expected_episode_id is not None and str(episode_id) != str(expected_episode_id):
@@ -505,6 +534,8 @@ def _soft_delete_artifact(
                 "file_deleted": False,
                 "reclaimed_bytes": 0,
                 "cascaded": [],
+                "unblocked_jobs": [],
+                "unblock_reason": None,
                 "event": "delivery.artifact.deleted",
             },
             "items": [],
@@ -535,7 +566,9 @@ def _soft_delete_artifact(
         if reference.get("active")
         and reference.get("type") in ACTIVE_JOB_REFERENCE_TYPES
     ]
-    if active_jobs:
+    stamp = now_iso()
+    unblocked_jobs: list[dict[str, Any]] = []
+    if active_jobs and not force_unblock:
         raise Error(
             "artifact_in_use",
             409,
@@ -547,6 +580,14 @@ def _soft_delete_artifact(
                 "an in-flight production/delivery/job references this artifact "
                 "(or its episode); wait for it to finish or cancel it first"
             ),
+        )
+    if active_jobs and force_unblock:
+        unblocked_jobs = unblock_active_jobs(
+            db,
+            active_jobs,
+            reason=unblock_reason,
+            actor=user.agent,
+            stamp=stamp,
         )
     if references and not (force and user.has_scope("admin")):
         hint = (
@@ -567,7 +608,6 @@ def _soft_delete_artifact(
         )
 
     root = Path(settings.data_root).resolve()
-    stamp = now_iso()
     for item in closure:
         db.execute(
             "UPDATE delivery_artifact SET deleted_at=?, deleted_by=? WHERE id=?",
@@ -604,12 +644,19 @@ def _soft_delete_artifact(
         "cascaded": [],
         "forced": bool(force),
         "references_at_force": references if force else [],
+        "unblocked_jobs": unblocked_jobs,
+        "unblock_reason": str(unblock_reason).strip() if force_unblock else None,
         "event": "delivery.artifact.deleted",
     }
     if force and references:
         response["warning"] = (
             "forced deletion left delivery receipts/webhooks/reviews referencing "
             "this artifact; receipts are immutable and were not rewritten"
+        )
+    if unblocked_jobs:
+        response["unblock_warning"] = (
+            "force_unblock cancelled active jobs referencing this artifact: "
+            + ", ".join(f"{item['type']}:{item['id']}" for item in unblocked_jobs)
         )
     return {
         "already_deleted": False,
@@ -618,11 +665,13 @@ def _soft_delete_artifact(
         "purge_plan": file_plan,
         "references_at_force": references if force else [],
         "forced": bool(force),
+        "unblocked_jobs": unblocked_jobs,
+        "unblock_reason": str(unblock_reason).strip() if force_unblock else None,
         "root_artifact_id": artifact_id,
     }
 
 
-def _execute_purge(plan: dict[str, Any], root: Path) -> None:
+def _execute_purge(plan: dict[str, Any], root: Path, database) -> None:
     """Unlink planned files AFTER the soft-delete transaction committed."""
 
     plan_items = plan["purge_plan"]
@@ -664,6 +713,10 @@ def _execute_purge(plan: dict[str, Any], root: Path) -> None:
                 item["deleted"] = False
                 item["reason"] = "outside_data_root"
                 item["reclaimed_bytes"] = 0
+            elif _target_shared_at_purge(database, root, target):
+                item["deleted"] = False
+                item["reason"] = "shared_at_purge"
+                item["reclaimed_bytes"] = 0
             elif not target.is_file():
                 item["deleted"] = False
                 item["reason"] = "file_not_found"
@@ -690,6 +743,21 @@ def _execute_purge(plan: dict[str, Any], root: Path) -> None:
         results_by_artifact[item["artifact_id"]] = item
     plan["total_reclaimed"] = total_reclaimed
     plan["results_by_artifact"] = results_by_artifact
+
+
+def _target_shared_at_purge(database, root: Path, target: Path) -> bool:
+    """Re-check shared paths on a fresh connection right before unlinking."""
+
+    try:
+        if hasattr(database, "connect"):
+            with database.connect() as db:
+                return path_shared_with_active_resource(db, root, target)
+        return path_shared_with_active_resource(database, root, target)
+    except Exception as exc:  # pragma: no cover - fail closed on DB errors
+        logger.warning(
+            "shared-path recheck failed for %s: %s", target, type(exc).__name__
+        )
+        return True
 
 
 def _append_events(db, plan: dict[str, Any], user: Principal) -> None:
@@ -739,6 +807,8 @@ def _append_events(db, plan: dict[str, Any], user: Principal) -> None:
                 "reclaimed_bytes": int(result.get("reclaimed_bytes") or 0),
                 "cascaded": item["id"] != plan["root_artifact_id"],
                 "forced": bool(plan.get("forced")),
+                "unblocked_jobs": plan.get("unblocked_jobs") or [],
+                "unblock_reason": plan.get("unblock_reason"),
                 "deleted_by": user.agent,
                 "agent": user.agent,
             },
@@ -754,6 +824,8 @@ def delete_artifact_request(
     *,
     cascade: bool = False,
     force: bool = False,
+    force_unblock: bool = False,
+    unblock_reason: str | None = None,
     expected_episode_id: str | None = None,
 ) -> dict[str, Any]:
     """Two-phase delete: commit soft-delete first, then unlink files."""
@@ -766,12 +838,14 @@ def delete_artifact_request(
             artifact_id,
             cascade=cascade,
             force=force,
+            force_unblock=force_unblock,
+            unblock_reason=unblock_reason,
             expected_episode_id=expected_episode_id,
         )
     if plan["already_deleted"]:
         return plan["response"]
     root = Path(settings.data_root).resolve()
-    _execute_purge(plan, root)
+    _execute_purge(plan, root, database)
     with database.write() as db:
         _append_events(db, plan, user)
     return plan["response"]
@@ -785,6 +859,8 @@ def delete_artifact(
     *,
     cascade: bool = False,
     force: bool = False,
+    force_unblock: bool = False,
+    unblock_reason: str | None = None,
     expected_episode_id: str | None = None,
 ) -> dict[str, Any]:
     """Backwards-compatible single-connection helper (unlinks inside tx).
@@ -800,11 +876,13 @@ def delete_artifact(
         artifact_id,
         cascade=cascade,
         force=force,
+        force_unblock=force_unblock,
+        unblock_reason=unblock_reason,
         expected_episode_id=expected_episode_id,
     )
     if plan["already_deleted"]:
         return plan["response"]
     root = Path(settings.data_root).resolve()
-    _execute_purge(plan, root)
+    _execute_purge(plan, root, db)
     _append_events(db, plan, user)
     return plan["response"]

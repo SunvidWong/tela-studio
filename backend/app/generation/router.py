@@ -206,9 +206,16 @@ def delete_render(
     user: ProduceOrAdmin,
     force: bool = Query(default=False),
     cascade: bool = Query(default=False),
+    force_unblock: bool = Query(default=False),
+    unblock_reason: str | None = Query(default=None, min_length=3, max_length=240),
 ):
     return _rt(request).service.delete_render(
-        user, id, force=force, cascade=cascade
+        user,
+        id,
+        force=force,
+        cascade=cascade,
+        force_unblock=force_unblock,
+        unblock_reason=unblock_reason,
     )
 
 

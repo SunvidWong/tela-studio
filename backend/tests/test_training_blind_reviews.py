@@ -71,7 +71,12 @@ def _webp_with_exif(secret: str) -> bytes:
     vp8x = bytes([0x2C]) + b"\x00\x00\x00" + b"\x00\x00\x00" + b"\x00\x00\x00"
     vp8 = b"\x00" * 10
     exif = secret.encode()
-    chunks = [(b"VP8X", vp8x), (b"EXIF", exif), (b"VP8 ", vp8)]
+    chunks = [
+        (b"VP8X", vp8x),
+        (b"EXIF", exif),
+        (b"C2PA", secret.encode()),
+        (b"VP8 ", vp8),
+    ]
     body = bytearray(b"WEBP")
     for fourcc, payload in chunks:
         body.extend(fourcc)
@@ -432,15 +437,44 @@ def test_blind_review_permissions_and_blind_role_separation(ctx):
         BASE + item["a_url"].removeprefix("/api/v1"), headers=auth(ctx, "admin")
     )
     assert admin_image.status_code == 403
-    # Even a review-only token cannot vote if it belongs to the session creator.
+    # A different token that merely shares the creator's agent name may vote
+    # (identity is checked by api_key id, not agent name).
     _add_token(ctx, "creator_reviewer", ["review", "read"], agent="trainer")
     creator_vote = ctx.client.post(
         BASE + f"/training/blind-reviews/{session_id}/votes",
         json={"item_id": item["id"], "vote": "a"},
         headers=auth(ctx, "creator_reviewer"),
     )
-    assert creator_vote.status_code == 403
-    assert creator_vote.json()["details"]["reason"] == "session_creator_cannot_vote"
+    assert creator_vote.status_code == 200, creator_vote.text
+    # The exact creator key id is still rejected even if its scopes later
+    # become review-only.
+    _add_token(ctx, "same_id_creator", ["train", "read"], agent="same-id-creator")
+    same_id_session = _create_session(ctx, pairs[:1], token="same_id_creator")
+    assert same_id_session.status_code == 201, same_id_session.text
+    same_id_session_id = same_id_session.json()["id"]
+    with ctx.app.state.db.write() as db:
+        db.execute(
+            "UPDATE api_key SET scopes=? WHERE agent_name=?",
+            (json.dumps(["review", "read"]), "same-id-creator"),
+        )
+    same_id_next = ctx.client.post(
+        BASE + f"/training/blind-reviews/{same_id_session_id}/next",
+        headers=auth(ctx, "same_id_creator"),
+    )
+    assert same_id_next.status_code == 403, same_id_next.text
+    assert same_id_next.json()["details"]["reason"] == "session_creator_cannot_vote"
+    # Legacy sessions with no created_by_id fall back to the agent name.
+    with ctx.app.state.db.write() as db:
+        db.execute(
+            "UPDATE blind_review_session SET created_by_id=NULL WHERE id=?",
+            (same_id_session_id,),
+        )
+    legacy_next = ctx.client.post(
+        BASE + f"/training/blind-reviews/{same_id_session_id}/next",
+        headers=auth(ctx, "same_id_creator"),
+    )
+    assert legacy_next.status_code == 403, legacy_next.text
+    assert legacy_next.json()["details"]["reason"] == "session_creator_cannot_vote"
 
     # Series-scoped tokens: session on s1 is invisible to s2.
     scoped = ctx.client.post(
@@ -626,17 +660,73 @@ def test_blind_review_strips_image_metadata_before_serving(ctx):
     assert secret.encode() not in clean_jpeg
     assert b"scanbytes" in clean_jpeg
     assert clean_jpeg.endswith(b"\xff\xd9")
+    # N1: bytes appended after EOI (even with a fake EOI marker) are dropped.
+    trailer = b"TRAILER-" + secret.encode() + b"\xff\xd9" + b"more-trailing"
+    clean_trailer = sanitize_jpeg(jpeg + trailer)
+    assert clean_trailer == clean_jpeg
+    assert b"TRAILER" not in clean_trailer
+    assert b"more-trailing" not in clean_trailer
+    assert secret.encode() not in clean_trailer
+    # True marker whitelist: JPGn (FF F5) and other unknown/reserved segments
+    # are dropped; DHT/DQT/SOF/SOS segments are retained.
+    dqt = b"\xff\xdb" + struct.pack(">H", 5) + b"\x00\x01\x02"
+    sos = b"\xff\xda" + struct.pack(">H", 4) + b"\x01\x02"
+    dht = b"\xff\xc4" + struct.pack(">H", 4) + b"\x01\x02"
+    jpg5_payload = b"LEAK-JPG5"
+    jpg5 = b"\xff\xf5" + struct.pack(">H", len(jpg5_payload) + 2) + jpg5_payload
+    sof0 = b"\xff\xc0" + struct.pack(">H", 11) + b"\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+    whitelist_src = b"\xff\xd8" + sof0 + dht + jpg5 + dqt + sos + b"scan" + b"\xff\xd9"
+    whitelisted = sanitize_jpeg(whitelist_src)
+    assert b"LEAK-JPG5" not in whitelisted
+    assert b"\xff\xf5" not in whitelisted
+    assert b"\xff\xc0" in whitelisted and b"\xff\xc4" in whitelisted
+    assert b"\xff\xdb" in whitelisted and b"\xff\xda" in whitelisted
+    # Progressive/multi-scan JPEGs keep later scans but still stop at EOI.
+    multi = (
+        b"\xff\xd8"
+        + dqt
+        + sos
+        + b"firstscan"
+        + b"\xff\xd0"
+        + b"still-scan"
+        + dqt
+        + sos
+        + b"secondscan"
+        + b"\xff\xd9"
+        + b"after"
+    )
+    clean_multi = sanitize_jpeg(multi)
+    assert b"firstscan" in clean_multi and b"secondscan" in clean_multi
+    assert b"after" not in clean_multi and clean_multi.endswith(b"\xff\xd9")
 
-    # WebP EXIF/XMP/ICC chunks are removed and VP8X feature bits cleared.
+    # N2: WebP whitelist removes EXIF/XMP/ICC and unknown chunks, clears VP8X
+    # feature bits.
     webp = _webp_with_exif(secret)
     assert b"EXIF" in webp and secret.encode() in webp
+    assert b"C2PA" in webp
     clean_webp = sanitize_webp(webp)
     assert b"EXIF" not in clean_webp
+    assert b"C2PA" not in clean_webp
     assert b"VP8X" in clean_webp
     assert secret.encode() not in clean_webp
     assert clean_webp[:4] == b"RIFF" and clean_webp[8:12] == b"WEBP"
     assert sanitize_image_bytes(webp, ".webp") == clean_webp
     assert clean_webp[20] & 0x2C == 0
+    # Only metadata chunks (no pixel chunk) are rejected fail-closed.
+    no_pixel_body = bytearray(b"WEBP")
+    for fourcc, payload in ((b"EXIF", secret.encode()), (b"C2PA", secret.encode())):
+        no_pixel_body.extend(fourcc)
+        no_pixel_body.extend(struct.pack("<I", len(payload)))
+        no_pixel_body.extend(payload)
+        if len(payload) & 1:
+            no_pixel_body.append(0)
+    no_pixel = b"RIFF" + struct.pack("<I", len(no_pixel_body)) + bytes(no_pixel_body)
+    try:
+        sanitize_webp(no_pixel)
+    except ValueError as exc:
+        assert "no pixel chunk" in str(exc)
+    else:  # pragma: no cover - fail-closed guard
+        raise AssertionError("WebP without pixel chunk must be rejected")
 
 
 def test_blind_review_aggregate_excludes_unblinded_votes_by_default(ctx):

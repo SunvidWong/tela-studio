@@ -5,13 +5,18 @@ workflow (including LoRA/candidate names), and JPEGs may carry EXIF/XMP/IPTC
 blocks. Serving the original bytes would leak which side is the candidate.
 This module rewrites the container without touching pixel data:
 
-* PNG: keep only critical/rendering chunks
-  (``IHDR``/``PLTE``/``IDAT``/``IEND``/``tRNS``); drop ``tEXt``/``zTXt``/
-  ``iTXt``/``eXIf`` and trailing bytes.
-* JPEG: drop all ``APPn`` (``0xE0``–``0xEF``, including EXIF/XMP/ICC/IPTC) and
-  ``COM`` segments before the scan; copy entropy-coded scans verbatim.
-* WebP: drop ``EXIF``/``XMP ``/``ICCP`` chunks, clear the corresponding
-  feature bits in ``VP8X``, and copy pixel chunks verbatim.
+* PNG: whitelist critical/rendering chunks
+  (``IHDR``/``PLTE``/``IDAT``/``IEND``/``tRNS``); drop everything else and
+  trailing bytes.
+* JPEG: whitelist marker segments (``SOF0``–``SOF15`` except ``DHT``/``JPG``/
+  ``DAC``, plus ``DHT``/``DAC``/``DQT``/``DNL``/``DRI``/``SOS``); drop all
+  other length-prefixed markers (every ``APPn`` including EXIF/XMP/ICC/IPTC,
+  ``COM``, ``JPGn`` and unknown/reserved markers) anywhere in the stream; copy
+  entropy-coded scans verbatim and stop at the first real ``EOI`` so bytes
+  appended after the image are never forwarded.
+* WebP: whitelist rendering chunks (``VP8 ``/``VP8L``/``VP8X``/``ALPH``);
+  drop every other RIFF chunk (``EXIF``/``XMP ``/``ICCP``/unknown), clear the
+  corresponding feature bits in ``VP8X``, and copy pixel chunks verbatim.
 
 All functions operate on bytes and raise ``ValueError`` on malformed input; the
 caller fails closed rather than serving unsanitized bytes.
@@ -24,7 +29,34 @@ import struct
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_KEEP_CHUNKS = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS"})
 JPEG_SOI = b"\xff\xd8"
-JPEG_EOI = b"\xff\xd9"
+# SOF0-SOF15 except DHT (C4), JPG (C8) and DAC (CC), plus the tables/markers
+# required to decode a JPEG scan.  APPn (E0-EF), COM (FE), JPGn (F5 etc.) and
+# any unknown/reserved length-prefixed markers are dropped.
+JPEG_KEEP_MARKERS = frozenset(
+    {
+        0xC0,
+        0xC1,
+        0xC2,
+        0xC3,
+        0xC5,
+        0xC6,
+        0xC7,
+        0xC9,
+        0xCA,
+        0xCB,
+        0xCD,
+        0xCE,
+        0xCF,
+        0xC4,  # DHT
+        0xCC,  # DAC
+        0xDB,  # DQT
+        0xDC,  # DNL
+        0xDD,  # DRI
+        0xDA,  # SOS (handled before this check)
+    }
+)
+WEBP_KEEP_CHUNKS = frozenset({b"VP8 ", b"VP8L", b"VP8X", b"ALPH"})
+WEBP_PIXEL_CHUNKS = frozenset({b"VP8 ", b"VP8L"})
 
 
 def sanitize_png(data: bytes) -> bytes:
@@ -72,6 +104,7 @@ def sanitize_jpeg(data: bytes) -> bytes:
         position += 1
         if marker == 0xD9:
             out.extend(b"\xff\xd9")
+            # Trailing bytes after EOI are never copied.
             return bytes(out)
         if marker == 0x01 or 0xD0 <= marker <= 0xD7:
             out.extend(bytes([0xFF, marker]))
@@ -82,17 +115,40 @@ def sanitize_jpeg(data: bytes) -> bytes:
         if length < 2 or position + length > len(data):
             raise ValueError("invalid JPEG segment length")
         segment = data[position : position + length]
-        if marker == 0xDA:  # start of scan: copy scan data through EOI verbatim
+        if marker == 0xDA:
+            # Start of scan: copy the header, then copy entropy-coded data
+            # until the next real marker. Stuffed FF00 and RSTn markers are
+            # part of the scan; any other marker (including EOI) exits the
+            # scan so the outer loop can handle multi-scan JPEGs and stop at
+            # EOI (discarding trailing data).
             out.extend(b"\xff\xda")
             out.extend(segment)
-            rest = data[position + length :]
-            eoi = rest.rfind(JPEG_EOI)
-            if eoi < 0:
-                raise ValueError("JPEG scan missing EOI")
-            out.extend(rest[: eoi + 2])
-            return bytes(out)
-        # Drop all APPn (EXIF/XMP/ICC/IPTC/JFIF) and COM metadata segments.
-        if not (0xE0 <= marker <= 0xEF or marker == 0xFE):
+            position += length
+            while True:
+                ff_index = data.find(b"\xff", position)
+                if ff_index < 0:
+                    raise ValueError("JPEG scan missing EOI")
+                out.extend(data[position:ff_index])
+                next_index = ff_index
+                while next_index < len(data) and data[next_index] == 0xFF:
+                    next_index += 1
+                if next_index >= len(data):
+                    raise ValueError("truncated JPEG marker")
+                next_byte = data[next_index]
+                if next_byte == 0x00:
+                    out.extend(b"\xff\x00")
+                    position = next_index + 1
+                    continue
+                if 0xD0 <= next_byte <= 0xD7:
+                    out.extend(bytes([0xFF, next_byte]))
+                    position = next_index + 1
+                    continue
+                position = ff_index
+                break
+            continue
+        # True marker whitelist: keep only decoding-critical segments and
+        # drop APPn/COM/JPGn/unknown/reserved segments.
+        if marker in JPEG_KEEP_MARKERS:
             out.extend(bytes([0xFF, marker]))
             out.extend(segment)
         position += length
@@ -113,14 +169,14 @@ def sanitize_webp(data: bytes) -> bytes:
             raise ValueError("truncated WebP chunk")
         payload = data[start:end]
         position = end + (size & 1)
-        if fourcc in (b"EXIF", b"XMP ", b"ICCP"):
+        if fourcc not in WEBP_KEEP_CHUNKS:
             continue
         if fourcc == b"VP8X" and len(payload) >= 1:
             # Clear ICC (0x20), EXIF (0x08) and XMP (0x04) feature flags.
             flags = payload[0] & ~0x2C
             payload = bytes([flags]) + payload[1:]
         chunks.append((fourcc, payload))
-    if not any(fourcc in (b"VP8 ", b"VP8L") for fourcc, _ in chunks):
+    if not any(fourcc in WEBP_PIXEL_CHUNKS for fourcc, _ in chunks):
         raise ValueError("WebP has no pixel chunk")
     body = bytearray(b"WEBP")
     for fourcc, payload in chunks:

@@ -19,7 +19,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Mapping
 
-SCHEMA_VERSION = "0003_training_blind_review"
+SCHEMA_VERSION = "0004_training_blind_review_creator_id"
 
 NEW_TABLES: tuple[str, ...] = (
     """
@@ -90,6 +90,7 @@ NEW_TABLES: tuple[str, ...] = (
         status TEXT NOT NULL DEFAULT 'open',
         item_count INTEGER NOT NULL DEFAULT 0,
         created_by TEXT,
+        created_by_id TEXT,
         created_at TEXT,
         updated_at TEXT,
         closed_by TEXT,
@@ -251,6 +252,9 @@ EXTRA_COLUMNS: Mapping[str, Mapping[str, str]] = {
         "payload_json": "TEXT",
         "decided_at": "TEXT",
         "updated_at": "TEXT",
+    },
+    "blind_review_session": {
+        "created_by_id": "TEXT",
     },
 }
 

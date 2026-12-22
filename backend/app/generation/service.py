@@ -1900,6 +1900,8 @@ class GenerationService:
         *,
         force: bool = False,
         cascade: bool = False,
+        force_unblock: bool = False,
+        unblock_reason: str | None = None,
     ) -> dict[str, Any]:
         self._ready()
         from .deletion import delete_render_request
@@ -1911,6 +1913,8 @@ class GenerationService:
             render_id,
             force=force,
             cascade=cascade,
+            force_unblock=force_unblock,
+            unblock_reason=unblock_reason,
         )
 
     def list_shot_renders(self, user: Principal, shot_id: str) -> list[dict[str, Any]]:
