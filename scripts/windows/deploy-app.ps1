@@ -42,6 +42,11 @@
 .PARAMETER SkipLayoutCheck
     停用 -RequireMarker 檢查（僅在部署非 Tela Studio 佈局時使用）。
 
+.PARAMETER BuildFrontend
+    部署完成後在 Target\frontend 執行 `npm ci` 與 `npm run build`，把前端建置產物
+    `frontend\dist` 準備好供後端靜態服務（GET /）。npm 優先使用
+    <Root>\tools\node\npm.cmd，其次 PATH。未指定時不建置前端。
+
 .PARAMETER KeepStaging
     完成後保留 <tela-root>\temp\deploy-app-* 暫存目錄（除錯用）。
 
@@ -83,6 +88,8 @@ param(
     [string]$RequireMarker = 'backend\pyproject.toml',
 
     [switch]$SkipLayoutCheck,
+
+    [switch]$BuildFrontend,
 
     [switch]$KeepStaging,
 
@@ -135,6 +142,36 @@ function Get-TreeStats {
     $bytes = [int64]0
     foreach ($f in $files) { $bytes += $f.Length }
     return [pscustomobject]@{ FileCount = $files.Count; TotalBytes = $bytes }
+}
+
+function Resolve-NpmCommand {
+    param([string]$RootPath)
+    $candidates = @(
+        (Join-Path $RootPath 'tools\node\npm.cmd'),
+        (Join-Path $RootPath 'tools\node\npm')
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    $cmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $cmd = Get-Command npm -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+function Invoke-Npm {
+    param([string]$Npm, [string[]]$NpmArgs, [string]$WorkDir)
+    Push-Location -LiteralPath $WorkDir
+    try {
+        & $Npm @NpmArgs
+        $code = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    if ($code -ne 0) {
+        Fail ("npm {0} 失敗，exit={1}" -f ($NpmArgs -join ' '), $code)
+    }
 }
 
 $failed = $false
@@ -314,6 +351,9 @@ try {
     $proceed = $false
     if ($planOnly) {
         Write-Output ("WhatIf: 將在 {0} {1}" -f $targetPath, $updateDesc)
+        if ($BuildFrontend) {
+            Write-Output ("WhatIf: 將在 {0}\frontend 執行 npm ci／npm run build 並確認 dist\index.html" -f $targetPath)
+        }
     } elseif ($PSCmdlet.ShouldProcess($targetPath, $updateDesc)) {
         $proceed = $true
     }
@@ -339,6 +379,44 @@ try {
             Copy-Item -LiteralPath $from -Destination $to -Recurse -Force
             Remove-Item -LiteralPath $from -Recurse -Force
         }
+    }
+
+    $frontendBuild = [ordered]@{
+        requested    = [bool]$BuildFrontend
+        built        = $false
+        dist         = $null
+        index_sha256 = $null
+        file_count   = 0
+        total_bytes  = 0
+    }
+    if ($BuildFrontend) {
+        $frontendDir = Join-Path $targetPath 'frontend'
+        $packageJson = Join-Path $frontendDir 'package.json'
+        if (-not (Test-Path -LiteralPath $packageJson -PathType Leaf)) {
+            Fail ("找不到前端 package.json：{0}" -f $packageJson)
+        }
+        $npm = Resolve-NpmCommand $rootPath
+        if (-not $npm) {
+            Fail '找不到 npm（請確認 <Root>\tools\node\npm.cmd 或 PATH；可先 dot-source env.ps1）。'
+        }
+        Write-Step ("建置前端：{0}" -f $frontendDir)
+        Invoke-Npm -Npm $npm -NpmArgs @('ci', '--no-audit', '--no-fund') -WorkDir $frontendDir
+        Invoke-Npm -Npm $npm -NpmArgs @('run', 'build') -WorkDir $frontendDir
+        $distDir = Join-Path $frontendDir 'dist'
+        $distIndex = Join-Path $distDir 'index.html'
+        if (-not (Test-Path -LiteralPath $distIndex -PathType Leaf)) {
+            Fail ("前端建置後缺少 {0}" -f $distIndex)
+        }
+        $distStats = Get-TreeStats $distDir
+        $frontendBuild = [ordered]@{
+            requested    = $true
+            built        = $true
+            dist         = $distDir
+            index_sha256 = (Get-Sha256 $distIndex)
+            file_count   = $distStats.FileCount
+            total_bytes  = $distStats.TotalBytes
+        }
+        Write-Step ("前端建置完成：{0} 個檔案、{1:N0} bytes（{2}）" -f $distStats.FileCount, $distStats.TotalBytes, $distDir)
     }
 
     # ---------- 6. 寫 deploy.json ----------
@@ -367,6 +445,7 @@ try {
         top_level        = $topLevel
         preserved        = $preservedExisting
         preserved_policy = @($Preserve)
+        frontend         = $frontendBuild
         host             = $env:COMPUTERNAME
         user             = $env:USERNAME
         deploy_script    = $PSCommandPath
@@ -388,6 +467,7 @@ try {
         RemovedItems   = $removedCount
         Preserved      = $preservedExisting
         TopLevel       = $topLevel
+        FrontendBuilt  = [bool]$frontendBuild.built
         DeployJson     = (Join-Path $targetPath 'deploy.json')
     }
 
@@ -399,6 +479,7 @@ try {
     if ($result.SourceSha256) { Write-Output ("  SourceSHA256: {0}" -f $result.SourceSha256) }
     Write-Output ("  Files       : {0}（{1:N0} bytes）" -f $result.FileCount, $result.TotalBytes)
     Write-Output ("  Removed     : {0} 個舊項目；Preserved: {1}" -f $result.RemovedItems, $(if ($result.Preserved) { $result.Preserved -join ', ' } else { '無' }))
+    Write-Output ("  Frontend    : built={0}" -f $result.FrontendBuilt)
     Write-Output ("  DeployJson  : {0}" -f $result.DeployJson)
 }
 catch {

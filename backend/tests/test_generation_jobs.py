@@ -1348,6 +1348,150 @@ def test_serve_preset_attribution_rejects_checkpoint_mismatch(
     assert render["observed_lora"] is None
 
 
+def test_serve_preset_lora_overrides_explicit_empty_request_lora(env, tmp_path):
+    env.fast_scheduler()
+    preset = tmp_path / "m0-ref2va-pruned-int8.txt"
+    preset.write_text(
+        "checkpoint=minimax_h3_ref2va_pruned_int8_convrot.safetensors\n"
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.75\n",
+        encoding="utf8",
+    )
+    env.runtime.tela_serve_preset = str(preset)
+    env.runtime.register_engine(
+        "attrib_empty_lora", _AttributionEngine(name="attrib_empty_lora"), type="tela"
+    )
+    submitted = env.post(
+        "writer",
+        "/renders",
+        key="serve-preset-over-empty-lora",
+        json={
+            "engine": "attrib_empty_lora",
+            "prompt": "serve preset lora must win over explicit empty request",
+            "frames": 24,
+            "fps": 24,
+            "audio": "none",
+            "lora": [],
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    render_id, job_id = submitted.json()["render_id"], submitted.json()["job_id"]
+    assert env.run_job().state == "succeeded"
+    expected_lora = [
+        {"name": "pika_h3_flex_ref2va_v1_bf16.safetensors", "weight": 0.75}
+    ]
+    sidecar = env.render_sidecar(render_id)
+    assert sidecar["preset"] == "m0-ref2va-pruned-int8.txt"
+    assert sidecar["lora"] == expected_lora
+    assert sidecar["requested_lora"] == []
+    assert sidecar["observed_lora"] == expected_lora
+    assert sidecar["attribution_source"] == {
+        "preset": "serve_preset",
+        "checkpoint": "engine",
+        "lora": "serve_preset",
+    }
+    render = env.get("models", f"/renders/{render_id}").json()
+    assert render["lora"] == [] and render["lora_specified"] is True
+    assert render["observed_lora"] == expected_lora
+    assert render["observed_preset"] == "m0-ref2va-pruned-int8.txt"
+    job = env.get("models", f"/jobs/{job_id}").json()
+    assert job["result"]["attribution"]["lora"] == expected_lora
+    assert job["result"]["attribution"]["source"]["lora"] == "serve_preset"
+
+
+def test_request_attribution_does_not_pollute_observed_render_fields(env):
+    env.fast_scheduler()
+    submitted = env.post(
+        "writer",
+        "/renders",
+        key="request-only-not-observed",
+        json={
+            "prompt": "request attribution is not observed attribution",
+            "frames": 24,
+            "fps": 24,
+            "audio": "none",
+            "preset": "request-preset.txt",
+            "checkpoint": "request_checkpoint.safetensors",
+            "lora": [{"name": "request-lora.safetensors", "weight": 0.5}],
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    render_id = submitted.json()["render_id"]
+    assert env.run_job().state == "succeeded"
+    sidecar = env.render_sidecar(render_id)
+    assert sidecar["attribution_source"] == {
+        "preset": "request",
+        "checkpoint": "request",
+        "lora": "request",
+    }
+    assert sidecar["observed_preset"] is None
+    assert sidecar["observed_checkpoint"] is None
+    assert sidecar["observed_lora"] is None
+    assert sidecar["requested_preset"] == "request-preset.txt"
+    assert sidecar["requested_checkpoint"] == "request_checkpoint.safetensors"
+    render = env.get("models", f"/renders/{render_id}").json()
+    assert render["preset"] == "request-preset.txt"
+    assert render["checkpoint"] == "request_checkpoint.safetensors"
+    assert render["observed_preset"] is None
+    assert render["observed_checkpoint"] is None
+    assert render["observed_lora"] is None
+
+
+def test_active_serve_profile_attribution_beats_request_values(env):
+    from app.engine.tela_serve import TelaServeProfile
+
+    env.fast_scheduler()
+    env.runtime.register_engine(
+        "served_tela", MockEngine(name="served_tela"), type="tela"
+    )
+    env.runtime.tela_serve._active_profile = TelaServeProfile(
+        checkpoint="active_checkpoint.safetensors",
+        loras=(("active_lora.safetensors", 0.6, None),),
+    )
+    submitted = env.post(
+        "writer",
+        "/renders",
+        key="active-profile-beats-request",
+        json={
+            "engine": "served_tela",
+            "prompt": "active serve profile attribution",
+            "frames": 24,
+            "fps": 24,
+            "audio": "none",
+            "preset": "request-preset.txt",
+            "checkpoint": "request_checkpoint.safetensors",
+            "lora": [],
+        },
+    )
+    assert submitted.status_code == 202, submitted.text
+    render_id = submitted.json()["render_id"]
+    assert env.run_job().state == "succeeded"
+    expected_lora = [
+        {"name": "active_lora.safetensors", "weight": 0.6}
+    ]
+    sidecar = env.render_sidecar(render_id)
+    assert sidecar["preset"] is None
+    assert sidecar["checkpoint"] == "active_checkpoint.safetensors"
+    assert sidecar["lora"] == expected_lora
+    assert sidecar["requested_preset"] == "request-preset.txt"
+    assert sidecar["requested_checkpoint"] == "request_checkpoint.safetensors"
+    assert sidecar["requested_lora"] == []
+    assert sidecar["observed_preset"] is None
+    assert sidecar["observed_checkpoint"] == "active_checkpoint.safetensors"
+    assert sidecar["observed_lora"] == expected_lora
+    assert sidecar["attribution_source"] == {
+        "preset": "serve_profile",
+        "checkpoint": "serve_profile",
+        "lora": "serve_profile",
+    }
+    render = env.get("models", f"/renders/{render_id}").json()
+    assert render["preset"] == "request-preset.txt"
+    assert render["checkpoint"] == "request_checkpoint.safetensors"
+    assert render["lora"] == [] and render["lora_specified"] is True
+    assert render["observed_preset"] is None
+    assert render["observed_checkpoint"] == "active_checkpoint.safetensors"
+    assert render["observed_lora"] == expected_lora
+
+
 def test_sampling_first_frame_data_uri_is_stored_as_digest(env):
     env.fast_scheduler()
     first_bytes = b"\x89PNG\r\n\x1a\n" + b"F" * 650_000

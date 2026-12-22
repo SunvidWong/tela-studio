@@ -39,6 +39,7 @@ python -m pytest -q
   - 預設 port **8000**（`TELA_PORT` 可改）；`TELA_DATA_ROOT` 在 Windows 預設 `<tela-root>`，其他 OS 預設 `~/.tela`；`C:` 會被 `Settings.data_root` validator 拒絕。
   - `/api/v1/health` 免認證；其他端點要 `Authorization: Bearer`。本機開發可先用 `app.core.auth.provision(db, agent, scopes, deliver, series=None)` 發一把 key，或帶 admin token 打 `POST /api/v1/api-keys`（admin 僅限 `127.0.0.1`／`::1`）。
   - FastAPI 預設 `/docs`、`/openapi.json` 可直接看路由。
+  - 後端同源提供建置好的前端：`GET /`、`/index.html`、`/assets/*`、`/icons/*`、`/sw.js`、`/manifest.webmanifest`（dist 預設找 `<data_root>/app/frontend/dist` 或 repo 根 `frontend/dist`，可用 `TELA_FRONTEND_DIST` 覆寫；未建置時 `GET /` 回 503 `frontend_not_built` 並附 `npm run build` hint，`/api/*`／`/docs`／`/openapi.json` 不受影響）。
 
 - MCP 相關測試：`python -m pytest tests/test_mcp_*.py -q`；MCP server 本機啟動見 `backend/app/mcp_server/README.md`（`TELA_STUDIO_API_URL` 預設已對齊後端 `Settings.port` 8000，可用 env 或 `--base-url` 覆寫）。
 - 測試規模（`main` @ `e682e0e`）：`backend/tests` 86 個測試檔、741 個 `def test_` 函式；W5 adapter 本機（macOS Python 3.12 venv）紀錄 785 passed（驗收 2026-12-20 於 macOS Python 3.15.2 獨立實跑 785 passed in 96.01s），Windows 真機最新紀錄為 `main` @ `e682e0e` **783 passed, 2 skipped in 212.48s**（驗收獨立重跑 783 passed, 2 skipped in 214.54s；見 `scripts/windows/DEPLOY-VERIFY-FINAL.md` §W5）。W5 音訊／訓練真實 adapter 測試全部使用 `httpx.MockTransport`／注入 runner／假 subprocess，不發真網路、不佔 GPU、不需要模型。
@@ -54,6 +55,7 @@ npm run build        # tsc --noEmit + vite build → dist/
 npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 ```
 
+- `dist/` 由後端同源提供（`uvicorn app.main:app` 後 `GET /` 即前端頁面）；部署時 `deploy-app.ps1 -BuildFrontend` 會在 `<tela-root>\app\frontend` 建置，或手動 `npm ci && npm run build`。hashed `/assets/*` 設 immutable、`index.html`／`sw.js` 設 no-cache。
 - 環境變數（複製 `frontend/.env.example` 為 `.env.local`，不提交；`.gitignore` 只放行 `.env.example`）：`VITE_API_MODE=mock|live`、`VITE_API_BASE_URL=/api/v1`、`VITE_TELA_TOKEN`（placeholder）、選填 `VITE_BACKEND_TARGET`／`TELA_PORT` 調 proxy。
 - npm 快取權限問題時：`NPM_CONFIG_CACHE=/tmp/tela-npm-cache npm ci`。
 - 前端沒有 router／UI library／圖表 library；樣式沿用 `src/styles.css`；live 頁面在 `src/pages/live/*`、API client 在 `src/lib/api.ts`、型別在 `src/lib/backendTypes.ts`、mock 在 `src/lib/mock.ts`。
@@ -128,8 +130,8 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 
 1. 在 Mac worktree `git fetch origin main` → `git archive --format=tar.gz -o /tmp/tela.tar.gz FETCH_HEAD` → `shasum -a 256`。
 2. `scp` 到 `gpu-host:<tela-root>/temp/tela.tar.gz`（只寫 P:）。
-3. 在 gpu-host 以 PowerShell 5.1（`-EncodedCommand` 或 UTF-8 BOM `.ps1`）執行 `deploy-app.ps1 -Source '<tela-root>\temp\tela.tar.gz' -Branch main -CommitSha <sha>`（保留 `.venv`，寫 `app\deploy.json`）。
-4. 先 `. '<tela-root>\scripts\windows\env.ps1' -Quiet`，再 `pip install -e ".[test,mcp]"`、`pytest -q`、uvicorn smoke（`TELA_DATA_ROOT=<tela-root>\temp\smoke-*`、`/health`、`/openapi.json`、未帶 token 401）、前端 `npm ci && npm run build`、`tela doctor --json`、`Invoke-RestMethod http://127.0.0.1:11434/api/tags`。
+3. 在 gpu-host 以 PowerShell 5.1（`-EncodedCommand` 或 UTF-8 BOM `.ps1`）執行 `deploy-app.ps1 -Source '<tela-root>\temp\tela.tar.gz' -Branch main -CommitSha <sha> -BuildFrontend`（保留 `.venv`，寫 `app\deploy.json`；`-BuildFrontend` 用 `<Root>\tools\node\npm.cmd` 執行 `npm ci`＋`npm run build` 並確認 `frontend\dist\index.html`）。
+4. 先 `. '<tela-root>\scripts\windows\env.ps1' -Quiet`，再 `pip install -e ".[test,mcp]"`、`pytest -q`、uvicorn smoke（`TELA_DATA_ROOT=<tela-root>\temp\smoke-*`、`/health`、`/openapi.json`、未帶 token 401、**`GET /` 200 前端 HTML**）、`tela doctor --json`、`Invoke-RestMethod http://127.0.0.1:11434/api/tags`。未加 `-BuildFrontend` 時要手動在 `app\frontend` 執行 `npm ci && npm run build`，或設 `TELA_FRONTEND_DIST` 指向建置目錄。
 5. 部署前後跑 `zero-c-scan.ps1` 觀察 C:（`C:\Users\user` 的桌面程式背景寫入不算本專案，但要記錄與判讀）。
 6. 把結果更新到 `scripts/windows/DEPLOY-VERIFY-*.md`（若該檔案屬其他 worker 範圍，先在 PR／回報中說明，不要越權改）。
 

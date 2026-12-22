@@ -591,51 +591,100 @@ class GenerationService:
         engine_id: str | None = None,
         observed_checkpoint: str | None = None,
     ) -> dict[str, Any]:
-        """Optional deployment-configured ``tela serve`` preset attribution.
+        """Attribute the active/deployment ``tela serve`` profile.
 
         A real tela 0.5.20 ``/v1/videos`` job only reports ``model``; it does
-        not echo preset or LoRA names.  When the operator sets
-        ``TELA_SERVE_PRESET`` (or ``TELA_PRESET`` / config ``tela_serve_preset``)
-        the backend reads that preset text to attribute preset/checkpoint/LoRA
-        without guessing.
+        not echo preset or LoRA names.  When the backend owns the serve
+        process (``TelaServeManager.active_profile``) its actual launch
+        profile wins: ``--preset`` files are parsed for ``checkpoint=`` /
+        ``lora=`` and explicit profile ``loras`` are merged in; a
+        checkpoint-only profile still attributes its checkpoint and LoRA
+        list.  Without an active manager profile, ``TELA_SERVE_PRESET`` (or
+        ``TELA_PRESET`` / config ``tela_serve_preset``) is parsed as before.
+        Nothing is guessed when no profile/preset is configured.
         """
         entry = self.rt.engines.entries.get(engine_id or "")
         is_tela = engine_id == "tela" or (entry is not None and entry.type == "tela")
         if not is_tela:
             return {}
+        manager = getattr(self.rt, "tela_serve", None)
+        active = getattr(manager, "active_profile", None) if manager is not None else None
+        profile_loras: list[dict[str, Any]] | None = None
+        if active is not None:
+            profile_loras = self._normalize_lora(
+                [
+                    {"name": name, "weight": weight}
+                    for name, weight, _mode in active.loras
+                ]
+            )
         configured = getattr(self.rt, "tela_serve_preset", None)
-        if not configured:
-            return {}
-        try:
-            from app.engine.tela_preflight import (
-                parse_lora_preset_entries,
-                parse_preset_file,
-            )
+        if configured:
+            try:
+                from app.engine.tela_preflight import (
+                    parse_lora_preset_entries,
+                    parse_preset_file,
+                )
 
-            values = parse_preset_file(configured)
-        except Exception as exc:
-            logger.warning("tela serve preset attribution unavailable: %s", exc)
-            return {}
-        raw_lora = values.get("lora") if "lora" in values else None
-        preset_checkpoint = values.get("checkpoint") or None
-        if (
-            observed_checkpoint
-            and preset_checkpoint
-            and observed_checkpoint != preset_checkpoint
-        ):
-            logger.warning(
-                "tela serve preset %s checkpoint %s does not match engine-observed "
-                "checkpoint %s; preset/LoRA attribution skipped",
-                Path(str(configured)).name,
-                preset_checkpoint,
-                observed_checkpoint,
-            )
-            return {}
-        return {
-            "preset": Path(str(configured)).name,
-            "checkpoint": preset_checkpoint,
-            "lora": parse_lora_preset_entries(raw_lora),
-        }
+                values = parse_preset_file(configured)
+            except Exception as exc:
+                logger.warning("tela serve preset attribution unavailable: %s", exc)
+                return {}
+            raw_lora = values.get("lora") if "lora" in values else None
+            preset_checkpoint = values.get("checkpoint") or None
+            if (
+                observed_checkpoint
+                and preset_checkpoint
+                and observed_checkpoint != preset_checkpoint
+            ):
+                logger.warning(
+                    "tela serve preset %s checkpoint %s does not match engine-observed "
+                    "checkpoint %s; preset/LoRA attribution skipped",
+                    Path(str(configured)).name,
+                    preset_checkpoint,
+                    observed_checkpoint,
+                )
+                return {}
+            preset_lora = parse_lora_preset_entries(raw_lora)
+            lora_source = "serve_preset"
+            lora: list[dict[str, Any]] | None = preset_lora
+            if profile_loras:
+                merged: list[dict[str, Any]] = list(preset_lora or [])
+                by_name = {item["name"]: index for index, item in enumerate(merged)}
+                for item in profile_loras:
+                    index = by_name.get(item["name"])
+                    if index is None:
+                        by_name[item["name"]] = len(merged)
+                        merged.append(item)
+                    else:
+                        merged[index] = item
+                lora = merged
+                lora_source = "serve_profile"
+            elif active is not None and preset_lora is None:
+                # A preset without a lora key is still unknown unless the
+                # active profile explicitly supplied loras.
+                lora = None
+            return {
+                "preset": Path(str(configured)).name,
+                "checkpoint": preset_checkpoint,
+                "lora": lora,
+                "sources": {
+                    "preset": "serve_preset",
+                    "checkpoint": "serve_preset",
+                    "lora": lora_source,
+                },
+            }
+        if active is not None and active.checkpoint:
+            return {
+                "preset": None,
+                "checkpoint": active.checkpoint,
+                "lora": profile_loras if profile_loras is not None else [],
+                "sources": {
+                    "preset": "serve_profile",
+                    "checkpoint": "serve_profile",
+                    "lora": "serve_profile",
+                },
+            }
+        return {}
 
     @staticmethod
     def _normalize_lora(value: Any) -> list[dict[str, Any]]:
@@ -696,28 +745,59 @@ class GenerationService:
             engine_id=render.get("engine"),
             observed_checkpoint=observed_checkpoint,
         )
-        if request_checkpoint:
-            checkpoint, checkpoint_source = request_checkpoint, "request"
-        elif observed_checkpoint:
-            checkpoint, checkpoint_source = observed_checkpoint, "engine"
+        deployment_sources = deployment.get("sources") or {}
+        serve_source = "serve_preset"
+
+        inferred_checkpoint: str | None = None
+        inferred_checkpoint_source = "unknown"
+        if observed_checkpoint:
+            inferred_checkpoint = observed_checkpoint
+            inferred_checkpoint_source = "engine"
         elif deployment.get("checkpoint"):
-            checkpoint, checkpoint_source = deployment["checkpoint"], "serve_preset"
+            inferred_checkpoint = deployment["checkpoint"]
+            inferred_checkpoint_source = deployment_sources.get(
+                "checkpoint", serve_source
+            )
+        inferred_preset: str | None = None
+        inferred_preset_source = "unknown"
+        if observed_preset:
+            inferred_preset = observed_preset
+            inferred_preset_source = "engine"
+        elif "preset" in deployment_sources:
+            # An active checkpoint-only serve profile has no preset: that is
+            # authoritative (None), not a gap to fill from the request.
+            inferred_preset = deployment["preset"]
+            inferred_preset_source = deployment_sources.get("preset", serve_source)
+        inferred_lora: list[dict[str, Any]] | None = None
+        inferred_lora_source = "unknown"
+        if observed_lora is not None:
+            inferred_lora = observed_lora
+            inferred_lora_source = "engine"
+        elif deployment.get("lora") is not None:
+            inferred_lora = self._normalize_lora(deployment["lora"])
+            inferred_lora_source = deployment_sources.get("lora", serve_source)
+        # Effective/actual attribution: engine-observed or active serve
+        # profile wins over the request; request values only fill gaps and
+        # remain available separately as requested_*.
+        if inferred_checkpoint:
+            checkpoint, checkpoint_source = (
+                inferred_checkpoint,
+                inferred_checkpoint_source,
+            )
+        elif request_checkpoint:
+            checkpoint, checkpoint_source = request_checkpoint, "request"
         else:
             checkpoint, checkpoint_source = None, "unknown"
-        if request_preset:
+        if inferred_preset_source != "unknown":
+            preset, preset_source = inferred_preset, inferred_preset_source
+        elif request_preset:
             preset, preset_source = request_preset, "request"
-        elif observed_preset:
-            preset, preset_source = observed_preset, "engine"
-        elif deployment.get("preset"):
-            preset, preset_source = deployment["preset"], "serve_preset"
         else:
             preset, preset_source = None, "unknown"
-        if request_lora_known:
+        if inferred_lora is not None:
+            lora, lora_source = inferred_lora, inferred_lora_source
+        elif request_lora_known:
             lora, lora_source = request_lora, "request"
-        elif observed_lora is not None:
-            lora, lora_source = observed_lora, "engine"
-        elif deployment.get("lora") is not None:
-            lora, lora_source = deployment["lora"], "serve_preset"
         else:
             lora, lora_source = None, "unknown"
         doc = {
@@ -741,9 +821,9 @@ class GenerationService:
             "requested_preset": request_preset,
             "requested_checkpoint": request_checkpoint,
             "requested_lora": request_lora if request_lora_known else None,
-            "observed_preset": observed_preset,
-            "observed_checkpoint": observed_checkpoint,
-            "observed_lora": observed_lora,
+            "observed_preset": inferred_preset,
+            "observed_checkpoint": inferred_checkpoint,
+            "observed_lora": inferred_lora,
             "attribution_source": {
                 "preset": preset_source,
                 "checkpoint": checkpoint_source,
