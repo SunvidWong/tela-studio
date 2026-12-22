@@ -882,7 +882,13 @@ def test_cli_real_app_smoke_over_http(tmp_path):
         assert isinstance(queue, list)
         code, gpu, err = run_json([*common, "gpu", "--json"])
         assert code == 0, err
-        assert gpu["status"] in ("ok", "unknown")
+        # Product GPU status is "available" when nvidia-smi probes a real GPU
+        # (Windows GPU host) and "unknown" with a reason otherwise.
+        assert gpu["status"] in ("available", "unknown")
+        if gpu["status"] == "available":
+            assert gpu["gpus"] and gpu["count"] == len(gpu["gpus"])
+        else:
+            assert gpu["gpus"] == [] and gpu["count"] == 0 and gpu["reason"]
         code, leases, err = run_json([*common, "gpu-leases", "--json"])
         assert code == 0, err
         assert "leases" in leases
