@@ -340,3 +340,14 @@ Strata 进程不变；结果文件里的 key 泄漏检查为 `secret_leaked=fals
   加 HTTPS 反向代理并限制防火墙来源。
 - 显式设置的私有 LAN endpoint 仍标 `local=True`（与既有 `is_local_endpoint` 语义一致，
   可信内网 `local_only` 放行）；这配合默认 loopback 使用，不要默认指向不可信网段。
+
+## 5. 桌面自啟與模型自動載入（2026-12-23）
+
+重開機後 Strata desktop 不會自啟、`auto-load.enabled=false`，已由兩個持久工作排程補上：
+`StrataDesktopAutostart`（登入 +15 s 啟動 `<local-llm-root>\Strata\strata-desktop.exe`）與
+`StrataModelAutoload`（登入 +60 s 跑 `scripts/windows/start-strata.ps1`；等 8081／8080 後，
+對已載模型為冪等 no-op，未載才 `POST /api/native/operations` 載入 `qwen4-35b-a3b-ultra`）。
+兩者皆為 `gpu-host\user` InteractiveToken／Limited，需互動登入（AutoAdminLogon 開啟）。
+登記腳本 `scripts/windows/register-strata-autostart.ps1`；詳見
+`docs/OPERATIONS-P-WORKBENCH.md` §9.7 與 bot home `evals/strata-autostart-report.md`。
+未改 Strata 的 `auto-load` 設定與運行中實例。

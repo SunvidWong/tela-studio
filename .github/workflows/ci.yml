@@ -174,5 +174,9 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/windows/tests/rotate-logs.smoke.ps1
 
+      - name: Run start-strata smoke test
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/windows/tests/start-strata.smoke.ps1
+
       - name: Validate YAML syntax
         run: python scripts/ci/validate_yaml.py
