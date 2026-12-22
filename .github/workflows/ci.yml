@@ -39,9 +39,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[mcp,test]"
+          python -m pip install -e ../sdk
 
       - name: Lint backend and bridge scripts with ruff
-        run: python -m ruff check . ../scripts/adapters ../scripts/resolve
+        run: python -m ruff check . ../sdk ../scripts/adapters ../scripts/resolve
 
       - name: Install ffmpeg (real delivery media tests)
         run: |
@@ -53,7 +54,12 @@ jobs:
           ffprobe -hide_banner -version | head -1
 
       - name: Byte-compile app, tests and bridge scripts
-        run: python -m compileall -q app tests ../scripts/adapters ../scripts/resolve
+        run: python -m compileall -q app tests ../sdk ../scripts/adapters ../scripts/resolve
+
+      - name: Smoke CLI entry points
+        run: |
+          python -m tela_studio --version
+          tela-studio --version
 
       - name: Run backend tests (mock/fake only, no GPU or network)
         run: python -m pytest -q

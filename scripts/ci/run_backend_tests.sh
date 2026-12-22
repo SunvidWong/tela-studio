@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Reproduce the CI "backend" job locally:
 #   editable install with mcp + test extras -> ruff check -> compileall -> pytest -q
+# The SDK is importable through backend/pyproject.toml pythonpath without
+# installing it; set TELA_SDK_INSTALL=1 to also install sdk editable (needed
+# only for the console-script smoke, and requires build deps / network).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -34,6 +37,9 @@ fi
 echo "==> Python: $("$PY" --version)"
 cd "$BACKEND_DIR"
 "$PY" -m pip install -e ".[mcp,test]"
-"$PY" -m ruff check . ../scripts/adapters ../scripts/resolve
-"$PY" -m compileall -q app tests ../scripts/adapters ../scripts/resolve
+if [[ "${TELA_SDK_INSTALL:-0}" == "1" ]]; then
+  "$PY" -m pip install -e ../sdk
+fi
+"$PY" -m ruff check . ../sdk ../scripts/adapters ../scripts/resolve
+"$PY" -m compileall -q app tests ../sdk ../scripts/adapters ../scripts/resolve
 "$PY" -m pytest -q

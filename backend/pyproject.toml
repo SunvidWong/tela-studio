@@ -26,7 +26,7 @@ include = ["app*"]
 "app.core" = ["migrations/*.sql"]
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = [".", "../sdk"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

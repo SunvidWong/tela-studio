@@ -1,6 +1,6 @@
 # Tela Studio API 與 MCP 參考
 
-本文件以**實際程式碼**為準（`backend/app/main.py` 實際掛載的 routers 與各 `router.py`／`routes_*.py` 的路由定義），整理 REST `/api/v1` 端點、認證與 scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（`tela-studio`）與前端 live 模式。設計規格見 [`tela-h3-development-plan.md`](tela-h3-development-plan.md)；完成度與仍 mock 的範圍見 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md)。
+本文件以**實際程式碼**為準（`backend/app/main.py` 實際掛載的 routers 與各 `router.py`／`routes_*.py` 的路由定義），整理 REST `/api/v1` 端點、認證與 scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（`tela-studio`）與前端 live 模式。Python SDK（`sdk/tela_studio`）與 `tela-studio` CLI 的常用端點子集、錯誤／重試／分頁與用法見 [`SDK_AND_CLI.md`](SDK_AND_CLI.md)。設計規格見 [`tela-h3-development-plan.md`](tela-h3-development-plan.md)；完成度與仍 mock 的範圍見 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md)。
 
 > 文件掃描基準：`origin/main` @ `e09a51e`（PR #49 驗收報告合併；**產品碼與部署提交仍為 `e682e0e`（PR #45）**；`e682e0e` 已含 PR #40–#45：M0 final、W4 consistency、W4 real smoke、deploy verify、W5 real adapters、M0 cleanup，以及 PR #32–#39；`e682e0e..main` 其後僅 docs 變更）。實際路由統計：166 個 (method, path)、133 個 OpenAPI paths（含重複掛載／別名；`/openapi.json` 在 `e682e0e` 部署驗證（`DEPLOY-VERIFY-FINAL.md` §W5）與 2026-12-20 驗收 Windows 重跑均實測 133 paths／166 個 method-path pairs）。本分支新增 tela serve 與報錯目錄 7 個端點後，`create_app().openapi()` 實測 **140 paths**（見 [`TELA_SERVE_AND_ERRORS.md`](TELA_SERVE_AND_ERRORS.md)）；Ops 分支再新增 `GET /system/gpu`（本機 `create_app().openapi()` 實測 143 paths）；本 PR 再新增交付模板目錄 1 個端點（`GET /delivery-templates`）後，與上述合併程式碼實測 **144 paths／177 個 method-path pairs**（見 [`EDITING_EFFECTS_AND_TEMPLATES.md`](EDITING_EFFECTS_AND_TEMPLATES.md)）；main @ `1579afe`（PR #84 Resolve Bridge／交付 Webhook）實測 147 paths／180 個 method-path pairs；本 PR（ops 收尾：`POST /system/c-scan:run`＋別名 `POST /system/disk/scan`、`POST /system/backups:run`、`GET /system/ops/runs`、`GET /system/ops/runs/{run_id}`）再新增 5 條後，rebase 後本機 `create_app().openapi()` 實測 **152 paths／185 個 method-path pairs**。若之後新增路由，以 `backend/app/**` 與 `/openapi.json` 為準。
 
@@ -354,7 +354,7 @@
 | PATCH | `/library/loras/{model_id}` | models\|train\|produce\|admin | 編輯 (k) |
 | DELETE | `/library/loras/{model_id}` | models\|train\|produce\|admin | 刪除 (k) |
 | POST | `/library/uploads` | produce\|admin | 上傳（JSON base64 或 data URL；預設上限 25 MiB，`TELA_LIBRARY_UPLOAD_MAX_BYTES`；同 sha256＋檔名回 200 `reused:true`；413 `payload_too_large`）(k) |
-| GET | `/library/assets` | read\|admin | Library 資產清單（`kind`、`episode_id`、`license_status`、`status`、`source`、分頁） |
+| GET | `/library/assets` | read\|admin | Library 資產清單（`kind`、`episode_id`、`license_status`、`status`、`source`（素材出處／provenance，例如 `ACE-Step 1.5（MIT）`；與 `/assets` 的 record-origin `source` 語意不同）、分頁） |
 | GET | `/library/assets/{asset_id}` | read\|admin | 詳情 |
 | GET | `/library/assets/{asset_id}/content` | read\|admin | 內容串流 |
 | GET | `/library/assets/{asset_id}/thumb` | read\|admin | 縮圖（非圖片回 SVG placeholder） |
@@ -387,7 +387,7 @@
 | DELETE | `/api-keys/{key_id}` | admin | 同上（soft revoke；不硬刪）(k) |
 | GET | `/agents/connections` | read\|admin | Agent 連線摘要（不洩漏 key／key_hash） |
 | GET | `/audit/events` | read\|admin | 審計事件查詢（`limit` 1–500、`after` cursor、`type` 前綴比對、`actor`、`from`／`to`、`series`；payload 去敏） |
-| GET | `/assets` | read\|admin | 全部資產聚合（`audio_asset`／`delivery_artifact`／`gen_render`／`render`／`voice_profile`；`limit` 1–500、`offset`、`kind`；分頁 header；依 series scope 過濾） |
+| GET | `/assets` | read\|admin | 全部資產聚合（`audio_asset`／`delivery_artifact`／`gen_render`／`render`／`voice_profile`；query `limit` 1–500、`offset`、`kind`、`episode_id`、`license_status`、`status`、`source`；`kind` 比對 `kind`／`type`／`artifact_kind`；`episode_id` 精確比對 view（render 由 `shot_id`→`episode_id` 補齊）；`license_status` 只對有該欄位的 `audio_asset` 生效；`status` 比對各家族 status；`source` 為**聚合記錄來源（record origin）**家族標籤 `audio_asset`／`delivery_artifact`／`render`／`voice_profile`（view 同步回傳；與 `/library/assets` 的 `source`＝素材出處 provenance 語意不同，勿混用）；過濾後再分頁並回 `X-Total-Count`／`X-Limit`／`X-Offset`／`X-Next-Offset`；空／超長／控制字元 filter 回 422 `invalid_input` `details.fields=[欄位]`；依 series scope 過濾） |
 | GET | `/assets/{asset_id}` | read\|admin | 資產詳情（聚合視圖） |
 | GET | `/assets/{asset_id}/thumb` | read\|admin | 縮圖（無圖回 SVG placeholder） |
 | GET | `/assets/{asset_id}/content` | read\|admin | 內容串流（無安全檔回 404） |

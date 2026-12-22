@@ -7,7 +7,7 @@ CI 的正式定義在 `.github/workflows/ci.yml`；本目錄放本機等效指�
 
 | Job | Runner | 內容 |
 | --- | --- | --- |
-| `backend` | ubuntu-latest（Python 3.12） | `cd backend`、`python -m pip install -e ".[mcp,test]"`、`python -m ruff check . ../scripts/adapters ../scripts/resolve`（gating lint）、`python -m compileall -q app tests ../scripts/adapters ../scripts/resolve`、`python -m pytest -q` |
+| `backend` | ubuntu-latest（Python 3.12） | `cd backend`、`python -m pip install -e ".[mcp,test]"`＋`python -m pip install -e ../sdk`、`python -m ruff check . ../sdk ../scripts/adapters ../scripts/resolve`（gating lint）、`python -m compileall -q app tests ../sdk ../scripts/adapters ../scripts/resolve`、`python -m tela_studio --version`＋`tela-studio --version` smoke、`python -m pytest -q` |
 | `frontend` | ubuntu-latest（Node 22） | `cd frontend`、`npm ci`、`npm run build`（先 `tsc --noEmit` 再 `vite build`） |
 | `detect-windows-scripts` | ubuntu-latest | 檢查 `scripts/windows` 是否已有追蹤的 `*.ps1`／`*.psm1`，輸出 `has_scripts` |
 | `windows-scripts` | windows-latest（條件執行） | 以 `[System.Management.Automation.Language.Parser]::ParseFile` 解析 `scripts/windows` 的 PowerShell 語法，並用 `scripts/ci/validate_yaml.py` 檢查 YAML；僅當 `detect-windows-scripts` 找到 PowerShell 檔才跑 |
@@ -18,7 +18,7 @@ CI 的正式定義在 `.github/workflows/ci.yml`；本目錄放本機等效指�
 ## 本機重現
 
 ```bash
-# Backend（建立 .venv，安裝 backend 含 mcp、test extras，ruff check，compileall，pytest）
+# Backend（建立 .venv，安裝 backend 含 mcp、test extras，ruff check，compileall，pytest；SDK 經 pythonpath import，不安裝）
 scripts/ci/run_backend_tests.sh
 
 # Frontend（npm ci + npm run build；cache 預設放 /tmp/tela-npm-cache）
@@ -33,12 +33,13 @@ scripts/ci/run_frontend_build.sh
 ```bash
 cd backend
 python -m pip install -e ".[mcp,test]"
-python -m ruff check . ../scripts/adapters ../scripts/resolve
-python -m compileall -q app tests ../scripts/adapters ../scripts/resolve
+python -m pip install -e ../sdk          # CI 用；本機腳本預設略過以支援離線
+python -m ruff check . ../sdk ../scripts/adapters ../scripts/resolve
+python -m compileall -q app tests ../sdk ../scripts/adapters ../scripts/resolve
 python -m pytest -q
 ```
 
-`run_backend_tests.sh` 可用環境變數覆寫：`VENV_DIR`（預設 repo 根目錄 `.venv`）、`PYTHON_BIN`（預設找 `python3.12`，其次 `uv venv --python 3.12 --seed`，最後 `python3`）。
+`run_backend_tests.sh` 可用環境變數覆寫：`VENV_DIR`（預設 repo 根目錄 `.venv`）、`PYTHON_BIN`（預設找 `python3.12`，其次 `uv venv --python 3.12 --seed`，最後 `python3`）、`TELA_SDK_INSTALL=1`（額外 `pip install -e ../sdk` 以跑 console-script；預設 0，離線可跑）。
 
 ## 已知限制
 
