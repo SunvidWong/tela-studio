@@ -99,7 +99,10 @@
 ### 2.2 开机自动注册（`autoregister.py` → `ProviderRuntime.auto_register`）
 
 - 只要有任一 `TELA_STRATA_*` 配置（URL／key 来源／models 等）就会在启动探测时注册
-  `strata`（`TELA_PROVIDER_AUTOREGISTER=off` 仍可全局停用）。
+  `strata`（`TELA_PROVIDER_AUTOREGISTER=off` 仍可全局停用）。PR #107 后续在本分支
+  `tela-strata-env` 把 `TELA_STRATA_STATE_FILE`／`TELA_STRATA_THINK`／`TELA_STRATA_TIMEOUT`
+  写进 `scripts/windows/env.ps1` 的 `$featureMap`，因此 gpu-host 以 dot-source 套用
+  `env.ps1` 后默认即具备可注册配置（`TELA_TRANSLATION_ADAPTER_MODE` 仍未预设）。
 - 探测：`GET <base>/v1/models`（`TELA_STRATA_PROBE_TIMEOUT`，默认 3s），解析 model id；
   若设 `TELA_STRATA_MODELS` 则只保留探测到的 allowlist 模型（全不可用时报错，不注册），
   未设则使用探测到的全部模型（动态发现）；vision 模型默认由 `/v1/models` 的
@@ -138,19 +141,25 @@
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `TELA_STRATA_BASE_URL`（别名 `TELA_STRATA_PROVIDER_URL`／`TELA_PROVIDER_STRATA_BASE_URL`／`TELA_STRATA_URL`） | `http://127.0.0.1:8080/v1`（host share loopback）；若设 `TELA_STRATA_INSTANCE_DIR`／`_INSTANCE_FILE` 且未设 URL，则用最新实例的 `port` 推导 `http://127.0.0.1:<port>` | Strata endpoint；带不带 `/v1` 均可（provider 自动补 `/v1`）；`0.0.0.0`／`::` 映射 `127.0.0.1`；不允许 userinfo／query／fragment；LAN 需显式 `http://<gpu-host-ip>:8080/v1`（明文风险） |
+| `TELA_STRATA_BASE_URL`（别名 `TELA_STRATA_PROVIDER_URL`／`TELA_PROVIDER_STRATA_BASE_URL`／`TELA_STRATA_URL`） | `http://127.0.0.1:8080/v1`（host share loopback）；若设 `TELA_STRATA_INSTANCE_DIR`／`_INSTANCE_FILE` 且未设 URL，则用最新实例的 `port` 推导 `http://127.0.0.1:<port>` | Strata endpoint；带不带 `/v1` 均可（provider 自动补 `/v1`）；`0.0.0.0`／`::` 映射 `127.0.0.1`；不允许 userinfo／query／fragment；LAN 需显式 `http://<gpu-host-ip>:8080/v1`（明文风险）；`scripts/windows/env.ps1` **刻意不预设**（只以注释说明），显式设定才走 LAN |
 | `TELA_STRATA_API_KEY_ENV` | `TELA_STRATA_API_KEY` | secret 名称（env 或 `<tela-root>\secrets\<name>`） |
 | `TELA_STRATA_API_KEY_FILE` | 无 | 纯文本 key 或 JSON（`api_key`／`serving.apiKey`） |
-| `TELA_STRATA_STATE_FILE` | 无 | Strata `state.json`，读 `serving.apiKey` |
+| `TELA_STRATA_STATE_FILE` | 程式无；`scripts/windows/env.ps1` 预设 `C:\Users\user\.strata\data\state.json` | Strata `state.json`，读 `serving.apiKey`（只读；`env.ps1` 不写 C:） |
 | `TELA_STRATA_INSTANCE_DIR`（别名 `TELA_STRATA_INSTANCES_DIR`）／`TELA_STRATA_INSTANCE_FILE` | 无 | 读最新 native instance 的 `api_key`（并可推导 port）；每次请求重读，模型重启换 key 无需重启 Tela |
 | `TELA_STRATA_MODELS` | 无（用探测到的全部模型） | 逗号分隔 allowlist；未设即动态发现 |
 | `TELA_STRATA_VISION_MODELS` | 自动判定 | 逗号分隔 vision allowlist（只保留在 models 内者） |
 | `TELA_STRATA_PROBE_TIMEOUT` | `3` | 启动／动态翻译模型 `/v1/models` 探测 timeout（0.1–30s） |
-| `TELA_STRATA_TIMEOUT`／`TELA_STRATA_RETRIES`／`TELA_STRATA_RETRY_BACKOFF` | `60`／`0`／`0.5` | chat timeout（0.1–3600s）、重试 0–10（沿用 `HttpProvider`：POST 只重试连线和 502/503）、退避基数 0–60s |
-| `TELA_STRATA_THINK` | 未设（不送字段，模型默认 thinking） | bool；送 `chat_template_kwargs.enable_thinking`（host 8080 实测可用），翻译／VLM 共用 |
+| `TELA_STRATA_TIMEOUT`／`TELA_STRATA_RETRIES`／`TELA_STRATA_RETRY_BACKOFF` | `60`／`0`／`0.5`（`env.ps1` 亦设 `TELA_STRATA_TIMEOUT=60`） | chat timeout（0.1–3600s）、重试 0–10（沿用 `HttpProvider`：POST 只重试连线和 502/503）、退避基数 0–60s |
+| `TELA_STRATA_THINK` | 程式未设（不送字段，模型默认 thinking）；`env.ps1` 预设 `false`（可选，移除即回模型默认） | bool；送 `chat_template_kwargs.enable_thinking`（host 8080 实测可用），翻译／VLM 共用 |
 | `TELA_TRANSLATION_ADAPTER_MODE=strata`／`TELA_TRANSLATION_MODEL`／`TELA_TRANSLATION_TIMEOUT` | `mock`／未设（动态：`TELA_STRATA_MODELS[0]` 或 `/v1/models` 第一个）／`TELA_STRATA_TIMEOUT` | 翻译改走 Strata；`TELA_TRANSLATION_MODEL` 仅作显式覆盖 |
 
 ### 2.5 推荐配置
+
+gpu-host 以 `. '<tela-root>\scripts\windows\env.ps1'` 套用后，`$featureMap` 已预设
+`TELA_STRATA_STATE_FILE=C:\Users\user\.strata\data\state.json`、`TELA_STRATA_THINK=false`、
+`TELA_STRATA_TIMEOUT=60`（`TELA_STRATA_BASE_URL` 不预设，维持程式默认 loopback
+`http://127.0.0.1:8080/v1`）；`TELA_TRANSLATION_ADAPTER_MODE=strata` 仍需自行显式设定。
+以下方式 A 即对应这组默认值（手动列出的 env 可省略）。
 
 方式 A（推荐；gpu-host 本机后端；默认 loopback 8080 + `state.json` 稳定 key；不设任何模型
 env，provider 与翻译都动态从 `/v1/models` 取当前模型）：
@@ -226,11 +235,18 @@ $env:TELA_STRATA_STATE_FILE = '%USERPROFILE%\.strata\data\state.json'
   `provider_unavailable`／`reason=model_not_allowed` 拒绝；`TELA_VLM_PROVIDER=strata` 不设
   `TELA_VLM_MODEL` 时从 registry 或 `/v1/models` 动态取模型（优先 vision）；
 - 公共测试隔离：`backend/tests/conftest.py` autouse fixture 清理所有 `TELA_STRATA_*` env。
+- `env.ps1` 校验：`backend/tests/test_core_base.py::test_windows_env_ps1_strata_defaults` 验证
+  `scripts/windows/env.ps1` 保留 UTF-8 BOM，`$featureMap` 含
+  `TELA_STRATA_STATE_FILE=C:\Users\user\.strata\data\state.json`、`TELA_STRATA_THINK=false`、
+  `TELA_STRATA_TIMEOUT=60`，且 `TELA_STRATA_BASE_URL` 没有被预设为有效赋值（仅注释说明）。
 
 ### 3.2 验证命令（gpu-host）
 
 ```powershell
 . '<tela-root>\scripts\windows\env.ps1' -Quiet
+# 確認 Strata 預設已注入目前行程（19 個路徑 key 不變；$featureMap 含 TELA_STRATA_*）
+$global:TelaWorkbenchFeatureEnv.GetEnumerator() |
+  Where-Object { $_.Key -like 'TELA_STRATA_*' } | Sort-Object Key
 Set-Location '<tela-root>\app\backend'
 $py = '<tela-root>\app\.venv\Scripts\python.exe'
 & $py -m ruff check .
@@ -305,11 +321,13 @@ Strata 进程不变；结果文件里的 key 泄漏检查为 `secret_leaked=fals
 
 ## 4. 遗留 / 后续建议
 
-- `scripts/windows/env.ps1` **未改**（避免未经确认改部署环境默认）；默认 URL 已是 loopback
-  `http://127.0.0.1:8080/v1`，若要让 gpu-host 默认启用 Strata，可在 `$featureMap` 只加
-  `TELA_STRATA_STATE_FILE=%USERPROFILE%\.strata\data\state.json`（模型与翻译模型都动态发现，
-  无需写死 `TELA_STRATA_MODELS`／`TELA_TRANSLATION_MODEL`；也可加 `TELA_STRATA_THINK=false`），
-  翻译再由独立环境决定是否加 `TELA_TRANSLATION_ADAPTER_MODE=strata`。
+- `scripts/windows/env.ps1` 已於 PR #107 後續（本分支 `tela-strata-env`）在 `$featureMap` 加入
+  `TELA_STRATA_STATE_FILE=C:\Users\user\.strata\data\state.json`、`TELA_STRATA_THINK=false`、
+  `TELA_STRATA_TIMEOUT=60`（模型与翻译模型仍动态发现，不写死 `TELA_STRATA_MODELS`／
+  `TELA_TRANSLATION_MODEL`）；`TELA_STRATA_BASE_URL` 刻意不预设（代码默认 loopback
+  `http://127.0.0.1:8080/v1`，只有显式设 URL 才走 LAN）。`env.ps1` 只读取 `state.json`
+  （不写 C:）；`TELA_TRANSLATION_ADAPTER_MODE=strata` 仍未预设，由独立环境决定是否加；
+  主機 `<tela-root>\scripts\windows\env.ps1` 尚未同步（屬後續部署事項）。
 - `<local-llm-root>\Models\vision-share-proxy.mjs` 仍硬编码 `qwen3.8-flash-next-iq3_s`／`iq3_s`；当前
   引擎载入 `qwen4-35b-a3b-ultra` 时它不可用（发 `iq3_s` 回 404）。未改它；若以后要对外共享
   当前模型，应改为从 `/v1/models` 动态取 id/alias 或由维护者更新。

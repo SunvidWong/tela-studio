@@ -109,6 +109,15 @@ $featureMap = [ordered]@{
     'TELA_BACKUP_KEEP_MIN'        = '3'
     'TELA_BACKUP_MAX_TOTAL_BYTES' = '2147483648'
     'TORCHINDUCTOR_CACHE_DIR'     = (Join-Root $Root 'cache\torchinductor')
+    # 本地 LLM Strata（PR #107）：唯讀 gpu-host 本機 Strata state.json 的
+    # serving.apiKey（不寫 C:）；模型與翻譯模型由啟動 probe /v1/models 動態發現，
+    # 不預設 TELA_STRATA_MODELS／TELA_TRANSLATION_MODEL。
+    'TELA_STRATA_STATE_FILE'      = 'C:\Users\user\.strata\data\state.json'
+    # TELA_STRATA_BASE_URL 不預設：程式預設 loopback http://127.0.0.1:8080/v1；
+    # 只有顯式設定（例 http://<gpu-host-ip>:8080/v1）才走 LAN（明文 HTTP 風險）。
+    # TELA_STRATA_THINK 可選：false 關閉 thinking；移除即回模型預設 thinking。
+    'TELA_STRATA_THINK'           = 'false'
+    'TELA_STRATA_TIMEOUT'         = '60'
 }
 
 $featureWarnings = New-Object System.Collections.Generic.List[string]
