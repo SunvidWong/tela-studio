@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -184,9 +185,11 @@ class FakeProjectManager:
     def __init__(self, projects=None):
         self.projects = dict(projects or {})
         self.created = []
+        self.created_projects = []
         self.loaded = []
         self.deleted = []
         self.closed = []
+        self.closed_projects = []
         self.save_calls = 0
         self.save_result = True
         self.exported = None
@@ -204,6 +207,7 @@ class FakeProjectManager:
         project = FakeProject(name)
         self.projects[name] = project
         self.created.append(name)
+        self.created_projects.append(project)
         return project
 
     def SaveProject(self):
@@ -217,6 +221,7 @@ class FakeProjectManager:
 
     def CloseProject(self, project):
         self.closed.append(project.name)
+        self.closed_projects.append(project)
         return True
 
     def DeleteProject(self, name):
@@ -566,6 +571,68 @@ def test_launch_resolve_uses_clean_environment(tmp_path):
     assert "RESOLVE_SCRIPT_LIB" not in launch_env
 
 
+def _make_macos_install(tmp_path):
+    app = tmp_path / "DaVinci Resolve.app"
+    contents = app / "Contents"
+    macos = contents / "MacOS"
+    macos.mkdir(parents=True)
+    (macos / "Resolve").write_text("exe", encoding="utf8")
+    return app, contents
+
+
+def test_launch_resolve_macos_gui_uses_open(tmp_path, monkeypatch):
+    """macOS GUI launches go through `open` (LaunchServices), not the raw
+    bundle binary: a directly spawned binary never mounts the project
+    database and writes no logs when the shell is not in the GUI session."""
+
+    app, contents = _make_macos_install(tmp_path)
+    captured = {}
+
+    class FakeProc:
+        pid = 4321
+
+        def poll(self):
+            return None
+
+    def fake_popen(argv, **kwargs):
+        captured["argv"] = argv
+        captured["kwargs"] = kwargs
+        return FakeProc()
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    proc = bridge.launch_resolve_gui(contents, {"PATH": "/usr/bin"}, popen=fake_popen)
+    assert proc.pid == 4321
+    assert captured["argv"] == ["open", str(app)]
+    assert captured["kwargs"]["cwd"] == str(tmp_path)
+    assert "PYTHONPATH" not in captured["kwargs"]["env"]
+
+
+def test_launch_resolve_macos_nogui_runs_executable_directly(tmp_path, monkeypatch):
+    """macOS headless launches exec Resolve directly so --stop-resolve can
+    terminate the process tree it started; `open` is only for GUI launches."""
+
+    _, contents = _make_macos_install(tmp_path)
+    captured = {}
+
+    class FakeProc:
+        pid = 8765
+
+        def poll(self):
+            return None
+
+    def fake_popen(argv, **kwargs):
+        captured["argv"] = argv
+        captured["kwargs"] = kwargs
+        return FakeProc()
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    proc = bridge.launch_resolve_nogui(contents, {"PATH": "/usr/bin"}, popen=fake_popen)
+    assert proc.pid == 8765
+    assert captured["argv"] == [str(contents / "MacOS" / "Resolve"), "-nogui"]
+    assert captured["kwargs"]["cwd"] == str(contents)
+    assert "PYTHONPATH" not in captured["kwargs"]["env"]
+
+
 def test_bridge_delete_project_after_receipt(tmp_path):
     export = _write_export(tmp_path)
     pm = FakeProjectManager()
@@ -578,8 +645,206 @@ def test_bridge_delete_project_after_receipt(tmp_path):
     )
     assert receipt["ok"] is True
     assert receipt["project"]["deleted"] is True
+    assert receipt["project"]["delete_verification"] == "delete_api"
     assert pm.deleted == ["ephemeral"]
     assert pm.closed == ["ephemeral"]
+    assert pm.closed_projects == pm.created_projects
+    assert pm.closed_projects[0] is pm.created_projects[0]
+
+
+def test_bridge_delete_trusts_folder_listing_over_false(tmp_path):
+    """GUI builds can report false from DeleteProject yet delete anyway."""
+
+    export = _write_export(tmp_path)
+    pm = FakeProjectManager()
+
+    class QuietDeleteProjectManager(FakeProjectManager):
+        def DeleteProject(self, name):
+            self.deleted.append(name)
+            self.projects.pop(name, None)
+            return False
+
+    pm = QuietDeleteProjectManager()
+    receipt = bridge.run_bridge(
+        export_path=export,
+        project_name="gui_quiet_delete",
+        timeline_name="tl",
+        delete_project=True,
+        resolve=FakeResolve(pm),
+    )
+    assert receipt["ok"] is True
+    assert receipt["project"]["deleted"] is True
+    assert receipt["project"]["delete_verification"] == "folder_listing"
+    assert not any("DeleteProject" in warning for warning in receipt["warnings"])
+    assert "gui_quiet_delete" not in pm.projects
+
+
+def test_bridge_delete_current_project_warns_gui_semantics(tmp_path):
+    """GUI instances refuse to delete the currently open project."""
+
+    export = _write_export(tmp_path)
+    pm = FakeProjectManager()
+
+    class RefusesDeleteProjectManager(FakeProjectManager):
+        def DeleteProject(self, name):
+            self.deleted.append(name)
+            return False
+
+    pm = RefusesDeleteProjectManager()
+    receipt = bridge.run_bridge(
+        export_path=export,
+        project_name="gui_open_project",
+        timeline_name="tl",
+        delete_project=True,
+        resolve=FakeResolve(pm),
+    )
+    assert receipt["ok"] is True
+    assert receipt["project"]["deleted"] is False
+    assert receipt["project"]["delete_verification"] == "still_listed"
+    assert "gui_open_project" in pm.projects
+    assert any(
+        "DeleteProject('gui_open_project') returned false" in warning
+        and "Project Manager" in warning
+        for warning in receipt["warnings"]
+    )
+
+
+@pytest.mark.parametrize("listing_behavior", ["raises", "none"])
+def test_bridge_delete_listing_unavailable_stays_false(tmp_path, listing_behavior):
+    """A failed or missing folder listing must not be read as deletion."""
+
+    export = _write_export(tmp_path)
+
+    class NoListingProjectManager(FakeProjectManager):
+        def DeleteProject(self, name):
+            self.deleted.append(name)
+            return False
+
+        def GetProjectListInCurrentFolder(self):
+            if listing_behavior == "raises":
+                raise RuntimeError("listing failed")
+            return None
+
+    pm = NoListingProjectManager()
+    receipt = bridge.run_bridge(
+        export_path=export,
+        project_name="listing_unavailable",
+        timeline_name="tl",
+        delete_project=True,
+        resolve=FakeResolve(pm),
+    )
+    assert receipt["ok"] is True
+    assert receipt["project"]["deleted"] is False
+    assert receipt["project"]["delete_verification"] == "unavailable"
+    assert "listing_unavailable" in pm.projects
+    assert pm.closed == ["listing_unavailable"]
+    assert any(
+        "DeleteProject('listing_unavailable') returned false" in warning
+        for warning in receipt["warnings"]
+    )
+
+
+def test_bridge_delete_does_not_trust_listing_while_project_is_current(tmp_path):
+    """Even a listing without the project cannot confirm deletion while the
+    project is still the current project."""
+
+    export = _write_export(tmp_path)
+
+    class StaleListingProjectManager(FakeProjectManager):
+        def DeleteProject(self, name):
+            self.deleted.append(name)
+            return False
+
+        def GetProjectListInCurrentFolder(self):
+            if self.deleted:
+                return []
+            return list(self.projects)
+
+    pm = StaleListingProjectManager()
+    receipt = bridge.run_bridge(
+        export_path=export,
+        project_name="still_current",
+        timeline_name="tl",
+        delete_project=True,
+        resolve=FakeResolve(pm),
+    )
+    assert receipt["ok"] is True
+    assert receipt["project"]["deleted"] is False
+    assert receipt["project"]["delete_verification"] == "still_current"
+    assert "still_current" in pm.projects
+    assert pm.closed == ["still_current"]
+
+
+def test_project_create_failed_reports_database_state(tmp_path):
+    export = _write_export(tmp_path)
+
+    class NoDatabaseProjectManager(FakeProjectManager):
+        def __init__(self, database):
+            super().__init__()
+            self._database = database
+
+        def CreateProject(self, name):
+            return None
+
+        def GetCurrentDatabase(self):
+            return self._database
+
+    unmounted = bridge.run_bridge(
+        export_path=export,
+        project_name="no_db",
+        timeline_name="tl",
+        resolve=FakeResolve(NoDatabaseProjectManager(None)),
+    )
+    assert unmounted["ok"] is False
+    assert unmounted["error"]["code"] == "project_create_failed"
+    assert unmounted["error"]["details"]["database_mounted"] is False
+    assert "Project Manager" in unmounted["error"]["details"]["hint"]
+
+    mounted = bridge.run_bridge(
+        export_path=export,
+        project_name="with_db",
+        timeline_name="tl",
+        resolve=FakeResolve(
+            NoDatabaseProjectManager({"DbType": "Disk", "DbName": "Local Database"})
+        ),
+    )
+    assert mounted["ok"] is False
+    assert mounted["error"]["details"]["database_mounted"] is True
+    assert "External scripting using = Local" in mounted["error"]["details"]["hint"]
+
+
+def test_find_resolve_executable_macos_bundle_layout(tmp_path):
+    contents = tmp_path / "DaVinci Resolve.app" / "Contents"
+    macos = contents / "MacOS"
+    macos.mkdir(parents=True)
+    binary = macos / "Resolve"
+    binary.write_text("exe", encoding="utf8")
+    # macOS install detection points install_dir at "<app>.app/Contents".
+    assert bridge.find_resolve_executable(contents) == binary
+    # The app-root layout still resolves too.
+    app_root = tmp_path / "app-root"
+    nested = app_root / "DaVinci Resolve.app" / "Contents" / "MacOS"
+    nested.mkdir(parents=True)
+    binary2 = nested / "Resolve"
+    binary2.write_text("exe", encoding="utf8")
+    assert bridge.find_resolve_executable(app_root) == binary2
+    assert bridge.find_resolve_executable(tmp_path / "empty") is None
+
+
+def test_external_scripting_macos_preference_candidates(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    prefs = home / "Library" / "Preferences" / "Blackmagic Design" / "DaVinci Resolve"
+    prefs.mkdir(parents=True)
+    (prefs / "config.dat").write_text(
+        "ExternalScripting = local\n", encoding="utf8"
+    )
+    monkeypatch.setattr(sys, "platform", "darwin")
+    candidates = bridge.external_scripting_config_candidates({"HOME": str(home)})
+    assert prefs / "config.dat" in candidates
+    detected = bridge.detect_external_scripting({"HOME": str(home)})
+    assert detected["detected"] == "local"
+    assert detected["source"] == "config_file"
+    assert detected["ok"] is True
 
 
 def test_bridge_failure_receipts_are_structured(tmp_path):

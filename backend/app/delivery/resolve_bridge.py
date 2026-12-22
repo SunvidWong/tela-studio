@@ -242,10 +242,20 @@ def external_scripting_config_candidates(
             / "Blackmagic Design"
             / "DaVinci Resolve"
         )
+        # Resolve 21.2 on macOS keeps its preferences under
+        # ~/Library/Preferences/Blackmagic Design/DaVinci Resolve/ (config.dat,
+        # config.user.xml, UI.preset, ...); the Application Support locations
+        # are kept as legacy candidates.
+        prefs = home / "Library" / "Preferences" / "Blackmagic Design" / "DaVinci Resolve"
         paths.extend(
             [
                 base / "Preferences" / "config.dat",
                 base / "config.dat",
+                prefs / "config.dat",
+                prefs / "config.dat.bak",
+                prefs / "config.user.xml",
+                prefs / "UI.preset",
+                prefs / "user.data.xml",
                 home
                 / "Library"
                 / "Preferences"
@@ -1100,6 +1110,7 @@ def public_receipt(receipt: dict[str, Any] | None) -> dict[str, Any] | None:
                 "saved",
                 "exported",
                 "deleted",
+                "delete_verification",
                 "delete_skipped_reason",
             )
             if key in project

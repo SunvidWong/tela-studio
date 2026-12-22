@@ -59,6 +59,7 @@ SCHEMA = "tela.resolve_bridge.receipt.v1"
 DEFAULT_CONNECT_TIMEOUT = 120.0
 _NAME_RE = re.compile(r"^[\w .\-()]+$")
 _MAX_NAME_LEN = 120
+_NO_RESULT = object()
 
 
 class BridgeError(Exception):
@@ -274,7 +275,7 @@ def launch_resolve_nogui(
     *,
     popen=None,
 ) -> subprocess.Popen:
-    return _launch_resolve(install_dir, env, ["-nogui"], popen=popen)
+    return _launch_resolve(install_dir, env, ["-nogui"], popen=popen, gui=False)
 
 
 def launch_resolve_gui(
@@ -283,7 +284,36 @@ def launch_resolve_gui(
     *,
     popen=None,
 ) -> subprocess.Popen:
-    return _launch_resolve(install_dir, env, [], popen=popen)
+    return _launch_resolve(install_dir, env, [], popen=popen, gui=True)
+
+
+def _resolve_executable_candidates(install_dir: Path) -> list[Path]:
+    return [
+        install_dir / "Resolve.exe",
+        install_dir / "DaVinci Resolve.app" / "Contents" / "MacOS" / "Resolve",
+        # macOS install detection points at "<DaVinci Resolve.app>/Contents".
+        install_dir / "MacOS" / "Resolve",
+        install_dir / "bin" / "resolve",
+    ]
+
+
+def find_resolve_executable(install_dir: Path) -> Path | None:
+    """First existing Resolve executable under ``install_dir`` (any platform)."""
+
+    return _first_existing(_resolve_executable_candidates(install_dir))
+
+
+def _find_app_bundle(install_dir: Path) -> Path | None:
+    """Locate the macOS ``.app`` bundle that contains ``install_dir``."""
+
+    if install_dir.suffix == ".app":
+        return install_dir
+    if install_dir.name == "Contents" and install_dir.parent.suffix == ".app":
+        return install_dir.parent
+    candidate = install_dir / "DaVinci Resolve.app"
+    if candidate.is_dir():
+        return candidate
+    return None
 
 
 def _launch_resolve(
@@ -292,13 +322,9 @@ def _launch_resolve(
     args: list[str],
     *,
     popen=None,
+    gui: bool = False,
 ) -> subprocess.Popen:
-    exe_candidates = [
-        install_dir / "Resolve.exe",
-        install_dir / "DaVinci Resolve.app" / "Contents" / "MacOS" / "Resolve",
-        install_dir / "bin" / "resolve",
-    ]
-    exe = _first_existing(exe_candidates)
+    exe = find_resolve_executable(install_dir)
     if exe is None:
         raise BridgeError(
             "resolve_not_installed",
@@ -314,10 +340,27 @@ def _launch_resolve(
         for key, value in env.items()
         if not key.upper().startswith(("PYTHON", "RESOLVE_SCRIPT_"))
     }
+    command = [str(exe), *args]
+    cwd = str(install_dir)
+    if gui and sys.platform == "darwin":
+        # Spawning the bundle binary directly (e.g. from an SSH-like shell
+        # context) produces a GUI instance that never mounts the project
+        # database and writes no logs; `open` routes a GUI launch through the
+        # user's GUI session via LaunchServices.  Headless `-nogui` launches
+        # keep spawning the executable directly so --stop-resolve can still
+        # terminate the process tree it started.  Note: `open` returns
+        # immediately, so --stop-resolve cannot terminate a GUI instance
+        # launched this way.
+        bundle = _find_app_bundle(install_dir)
+        if bundle is not None:
+            command = ["open", str(bundle)]
+            if args:
+                command += ["--args", *args]
+            cwd = str(bundle.parent)
     try:
         proc = spawn(
-            [str(exe), *args],
-            cwd=str(install_dir),
+            command,
+            cwd=cwd,
             env=launch_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -415,10 +458,20 @@ def external_scripting_config_candidates(
             / "Blackmagic Design"
             / "DaVinci Resolve"
         )
+        # Resolve 21.2 on macOS keeps its preferences under
+        # ~/Library/Preferences/Blackmagic Design/DaVinci Resolve/ (config.dat,
+        # config.user.xml, UI.preset, ...); the Application Support locations
+        # are kept as legacy candidates.
+        prefs = home / "Library" / "Preferences" / "Blackmagic Design" / "DaVinci Resolve"
         paths.extend(
             [
                 base / "Preferences" / "config.dat",
                 base / "config.dat",
+                prefs / "config.dat",
+                prefs / "config.dat.bak",
+                prefs / "config.user.xml",
+                prefs / "UI.preset",
+                prefs / "user.data.xml",
                 home
                 / "Library"
                 / "Preferences"
@@ -1429,17 +1482,33 @@ def import_into_resolve(
         if project is None:
             project = _safe_call(pm, "LoadProject", project_name, default=None)
     if project is None:
+        database = _safe_call(pm, "GetCurrentDatabase", default=None)
+        database_mounted = bool(database)
+        if database_mounted:
+            create_hint = (
+                "GUI / already running instances need "
+                "Preferences > System > General > External scripting using = Local "
+                "and an interactive desktop session; headless `Resolve.exe -nogui` "
+                "supports project creation unattended."
+            )
+        else:
+            create_hint = (
+                "This Resolve instance has no project database mounted "
+                "(ProjectManager.GetCurrentDatabase() returned None). A freshly "
+                "launched GUI can stay in this state until the Project Manager "
+                "window finishes loading; restart DaVinci Resolve (or complete the "
+                "Project Manager / library selection in the GUI) and retry. "
+                "External scripting still needs Preferences > System > General > "
+                "External scripting using = Local; headless `Resolve.exe -nogui` "
+                "supports project creation unattended."
+            )
         raise BridgeError(
             "project_create_failed",
             f"Could not create or load Resolve project {project_name!r}",
             details={
                 "project_name": project_name,
-                "hint": (
-                    "GUI / already running instances need "
-                    "Preferences > System > General > External scripting using = Local "
-                    "and an interactive desktop session; headless `Resolve.exe -nogui` "
-                    "supports project creation unattended."
-                ),
+                "database_mounted": database_mounted,
+                "hint": create_hint,
             },
         )
     actual_project_name = str(
@@ -1563,6 +1632,7 @@ def import_into_resolve(
         )
 
     deleted = False
+    delete_verification = None
     delete_skipped_reason = None
     if delete_project:
         if not created:
@@ -1578,10 +1648,53 @@ def import_into_resolve(
             )
             warnings.append(delete_skipped_reason)
         else:
-            _safe_call(pm, "CloseProject", project)
+            # ProjectManager.CloseProject(project) takes the Project object;
+            # without closing it first, DeleteProject fails on the currently
+            # open project in GUI builds.
+            closed = bool(_safe_call(pm, "CloseProject", project, default=False))
+            if not closed:
+                warnings.append(f"CloseProject({project_name!r}) returned false")
             deleted = bool(_safe_call(pm, "DeleteProject", project_name, default=False))
+            if deleted:
+                delete_verification = "delete_api"
             if not deleted:
-                warnings.append(f"DeleteProject({project_name!r}) returned false")
+                # Some GUI builds report false while still deleting the
+                # project (or refuse to delete the currently open project).
+                # Only trust a real folder listing, and only when the closed
+                # project is no longer the current project; a failed or
+                # unavailable listing must never be read as "deleted".
+                listing = _safe_call(pm, "GetProjectListInCurrentFolder", default=_NO_RESULT)
+                if isinstance(listing, (list, tuple)):
+                    remaining = [str(name) for name in listing]
+                    if project_name in remaining:
+                        delete_verification = "still_listed"
+                    else:
+                        current = _safe_call(pm, "GetCurrentProject", default=_NO_RESULT)
+                        if current is _NO_RESULT:
+                            delete_verification = "unavailable"
+                        elif current is None:
+                            deleted = True
+                            delete_verification = "folder_listing"
+                        else:
+                            current_name = _safe_call(
+                                current, "GetName", default=_NO_RESULT
+                            )
+                            if current_name is _NO_RESULT:
+                                delete_verification = "unavailable"
+                            elif str(current_name) == project_name:
+                                delete_verification = "still_current"
+                            else:
+                                deleted = True
+                                delete_verification = "folder_listing"
+                else:
+                    delete_verification = "unavailable"
+            if not deleted:
+                warnings.append(
+                    f"DeleteProject({project_name!r}) returned false; GUI "
+                    "instances cannot delete the currently open project — close "
+                    "it in the Project Manager window or delete it from a "
+                    "headless (-nogui) instance"
+                )
 
     return {
         "project": {
@@ -1591,6 +1704,7 @@ def import_into_resolve(
             "exported": exported_project,
             "export_path": exported_project_path,
             "deleted": deleted,
+            "delete_verification": delete_verification,
             "delete_skipped_reason": delete_skipped_reason,
         },
         "timeline": timeline_info,
@@ -2070,7 +2184,7 @@ def _probe_env(script_env: dict[str, str]) -> dict[str, Any]:
         "install_dir": str(install_dir) if install_dir else None,
         "install_found": install_dir is not None,
         "resolve_exe_present": bool(
-            install_dir and (install_dir / "Resolve.exe").is_file()
+            install_dir and find_resolve_executable(install_dir) is not None
         ),
         "fusionscript_present": bool(lib and lib.is_file()),
         "script_api_dir": str(api) if str(api) else None,
