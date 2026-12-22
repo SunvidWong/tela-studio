@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from ..core import events as core_events
 from ..core.errors import Error
 from . import paths, repository
 from .models import (
@@ -75,6 +76,11 @@ NVIDIA_SMI_ENV = "TELA_NVIDIA_SMI"
 GPU_METRICS_TIMEOUT_ENV = "TELA_GPU_METRICS_TIMEOUT"
 GPU_METRICS_ENABLED_ENV = "TELA_GPU_METRICS"
 GPU_METRICS_TTL_ENV = "TELA_GPU_METRICS_TTL"
+RUN_ID_RE_GPU = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
+GPU_LEASE_ID_RE = re.compile(RUN_ID_RE_GPU)
+DEFAULT_GPU_LEASE_TTL = 60
+MIN_GPU_LEASE_TTL = 1
+MAX_GPU_LEASE_TTL = 3600
 
 _GPU_CACHE: dict[str, Any] = {}
 _GPU_CACHE_LOCK = threading.Lock()
@@ -389,37 +395,16 @@ def gpu_leases(
     counts = {"active": 0, "expired": 0, "released": 0, "other": 0}
     entries: list[dict[str, Any]] = []
     for row in rows:
-        data = dict(row)
-        row_state = str(data.get("state") or "").strip().lower()
-        expires = data.get("lease_expires_at")
-        try:
-            expired = row_state == "active" and expires is not None and float(expires) <= now
-        except (TypeError, ValueError):
-            expired = False
-        if row_state == "active" and not expired:
+        entry = _gpu_lease_entry(row, now)
+        if entry["state"] == "active" and not entry["expired"]:
             counts["active"] += 1
-        elif expired:
+        elif entry["expired"]:
             counts["expired"] += 1
-        elif row_state == "released":
+        elif entry["state"] == "released":
             counts["released"] += 1
         else:
             counts["other"] += 1
-        entries.append(
-            {
-                "id": data.get("id"),
-                "job_type": data.get("job_type"),
-                "target": data.get("target"),
-                "vram_mb": data.get("vram_mb"),
-                "mode": data.get("mode"),
-                "preemptible": bool(data.get("preemptible")),
-                "state": row_state or None,
-                "expired": expired,
-                "lease_expires_at": expires,
-                "heartbeat_at": data.get("heartbeat_at"),
-                "created_at": data.get("created_at"),
-                "lease_token_present": bool(data.get("lease_token")),
-            }
-        )
+        entries.append(entry)
     filtered = entries
     if state is not None:
         wanted = state.strip().lower()
@@ -441,6 +426,213 @@ def gpu_leases(
         "active_count": counts["active"],
         "checked_at": now_iso(),
     }
+
+
+def _gpu_lease_entry(row, now: float | None = None) -> dict[str, Any]:
+    data = dict(row)
+    now = time.time() if now is None else now
+    row_state = str(data.get("state") or "").strip().lower()
+    expires = data.get("lease_expires_at")
+    try:
+        expired = row_state == "active" and expires is not None and float(expires) <= now
+    except (TypeError, ValueError):
+        expired = False
+    return {
+        "id": data.get("id"),
+        "job_type": data.get("job_type"),
+        "target": data.get("target"),
+        "vram_mb": data.get("vram_mb"),
+        "mode": data.get("mode"),
+        "preemptible": bool(data.get("preemptible")),
+        "state": row_state or None,
+        "expired": expired,
+        "lease_expires_at": expires,
+        "heartbeat_at": data.get("heartbeat_at"),
+        "created_at": data.get("created_at"),
+        "lease_token_present": bool(data.get("lease_token")),
+    }
+
+
+def _gpu_lease_manager(state):
+    generation = getattr(state, "generation", None) if state is not None else None
+    manager = getattr(generation, "gpu_manager", None)
+    if manager is None:
+        raise Error(
+            "gpu_lease_unavailable",
+            503,
+            reason="generation GPU lease manager is not available",
+        )
+    return manager
+
+
+def _append_gpu_lease_event(
+    db,
+    kind: str,
+    lease_id: str,
+    payload: dict[str, Any],
+) -> None:
+    try:
+        core_events.append(db, kind, lease_id, payload, None)
+    except Exception as exc:  # pragma: no cover - defensive logging only
+        logger.warning("failed to append %s event: %s", kind, exc)
+
+
+def acquire_gpu_lease(
+    state,
+    db,
+    *,
+    job_type: str,
+    target: str,
+    vram_mb: int,
+    mode: str = "shared",
+    preemptible: bool = False,
+    ttl_sec: int = DEFAULT_GPU_LEASE_TTL,
+    actor: str | None = None,
+) -> dict[str, Any]:
+    """Acquire an HTTP-requested GPU lease on the shared core manager.
+
+    The public lease ``id`` is a generated handle; the underlying
+    ``lease_token`` is stored in ``gpu_lease`` but never returned by the API.
+    """
+
+    from ..core.models import GpuLeaseRequest
+
+    manager = _gpu_lease_manager(state)
+    ttl = min(MAX_GPU_LEASE_TTL, max(MIN_GPU_LEASE_TTL, int(ttl_sec)))
+    manager.ttl = ttl
+    request = GpuLeaseRequest(
+        job_type=job_type,
+        target=target,
+        vram_mb=int(vram_mb),
+        mode=mode,
+        preemptible=bool(preemptible),
+    )
+    try:
+        grant = manager.acquire(request)
+    except Error as exc:
+        raise Error(
+            exc.code or "gpu_busy",
+            getattr(exc, "status", 409) or 409,
+            **dict(exc.details or {}),
+        ) from None
+    lease_id = "gl_" + uuid4().hex[:16]
+    now = time.time()
+    stamp = now_iso()
+    try:
+        if repository.table_exists(db, "gpu_lease"):
+            db.execute(
+                """INSERT INTO gpu_lease(
+                       id,job_type,target,vram_mb,mode,preemptible,state,
+                       lease_token,lease_expires_at,heartbeat_at,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    lease_id,
+                    request.job_type,
+                    request.target,
+                    request.vram_mb,
+                    request.mode,
+                    int(request.preemptible),
+                    "active",
+                    grant.lease_token,
+                    grant.expires_at,
+                    now,
+                    stamp,
+                ),
+            )
+        _append_gpu_lease_event(
+            db,
+            "gpu.lease.acquired",
+            lease_id,
+            {
+                "lease_id": lease_id,
+                "job_type": request.job_type,
+                "target": request.target,
+                "vram_mb": request.vram_mb,
+                "mode": request.mode,
+                "preemptible": request.preemptible,
+                "ttl_sec": ttl,
+                "lease_expires_at": grant.expires_at,
+                "actor": actor,
+            },
+        )
+        row = db.execute("SELECT * FROM gpu_lease WHERE id=?", (lease_id,)).fetchone()
+    except Exception:
+        # Never leave an in-memory lease behind when persistence fails.
+        manager.release(grant.lease_token)
+        raise
+    entry = _gpu_lease_entry(row, now) if row is not None else {
+        "id": lease_id,
+        "job_type": request.job_type,
+        "target": request.target,
+        "vram_mb": request.vram_mb,
+        "mode": request.mode,
+        "preemptible": request.preemptible,
+        "state": "active",
+        "expired": False,
+        "lease_expires_at": grant.expires_at,
+        "heartbeat_at": now,
+        "created_at": stamp,
+        "lease_token_present": True,
+    }
+    entry["ttl_sec"] = ttl
+    return entry
+
+
+def release_gpu_lease(
+    state,
+    db,
+    lease_id: str,
+    *,
+    actor: str | None = None,
+) -> dict[str, Any]:
+    """Release an HTTP-requested GPU lease (idempotent for released rows)."""
+
+    if not isinstance(lease_id, str) or not GPU_LEASE_ID_RE.fullmatch(lease_id):
+        raise Error("gpu_lease_not_found", 404, lease_id=lease_id)
+    if not repository.table_exists(db, "gpu_lease"):
+        raise Error("gpu_lease_not_found", 404, lease_id=lease_id)
+    row = db.execute("SELECT * FROM gpu_lease WHERE id=?", (lease_id,)).fetchone()
+    if row is None:
+        raise Error("gpu_lease_not_found", 404, lease_id=lease_id)
+    data = dict(row)
+    already_released = str(data.get("state") or "").strip().lower() == "released"
+    token = data.get("lease_token")
+    was_active = False
+    generation = getattr(state, "generation", None) if state is not None else None
+    manager = getattr(generation, "gpu_manager", None)
+    if manager is not None and token:
+        try:
+            was_active = token in manager.active
+            manager.release(token)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("failed to release GPU lease token for %s: %s", lease_id, exc)
+    now = time.time()
+    if not already_released or data.get("state") != "released":
+        db.execute(
+            "UPDATE gpu_lease SET state='released', heartbeat_at=? WHERE id=?",
+            (now, lease_id),
+        )
+    if not already_released:
+        _append_gpu_lease_event(
+            db,
+            "gpu.lease.released",
+            lease_id,
+            {
+                "lease_id": lease_id,
+                "job_type": data.get("job_type"),
+                "target": data.get("target"),
+                "was_active": was_active,
+                "actor": actor,
+            },
+        )
+    updated = db.execute(
+        "SELECT * FROM gpu_lease WHERE id=?", (lease_id,)
+    ).fetchone()
+    entry = _gpu_lease_entry(updated, now)
+    entry["released"] = True
+    entry["already_released"] = already_released
+    entry["was_active"] = was_active
+    return entry
 
 
 def _gpu_metrics_enabled() -> bool:

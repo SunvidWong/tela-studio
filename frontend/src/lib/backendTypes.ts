@@ -2656,6 +2656,59 @@ export interface GpuLeaseFilters {
   limit?: number;
 }
 
+/** GET /system/principal：目前 token 的 scope／admin 能力（供前端隱藏 admin-only 操作）。 */
+export interface SystemPrincipalOut {
+  agent: string;
+  scopes: string[];
+  admin: boolean;
+  series_restricted: boolean;
+}
+
+export interface OpsRunOut {
+  run_id: string;
+  kind: string;
+  action: string | null;
+  status: string;
+  outcome: string | null;
+  returncode: number | null;
+  timed_out: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_sec: number | null;
+  params: Record<string, unknown>;
+  actor: string | null;
+  script: string | null;
+  argv: string[];
+  timeout_sec: number | null;
+  error: string | null;
+  stdout_tail: string | null;
+  stderr_tail: string | null;
+  backup_receipt?: string | null;
+  receipt_path: string | null;
+}
+
+export interface OpsRunsResponse {
+  runs: OpsRunOut[];
+  count: number;
+  checked_at: string;
+}
+
+export interface OpsRunFilters {
+  kind?: string;
+  limit?: number;
+}
+
+export interface CScanRunBody {
+  hours?: number;
+  max_list?: number;
+  update_baseline?: boolean;
+}
+
+export interface BackupRunBody {
+  force?: boolean;
+  verify_only?: boolean;
+}
+
 /** GET /system/gpu：唯讀 nvidia-smi 即時指標（unknown 不偽造） */
 export interface GpuMetricOut {
   index: number;

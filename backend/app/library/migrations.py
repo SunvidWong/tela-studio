@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = "0001_library"
+SCHEMA_VERSION = "0002_library_daily_report"
 
 NEW_TABLES: tuple[str, ...] = (
     """
@@ -126,6 +126,19 @@ NEW_TABLES: tuple[str, ...] = (
         updated_at TEXT,
         deleted_at TEXT,
         deleted_by TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ops_daily_report (
+        day TEXT PRIMARY KEY,
+        report_id TEXT NOT NULL,
+        generated_at TEXT NOT NULL,
+        trigger TEXT NOT NULL,
+        generated_by TEXT,
+        revision INTEGER NOT NULL DEFAULT 1,
+        summary_json TEXT NOT NULL,
+        webhook_receipt_json TEXT,
+        updated_at TEXT NOT NULL
     )
     """,
 )

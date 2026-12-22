@@ -3,7 +3,8 @@
 本文件記錄本分支（`tela-resolve-webhook`）把 `resolve_bridge.status=planned` 變成真實可選功能的實作、DaVinci Resolve 環境調查／真機演練，以及交付 Webhook 通知的設定、payload 與簽章格式。
 
 > 對應程式碼：`scripts/resolve/resolve_bridge.py`、`backend/app/delivery/resolve_bridge.py`、`backend/app/delivery/webhook.py`、`backend/app/delivery/routes.py`、`backend/app/delivery/resolve_export.py`、`backend/app/delivery/deliver.py`。
-> 對應測試：`backend/tests/test_delivery_resolve_bridge.py`、`backend/tests/test_delivery_webhook.py`（全部以 fake Resolve／mock HTTP transport 執行，不依賴真 Resolve 或外網）。
+> 對應程式碼（本 PR 追加）：`backend/app/delivery/webhook_subscriptions.py`、`backend/app/library/reports.py`（每日報表經 `report.daily` webhook 推送）。
+> 對應測試：`backend/tests/test_delivery_resolve_bridge.py`、`backend/tests/test_delivery_webhook.py`、`backend/tests/test_delivery_webhook_subscriptions.py`、`backend/tests/test_ops_daily_reports.py`（全部以 fake Resolve／mock HTTP transport 執行，不依賴真 Resolve 或外網）。
 
 ## A. Resolve Bridge
 
@@ -186,3 +187,13 @@ Payload JSON（`episode.delivered`）範例：
 
 `backend/tests/test_delivery_webhook.py`（全部 `httpx.MockTransport`，不發真網路）：
 未設定 no-op、公開 host 阻擋／allowlist／`ALLOW_ONLINE` opt-in、`ALLOW_ONLINE` DNS 解析到 private／loopback／link-local（含 IPv4-mapped）拒絕與解析失敗拒絕、URL 帳密／scheme 拒絕、payload 欄位＋`t=...,v1=...` HMAC 簽章驗證與 secret 不進 log/receipt、5xx 指數退避重試至成功、timeout 重試後失敗且不洩漏 secret、4xx 不重試、總時間預算 (`TELA_WEBHOOK_MAX_TOTAL_SEC`) 截斷重試、事件過濾、deliver endpoint 整合（送一次、Idempotency-Key 與 receipt replay 都不重送）、失敗寫入 outbox＋`GET /webhooks/outbox`＋resend 成功／重送 409、resend 用新 `t` 重簽並保留原 id／payload timestamp、outbox 跨 series 越權列表／重送回 403、`sending` 競態回 409 `webhook_resend_in_progress`、bridge payload builder（穩定 id）。
+
+### B.5 受管理 Webhook 訂閱與每日報表推送（本 PR）
+
+* **共存模型**：既有 env／YAML webhook（`TELA_WEBHOOK_*`）保留為 legacy 單一訂閱；DB 新增 `webhook_subscription`（`id`／`name`／`url`／`secret`／`events_json`／`enabled`／`last_*`）與 `webhook_delivery`（每次送出 receipt）。`deliver`／`resolve-bridge` 回應保留 `webhook`（legacy receipt）；有受管理訂閱實際嘗試時再加 `webhooks`（`{event,attempted,delivered,failed,blocked,subscriptions[]}`）；idempotent replay 不重送且對符合訂閱回 `status=skipped_replay`。
+* **端點（皆 admin、限本機）**：`GET/POST /api/v1/webhooks`、`GET/PATCH/DELETE /api/v1/webhooks/{id}`、`POST /api/v1/webhooks/{id}/test`、`GET /api/v1/webhooks/{id}/deliveries`。`events` 可選 `episode.delivered`／`resolve_bridge.completed`／`report.daily`／`*`。`GET /webhooks` 同時回 `legacy` 摘要（configured／events／signed／host／allow_online／allowed_hosts，不含 URL/secret）。URL 建立／更新／送出前皆呼叫 `check_webhook_target`（沿用 legacy allowlist／private-only／ALLOW_ONLINE／DNS 檢查），不合法回 422 `webhook_target_not_allowed`（含 reason／hint）。
+* **Secret**：伺服器產生 `whsec_...`；只在 `POST /webhooks`（201）與 `PATCH {rotate_secret:true}` 回應出現一次（`secret`＋`secret_returned_once=true`）；list／detail／delivery history／log／receipt 只回 `secret_present`／`secret_masked`（如 `whsec_…abcd`）。create／rotate 不寫 Idempotency-Key 快取，避免明文 secret 落 SQLite response cache。簽章沿用 `X-Tela-Signature: t=<X-Tela-Timestamp>,v1=<HMAC-SHA256(secret, t+"."+raw body)>`，另加 `X-Tela-Subscription: <id>`；timeout／retries／backoff／max_total／allowed_hosts 沿用 `TELA_WEBHOOK_*` 設定（每訂閱不獨立覆寫）。
+* **回執／日誌**：每次送出（事件或 test）寫一列 `webhook_delivery`（status／delivered／status_code／attempts／duration_ms／error／trigger／receipt_json）並更新訂閱 `last_delivery_at`／`last_status`／`last_status_code`／`last_error`；`tela.webhook` logger 只記 subscription id／event／host／status／attempts／duration；error 會以 secret／URL redact。建立／更新／刪除寫 `webhook.subscription.*` 事件（payload 不含 secret／完整 URL）。
+* **Test send**：`POST /webhooks/{id}/test` 以 `event=webhook.test`、`schema=tela.webhook.test.v1` 立即送出（不受訂閱事件 filter／enabled 限制），回 `webhook` receipt 與 `delivery_id`；delivered／failed／blocked 都記回執且 HTTP 200（看 receipt status），404 只給未知訂閱。
+* **每日報表推送**：`POST /api/v1/system/reports:daily`（admin；`{day?, push?=true}`）與 CLI `python -m app.library.reports --data-root <root> --day YYYY-MM-DD --push` 以 `event=report.daily`（payload `schema=tela.webhook.daily_report.v1`，`report` 為當日 UTC renders／jobs／qa／deliveries／failures／disk／gpu／gpu_leases／backups 摘要）送 legacy env webhook（`TELA_WEBHOOK_EVENTS` 需含 `report.daily` 或 `*`）與所有啟用且訂閱 `report.daily`／`*` 的受管理訂閱；`GET /api/v1/system/reports/daily`（read\|admin）取存檔或 lazy 計算（不寫 DB）。receipt（`{event,schema,payload_id,delivered,legacy,managed,checked_at}`）存回 `ops_daily_report.webhook_receipt_json`。
+* **測試**：`backend/tests/test_delivery_webhook_subscriptions.py`（3 函式：admin-only／URL 政策／events 驗證／secret 一次與輪換／update/delete／list filters；test send 簽章＋回執＋log 不洩漏／failure retry／blocked＋deliveries；deliver 與 legacy 並存＋replay 不重送＋delivery history）；`backend/tests/test_ops_daily_reports.py`（4 函式：GET lazy 不落庫／POST admin＋persist revision／legacy+managed fake transport 簽章＋payload／CLI 落盤與 `--push`）。全部 `httpx.MockTransport`／tmp_path，不發真網路、不動 gpu-host。

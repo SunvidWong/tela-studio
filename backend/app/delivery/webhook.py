@@ -41,7 +41,11 @@ import httpx
 from ..core.config import Settings, adapter_flag, adapter_float, adapter_int, adapter_setting
 
 LOGGER = logging.getLogger("tela.webhook")
-SUPPORTED_EVENTS = ("episode.delivered", "resolve_bridge.completed")
+SUPPORTED_EVENTS = (
+    "episode.delivered",
+    "resolve_bridge.completed",
+    "report.daily",
+)
 WEBHOOK_SCHEMA = "tela.webhook.delivery.v1"
 DEFAULT_TIMEOUT = 5.0
 DEFAULT_RETRIES = 2

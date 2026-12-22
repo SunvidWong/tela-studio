@@ -102,4 +102,91 @@ test.describe('設定（Live）', () => {
     await expect(page.locator('.content')).toContainText('MiniMax H3 Community License（含地區限制）');
     await expect(page.locator('.content')).toContainText('Apache 2.0');
   });
+
+  test('admin triggers c-scan and backup runs and sees ops run receipts', async ({ page, api }) => {
+    await gotoRoute(page, 'settings');
+
+    await page.getByRole('tab', { name: /env／C: 守衛/ }).click();
+    const cscanPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: 'C: 零寫入掃描 baseline' }),
+    });
+    const cscanButton = cscanPanel.getByRole('button', { name: '執行 C: 掃描' });
+    await expect(cscanButton).toBeVisible();
+    await cscanButton.click();
+    await expect(cscanPanel).toContainText('已送出 c_scan：c-scan-e2e-1');
+    await expect(cscanPanel).toContainText('status running');
+
+    await page.getByRole('tab', { name: /路徑與磁碟/ }).click();
+    const backupsPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: '備份狀態' }),
+    });
+    await backupsPanel.getByRole('button', { name: '執行備份', exact: true }).click();
+    await expect(backupsPanel).toContainText('已送出 backup：backup-e2e-2');
+    await backupsPanel.getByRole('button', { name: '執行還原驗證', exact: true }).click();
+    await expect(backupsPanel).toContainText('已送出 backup：backup-e2e-3');
+
+    const runsPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: 'Ops 執行紀錄' }),
+    });
+    await expect(runsPanel).toContainText('c-scan-e2e-1');
+    await expect(runsPanel).toContainText('backup-e2e-2');
+    await expect(runsPanel).toContainText('backup-e2e-3');
+    await expect(runsPanel).toContainText('backup_verify');
+    await expect(runsPanel).toContainText('running');
+
+    const cscanRequests = api.requests.filter(
+      (r) => r.method === 'POST' && r.path === '/system/c-scan:run',
+    );
+    expect(cscanRequests).toHaveLength(1);
+    expect(cscanRequests[0].body).toEqual({});
+    const backupRequests = api.requests.filter(
+      (r) => r.method === 'POST' && r.path === '/system/backups:run',
+    );
+    expect(backupRequests).toHaveLength(2);
+    expect(backupRequests[0].body).toEqual({ force: false, verify_only: false });
+    expect(backupRequests[1].body).toEqual({ force: false, verify_only: true });
+    expect(
+      api.requests.some(
+        (r) => r.method === 'GET' && r.path === '/system/ops/runs' && r.query.limit === '20',
+      ),
+    ).toBe(true);
+    expect(
+      api.requests.some((r) => r.method === 'GET' && r.path === '/system/principal'),
+    ).toBe(true);
+  });
+
+  test('non-admin hides trigger buttons and ops run list without calling admin endpoints', async ({
+    page,
+    api,
+  }) => {
+    api.principal = {
+      agent: 'reader',
+      scopes: ['read'],
+      admin: false,
+      series_restricted: false,
+    };
+    await gotoRoute(page, 'settings');
+
+    await expect(page.getByRole('button', { name: '執行 C: 掃描' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '執行備份', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '執行還原驗證', exact: true })).toHaveCount(0);
+    await page.getByRole('tab', { name: /env／C: 守衛/ }).click();
+    await expect(page.getByRole('button', { name: '執行 C: 掃描' })).toHaveCount(0);
+    await expect(
+      page.getByText(/需要本機 admin token/).first(),
+    ).toBeVisible();
+    await page.getByRole('tab', { name: /路徑與磁碟/ }).click();
+    await expect(page.getByText(/目前 token 不是 admin/)).toBeVisible();
+    await expect(page.getByRole('button', { name: '執行備份', exact: true })).toHaveCount(0);
+
+    expect(api.requests.some((r) => r.path === '/system/ops/runs')).toBe(false);
+    expect(
+      api.requests.some(
+        (r) =>
+          r.method === 'POST' &&
+          (r.path === '/system/c-scan:run' || r.path === '/system/backups:run'),
+      ),
+    ).toBe(false);
+    await expect(statTile(page, '磁碟空間')).toContainText('free');
+  });
 });

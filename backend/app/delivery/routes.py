@@ -80,6 +80,22 @@ from .webhook import (
     store_webhook_outbox,
     update_webhook_outbox,
 )
+from .webhook_subscriptions import (
+    MANAGED_EVENTS,
+    SubscriptionCreate,
+    SubscriptionUpdate,
+    build_test_payload,
+    create_subscription,
+    delete_subscription,
+    dispatch_managed_event,
+    get_subscription,
+    has_managed_subscriptions,
+    list_deliveries,
+    list_subscriptions,
+    serialize_subscription,
+    skipped_managed_summary,
+    update_subscription,
+)
 
 logger = logging.getLogger("tela.webhook")
 
@@ -92,6 +108,7 @@ audit_router = APIRouter(
 
 Reader = Annotated[object, Depends(require("read"))]
 Producer = Annotated[object, Depends(require("produce"))]
+Admin = Annotated[object, Depends(require("admin"))]
 ProduceOrReview = Annotated[object, Depends(require_any("produce", "review"))]
 ReadOrProduce = Annotated[object, Depends(require_any("read", "produce"))]
 OptionalKey = Annotated[str | None, Header(alias="Idempotency-Key", max_length=256)]
@@ -415,6 +432,8 @@ def deliver_route(
         transport = getattr(request.app.state, "webhook_transport", None)
         if replay_from_idempotency or data.get("idempotent_replay"):
             data["webhook"] = replay_webhook_receipt(settings, "episode.delivered")
+            if has_managed_subscriptions(database, "episode.delivered"):
+                data["webhooks"] = skipped_managed_summary("episode.delivered")
         else:
             payload = build_delivery_payload(data)
             receipt = dispatch_webhook(
@@ -434,6 +453,28 @@ def deliver_route(
                 except Exception:  # pragma: no cover - defensive
                     logger.exception("failed to persist delivery webhook outbox row")
             data["webhook"] = receipt
+            try:
+                managed = dispatch_managed_event(
+                    settings,
+                    database,
+                    "episode.delivered",
+                    payload,
+                    transport=transport,
+                    trigger="delivery",
+                )
+                if managed.get("attempted"):
+                    data["webhooks"] = managed
+            except Exception:  # pragma: no cover - defensive
+                logger.exception("managed delivery webhook dispatch failed")
+                data["webhooks"] = {
+                    "event": "episode.delivered",
+                    "attempted": 0,
+                    "delivered": 0,
+                    "failed": 0,
+                    "blocked": 0,
+                    "subscriptions": [],
+                    "error": "dispatch_failed",
+                }
     return JSONResponse(data, status)
 
 
@@ -536,6 +577,10 @@ def resolve_bridge_route(
                 replay_body["webhook"] = replay_webhook_receipt(
                     settings, "resolve_bridge.completed"
                 )
+                if has_managed_subscriptions(database, "resolve_bridge.completed"):
+                    replay_body["webhooks"] = skipped_managed_summary(
+                        "resolve_bridge.completed"
+                    )
             return JSONResponse(replay_body, replay_status)
 
         with database.write() as db:
@@ -731,6 +776,28 @@ def resolve_bridge_route(
             except Exception:  # pragma: no cover - defensive
                 logger.exception("failed to persist bridge webhook outbox row")
         response["webhook"] = webhook_receipt
+        try:
+            managed = dispatch_managed_event(
+                settings,
+                database,
+                "resolve_bridge.completed",
+                payload,
+                transport=transport,
+                trigger="resolve_bridge",
+            )
+            if managed.get("attempted"):
+                response["webhooks"] = managed
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("managed bridge webhook dispatch failed")
+            response["webhooks"] = {
+                "event": "resolve_bridge.completed",
+                "attempted": 0,
+                "delivered": 0,
+                "failed": 0,
+                "blocked": 0,
+                "subscriptions": [],
+                "error": "dispatch_failed",
+            }
         if key is not None:
             with database.write() as db:
                 idempotency.remember(db, user.id, key, content, response, 200)
@@ -814,6 +881,179 @@ def webhook_outbox_resend_route(request: Request, outbox_id: str, user: Producer
         if key != "payload"
     }
     return {"outbox_id": outbox_id, "event": row["event"], "webhook": receipt, "item": summary}
+
+
+# ---------------------------------------------------------------------------
+# Managed webhook subscriptions (admin only; legacy env/YAML webhook remains)
+# ---------------------------------------------------------------------------
+
+
+def _webhook_event_filter(event: str | None) -> str | None:
+    if event is None:
+        return None
+    text = event.strip().lower()
+    if not text:
+        return None
+    if text != "*" and text not in MANAGED_EVENTS:
+        raise Error(
+            "invalid_input",
+            422,
+            fields=["event"],
+            allowed=["*", *MANAGED_EVENTS],
+        )
+    return text
+
+
+def _webhook_not_found(webhook_id: str) -> Error:
+    return Error("webhook_not_found", 404, webhook_id=webhook_id)
+
+
+@router.get("/webhooks")
+def webhook_subscriptions_list_route(
+    request: Request,
+    user: Admin,
+    enabled: bool | None = Query(None),
+    event: str | None = Query(None),
+    limit: int = Query(100, ge=1, le=200),
+):
+    database = _db(request)
+    event_filter = _webhook_event_filter(event)
+    with database.connect() as db:
+        return list_subscriptions(
+            db,
+            _settings(request),
+            enabled=enabled,
+            event=event_filter,
+            limit=limit,
+        )
+
+
+@router.post("/webhooks", status_code=201)
+def webhook_subscription_create_route(
+    request: Request,
+    user: Admin,
+    body: SubscriptionCreate,
+):
+    # Deliberately no Idempotency-Key persistence: the generated signing secret
+    # is returned once and must not be stored in the idempotency response cache.
+    database = _db(request)
+    with database.write() as db:
+        created = create_subscription(
+            db, _settings(request), body, actor=getattr(user, "agent", None)
+        )
+    return JSONResponse(created, 201)
+
+
+@router.get("/webhooks/{webhook_id}")
+def webhook_subscription_detail_route(
+    request: Request,
+    webhook_id: str,
+    user: Admin,
+):
+    database = _db(request)
+    with database.connect() as db:
+        item = get_subscription(db, webhook_id)
+    if item is None:
+        raise _webhook_not_found(webhook_id)
+    return item
+
+
+@router.patch("/webhooks/{webhook_id}")
+def webhook_subscription_update_route(
+    request: Request,
+    webhook_id: str,
+    user: Admin,
+    body: SubscriptionUpdate,
+):
+    database = _db(request)
+    with database.write() as db:
+        updated = update_subscription(
+            db,
+            _settings(request),
+            webhook_id,
+            body,
+            actor=getattr(user, "agent", None),
+        )
+    return updated
+
+
+@router.delete("/webhooks/{webhook_id}")
+def webhook_subscription_delete_route(
+    request: Request,
+    webhook_id: str,
+    user: Admin,
+):
+    database = _db(request)
+    with database.write() as db:
+        deleted = delete_subscription(
+            db, webhook_id, actor=getattr(user, "agent", None)
+        )
+    return deleted
+
+
+@router.post("/webhooks/{webhook_id}/test")
+def webhook_subscription_test_route(
+    request: Request,
+    webhook_id: str,
+    user: Admin,
+):
+    database = _db(request)
+    with database.connect() as db:
+        row = db.execute(
+            "SELECT * FROM webhook_subscription WHERE id=?", (webhook_id,)
+        ).fetchone()
+    if row is None:
+        raise _webhook_not_found(webhook_id)
+    public = serialize_subscription(row)
+    payload = build_test_payload(public)
+    transport = getattr(request.app.state, "webhook_transport", None)
+    summary = dispatch_managed_event(
+        _settings(request),
+        database,
+        "webhook.test",
+        payload,
+        transport=transport,
+        subscription_id=webhook_id,
+        bypass_filter=True,
+        trigger="test",
+    )
+    receipt = (
+        summary["subscriptions"][0]
+        if summary["subscriptions"]
+        else {
+            "configured": True,
+            "subscription_id": webhook_id,
+            "event": "webhook.test",
+            "status": "failed",
+            "delivered": False,
+            "error": "dispatch_failed",
+            "attempt_count": 0,
+            "attempts": [],
+        }
+    )
+    with database.connect() as db:
+        updated = get_subscription(db, webhook_id)
+    return {
+        "webhook_id": webhook_id,
+        "event": "webhook.test",
+        "webhook": receipt,
+        "delivery_id": receipt.get("delivery_id"),
+        "subscription": updated,
+    }
+
+
+@router.get("/webhooks/{webhook_id}/deliveries")
+def webhook_subscription_deliveries_route(
+    request: Request,
+    webhook_id: str,
+    user: Admin,
+    limit: int = Query(50, ge=1, le=200),
+):
+    database = _db(request)
+    with database.connect() as db:
+        if get_subscription(db, webhook_id) is None:
+            raise _webhook_not_found(webhook_id)
+        return list_deliveries(db, webhook_id, limit=limit)
 
 
 @router.get("/episodes/{ep}/artifacts")

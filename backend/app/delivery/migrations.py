@@ -16,6 +16,10 @@ few extra columns plus three small tables:
   (unique on episode_id + cut_id + cut_version) used for idempotent replay.
 * ``webhook_outbox``: failed/blocked delivery webhook payloads for manual
   resend (``GET/POST /api/v1/webhooks/outbox*``).
+* ``webhook_subscription`` / ``webhook_delivery``: managed webhook
+  subscriptions (``/api/v1/webhooks*`` CRUD + test send) and per-attempt
+  delivery receipts.  The subscription secret is stored server-side only and
+  never returned by list/get endpoints (create/rotate returns it once).
 
 All statements are idempotent and can be applied repeatedly.
 """
@@ -92,6 +96,37 @@ TABLES: tuple[str, ...] = (
         updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
         delivered_at TEXT
     )""",
+    """CREATE TABLE IF NOT EXISTS webhook_subscription (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        url TEXT NOT NULL,
+        secret TEXT,
+        events_json TEXT NOT NULL DEFAULT '[]',
+        description TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_delivery_at TEXT,
+        last_status TEXT,
+        last_status_code INTEGER,
+        last_error TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS webhook_delivery (
+        id TEXT PRIMARY KEY,
+        subscription_id TEXT NOT NULL,
+        event TEXT NOT NULL,
+        payload_id TEXT,
+        status TEXT NOT NULL,
+        delivered INTEGER NOT NULL DEFAULT 0,
+        status_code INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        duration_ms INTEGER,
+        error TEXT,
+        receipt_json TEXT NOT NULL DEFAULT '{}',
+        trigger TEXT,
+        created_at TEXT NOT NULL
+    )""",
 )
 
 INDEXES: tuple[str, ...] = (
@@ -114,6 +149,18 @@ INDEXES: tuple[str, ...] = (
     (
         "CREATE INDEX IF NOT EXISTS webhook_outbox_episode_idx "
         "ON webhook_outbox(episode_id, event)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS webhook_subscription_enabled_idx "
+        "ON webhook_subscription(enabled, created_at)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS webhook_delivery_subscription_idx "
+        "ON webhook_delivery(subscription_id, created_at)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS webhook_delivery_event_idx "
+        "ON webhook_delivery(event, created_at)"
     ),
 )
 
