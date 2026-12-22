@@ -43,5 +43,25 @@ lora=3dsrx_3d_animation_style_h3.safetensors:1
 spark=on
 ```
 
+## Missing default-preset v1.3 checkpoint and 2D Image VAE (2026-12-22)
+
+`tools\tela\presets\default.txt` (tela-installed, not in this repo) still
+points at `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors`, which is
+not present on gpu-host (nor is any 2D Image VAE). We keep `default.txt`
+unchanged; Ollie production uses the separate P: preset
+`m0-fasth3-8step-3dsrx.txt`. Use `m0-ref2va-pruned-int8.txt` or
+`m0-fl2va-pruned-int8.txt` instead.
+
+| Missing file | Size | Hugging Face source | SHA-256 (LFS) | License |
+| --- | --- | --- | --- | --- |
+| `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors` -> `models\h3\diffusion_models\` | 20,967,647,456 B | `WarmBloodAban/Minimax-h3_Singularity` (base `MiniMaxAI/MiniMax-H3`; FenomAI mirror) | `412a7b126595a958964193f3b42513d7cf2df4196ef04223a0f05e3622949cce` | apache-2.0 tag (also follow base model terms) |
+| `minimax_h3_image_vae_fp16.safetensors` -> `models\h3\vae\` | 1,168,505,312 B | `Comfy-Org/MiniMax-H3-Image` (`vae/...`) | `d80e9c2e5cfc9844869961ff5a58c9a9e52182df6bfb30b26018dd7f348721af` | other: `minimax-h3-image-community-license-agreement` |
+
+After downloading, verify the size/SHA-256, run
+`python -m app.engine.tela_preflight --preset '<tela-root>\tools\tela\presets\default.txt' --models '<tela-root>\models\h3'`
+and then an isolated-port `tela serve` smoke test (not 8765/17860). The v1.3
+file has not been tested with tela 0.5.20 (50-block layout) yet. Full
+investigation: `docs/TELA_DEFAULT_PRESET_V13_IMAGE_VAE_REPORT.md`.
+
 See `docs/TELA_FASTH3_PRESET_RECIPE.md` for the preset-field / ComfyUI
 SigmaShift + beta + euler + 8-step mapping and the data-URI constraints.
