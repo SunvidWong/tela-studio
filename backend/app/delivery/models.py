@@ -16,6 +16,7 @@ from pydantic import (
 
 TrackTypeName = Literal["native", "dialogue", "music", "sfx"]
 _RESOLVE_NAME_RE = re.compile(r"^[\w .\-()]+$")
+_RENDER_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._\-+()/]{0,63}$")
 
 
 def _strip(value: Any) -> Any:
@@ -356,16 +357,37 @@ class ResolveBridgeRequest(BaseModel):
             )
         return text
 
-    @field_validator("render_output", "render_format", "render_codec")
+    @field_validator("render_output")
     @classmethod
-    def _clean_render_text(cls, value):
+    def _clean_render_output(cls, value):
         if value is None:
             return None
-        text = str(value).strip()
+        raw = str(value)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            raise ValueError("render_output must not contain control characters")
+        text = raw.strip()
         if not text:
             return None
-        if "\x00" in text:
-            raise ValueError("NUL bytes are not allowed")
+        return text
+
+    @field_validator("render_format", "render_codec")
+    @classmethod
+    def _clean_render_token(cls, value):
+        if value is None:
+            return None
+        raw = str(value)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            raise ValueError(
+                "render_format/render_codec must not contain control characters"
+            )
+        text = raw.strip()
+        if not text:
+            return None
+        if text.startswith("-") or not _RENDER_TOKEN_RE.fullmatch(text):
+            raise ValueError(
+                "render_format/render_codec must start with a letter or digit "
+                "and only contain letters/digits/space/._-+()/ (no leading '-')"
+            )
         return text
 
     @model_validator(mode="after")

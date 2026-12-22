@@ -23,11 +23,12 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from ..core.config import Settings, adapter_flag, adapter_setting
+from ..core.config import Settings, adapter_flag, adapter_float, adapter_setting
 from ..core.errors import Error
 from .models import ResolveBridgeRequest
 from .repo import (
@@ -60,6 +61,7 @@ logger = logging.getLogger("tela.webhook")
 
 AUTO_RUN_TABLE = "resolve_bridge_auto_run"
 AUTO_RUN_STATUSES = ("queued", "running", "succeeded", "failed")
+DEFAULT_AUTO_STALE_GRACE_SEC = 120.0
 
 
 # --------------------------------------------------------------------------- helpers
@@ -393,6 +395,127 @@ def _loads(raw: Any, default: Any) -> Any:
         return json.loads(raw)
     except (TypeError, ValueError):
         return default
+
+
+def _parse_iso_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def auto_run_stale_seconds(settings: Settings | None = None) -> float:
+    """Age after which an in-flight auto run is considered orphaned."""
+
+    bridge_timeout = adapter_float(
+        settings, "TELA_RESOLVE_BRIDGE_TIMEOUT", 180.0, minimum=1.0, maximum=600.0
+    )
+    render_timeout = adapter_float(
+        settings, "TELA_RESOLVE_RENDER_TIMEOUT", 600.0, minimum=1.0, maximum=1800.0
+    )
+    default = bridge_timeout + render_timeout + DEFAULT_AUTO_STALE_GRACE_SEC
+    return adapter_float(
+        settings,
+        "TELA_RESOLVE_BRIDGE_AUTO_STALE_SEC",
+        default,
+        minimum=30.0,
+        maximum=7200.0,
+    )
+
+
+def recover_interrupted_auto_runs(
+    database,
+    settings: Settings | None = None,
+    *,
+    force: bool = False,
+    now: datetime | None = None,
+    run_id: str | None = None,
+    stale_after_sec: float | None = None,
+) -> int:
+    """Fail queued/running auto runs whose in-process thread cannot finish.
+
+    ``force=True`` is used at app startup: every ``queued``/``running`` row
+    belongs to a daemon thread from the previous process and is marked
+    ``failed`` with ``error.code="interrupted"`` so it can be retried.
+    ``force=False`` only reaps rows older than
+    ``TELA_RESOLVE_BRIDGE_AUTO_STALE_SEC`` (default bridge + render timeout +
+    120s grace), which lets a retry or list call recover a run whose thread was
+    killed without a clean restart.
+    """
+
+    threshold = (
+        float(stale_after_sec)
+        if stale_after_sec is not None
+        else auto_run_stale_seconds(settings)
+    )
+    current = now or datetime.now(UTC)
+    try:
+        with database.write() as db:
+            sql = (
+                "SELECT id,status,created_at,started_at,updated_at "
+                "FROM resolve_bridge_auto_run WHERE status IN ('queued','running')"
+            )
+            params: tuple[Any, ...] = ()
+            if run_id is not None:
+                sql += " AND id=?"
+                params = (run_id,)
+            rows = list(db.execute(sql, params).fetchall())
+            recovered = 0
+            stamp = now_iso()
+            for row in rows:
+                if not force:
+                    raw_ts = (
+                        row["updated_at"]
+                        or (
+                            row["started_at"]
+                            if row["status"] == "running"
+                            else row["created_at"]
+                        )
+                        or row["created_at"]
+                    )
+                    parsed = _parse_iso_timestamp(raw_ts)
+                    if parsed is not None and (current - parsed).total_seconds() < threshold:
+                        continue
+                error = {
+                    "code": "interrupted",
+                    "message": (
+                        "resolve bridge auto run was interrupted by a process "
+                        "restart; retry it"
+                        if force
+                        else "resolve bridge auto run exceeded the stale timeout "
+                        f"({threshold:g}s) and was marked failed; retry it"
+                    ),
+                    "details": {
+                        "reason": "interrupted",
+                        "recovered_by": "startup" if force else "stale_timeout",
+                    },
+                }
+                updated = db.execute(
+                    """UPDATE resolve_bridge_auto_run
+                       SET status='failed', ok=0, verified=0,
+                           receipt_artifact_id=NULL, result_json='{}',
+                           error_json=?, updated_at=?, finished_at=?
+                       WHERE id=? AND status IN ('queued','running')""",
+                    (
+                        json.dumps(error, ensure_ascii=False, sort_keys=True),
+                        stamp,
+                        stamp,
+                        row["id"],
+                    ),
+                )
+                if updated.rowcount:
+                    recovered += 1
+            return recovered
+    except Exception as exc:  # missing delivery schema on host without delivery use
+        if "no such table" in str(exc).lower():
+            return 0
+        raise
 
 
 def auto_bridge_effective_enabled(settings: Settings, body=None) -> tuple[bool, str]:
@@ -921,6 +1044,20 @@ def retry_auto_bridge_run(
 ) -> dict[str, Any]:
     """Re-queue a failed auto run (raises ``Error`` for missing/busy runs)."""
 
+    with database.connect() as db:
+        existing = get_auto_run_row(db, run_id, ep_row["id"])
+    if existing is None:
+        raise Error(
+            "not_found",
+            404,
+            resource="resolve_bridge_auto_run",
+            id=run_id,
+        )
+    # Reap a stale queued/running row whose in-process thread is gone (crash
+    # without a clean restart) so it becomes retryable instead of 409 forever.
+    recover_interrupted_auto_runs(
+        database, settings, force=False, run_id=run_id
+    )
     with database.write() as db:
         row = get_auto_run_row(db, run_id, ep_row["id"])
         if row is None:
@@ -937,6 +1074,14 @@ def retry_auto_bridge_run(
                 run_id=run_id,
                 run_status=row["status"],
                 message="this Resolve bridge auto run is already queued or running",
+            )
+        if row["status"] != "failed":
+            raise Error(
+                "resolve_bridge_auto_not_failed",
+                409,
+                run_id=run_id,
+                run_status=row["status"],
+                message="only failed Resolve bridge auto runs can be retried",
             )
         stamp = now_iso()
         db.execute(
@@ -959,10 +1104,12 @@ __all__ = [
     "AUTO_RUN_TABLE",
     "auto_bridge_effective_enabled",
     "auto_bridge_request_options",
+    "auto_run_stale_seconds",
     "execute_auto_bridge_run",
     "get_auto_run_row",
     "list_auto_run_rows",
     "push_to_resolve",
+    "recover_interrupted_auto_runs",
     "resolve_bridge_render_output_path",
     "resolve_bridge_srt_path",
     "retry_auto_bridge_run",

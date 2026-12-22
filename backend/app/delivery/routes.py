@@ -61,6 +61,7 @@ from .resolve_bridge_service import (
     auto_bridge_request_options,
     list_auto_run_rows,
     push_to_resolve,
+    recover_interrupted_auto_runs,
     retry_auto_bridge_run,
     schedule_deliver_auto_bridge,
     serialize_auto_run,
@@ -385,6 +386,37 @@ def dialogue_check_route(
     return _write(request, user, key, body, action)
 
 
+def _deliver_auto_fallback(
+    settings,
+    body,
+    episode_id: str | None,
+    *,
+    reason: str,
+    code: str,
+    message: str,
+) -> dict:
+    enabled, source = auto_bridge_effective_enabled(settings, body)
+    block: dict = {
+        "enabled": enabled,
+        "source": source,
+        "triggered": False,
+        "run_id": None,
+        "status": None,
+        "ok": False,
+        "verified": False,
+        "error": None,
+        "retry_endpoint": None,
+        "list_endpoint": (
+            f"/api/v1/episodes/{episode_id}/resolve-bridge/auto"
+        ),
+        "options": auto_bridge_request_options(settings),
+    }
+    if enabled:
+        block["reason"] = reason
+        block["error"] = {"code": code, "message": message, "details": {}}
+    return block
+
+
 @router.post("/episodes/{ep}/deliver")
 def deliver_route(
     request: Request,
@@ -518,46 +550,24 @@ def deliver_route(
                         trigger="deliver",
                     )
                 else:
-                    data["resolve_bridge_auto"] = {
-                        "enabled": True,
-                        "source": "unknown",
-                        "triggered": False,
-                        "reason": "cut_or_episode_not_found",
-                        "run_id": None,
-                        "status": None,
-                        "ok": False,
-                        "verified": False,
-                        "error": {
-                            "code": "auto_bridge_context_missing",
-                            "message": "delivery cut/episode could not be loaded for auto bridge",
-                            "details": {},
-                        },
-                        "retry_endpoint": None,
-                        "list_endpoint": (
-                            f"/api/v1/episodes/{data.get('episode_id')}/resolve-bridge/auto"
-                        ),
-                    }
+                    data["resolve_bridge_auto"] = _deliver_auto_fallback(
+                        settings,
+                        body,
+                        data.get("episode_id"),
+                        reason="cut_or_episode_not_found",
+                        code="auto_bridge_context_missing",
+                        message="delivery cut/episode could not be loaded for auto bridge",
+                    )
             except Exception:  # pragma: no cover - auto bridge never blocks deliver
                 logger.exception("resolve bridge auto-trigger scheduling failed")
-                data["resolve_bridge_auto"] = {
-                    "enabled": True,
-                    "source": "unknown",
-                    "triggered": False,
-                    "reason": "scheduling_failed",
-                    "run_id": None,
-                    "status": None,
-                    "ok": False,
-                    "verified": False,
-                    "error": {
-                        "code": "resolve_bridge_auto_scheduling_failed",
-                        "message": "auto bridge scheduling raised; delivery succeeded",
-                        "details": {},
-                    },
-                    "retry_endpoint": None,
-                    "list_endpoint": (
-                        f"/api/v1/episodes/{data.get('episode_id')}/resolve-bridge/auto"
-                    ),
-                }
+                data["resolve_bridge_auto"] = _deliver_auto_fallback(
+                    settings,
+                    body,
+                    data.get("episode_id"),
+                    reason="scheduling_failed",
+                    code="resolve_bridge_auto_scheduling_failed",
+                    message="auto bridge scheduling raised; delivery succeeded",
+                )
     return JSONResponse(data, status)
 
 
@@ -672,12 +682,21 @@ def resolve_bridge_auto_list_route(
     settings = _settings(request)
     with database.connect() as db:
         ep_row = episode_row(db, ep, user)
+    try:
+        stale_recovered = recover_interrupted_auto_runs(
+            database, settings, force=False
+        )
+    except Exception:  # pragma: no cover - bookkeeping must not break reads
+        logger.exception("stale Resolve bridge auto run recovery failed")
+        stale_recovered = 0
+    with database.connect() as db:
         rows = list_auto_run_rows(db, ep_row["id"], limit=limit)
     enabled, source = auto_bridge_effective_enabled(settings)
     return {
         "episode_id": ep_row["id"],
         "auto_enabled": enabled,
         "auto_enabled_source": source,
+        "reaped_interrupted": stale_recovered,
         "options": auto_bridge_request_options(settings),
         "runs": [serialize_auto_run(row) for row in rows],
     }

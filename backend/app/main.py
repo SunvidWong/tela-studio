@@ -100,6 +100,22 @@ def create_app(settings: Settings | None = None):
             logger.warning("file logging disabled: %s", logging_state.error)
         app.state.db.init()
         try:
+            from .delivery.resolve_bridge_service import (
+                recover_interrupted_auto_runs,
+            )
+
+            recovered_auto_runs = recover_interrupted_auto_runs(
+                app.state.db, settings, force=True
+            )
+            if recovered_auto_runs:
+                logger.info(
+                    "marked %s interrupted Resolve bridge auto run(s) from a "
+                    "previous process",
+                    recovered_auto_runs,
+                )
+        except Exception:
+            logger.exception("Resolve bridge auto run recovery failed")
+        try:
             from .audio_api.routes_lipsync import recover_orphaned_lipsync_jobs
 
             with app.state.db.write() as db:

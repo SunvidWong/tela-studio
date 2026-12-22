@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 from test_delivery_resolve_bridge import (
     FakeProject,
     FakeProjectManager,
@@ -26,13 +27,17 @@ from test_delivery_support import (
     create_approved_cut,
     make_delivery_client,
     make_file,
+    provision_token,
     seed_audio_asset,
     seed_render,
 )
 
+from app.core.config import Settings
+from app.delivery import include_delivery_router
 from app.delivery import resolve_bridge as bridge_api
 from app.delivery.models import ResolveBridgeRequest
 from app.jobs.subprocess_runner import ProcessResult
+from app.main import create_app
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BRIDGE_PATH = REPO_ROOT / "scripts" / "resolve" / "resolve_bridge.py"
@@ -622,6 +627,17 @@ def test_resolve_bridge_request_validation_launch_and_render(dclient):
     )
     assert bad_timeout.status_code == 422
 
+    for payload in (
+        {"render": True, "render_format": "-MP4"},
+        {"render": True, "render_format": "--delete-project"},
+        {"render": True, "render_codec": "--delete-project"},
+        {"render": True, "render_codec": "H264\n"},
+        {"render": True, "render_codec": "H264;rm"},
+        {"render": True, "render_codec": "H264\x00"},
+    ):
+        bad = dclient.post(f"{BASE}/episodes/{EP}/resolve-bridge", json=payload)
+        assert bad.status_code == 422, (payload, bad.text)
+
     model = ResolveBridgeRequest(
         format="fcpxml",
         launch_gui=True,
@@ -634,6 +650,11 @@ def test_resolve_bridge_request_validation_launch_and_render(dclient):
         render_timeout=120,
     )
     assert model.launch_gui is True and model.launch_nogui is False
+    spaced = ResolveBridgeRequest(
+        render_format="MXF OP1A", render_codec="H.264 NVIDIA"
+    )
+    assert spaced.render_format == "MXF OP1A"
+    assert spaced.render_codec == "H.264 NVIDIA"
 
 
 def test_resolve_bridge_endpoint_passes_render_args_and_public_render_block(
@@ -1052,42 +1073,140 @@ def test_deliver_auto_bridge_busy_lock_marks_failed_and_retry(dclient):
 
 
 def test_resolve_bridge_auto_retry_errors_and_list_scope(dclient):
-    _bridge_ready(dclient)
+    cut = _bridge_ready(dclient)
     missing = dclient.post(f"{BASE}/episodes/{EP}/resolve-bridge/auto/rba_missing/retry")
     assert missing.status_code == 404
+    from datetime import UTC, datetime
+
+    fresh = datetime.now(UTC).replace(microsecond=0).isoformat()
+    stale = "2026-12-22T00:00:00Z"
     with dclient.app.state.db.write() as db:
-        db.execute(
-            """INSERT INTO resolve_bridge_auto_run(
-                   id, episode_id, series_id, delivery_id, cut_id, cut_version,
-                   status, trigger, attempts, format, request_json,
-                   created_by, created_at, updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                "rba_running",
-                EP,
-                "s1",
-                "dlv_x",
-                None,
-                1,
-                "running",
-                "deliver",
-                1,
-                "fcpxml",
-                "{}",
-                "tester",
-                "2026-12-22T00:00:00Z",
-                "2026-12-22T00:00:00Z",
-            ),
-        )
+        for run_id, status, updated in (
+            ("rba_running", "running", fresh),
+            ("rba_stale", "running", stale),
+            ("rba_stale_list", "queued", stale),
+        ):
+            db.execute(
+                """INSERT INTO resolve_bridge_auto_run(
+                       id, episode_id, series_id, delivery_id, cut_id, cut_version,
+                       status, trigger, attempts, format, request_json,
+                       created_by, created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    run_id,
+                    EP,
+                    "s1",
+                    "dlv_x",
+                    cut["id"],
+                    cut["version"],
+                    status,
+                    "deliver",
+                    1,
+                    "fcpxml",
+                    "{}",
+                    "tester",
+                    updated,
+                    updated,
+                ),
+            )
     running = dclient.post(f"{BASE}/episodes/{EP}/resolve-bridge/auto/rba_running/retry")
     assert running.status_code == 409
     assert running.json()["code"] == "resolve_bridge_auto_running"
+
+    _enable_inline(dclient, _FakeBridgeRunner(_success_receipt))
+    stale_retry = dclient.post(
+        f"{BASE}/episodes/{EP}/resolve-bridge/auto/rba_stale/retry"
+    )
+    assert stale_retry.status_code == 202, stale_retry.text
+    stale_body = stale_retry.json()["resolve_bridge_auto"]
+    assert stale_body["status"] == "succeeded"
+    assert stale_body["attempts"] == 2
+    assert stale_body["verified"] is True
+
+    not_failed = dclient.post(
+        f"{BASE}/episodes/{EP}/resolve-bridge/auto/rba_stale/retry"
+    )
+    assert not_failed.status_code == 409
+    assert not_failed.json()["code"] == "resolve_bridge_auto_not_failed"
+
     listing = dclient.get(f"{BASE}/episodes/{EP}/resolve-bridge/auto")
     assert listing.status_code == 200, listing.text
-    run_ids = [run["run_id"] for run in listing.json()["runs"]]
-    assert "rba_running" in run_ids
+    data = listing.json()
+    runs = {run["run_id"]: run for run in data["runs"]}
+    assert {"rba_running", "rba_stale", "rba_stale_list"} <= set(runs)
+    assert runs["rba_running"]["status"] == "running"
+    assert runs["rba_stale"]["status"] == "succeeded"
+    assert runs["rba_stale_list"]["status"] == "failed"
+    assert runs["rba_stale_list"]["error"]["code"] == "interrupted"
+    assert runs["rba_stale_list"]["retryable"] is True
+    assert data["reaped_interrupted"] == 1
     assert listing.json()["options"]["launch_nogui"] is True
     assert listing.json()["options"]["stop_resolve"] is True
+
+
+def test_resolve_bridge_auto_startup_recovery_marks_interrupted_and_retryable(
+    tmp_path,
+):
+    with make_delivery_client(tmp_path) as client1:
+        render_path = make_file(client1, "clips/r1.mp4")
+        seed_render(client1, "r1", path=render_path)
+        cut = create_approved_cut(client1, ("r1",))
+        with client1.app.state.db.write() as db:
+            for run_id, status in (
+                ("rba_orphan_queued", "queued"),
+                ("rba_orphan_running", "running"),
+            ):
+                db.execute(
+                    """INSERT INTO resolve_bridge_auto_run(
+                           id, episode_id, series_id, delivery_id, cut_id, cut_version,
+                           status, trigger, attempts, format, request_json,
+                           created_by, created_at, started_at, updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        run_id,
+                        EP,
+                        "s1",
+                        "dlv_orphan",
+                        cut["id"],
+                        cut["version"],
+                        status,
+                        "deliver",
+                        1,
+                        "fcpxml",
+                        "{}",
+                        "tester",
+                        "2026-12-22T00:00:00Z",
+                        "2026-12-22T00:00:00Z" if status == "running" else None,
+                        "2026-12-22T00:00:00Z",
+                    ),
+                )
+    app2 = create_app(Settings(data_root=tmp_path))
+    include_delivery_router(app2)
+    with TestClient(app2) as client2:
+        with client2.app.state.db.connect() as db:
+            rows = {
+                row["id"]: dict(row)
+                for row in db.execute(
+                    "SELECT id,status,error_json,finished_at FROM resolve_bridge_auto_run"
+                ).fetchall()
+            }
+        assert set(rows) == {"rba_orphan_queued", "rba_orphan_running"}
+        for row in rows.values():
+            assert row["status"] == "failed"
+            assert json.loads(row["error_json"])["code"] == "interrupted"
+            assert json.loads(row["error_json"])["details"]["recovered_by"] == "startup"
+            assert row["finished_at"]
+        provision_token(client2, ["read", "produce"], series=["s1"])
+        client2.app.state.resolve_bridge_auto_executor = lambda fn: fn()
+        client2.app.state.resolve_bridge_runner = _FakeBridgeRunner(_success_receipt)
+        retried = client2.post(
+            f"{BASE}/episodes/{EP}/resolve-bridge/auto/rba_orphan_queued/retry"
+        )
+        assert retried.status_code == 202, retried.text
+        body = retried.json()["resolve_bridge_auto"]
+        assert body["status"] == "succeeded"
+        assert body["verified"] is True
+        assert body["attempts"] == 2
 
 
 def test_produce_handoff_advertises_resolve_bridge_auto():
