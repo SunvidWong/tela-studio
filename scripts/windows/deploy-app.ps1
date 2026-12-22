@@ -167,6 +167,11 @@ function Resolve-NpmCommand {
 
 function Invoke-Npm {
     param([string]$Npm, [string[]]$NpmArgs, [string]$WorkDir)
+    # Windows PowerShell 5.1 turns native stderr lines from `2>&1` into
+    # terminating ErrorRecords while the script-level EAP is Stop; keep the
+    # function-local EAP Continue so npm/vite warnings do not abort a
+    # successful build and the real exit code is checked below.
+    $ErrorActionPreference = 'Continue'
     Push-Location -LiteralPath $WorkDir
     try {
         & $Npm @NpmArgs 2>&1 | ForEach-Object { Write-Host $_ }
