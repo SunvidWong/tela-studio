@@ -42,6 +42,8 @@ import type {
   ClaimResponse,
   ClipEditOut,
   CScanRunBody,
+  CScanHistoryFilters,
+  CScanHistoryOut,
   CScanStatusOut,
   CutApproveBody,
   CutCreateBody,
@@ -63,6 +65,8 @@ import type {
   EpisodeTracksOut,
   GpuLeaseFilters,
   GpuLeaseOut,
+  GpuHistoryFilters,
+  GpuHistoryOut,
   GpuLeasesResponse,
   GpuMetricsOut,
   ImpactBody,
@@ -95,6 +99,7 @@ import type {
   OpsRunFilters,
   OpsRunOut,
   OpsRunsResponse,
+  OpenApiSummaryOut,
   ResolveExportOut,
   SfxGenerateBody,
   SubtitlesBody,
@@ -102,6 +107,7 @@ import type {
   SubtitleArtifactOut,
   SystemDiskOut,
   SystemPrincipalOut,
+  SystemStatusOut,
   TracksPatchBody,
   TrainingBakeBody,
   TrainingBakeOut,
@@ -1116,6 +1122,10 @@ export interface TelaApiClient {
   systemCScan(): Promise<CScanStatusOut>;
   systemBackups(): Promise<BackupsStatusOut>;
   systemGpu(): Promise<GpuMetricsOut>;
+  systemStatus(options?: { recent_limit?: number }): Promise<SystemStatusOut>;
+  systemGpuHistory(filters?: GpuHistoryFilters): Promise<GpuHistoryOut>;
+  systemCScanHistory(filters?: CScanHistoryFilters): Promise<CScanHistoryOut>;
+  systemOpenApiSummary(): Promise<OpenApiSummaryOut>;
   listGpuLeases(filters?: GpuLeaseFilters): Promise<GpuLeasesResponse>;
   systemPrincipal(): Promise<SystemPrincipalOut>;
   runCScan(body?: CScanRunBody): Promise<OpsRunOut>;
@@ -2625,6 +2635,36 @@ export class HttpTelaApi implements TelaApiClient {
 
   systemGpu(): Promise<GpuMetricsOut> {
     return this.get<GpuMetricsOut>('/system/gpu');
+  }
+
+  systemStatus(options: { recent_limit?: number } = {}): Promise<SystemStatusOut> {
+    return this.get<SystemStatusOut>(
+      `/system/status${this.query({ recent_limit: options.recent_limit })}`,
+    );
+  }
+
+  systemGpuHistory(filters: GpuHistoryFilters = {}): Promise<GpuHistoryOut> {
+    return this.get<GpuHistoryOut>(
+      `/system/gpu/history${this.query({
+        hours: filters.hours,
+        limit: filters.limit,
+        gpu_index: filters.gpu_index,
+      })}`,
+    );
+  }
+
+  systemCScanHistory(filters: CScanHistoryFilters = {}): Promise<CScanHistoryOut> {
+    return this.get<CScanHistoryOut>(
+      `/system/c-scan/history${this.query({
+        limit: filters.limit,
+        include_findings: filters.include_findings,
+        alerts_only: filters.alerts_only,
+      })}`,
+    );
+  }
+
+  systemOpenApiSummary(): Promise<OpenApiSummaryOut> {
+    return this.get<OpenApiSummaryOut>('/system/openapi-summary');
   }
 
   listGpuLeases(filters: GpuLeaseFilters = {}): Promise<GpuLeasesResponse> {
@@ -4244,6 +4284,186 @@ function mockGpuMetrics(): GpuMetricsOut {
     reason: null,
     detail: null,
     checked_at: MOCK_TS,
+  };
+}
+
+function mockGpuHistory(): GpuHistoryOut {
+  const gpus = mockGpuMetrics().gpus;
+  const samples = [0, 1].map((offset) => ({
+    ts: offset === 0 ? MOCK_TS : '2026-12-19T10:01:00Z',
+    epoch: 1790000000 + offset * 60,
+    source: 'nvidia-smi',
+    gpus: gpus.map((gpu) => ({
+      ...gpu,
+      utilization_percent: ((gpu.utilization_percent ?? 0) + offset * 4) % 100,
+      memory_used_mb: (gpu.memory_used_mb ?? 0) + offset * 128,
+      temperature_c: (gpu.temperature_c ?? 0) + offset,
+    })),
+    processes: [
+      {
+        pid: 1234,
+        process_name: 'python.exe',
+        used_memory_mb: 1024 + offset * 64,
+      },
+    ],
+  }));
+  const latest = samples[samples.length - 1];
+  return {
+    status: 'available',
+    source: 'nvidia-smi',
+    read_only: true,
+    window_hours: 24,
+    retention_hours: 24,
+    max_samples: 5000,
+    gpu_index: null,
+    count: samples.length,
+    total: samples.length,
+    stored: samples.length,
+    samples,
+    latest,
+    summary: {
+      gpus: latest.gpus.map((gpu) => ({
+        index: gpu.index,
+        name: gpu.name,
+        samples: samples.length,
+        utilization_percent: { avg: gpu.utilization_percent, min: gpu.utilization_percent, max: gpu.utilization_percent, last: gpu.utilization_percent },
+        memory_used_mb: { avg: gpu.memory_used_mb, min: gpu.memory_used_mb, max: gpu.memory_used_mb, last: gpu.memory_used_mb },
+        memory_used_percent: { avg: gpu.memory_used_percent, min: gpu.memory_used_percent, max: gpu.memory_used_percent, last: gpu.memory_used_percent },
+        temperature_c: { avg: gpu.temperature_c, min: gpu.temperature_c, max: gpu.temperature_c, last: gpu.temperature_c },
+      })),
+      processes: [
+        {
+          pid: 1234,
+          process_name: 'python.exe',
+          samples: samples.length,
+          last_used_memory_mb: latest.processes[0].used_memory_mb,
+          max_used_memory_mb: latest.processes[0].used_memory_mb,
+        },
+      ],
+      processes_latest: latest.processes,
+    },
+    checked_at: MOCK_TS,
+  };
+}
+
+function mockCScanHistory(): CScanHistoryOut {
+  const thresholds = { findings_threshold: 0, alert_on_new_findings: true };
+  return {
+    status: 'empty',
+    entries: [],
+    count: 0,
+    total: 0,
+    alert_entries: 0,
+    latest: null,
+    latest_diff: null,
+    latest_alerts: [],
+    thresholds,
+    include_findings: false,
+    paths_included: false,
+    alerts_only: false,
+    checked_at: MOCK_TS,
+  };
+}
+
+function mockOpenApiSummary(): OpenApiSummaryOut {
+  return {
+    title: 'Tela Studio',
+    version: '0.1.0',
+    openapi: '3.1.0',
+    path_count: 182,
+    operation_count: 222,
+    method_path_count: 222,
+    deprecated_operations: 0,
+    groups: [
+      { group: 'system', paths: 12, operations: 18, methods: { GET: 15, POST: 3 } },
+      { group: 'series', paths: 3, operations: 4, methods: { GET: 2, POST: 1, PATCH: 1 } },
+    ],
+    tags: [
+      { tag: 'system', operations: 18 },
+      { tag: 'pipeline', operations: 28 },
+    ],
+    schema_count: 64,
+    security_schemes: ['HTTPBearer'],
+    schema_sha256: 'f'.repeat(64),
+    generated_at: MOCK_TS,
+  };
+}
+
+function mockSystemStatus(): SystemStatusOut {
+  const disk = mockDiskUsage();
+  const gpu = mockGpuMetrics();
+  const gpuHistory = mockGpuHistory();
+  const cscan = mockCScanStatus();
+  const cScanHistory = mockCScanHistory();
+  const backups = mockBackupsStatus();
+  const jobs = JOBS;
+  const byStatus: Record<string, number> = {};
+  for (const job of jobs) {
+    const status = String((job as { status?: string }).status ?? 'unknown');
+    byStatus[status] = (byStatus[status] ?? 0) + 1;
+  }
+  const active = (byStatus.queued ?? 0) + (byStatus.running ?? 0);
+  const renderJobs = jobs
+    .filter((job) => String((job as { type?: string; kind?: string }).type ?? (job as { kind?: string }).kind ?? '').toLowerCase().includes('render'))
+    .slice(0, 5)
+    .map((job) => {
+      const item = job as unknown as Record<string, unknown>;
+      return {
+        id: typeof item.id === 'string' ? item.id : null,
+        type: typeof item.type === 'string' ? item.type : typeof item.kind === 'string' ? item.kind : null,
+        target: typeof item.target === 'string' ? item.target : null,
+        status: typeof item.status === 'string' ? item.status : null,
+        priority: typeof item.priority === 'number' ? item.priority : null,
+        retry_count: typeof item.retry_count === 'number' ? item.retry_count : null,
+        series_id: typeof item.series_id === 'string' ? item.series_id : null,
+        error: typeof item.error === 'string' ? item.error : typeof item.last_error === 'string' ? item.last_error : null,
+        created_at: typeof item.created_at === 'string' ? item.created_at : null,
+        started_at: typeof item.started_at === 'string' ? item.started_at : null,
+        finished_at: typeof item.finished_at === 'string' ? item.finished_at : null,
+      };
+    });
+  return {
+    status: 'ok',
+    read_only: true,
+    checked_at: MOCK_TS,
+    service: { status: 'ok' },
+    disk,
+    gpu,
+    gpu_history: {
+      status: gpuHistory.status,
+      window_hours: gpuHistory.window_hours,
+      retention_hours: gpuHistory.retention_hours,
+      max_samples: gpuHistory.max_samples,
+      count: gpuHistory.count,
+      total: gpuHistory.total,
+      latest: gpuHistory.latest,
+      summary: gpuHistory.summary,
+    },
+    c_scan: {
+      status: cscan.status,
+      source: cscan.source,
+      latest: cscan.latest,
+      allowlist_count: cscan.allowlist.length,
+      m0_final: cscan.m0_final,
+      scan_executed: cscan.scan_executed,
+    },
+    c_scan_history: {
+      status: cScanHistory.status,
+      count: cScanHistory.count,
+      total: cScanHistory.total,
+      alert_entries: cScanHistory.alert_entries,
+      latest: cScanHistory.latest,
+      latest_diff: cScanHistory.latest_diff,
+      latest_alerts: cScanHistory.latest_alerts,
+      thresholds: cScanHistory.thresholds,
+    },
+    backups: {
+      status: backups.status,
+      count: backups.count,
+      latest: backups.backups[0] ?? null,
+      names: backups.backups.slice(0, 10).map((item) => item.name),
+    },
+    jobs: { total: jobs.length, by_status: byStatus, active, recent_renders: renderJobs, recent_failures: [] },
   };
 }
 
@@ -6930,6 +7150,53 @@ class MockTelaApi implements TelaApiClient {
   async systemGpu(): Promise<GpuMetricsOut> {
     await delay(20);
     return mockGpuMetrics();
+  }
+
+  async systemStatus(options: { recent_limit?: number } = {}): Promise<SystemStatusOut> {
+    await delay(20);
+    const status = mockSystemStatus();
+    const limit = Math.max(0, Math.min(50, options.recent_limit ?? 5));
+    status.jobs.recent_renders = status.jobs.recent_renders.slice(0, limit);
+    status.jobs.recent_failures = status.jobs.recent_failures.slice(0, limit);
+    return status;
+  }
+
+  async systemGpuHistory(filters: GpuHistoryFilters = {}): Promise<GpuHistoryOut> {
+    await delay(20);
+    const history = mockGpuHistory();
+    const limit = Math.max(1, Math.min(5000, filters.limit ?? 200));
+    const hours = Math.max(0.05, Math.min(720, filters.hours ?? history.window_hours));
+    let samples = history.samples.slice(-limit);
+    if (filters.gpu_index !== undefined) {
+      samples = samples
+        .map((sample) => ({ ...sample, gpus: sample.gpus.filter((gpu) => gpu.index === filters.gpu_index) }))
+        .filter((sample) => sample.gpus.length > 0);
+    }
+    return {
+      ...history,
+      window_hours: hours,
+      gpu_index: filters.gpu_index ?? null,
+      samples,
+      count: samples.length,
+      total: samples.length,
+      latest: samples[samples.length - 1] ?? null,
+    };
+  }
+
+  async systemCScanHistory(filters: CScanHistoryFilters = {}): Promise<CScanHistoryOut> {
+    await delay(20);
+    const history = mockCScanHistory();
+    return {
+      ...history,
+      include_findings: Boolean(filters.include_findings),
+      paths_included: Boolean(filters.include_findings),
+      alerts_only: Boolean(filters.alerts_only),
+    };
+  }
+
+  async systemOpenApiSummary(): Promise<OpenApiSummaryOut> {
+    await delay(20);
+    return mockOpenApiSummary();
   }
 
   private gpuLeases: GpuLeasesResponse = mockGpuLeases();

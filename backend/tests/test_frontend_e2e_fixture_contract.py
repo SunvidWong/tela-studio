@@ -87,6 +87,11 @@ def test_frontend_e2e_fixture_routes_exist_in_backend_openapi(tmp_path):
         ("POST", "/api/v1/library/characters/{character_id}/similarity"),
         ("DELETE", "/api/v1/artifacts/{id}"),
         ("DELETE", "/api/v1/renders/{id}"),
+        # tela-ui3：系統彙總／GPU 歷史／C: 掃描歷史／OpenAPI 摘要
+        ("GET", "/api/v1/system/status"),
+        ("GET", "/api/v1/system/gpu/history"),
+        ("GET", "/api/v1/system/c-scan/history"),
+        ("GET", "/api/v1/system/openapi-summary"),
     }
     missing_families = required_families - seen
     assert not missing_families, (

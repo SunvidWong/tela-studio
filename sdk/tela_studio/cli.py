@@ -230,6 +230,77 @@ def build_parser() -> argparse.ArgumentParser:
     p = _leaf(webhooks_sub, "resend", "Resend an outbox webhook")
     p.add_argument("outbox_id")
 
+    # -- system (read-only status/history/OpenAPI) --------------------------
+    _, system_sub = _group(sub, "system", "Read-only system status, history and OpenAPI summary")
+    p = _leaf(system_sub, "status", "Aggregate system/ops snapshot (GET /system/status)")
+    p.add_argument("--recent-limit", type=int)
+    _leaf(system_sub, "disk", "Read-only data_root disk usage (GET /system/disk)")
+    _leaf(system_sub, "c-scan", "Read-only C: scan baseline summary (GET /system/c-scan)")
+    p = _leaf(system_sub, "c-scan-history", "Stored C: scan history/diff/alerts")
+    p.add_argument("--limit", type=int)
+    p.add_argument("--include-findings", action="store_true")
+    p.add_argument("--alerts-only", action="store_true")
+    p = _leaf(system_sub, "gpu-history", "Stored GPU metrics time series")
+    p.add_argument("--hours", type=float)
+    p.add_argument("--limit", type=int)
+    p.add_argument("--gpu-index", type=int)
+    _leaf(system_sub, "openapi-summary", "OpenAPI path/operation counts and groups")
+    _leaf(system_sub, "backups", "Backup receipt summary (GET /system/backups)")
+
+    # -- resolve-bridge auto runs ------------------------------------------
+    _, rba_sub = _group(sub, "resolve-bridge-auto", "Deliver-triggered Resolve Bridge auto runs")
+    p = _leaf(rba_sub, "list", "List auto runs for an episode")
+    p.add_argument("episode_id")
+    p.add_argument("--limit", type=int)
+    p = _leaf(rba_sub, "retry", "Retry a failed auto run (POST …/retry)")
+    p.add_argument("episode_id")
+    p.add_argument("run_id")
+
+    # -- blind reviews ------------------------------------------------------
+    _, blind_sub = _group(sub, "blind-reviews", "A/B blind review sessions")
+    p = _leaf(blind_sub, "create", "Create a blind review session (POST /training/blind-reviews)")
+    p.add_argument("--title")
+    p.add_argument("--job-id")
+    p.add_argument("--skill-id")
+    p.add_argument("--series-id")
+    p.add_argument(
+        "--pair",
+        dest="pairs",
+        action="append",
+        default=None,
+        metavar="BASE|CANDIDATE[|PROMPT]",
+        help="One pair per flag: base_image | candidate_image | optional prompt",
+    )
+    p.add_argument("--idempotency-key")
+    p = _leaf(blind_sub, "show", "Show organizer view of a blind review session")
+    p.add_argument("session_id")
+    p = _leaf(blind_sub, "next", "Get the next unvoted opaque A/B item (review scope)")
+    p.add_argument("session_id")
+    p = _leaf(blind_sub, "image", "Download one opaque A/B image to --out")
+    p.add_argument("session_id")
+    p.add_argument("item_id")
+    p.add_argument("side", choices=("a", "b"))
+    p.add_argument("--out", required=True, metavar="PATH")
+    p = _leaf(blind_sub, "vote", "Submit/overwrite a vote for an item (review scope)")
+    p.add_argument("session_id")
+    p.add_argument("--item-id", required=True)
+    p.add_argument("--vote", required=True, choices=("a", "b", "tie", "both_bad", "skip"))
+    p.add_argument("--idempotency-key")
+    p = _leaf(blind_sub, "close", "Close a blind review session (idempotent)")
+    p.add_argument("session_id")
+    p.add_argument("--idempotency-key")
+    p = _leaf(blind_sub, "aggregate", "Aggregate votes using the server-side mapping")
+    p.add_argument("session_id")
+    p.add_argument("--include-unblinded", action="store_true")
+
+    # -- character similarity ----------------------------------------------
+    p = _leaf(sub, "character-similarity", "Score a character card against other characters")
+    p.add_argument("character_id")
+    p.add_argument("--candidate-id", action="append", default=None, metavar="ID")
+    p.add_argument("--threshold", type=float)
+    p.add_argument("--mode", choices=("auto", "hybrid", "text", "image"))
+    p.add_argument("--no-details", action="store_true")
+
     # -- assets -------------------------------------------------------------
     _, assets_sub = _group(sub, "assets", "Paginated aggregate asset listing")
     p = _leaf(assets_sub, "list", "List assets (one page, or all with --all)")
@@ -715,6 +786,326 @@ def _cmd_webhooks(
     raise TelaStudioError("invalid_input", f"unknown webhooks action: {action}")
 
 
+def _cmd_system(args: argparse.Namespace, client: Client, out: TextIO, json_mode: bool) -> Any:
+    action = getattr(args, "action", None)
+    if action == "status":
+        data = client.get_system_status(recent_limit=args.recent_limit)
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            disk = data.get("disk") or {}
+            gpu = data.get("gpu") or {}
+            cscan = data.get("c_scan") or {}
+            backups = data.get("backups") or {}
+            jobs = data.get("jobs") or {}
+            print(
+                f"system status={data.get('status')} service={(data.get('service') or {}).get('status')} "
+                f"disk_free={disk.get('free_bytes')} low_space={disk.get('low_space')}",
+                file=out,
+            )
+            print(
+                f"gpu status={gpu.get('status')} count={gpu.get('count')} "
+                f"c_scan={cscan.get('status')} backups={backups.get('status')} ({backups.get('count')}) "
+                f"jobs={jobs.get('total')} active={jobs.get('active')}",
+                file=out,
+            )
+        return data
+    if action == "disk":
+        data = client.get_system_disk()
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            print(
+                f"disk {data.get('path')} used={data.get('percent_used')}% "
+                f"free={data.get('free_bytes')} low_space={data.get('low_space')}",
+                file=out,
+            )
+        return data
+    if action == "c-scan":
+        data = client.get_c_scan_status()
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            print(
+                f"c-scan status={data.get('status')} scan_executed={data.get('scan_executed')} "
+                f"allowlist={len(data.get('allowlist') or [])}",
+                file=out,
+            )
+        return data
+    if action == "c-scan-history":
+        data = client.get_c_scan_history(
+            limit=args.limit,
+            include_findings=True if args.include_findings else None,
+            alerts_only=True if args.alerts_only else None,
+        )
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            print(
+                f"c-scan history status={data.get('status')} count={data.get('count')} "
+                f"total={data.get('total')} alerts={data.get('alert_entries')}",
+                file=out,
+            )
+            _print_simple_list(
+                data.get("entries") or [], out, ("run_id", "status", "outcome", "verdict", "findings_count")
+            )
+        return data
+    if action == "gpu-history":
+        data = client.get_gpu_history(
+            hours=args.hours, limit=args.limit, gpu_index=args.gpu_index
+        )
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            print(
+                f"gpu history status={data.get('status')} count={data.get('count')} "
+                f"total={data.get('total')} window_hours={data.get('window_hours')}",
+                file=out,
+            )
+            latest = data.get("latest") or {}
+            for gpu in latest.get("gpus") or []:
+                print(
+                    f"  #{gpu.get('index')} {gpu.get('name')} "
+                    f"util={gpu.get('utilization_percent')}% "
+                    f"mem={gpu.get('memory_used_mb')}/{gpu.get('memory_total_mb')}MB",
+                    file=out,
+                )
+        return data
+    if action == "openapi-summary":
+        data = client.get_openapi_summary()
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            print(
+                f"openapi {data.get('title')} {data.get('version')} "
+                f"paths={data.get('path_count')} operations={data.get('operation_count')} "
+                f"schemas={data.get('schema_count')}",
+                file=out,
+            )
+            for group in (data.get("groups") or [])[:10]:
+                print(
+                    f"  {group.get('group')}: paths={group.get('paths')} operations={group.get('operations')}",
+                    file=out,
+                )
+        return data
+    if action == "backups":
+        data = client.list_system_backups()
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            print(
+                f"backups status={data.get('status')} count={data.get('count')}",
+                file=out,
+            )
+            _print_simple_list(
+                data.get("backups") or [], out, ("name", "size_bytes", "modified_at")
+            )
+        return data
+    raise TelaStudioError("invalid_input", f"unknown system action: {action}")
+
+
+def _cmd_resolve_bridge_auto(
+    args: argparse.Namespace, client: Client, out: TextIO, json_mode: bool
+) -> Any:
+    action = getattr(args, "action", None)
+    if action == "list":
+        data = client.get_resolve_bridge_auto(args.episode_id, limit=args.limit)
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            runs = data.get("runs") or []
+            print(
+                f"episode={data.get('episode_id')} auto_enabled={data.get('auto_enabled')} "
+                f"runs={len(runs)}",
+                file=out,
+            )
+            _print_simple_list(runs, out, ("run_id", "status", "format", "verified"))
+        return data
+    if action == "retry":
+        data = client.retry_resolve_bridge_auto(args.episode_id, args.run_id)
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            run = data.get("resolve_bridge_auto") or {}
+            print(
+                f"episode={data.get('episode_id')} run={run.get('run_id')} "
+                f"status={run.get('status')} attempts={run.get('attempts')}",
+                file=out,
+            )
+        return data
+    raise TelaStudioError("invalid_input", f"unknown resolve-bridge-auto action: {action}")
+
+
+def _parse_blind_pairs(raw_pairs: Sequence[str] | None) -> list[dict[str, str]]:
+    if not raw_pairs:
+        raise TelaStudioError(
+            "invalid_input",
+            "blind-reviews create requires at least one --pair BASE|CANDIDATE[|PROMPT]",
+            details={"field": "pairs"},
+        )
+    pairs: list[dict[str, str]] = []
+    for index, raw in enumerate(raw_pairs):
+        parts = [part.strip() for part in str(raw).split("|", 2)]
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            raise TelaStudioError(
+                "invalid_input",
+                f"pair #{index + 1} must be BASE|CANDIDATE[|PROMPT]",
+                details={"field": "pairs", "index": index},
+            )
+        pair = {"base_image": parts[0], "candidate_image": parts[1]}
+        if len(parts) == 3 and parts[2]:
+            pair["prompt"] = parts[2]
+        pairs.append(pair)
+    return pairs
+
+
+def _cmd_blind_reviews(
+    args: argparse.Namespace, client: Client, out: TextIO, json_mode: bool
+) -> Any:
+    action = getattr(args, "action", None)
+    if action == "create":
+        pairs = _parse_blind_pairs(args.pairs)
+        data = client.create_blind_review(
+            pairs,
+            title=args.title,
+            job_id=args.job_id,
+            skill_id=args.skill_id,
+            series_id=args.series_id,
+            idempotency_key=args.idempotency_key,
+        )
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            print(
+                f"created blind review {data.get('id')} items={len(data.get('items') or [])} "
+                f"reviewers={data.get('reviewer_count')}",
+                file=out,
+            )
+        return data
+    if action == "show":
+        data = client.get_blind_review(args.session_id)
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            print(
+                f"blind review {data.get('id')} title={data.get('title')} "
+                f"status={data.get('status')} items={len(data.get('items') or [])}",
+                file=out,
+            )
+        return data
+    if action == "next":
+        data = client.next_blind_review_item(args.session_id)
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            item = data.get("item") or {}
+            print(
+                f"session={data.get('session_id')} done={data.get('done')} "
+                f"item={item.get('item_id') or item.get('id')} progress="
+                f"{(data.get('progress') or {}).get('answered')}/{(data.get('progress') or {}).get('total')}",
+                file=out,
+            )
+        return data
+    if action == "image":
+        content = client.get_blind_review_image(args.session_id, args.item_id, args.side)
+        target = Path(args.out)
+        try:
+            if target.parent and str(target.parent) not in ("", "."):
+                target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        except OSError as exc:
+            raise TelaStudioError(
+                "io_error",
+                f"failed to write image to {target}: {exc.strerror or exc}",
+                details={"path": str(target)},
+            ) from None
+        data = {
+            "session_id": args.session_id,
+            "item_id": args.item_id,
+            "side": args.side,
+            "bytes": len(content),
+            "path": str(target),
+        }
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            print(f"wrote {len(content)} bytes to {target}", file=out)
+        return data
+    if action == "vote":
+        data = client.submit_blind_review_vote(
+            args.session_id,
+            args.item_id,
+            args.vote,
+            idempotency_key=args.idempotency_key,
+        )
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            progress = data.get("progress") or {}
+            print(
+                f"vote recorded={data.get('recorded')} updated={data.get('updated')} "
+                f"answered={progress.get('answered')}/{progress.get('total')}",
+                file=out,
+            )
+        return data
+    if action == "close":
+        data = client.close_blind_review(args.session_id, idempotency_key=args.idempotency_key)
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            print(
+                f"blind review {data.get('id') or args.session_id} "
+                f"closed={data.get('closed')} already_closed={data.get('already_closed')}",
+                file=out,
+            )
+        return data
+    if action == "aggregate":
+        data = client.get_blind_review_aggregate(
+            args.session_id,
+            include_unblinded=True if args.include_unblinded else None,
+        )
+        if json_mode:
+            _emit(out, data, json_mode=True)
+        else:
+            print(
+                f"aggregate items={data.get('items_voted')}/{data.get('items_total')} "
+                f"votes={data.get('votes_received')} conclusion={data.get('conclusion')} "
+                f"candidate_win_rate={data.get('candidate_win_rate')}",
+                file=out,
+            )
+        return data
+    raise TelaStudioError("invalid_input", f"unknown blind-reviews action: {action}")
+
+
+def _cmd_character_similarity(
+    args: argparse.Namespace, client: Client, out: TextIO, json_mode: bool
+) -> Any:
+    data = client.character_similarity(
+        args.character_id,
+        candidate_ids=list(args.candidate_id) if args.candidate_id else None,
+        threshold=args.threshold,
+        mode=args.mode,
+        include_details=False if args.no_details else None,
+    )
+    if json_mode:
+        _emit(out, data, json_mode=True)
+    else:
+        best = data.get("best_match") or {}
+        candidate = best.get("candidate") if isinstance(best.get("candidate"), dict) else {}
+        best_id = candidate.get("id") or best.get("candidate_id") or best.get("id")
+        print(
+            f"similarity backend={data.get('backend')} model={data.get('model')} "
+            f"semantic={data.get('semantic')} compared={data.get('compared_count')}",
+            file=out,
+        )
+        print(
+            f"  best={best_id} score={best.get('score')} "
+            f"suggestion={best.get('suggestion')}",
+            file=out,
+        )
+    return data
+
+
 def _cmd_assets(args: argparse.Namespace, client: Client, out: TextIO, json_mode: bool) -> Any:
     action = getattr(args, "action", None)
     if action != "list":
@@ -760,6 +1151,10 @@ _HANDLERS = {
     "gpu-leases": _cmd_gpu_leases,
     "ops": _cmd_ops,
     "webhooks": _cmd_webhooks,
+    "system": _cmd_system,
+    "resolve-bridge-auto": _cmd_resolve_bridge_auto,
+    "blind-reviews": _cmd_blind_reviews,
+    "character-similarity": _cmd_character_similarity,
     "assets": _cmd_assets,
 }
 

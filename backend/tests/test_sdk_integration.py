@@ -464,3 +464,132 @@ def test_sdk_deliver_and_resolve_export_against_real_app(tmp_path):
             source="render",
         )
         assert [item["id"] for item in unfiltered_match.items] == ["r1"]
+
+
+def _tiny_png(rgb: tuple[int, int, int]) -> bytes:
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    raw = b"\x00" + bytes(rgb)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+def test_sdk_system_status_history_openapi_resolve_auto_and_similarity(tmp_path):
+    with sdk_env(tmp_path) as env:
+        client: Client = env["client"]
+        status = client.get_system_status(recent_limit=2)
+        assert status["status"] == "ok" and status["read_only"] is True
+        assert status["service"] == {"status": "ok"}
+        assert "disk" in status and "gpu" in status and "jobs" in status
+        assert status["jobs"]["recent_renders"] == []
+        assert "free_bytes" in client.get_system_disk()
+        assert client.get_system_gpu()["status"] in ("ok", "unknown")
+        history = client.get_gpu_history(hours=1, limit=10, gpu_index=0)
+        assert history["status"] == "empty" and history["samples"] == []
+        assert client.get_c_scan_status()["scan_executed"] is False
+        c_history = client.get_c_scan_history(limit=5, include_findings=False)
+        assert c_history["status"] == "empty" and c_history["entries"] == []
+        assert c_history["paths_included"] is False
+        summary = client.get_openapi_summary()
+        assert summary["path_count"] >= 180
+        assert summary["operation_count"] == summary["method_path_count"]
+        assert any(group["group"] == "system" for group in summary["groups"])
+        assert client.list_system_backups()["status"] == "none"
+
+        client.create_series(
+            "SDK Series", id="s1", segment_count=2, characters=["ollie", "pinch"],
+            idempotency_key="sdk-series-sys",
+        )
+        client.create_episode("s1", id="e1", target_sentences=["Hello!"], idempotency_key="sdk-ep-sys")
+        auto = client.get_resolve_bridge_auto("e1", limit=5)
+        assert auto["episode_id"] == "e1" and auto["runs"] == []
+        assert "auto_enabled" in auto and "options" in auto
+
+        first = client.request(
+            "POST", "/library/characters", json_body={"name": "Char One"}, expect_json=True
+        ).data
+        second = client.request(
+            "POST", "/library/characters", json_body={"name": "Char Two"}, expect_json=True
+        ).data
+        similarity = client.character_similarity(
+            first["id"], candidate_ids=[second["id"]], mode="text", include_details=True
+        )
+        assert similarity["backend"] == "local"
+        assert similarity["advisory"] is True
+        assert similarity["compared_count"] == 1
+        assert similarity["comparisons"][0]["candidate"]["id"] == second["id"]
+        assert similarity["best_match"]["candidate"]["id"] == second["id"]
+
+
+def test_sdk_blind_review_session_flow(tmp_path):
+    app = create_app(Settings(data_root=Path(tmp_path) / "tela"))
+    with TestClient(app, client=("127.0.0.1", 50000)) as test_client:
+        tokens: dict[str, str] = {}
+        with app.state.db.write() as db:
+            provision(
+                db,
+                "sdk-trainer",
+                ["admin", "read", "train"],
+                lambda token: tokens.setdefault("trainer", token),
+            )
+            provision(
+                db,
+                "sdk-reviewer",
+                ["review"],
+                lambda token: tokens.setdefault("reviewer", token),
+            )
+        transport = ClientTransportAdapter(test_client)
+        trainer = Client(BASE_URL, tokens["trainer"], transport=transport)
+        reviewer = Client(BASE_URL, tokens["reviewer"], transport=transport)
+        root = Path(tmp_path) / "tela"
+        images = root / "library" / "review"
+        images.mkdir(parents=True, exist_ok=True)
+        (images / "base.png").write_bytes(_tiny_png((255, 0, 0)))
+        (images / "candidate.png").write_bytes(_tiny_png((0, 0, 255)))
+
+        created = trainer.create_blind_review(
+            [{"base_image": "library/review/base.png", "candidate_image": "library/review/candidate.png", "prompt": "red vs blue"}],
+            title="SDK blind review",
+            series_id=None,
+            idempotency_key="sdk-blind-1",
+        )
+        assert created["id"].startswith("brs_")
+        assert created["item_count"] == 1
+        assert "salt" not in created
+        organizer = trainer.get_blind_review(created["id"])
+        assert organizer["items"][0]["a_is_candidate"] in (True, False)
+        assert organizer["reviewer_count"] == 0
+
+        item = reviewer.next_blind_review_item(created["id"])
+        assert item["done"] is False
+        item_id = item["item"]["id"]
+        assert "a_url" in item["item"] and "b_url" in item["item"]
+        assert "candidate_image" not in item["item"]
+        image_bytes = reviewer.get_blind_review_image(created["id"], item_id, "a")
+        assert image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        voted = reviewer.submit_blind_review_vote(
+            created["id"], item_id, "a", idempotency_key="sdk-vote-1"
+        )
+        assert voted["recorded"] is True and voted["progress"]["answered"] == 1
+        assert reviewer.next_blind_review_item(created["id"])["done"] is True
+        aggregate = trainer.get_blind_review_aggregate(created["id"])
+        assert aggregate["items_voted"] == 1 and aggregate["votes_received"] == 1
+        assert aggregate["counts"]["a"] == 1
+        closed = trainer.close_blind_review(created["id"], idempotency_key="sdk-close-1")
+        assert closed["closed"] is True
+        with pytest.raises(ApiError) as closed_error:
+            reviewer.next_blind_review_item(created["id"])
+        assert closed_error.value.code == "blind_review_closed"

@@ -36,8 +36,9 @@ import {
   useLiveOperations,
 } from '../components/LiveOperations';
 import { DailyReportPanel, WebhookSubscriptionsPanel } from '../components/LiveGovernance';
+import { LiveSystemInsightsSection } from '../components/LiveSystemInsights';
 
-type TabId = 'paths' | 'guard' | 'webhooks' | 'reports' | 'rules' | 'license';
+type TabId = 'paths' | 'guard' | 'system' | 'webhooks' | 'reports' | 'rules' | 'license';
 
 const LICENSES = [
   { name: 'MiniMax H3 權重', license: 'MiniMax H3 Community License（含地區限制）', note: '工作台需在設定頁顯示授權資訊；擴散前確認合規。', tone: 'warn' as const },
@@ -143,6 +144,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
         items={[
           { id: 'paths', label: '路徑與磁碟' },
           { id: 'guard', label: 'env／C: 守衛', count: ENV_GUARD_ITEMS.length },
+          { id: 'system', label: '系統狀態與 API' },
           { id: 'webhooks', label: 'Webhooks 訂閱' },
           { id: 'reports', label: '每日報表' },
           { id: 'rules', label: '音訊政策、審核與備份' },
@@ -272,6 +274,18 @@ export function SettingsPage({ onNavigate }: PageProps) {
           >
             <Table columns={envColumns} rows={ENV_GUARD_ITEMS} rowKey={(e) => e.name} dense />
           </Panel>
+        </>
+      )}
+
+      {tab === 'system' && (
+        <>
+          {api.mode === 'live' ? (
+            <LiveSystemInsightsSection />
+          ) : (
+            <InfoNote tone="info">
+              系統狀態總覽（GET /system/status）、GPU 指標歷史（GET /system/gpu/history）、C: 掃描歷史與告警（GET /system/c-scan/history）與 OpenAPI 摘要（GET /system/openapi-summary）僅在 live 模式顯示真實資料；mock 模式不偽造。
+            </InfoNote>
+          )}
         </>
       )}
 

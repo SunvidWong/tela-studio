@@ -5,6 +5,7 @@ import { getSelectedEpisodeId, getSelectedSeriesId } from '../lib/selection';
 import { APP_VERSION, C_GUARD, ENGINE_STATUS, GPU_LIST, SERIES_LIST, SESSION_CONTEXT } from '../lib/mock';
 import { NAV_GROUPS, NAV_ITEMS, type RouteId } from '../lib/nav';
 import { Badge } from './ui';
+import { OfflineBanner } from './OfflineBanner';
 
 interface ShellProps {
   route: RouteId;
@@ -238,7 +239,10 @@ export function Shell({ route, onNavigate, theme, onToggleTheme, children }: She
           </div>
         </header>
 
-        <main className="content">{children}</main>
+        <main className="content">
+          {live && <OfflineBanner />}
+          {children}
+        </main>
       </div>
     </div>
   );
