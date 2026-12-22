@@ -2,9 +2,9 @@
 
 `backend/app/mcp_server` 是 Tela Studio 的 MCP／Agent Control 層：透過 HTTP 呼叫後端 REST `/api/v1`
 （不直接寫 DB、不 import 後端 core、不發外部網路請求），提供第 1 週 MVP 的 7 個工具，以及 W3 擴充的
-83 個工具（series／劇本、production、生成／引擎／providers、審核、後期／交付、音訊／聲音／配音、訓練 Skill、
-審批），共 **90 個工具**（7 MVP＋83 REST，實際註冊數以 `tool_specs.TOOL_NAMES` 為準），並支援
-**stdio** 與 **Streamable HTTP** 兩種傳輸。另提供 **13 個靜態唯讀 resources＋13 個 URI template resources**
+91 個工具（series／劇本、production、生成／引擎／providers、審核、後期／交付、音訊／聲音／配音、訓練 Skill、
+審批、系統狀態／可觀測性），共 **98 個工具**（7 MVP＋91 REST，實際註冊數以 `tool_specs.TOOL_NAMES` 為準），並支援
+**stdio** 與 **Streamable HTTP** 兩種傳輸。另提供 **21 個靜態唯讀 resources＋13 個 URI template resources**
 （`tela://` scheme）與 **4 個 prompt 模板**（`review_checklist`／`next_steps`／`prompt_writing`／
 `delivery_preflight`），透過 MCP `resources/list`、`resources/templates/list`、`resources/read`、
 `prompts/list`、`prompts/get` 提供。
@@ -159,7 +159,7 @@ fallback JSON-RPC（`initialize` / `tools/list` / `tools/call` / `resources/list
   scope，而計劃書規定 admin token 只允許本機 REST、不暴露在 MCP；工具存在是為了介面完整，接上非
   admin token 會回 403 `forbidden`，正式部署不要把 admin token 設給 MCP client。
 
-## 4. 工具目錄（90）
+## 4. 工具目錄（98）
 
 ### 4.1 MVP 7 工具（保留原名稱／行為）
 
@@ -178,7 +178,7 @@ handler 時則 clamp 到 25 並在結果標 `timeout_clamped: true`。`event_typ
 cursor 仍會前進到本批所有事件的最大 cursor，避免重播。`wait_for_event` 逾時（無事件）不是錯誤：
 `ok: true, status: "timeout", data.events: [], data.timed_out: true`。
 
-### 4.2 W3 擴充 83 工具（`/api/v1`）
+### 4.2 W3 擴充 91 工具（`/api/v1`）
 
 所有擴充工具都經 `StudioApiClient.call_api()` 打後端（httpx transport 可注入；Bearer token 只放
 header），完整參數 schema 以 `tools/list` 回傳的 JSON schema 為準；下表列必填參數與對應 REST，
@@ -302,6 +302,19 @@ header），完整參數 schema 以 `tools/list` 回傳的 JSON schema 為準；
 | `approve_approval` | `POST /approvals/{approval_id}/approve` | `approval_id` | 必要 `idempotency_key` |
 | `reject_approval` | `POST /approvals/{approval_id}/reject` | `approval_id` | 必要 `idempotency_key` |
 
+### 系統狀態／可觀測性（system / observability，唯讀 `read|admin`）
+
+| 工具 | 對應 REST | 必填參數（其餘選填） | 寫入冪等鍵 |
+| --- | --- | --- | --- |
+| `get_system_status` | `GET /system/status` | —（可選 `recent_limit` 0–50，預設 5） | —（讀取／動作）彙總服務狀態、磁碟、GPU 即時指標（含 per-process）＋歷史摘要、C: 掃描 baseline／歷史／告警、備份與任務佇列（含 `recent_renders`／`recent_failures`） |
+| `get_system_disk` | `GET /system/disk` | — | —（讀取／動作） |
+| `get_system_gpu` | `GET /system/gpu` | — | —（讀取／動作）即時 `nvidia-smi` GPU 指標＋`--query-compute-apps` per-process 顯存；無 GPU／逾時回 `status=unknown` 不偽造 |
+| `get_gpu_history` | `GET /system/gpu/history` | —（可選 `hours` 0.05–720、`limit` 1–5000、`gpu_index` 0–64） | —（讀取／動作）GPU 取樣時間序列＋每卡／每 process 摘要 |
+| `get_c_scan_status` | `GET /system/c-scan` | — | —（讀取／動作）只讀 baseline／allowlist 摘要，永不執行掃描 |
+| `list_c_scan_history` | `GET /system/c-scan/history` | —（可選 `limit` 1–100、`include_findings`、`alerts_only`） | —（讀取／動作）掃描歷史（新到舊）＋與上次的 finding diff＋告警評估 |
+| `get_system_backups` | `GET /system/backups` | — | —（讀取／動作） |
+| `get_openapi_summary` | `GET /system/openapi-summary` | — | —（讀取／動作）OpenAPI paths／operations 計數、分組、tags、schema digest |
+
 ### 4.3 MCP resources（唯讀，`tela://`）
 
 Resources 全部對應**唯讀 REST GET**（`list_*`／`get_*`／`studio_status`），不提供任何寫入；權限、系列範圍、
@@ -311,7 +324,7 @@ rate limit 與 audit 身分沿用同一顆 token 的後端 scope（例如 `tela:
 envelope：`{"uri", "mime_type", "tool", "ok", "status", "data", "error", "http_status"?}`；後端錯誤轉為
 MCP protocol error（不洩漏 token／`Bearer ...`），未知 URI 回 `-32602` invalid params。
 
-**靜態 resources（`resources/list`，13）**
+**靜態 resources（`resources/list`，21）**
 
 | URI | 對應 REST／工具 | 說明 |
 | --- | --- | --- |
@@ -328,6 +341,14 @@ MCP protocol error（不洩漏 token／`Bearer ...`），未知 URI 回 `-32602`
 | `tela://training/datasets` | `GET /training/datasets`（`list_datasets`） | 訓練資料集 |
 | `tela://training/jobs` | `GET /training/jobs`（`list_training_jobs`） | 訓練 job |
 | `tela://training/skills` | `GET /training/skills`（`list_skills`） | Skill／LoRA 版本 |
+| `tela://system/status` | `GET /system/status`（`get_system_status`） | 系統／ops 彙總快照（磁碟、GPU、掃描、備份、任務佇列與最近渲染／失敗） |
+| `tela://system/disk` | `GET /system/disk`（`get_system_disk`） | 磁碟用量 |
+| `tela://system/gpu` | `GET /system/gpu`（`get_system_gpu`） | GPU 即時指標與 per-process 顯存 |
+| `tela://system/gpu/history` | `GET /system/gpu/history`（`get_gpu_history`） | GPU 指標歷史（保留視窗） |
+| `tela://system/c-scan` | `GET /system/c-scan`（`get_c_scan_status`） | C: 掃描 baseline／allowlist 摘要 |
+| `tela://system/c-scan/history` | `GET /system/c-scan/history`（`list_c_scan_history`） | C: 掃描歷史、diff 與告警 |
+| `tela://system/backups` | `GET /system/backups`（`get_system_backups`） | 備份回執摘要 |
+| `tela://openapi/summary` | `GET /system/openapi-summary`（`get_openapi_summary`） | OpenAPI 摘要 |
 
 **URI template resources（`resources/templates/list`，13）**
 
@@ -480,7 +501,7 @@ SQLite tmp_path，透過 MCP 工具跑 `list_series`／`validate_script`／`writ
   - 7 MVP 工具原有 53 測試（成功／empty／partial／unknown／上游失敗／409 stale／422 validation／
     idempotency header／wait timeout/since/cursor/event_types/cursor_expired／schema strict／
     header Bearer 覆寫 base token／stdio env token／fallback stdio JSON-RPC）。
-  - W3 擴充 42+1 測試：所有 83 工具 schema 嚴格性（`additionalProperties: false`、required／properties
+  - W3 擴充 42+1 測試：所有 91 工具 schema 嚴格性（`additionalProperties: false`、required／properties
     與 REST spec 一致、寫入必填 `idempotency_key`、GET 不帶冪等鍵）、所有工具路徑／方法對真
     `create_app()` 路由存在性驗證（含 `get_model_routes` 分支）、全工具參數→REST
     method/path/query/body/header 對映 smoke、每個寫入工具缺 idempotency_key 在本地被拒且不打後端、
@@ -488,7 +509,7 @@ SQLite tmp_path，透過 MCP 工具跑 `list_series`／`validate_script`／`writ
     `expected_version`／`lease_token` 傳遞、token 不進輸出／錯誤／repr、SDK 註冊與直接 `call_tool`
     （Bearer header 覆寫、額外參數拒絕、缺必填參數 SDK 拒絕）、fallback server 列出全部工具、
     in-process ASGI E2E。
-  - Resources／prompts 測試（`tests/test_mcp_resources_prompts.py`，11 個 test 函式）：13 個靜態＋13 個
+  - Resources／prompts 測試（`tests/test_mcp_resources_prompts.py`，11 個 test 函式）：21 個靜態＋13 個
     template resources 與 4 個 prompts 的目錄／schema 不變量（全部 resource 只映射 GET 工具、無寫入）；
     URI template 解析與 traversal／`%2F` 拒絕；SDK 直呼 `list_resources`／`list_resource_templates`／
     `read_resource`（靜態＋template、只發 GET、Bearer token 前傳）；未知 URI 與後端 403 轉成 protocol
@@ -500,10 +521,10 @@ SQLite tmp_path，透過 MCP 工具跑 `list_series`／`validate_script`／`writ
     `prompts/get` 與每 request Bearer header；fallback JSON-RPC 同組方法與錯誤碼；in-process 真後端
     token scope 一致性（`reader` 可讀 `tela://series`、`voice`-only token 得到與 REST 相同 403）。
 
-實際結果（本分支，`mcp 2.4.0`）：`tests/test_mcp_*.py` **108 passed**（含
-`test_documented_tool_catalog_matches_registered_tools` 驗證文件 7＋83＝90 與全部工具名稱同步，及新增的
-resources／prompts 測試）；完整 backend pytest **1583 passed, 3 skipped**（macOS Python 3.15 venv）；
-`ruff check . ../scripts/adapters` 0 issues。
+實際結果（`tela-misc-api` 分支，`mcp 2.4.0`）：`test_mcp_*.py` 與本分支新增的系統狀態測試全部通過
+（`test_documented_tool_catalog_matches_registered_tools` 驗證文件 7＋91＝98 與全部工具名稱同步，及
+resources／prompts 測試）；完整 backend pytest 結果見 `docs/IMPLEMENTATION_STATUS.md` §3.2；
+`ruff check . ../sdk ../scripts/adapters ../scripts/resolve` 0 issues。
 
 ## 7. 已知限制與主線整合點
 

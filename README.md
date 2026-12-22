@@ -178,7 +178,8 @@ docs/                  # 開發計劃書 v4.7、拓撲圖、運維／API／狀�
 | [`docs/FINAL_DELIVERY_REPORT.md`](docs/FINAL_DELIVERY_REPORT.md) | **最終交付摘要（owner 版）**：整體完成度、架構、功能清單、真機驗證證據、安全政策、已知限制、運維指令與後續優先級 |
 | [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) | **現行實作狀態**：P0/P1 功能矩陣、仍 mock／placeholder 清單、W4/W5 變更、測試與 CI 狀態、下一步建議 |
 | [`docs/OPERATIONS-P-WORKBENCH.md`](docs/OPERATIONS-P-WORKBENCH.md) | **Windows 11／RTX 6000D `<tela-root>` 運維手冊**：目錄、env 變數、M0 decisions/final/cleanup、TelaOllama、tela 0.5.20、真實 adapter 設定、ACL、allowlist、備份、回滾、故障排查 |
-| [`docs/API_AND_MCP.md`](docs/API_AND_MCP.md) | REST `/api/v1` 端點總表（177 method/path、144 paths，本分支實測）、scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（90 工具）、UI live 模式、安全注意事項 |
+| [`docs/API_AND_MCP.md`](docs/API_AND_MCP.md) | REST `/api/v1` 端點總表（本分支 `tela-misc-api` 實測 220 method-path pairs／180 paths）、scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（98 工具＝7 MVP＋91 REST、21 靜態＋13 template resources）、UI live 模式、安全注意事項 |
+| [`docs/HOST_ENV_REDIRECT.md`](docs/HOST_ENV_REDIRECT.md) | **Windows 主機環境變數重導／稽核**：`env.ps1` 與 Machine/User 差異、`scripts/windows/sync-host-env.ps1`（Verify 只讀／Apply／Restore）、gpu-host 只讀核查結果（`drift 6`／`missing 13`，未改主機）與 Owner 決策建議 |
 | [`docs/SDK_AND_CLI.md`](docs/SDK_AND_CLI.md) | **Python SDK + CLI**：`tela_studio.Client` 方法／端點對照、統一錯誤、重試／逾時、分頁、`tela-studio` 子命令與 `--json` 輸出、測試與本機冒煙、限制 |
 | [`docs/EDITING_EFFECTS_AND_TEMPLATES.md`](docs/EDITING_EFFECTS_AND_TEMPLATES.md) | **剪輯效果與交付模板**：1080p／4K／9:16 模板（`fit=auto` 近比例自動 crop／pad letterbox、fps／碼率、音訊 copy 保持 -16 LUFS、單次模板＋字幕燒錄）、tela 32 倍數生成映射、轉場／速度（不變調／變調）／畫中畫／水印／sharpen＋eq 的 API 與 ffmpeg 對照、resolve-export 特效近似策略、範例與限制 |
 | [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) | 本地開發、測試、CI、分支／PR、worktree／worker 協作、Windows 部署、模組邊界、安全規則 |

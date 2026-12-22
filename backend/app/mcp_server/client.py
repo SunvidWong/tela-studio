@@ -550,6 +550,64 @@ class StudioApiClient:
         response = await self._request("GET", "/system/host", token=self._token)
         return self._ensure_ok(response, default_code="host_unavailable")
 
+    async def system_disk(self) -> Any:
+        response = await self._request("GET", "/system/disk", token=self._token)
+        return self._ensure_ok(response, default_code="disk_unavailable")
+
+    async def system_gpu(self) -> Any:
+        response = await self._request("GET", "/system/gpu", token=self._token)
+        return self._ensure_ok(response, default_code="gpu_unavailable")
+
+    async def gpu_history(
+        self,
+        *,
+        hours: float | None = None,
+        limit: int | None = None,
+        gpu_index: int | None = None,
+    ) -> Any:
+        params: dict[str, Any] = {}
+        if hours is not None:
+            params["hours"] = hours
+        if limit is not None:
+            params["limit"] = limit
+        if gpu_index is not None:
+            params["gpu_index"] = gpu_index
+        response = await self._request(
+            "GET", "/system/gpu/history", params=params or None, token=self._token
+        )
+        return self._ensure_ok(response, default_code="gpu_history_unavailable")
+
+    async def system_c_scan(self) -> Any:
+        response = await self._request("GET", "/system/c-scan", token=self._token)
+        return self._ensure_ok(response, default_code="c_scan_unavailable")
+
+    async def c_scan_history(
+        self,
+        *,
+        limit: int | None = None,
+        include_findings: bool | None = None,
+        alerts_only: bool | None = None,
+    ) -> Any:
+        params: dict[str, Any] = {}
+        if limit is not None:
+            params["limit"] = limit
+        if include_findings is not None:
+            params["include_findings"] = "true" if include_findings else "false"
+        if alerts_only is not None:
+            params["alerts_only"] = "true" if alerts_only else "false"
+        response = await self._request(
+            "GET", "/system/c-scan/history", params=params or None, token=self._token
+        )
+        return self._ensure_ok(response, default_code="c_scan_history_unavailable")
+
+    async def system_backups(self) -> Any:
+        response = await self._request("GET", "/system/backups", token=self._token)
+        return self._ensure_ok(response, default_code="backups_unavailable")
+
+    async def openapi_summary(self) -> Any:
+        response = await self._request("GET", "/system/openapi-summary", token=self._token)
+        return self._ensure_ok(response, default_code="openapi_summary_unavailable")
+
     async def get_usage(self, *, params: Mapping[str, Any] | None = None) -> Any:
         response = await self._request("GET", "/usage", params=params, token=self._token)
         return self._ensure_ok(response, default_code="usage_unavailable")

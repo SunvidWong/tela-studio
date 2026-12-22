@@ -26,6 +26,7 @@ from .reviews.vlm_runner import LazyVlmRunner
 from .training import include_training_router
 
 DEFAULT_EVENT_CLEANUP_INTERVAL_SEC = 3600.0
+DEFAULT_GPU_HISTORY_INTERVAL_SEC = 0.0
 logger = logging.getLogger("tela.events")
 
 
@@ -86,6 +87,24 @@ async def _event_cleanup_loop(db, retention_days: int, interval: float) -> None:
     while True:
         await asyncio.sleep(interval)
         await _run_event_cleanup(db, retention_days)
+
+
+async def _sample_gpu_history(app_state, data_root) -> None:
+    """Probe the GPU once off the event loop and append a history sample."""
+    try:
+        await asyncio.to_thread(
+            library_ops.gpu_metrics, app_state, data_root=data_root
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # pragma: no cover - defensive; gpu_metrics never raises
+        logger.exception("GPU history sampling failed")
+
+
+async def _gpu_history_loop(app_state, data_root, interval: float) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        await _sample_gpu_history(app_state, data_root)
 
 
 def create_app(settings: Settings | None = None):
@@ -162,6 +181,13 @@ def create_app(settings: Settings | None = None):
         app.state.event_cleanup_retention_days = retention_days
         app.state.event_cleanup_interval = cleanup_interval
         app.state.event_cleanup_task = None
+        gpu_history_interval = _env_float(
+            "TELA_GPU_HISTORY_INTERVAL_SEC",
+            DEFAULT_GPU_HISTORY_INTERVAL_SEC,
+            minimum=0.0,
+        )
+        app.state.gpu_history_interval = gpu_history_interval
+        app.state.gpu_history_task = None
         try:
             # Run once at startup (off the event loop), then periodically while
             # the app is alive; interval=0 disables only the periodic task.
@@ -171,6 +197,13 @@ def create_app(settings: Settings | None = None):
                     _event_cleanup_loop(app.state.db, retention_days, cleanup_interval),
                     name="tela-event-cleanup",
                 )
+            if gpu_history_interval > 0:
+                app.state.gpu_history_task = asyncio.create_task(
+                    _gpu_history_loop(
+                        app.state, settings.data_root, gpu_history_interval
+                    ),
+                    name="tela-gpu-history",
+                )
             yield
         finally:
             task = app.state.event_cleanup_task
@@ -179,6 +212,12 @@ def create_app(settings: Settings | None = None):
                 with suppress(asyncio.CancelledError):
                     await task
                 app.state.event_cleanup_task = None
+            gpu_task = app.state.gpu_history_task
+            if gpu_task is not None:
+                gpu_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await gpu_task
+                app.state.gpu_history_task = None
             await generation.shutdown()
             logging_state.close()
 

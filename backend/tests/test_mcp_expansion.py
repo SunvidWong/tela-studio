@@ -272,8 +272,8 @@ def test_catalog_extends_mvp_without_renaming():
 def test_documented_tool_catalog_matches_registered_tools():
     """README/API docs must record the real registered MCP catalog."""
     assert len(MVP_NAMES) == 7
-    assert len(REST_TOOLS) == 83
-    assert len(TOOL_NAMES) == 90
+    assert len(REST_TOOLS) == 91
+    assert len(TOOL_NAMES) == 98
     assert len(set(TOOL_NAMES)) == len(TOOL_NAMES)
     assert set(TOOL_SCHEMAS) == set(TOOL_NAMES)
     assert set(REST_TOOLS) <= set(TOOL_NAMES)
@@ -284,11 +284,11 @@ def test_documented_tool_catalog_matches_registered_tools():
     repo_root = Path(__file__).resolve().parents[2]
     readme = (repo_root / "backend" / "app" / "mcp_server" / "README.md").read_text(encoding="utf8")
     api_doc = (repo_root / "docs" / "API_AND_MCP.md").read_text(encoding="utf8")
-    assert "共 **90 個工具**" in readme
-    assert "## 4. 工具目錄（90）" in readme
-    assert "### 4.2 W3 擴充 83 工具" in readme
-    assert "### 6.2 工具目錄（共 90 個＝7 MVP＋83 REST）" in api_doc
-    assert "**REST 對應 83 工具**" in api_doc
+    assert "共 **98 個工具**" in readme
+    assert "## 4. 工具目錄（98）" in readme
+    assert "### 4.2 W3 擴充 91 工具" in readme
+    assert "### 6.2 工具目錄（共 98 個＝7 MVP＋91 REST）" in api_doc
+    assert "**REST 對應 91 工具**" in api_doc
     for name in TOOL_NAMES:
         assert f"`{name}`" in readme, f"{name} missing from mcp_server/README.md"
         assert f"`{name}`" in api_doc, f"{name} missing from docs/API_AND_MCP.md"
