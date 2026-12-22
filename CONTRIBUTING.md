@@ -19,6 +19,14 @@
 9. **不確定就誠實標示**：真實 adapter／tela render／Windows 行為尚未驗證時，保留 `unknown`／fake 標示與測試，不要假裝成功；把新發現的程式／文件不一致記錄在 PR 與 `docs/IMPLEMENTATION_STATUS.md`。
 10. **真實 adapter 預設仍 mock**：音訊／TTS／music／voice／training 的 `http`／`command` adapter 只在明確 env 啟用；測試不得連真網路／GPU／模型；新增 adapter 要保留結構化錯誤、外送封鎖、secret 去敏與 approval／consent gate（見 `docs/OPERATIONS-P-WORKBENCH.md` §3.3、`docs/DEVELOPER_GUIDE.md` §8）。
 
+## 本機克隆的定位（Mac 等非生產主機）
+
+Production 主機是 Windows `gpu-host`（`<tela-root>`）。Mac 等其他主機上的克隆（如 `/home/user/Desktop/AGENT_A/tela-studio`）只作**審核、文件與協作**用途：
+
+- 審核與判斷一律以 `origin/main` 為基線；開工先 `git fetch origin` 確認不落後（本地 `main` 落後時 `git merge --ff-only origin/main` 同步）。
+- 不得在克隆中積累密鑰、模型權重、大型素材或 DB；不在克隆上跑 production 服務。
+- 克隆內可能有 linked worktree（`p13-crosscheck/`、`p13-remediation/`、`tela-deploy-recon/`、`tela-gui-resolve/` 之類目錄）：目錄名**未必**等於分支名（例如 `p13-remediation/` 檢出的是 `SunvidWong/acceptance-p1-3`），對位前先用 `git worktree list` 確認；這些目錄屬本地排版，應加入 `.git/info/exclude`（或等效方式）避免 `git add -A` 誤提交。
+
 ## PR 檢查清單
 
 - [ ] 分支 base 是 `main`，沒有帶入無關檔案或 secrets／大檔
