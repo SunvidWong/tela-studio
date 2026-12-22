@@ -162,7 +162,10 @@ class GenerationService:
     def _render_row(self, db, render_id: str | None) -> dict[str, Any] | None:
         if not render_id:
             return None
-        row = db.execute("SELECT * FROM gen_render WHERE id=?", (render_id,)).fetchone()
+        row = db.execute(
+            "SELECT * FROM gen_render WHERE id=? AND deleted_at IS NULL",
+            (render_id,),
+        ).fetchone()
         return render_dict(row)
 
     @staticmethod
@@ -1018,7 +1021,8 @@ class GenerationService:
                 used = {
                     r["seed"]
                     for r in db.execute(
-                        "SELECT seed FROM gen_render WHERE shot_id=?", (shot_id,)
+                        "SELECT seed FROM gen_render WHERE shot_id=? AND deleted_at IS NULL",
+                        (shot_id,),
                     ).fetchall()
                     if r["seed"] is not None
                 }
@@ -1076,7 +1080,8 @@ class GenerationService:
     def _retake_base(self, db, shot_id: str, body: RetakeRequest) -> dict[str, Any]:
         if body.base_render_id:
             row = db.execute(
-                "SELECT * FROM gen_render WHERE id=?", (body.base_render_id,)
+                "SELECT * FROM gen_render WHERE id=? AND deleted_at IS NULL",
+                (body.base_render_id,),
             ).fetchone()
             if row is None:
                 raise Error("not_found", 404, render=body.base_render_id)
@@ -1089,7 +1094,7 @@ class GenerationService:
                     shot_id=shot_id,
                 )
             return base
-        query = "SELECT * FROM gen_render WHERE shot_id=?"
+        query = "SELECT * FROM gen_render WHERE shot_id=? AND deleted_at IS NULL"
         params: list[Any] = [shot_id]
         if body.type is not None:
             query += " AND type=?"
@@ -1392,7 +1397,8 @@ class GenerationService:
             old_ids = [
                 r["id"]
                 for r in db.execute(
-                    "SELECT id FROM gen_render WHERE shot_id=? AND type=? AND stale=0",
+                    "SELECT id FROM gen_render WHERE shot_id=? AND type=? AND stale=0 "
+                    "AND deleted_at IS NULL",
                     (shot_id, render_type),
                 ).fetchall()
             ]
@@ -1408,7 +1414,8 @@ class GenerationService:
                 video_ids = [
                     r["id"]
                     for r in db.execute(
-                        "SELECT id FROM gen_render WHERE shot_id=? AND type='video' AND stale=0",
+                        "SELECT id FROM gen_render WHERE shot_id=? AND type='video' "
+                        "AND stale=0 AND deleted_at IS NULL",
                         (shot_id,),
                     ).fetchall()
                 ]
@@ -1886,12 +1893,34 @@ class GenerationService:
         user.check(render["series_id"])
         return self._with_file_flags(render)
 
+    def delete_render(
+        self,
+        user: Principal,
+        render_id: str,
+        *,
+        force: bool = False,
+        cascade: bool = False,
+    ) -> dict[str, Any]:
+        self._ready()
+        from .deletion import delete_render_request
+
+        return delete_render_request(
+            self.db,
+            self.rt.settings,
+            user,
+            render_id,
+            force=force,
+            cascade=cascade,
+        )
+
     def list_shot_renders(self, user: Principal, shot_id: str) -> list[dict[str, Any]]:
         self._ready()
         shot = self._shot(shot_id)
         user.check(shot["series_id"])
         with self.db.connect() as db:
             rows = db.execute(
-                "SELECT * FROM gen_render WHERE shot_id=? ORDER BY rowid", (shot_id,)
+                "SELECT * FROM gen_render WHERE shot_id=? AND deleted_at IS NULL "
+                "ORDER BY rowid",
+                (shot_id,),
             ).fetchall()
             return [render_dict(row) for row in rows]

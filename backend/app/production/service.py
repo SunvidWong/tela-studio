@@ -1196,7 +1196,10 @@ def _peek_q0(database, prompt_row: Mapping[str, Any]) -> Any:
 
 
 def _gen_render_row(db: sqlite3.Connection, render_id: str) -> dict[str, Any] | None:
-    row = db.execute("SELECT * FROM gen_render WHERE id=?", (render_id,)).fetchone()
+    row = db.execute(
+        "SELECT * FROM gen_render WHERE id=? AND deleted_at IS NULL",
+        (render_id,),
+    ).fetchone()
     return dict(row) if row is not None else None
 
 
@@ -1205,6 +1208,7 @@ def _latest_reusable_render(
 ) -> dict[str, Any] | None:
     row = db.execute(
         "SELECT * FROM gen_render WHERE shot_id=? AND type=? AND stale=0 "
+        "AND deleted_at IS NULL "
         "ORDER BY rowid DESC LIMIT 1",
         (shot_id, PROMPT_TYPE),
     ).fetchone()

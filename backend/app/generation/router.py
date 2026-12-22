@@ -199,6 +199,19 @@ def get_render(render_id: str, request: Request, user: Reader):
     return _rt(request).service.get_render(user, render_id)
 
 
+@router.delete("/renders/{id}")
+def delete_render(
+    id: str,
+    request: Request,
+    user: ProduceOrAdmin,
+    force: bool = Query(default=False),
+    cascade: bool = Query(default=False),
+):
+    return _rt(request).service.delete_render(
+        user, id, force=force, cascade=cascade
+    )
+
+
 @router.get("/shots/{shot_id}/renders")
 def list_shot_renders(shot_id: str, request: Request, user: Reader):
     return _rt(request).service.list_shot_renders(user, shot_id)

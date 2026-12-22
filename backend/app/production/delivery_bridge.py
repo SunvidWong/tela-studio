@@ -98,7 +98,7 @@ def _completed_render_ids(
         """SELECT r.id, r.shot_id, r.status, r.stale, r.version
            FROM gen_render r JOIN shot s ON s.id = r.shot_id
            WHERE s.episode_id = ? AND r.type = 'video' AND r.status = 'succeeded'
-                 AND COALESCE(r.stale, 0) = 0
+                 AND COALESCE(r.stale, 0) = 0 AND r.deleted_at IS NULL
            ORDER BY COALESCE(s.position, 0), s.rowid, r.rowid""",
         (episode_id,),
     ).fetchall()

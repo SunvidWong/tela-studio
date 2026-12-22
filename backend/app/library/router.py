@@ -13,7 +13,7 @@ from fastapi.security import HTTPBearer
 from ..core import idempotency
 from ..core.auth import Principal, require
 from ..core.errors import Error
-from . import ops, reports, schemas, service
+from . import ops, reports, schemas, service, similarity
 from .models import (
     ASSET_KINDS,
     DEFAULT_UPLOAD_MAX_BYTES,
@@ -203,6 +203,30 @@ def delete_character(request: Request, character_id: str, user: Producer, key: O
         content,
         lambda db: (service.delete_character(db, user, character_id), 200),
     )
+
+
+@router.post("/library/characters/{character_id}/similarity")
+def character_similarity(
+    request: Request,
+    character_id: str,
+    user: Producer,
+    body: schemas.CharacterSimilarityRequest | None = None,
+):
+    """Score this character against other cards (optional external embedding)."""
+
+    payload = body or schemas.CharacterSimilarityRequest()
+    with request.app.state.db.connect() as db:
+        prepared = similarity.prepare_similarity(
+            db,
+            _data_root(request),
+            user,
+            character_id,
+            candidate_ids=payload.candidate_ids,
+            threshold=payload.threshold,
+            mode=payload.mode,
+            include_details=payload.include_details,
+        )
+    return similarity.finish_similarity(prepared)
 
 
 # -- scenes --------------------------------------------------------------

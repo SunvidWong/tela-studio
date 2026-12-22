@@ -1,0 +1,143 @@
+"""Strip metadata from images served to blind reviewers.
+
+Training/ComfyUI PNGs commonly embed a ``tEXt``/``zTXt``/``iTXt`` prompt and
+workflow (including LoRA/candidate names), and JPEGs may carry EXIF/XMP/IPTC
+blocks. Serving the original bytes would leak which side is the candidate.
+This module rewrites the container without touching pixel data:
+
+* PNG: keep only critical/rendering chunks
+  (``IHDR``/``PLTE``/``IDAT``/``IEND``/``tRNS``); drop ``tEXt``/``zTXt``/
+  ``iTXt``/``eXIf`` and trailing bytes.
+* JPEG: drop all ``APPn`` (``0xE0``–``0xEF``, including EXIF/XMP/ICC/IPTC) and
+  ``COM`` segments before the scan; copy entropy-coded scans verbatim.
+* WebP: drop ``EXIF``/``XMP ``/``ICCP`` chunks, clear the corresponding
+  feature bits in ``VP8X``, and copy pixel chunks verbatim.
+
+All functions operate on bytes and raise ``ValueError`` on malformed input; the
+caller fails closed rather than serving unsanitized bytes.
+"""
+
+from __future__ import annotations
+
+import struct
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_KEEP_CHUNKS = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS"})
+JPEG_SOI = b"\xff\xd8"
+JPEG_EOI = b"\xff\xd9"
+
+
+def sanitize_png(data: bytes) -> bytes:
+    if not data.startswith(PNG_SIGNATURE):
+        raise ValueError("not a PNG")
+    position = len(PNG_SIGNATURE)
+    out = bytearray(PNG_SIGNATURE)
+    saw_ihdr = False
+    saw_iend = False
+    while position + 8 <= len(data):
+        length = int.from_bytes(data[position : position + 4], "big")
+        chunk_type = data[position + 4 : position + 8]
+        chunk_end = position + 12 + length
+        if length < 0 or chunk_end > len(data):
+            raise ValueError("truncated PNG chunk")
+        if chunk_type in PNG_KEEP_CHUNKS:
+            out.extend(data[position:chunk_end])
+        if chunk_type == b"IHDR":
+            if saw_ihdr:
+                raise ValueError("duplicate PNG IHDR")
+            saw_ihdr = True
+        elif chunk_type == b"IEND":
+            saw_iend = True
+            position = chunk_end
+            break
+        position = chunk_end
+    if not saw_ihdr or not saw_iend:
+        raise ValueError("incomplete PNG")
+    return bytes(out)
+
+
+def sanitize_jpeg(data: bytes) -> bytes:
+    if not data.startswith(JPEG_SOI):
+        raise ValueError("not a JPEG")
+    out = bytearray(JPEG_SOI)
+    position = 2
+    while position < len(data):
+        if data[position] != 0xFF:
+            raise ValueError("invalid JPEG marker")
+        while position < len(data) and data[position] == 0xFF:
+            position += 1
+        if position >= len(data):
+            raise ValueError("truncated JPEG marker")
+        marker = data[position]
+        position += 1
+        if marker == 0xD9:
+            out.extend(b"\xff\xd9")
+            return bytes(out)
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            out.extend(bytes([0xFF, marker]))
+            continue
+        if position + 2 > len(data):
+            raise ValueError("truncated JPEG segment")
+        length = int.from_bytes(data[position : position + 2], "big")
+        if length < 2 or position + length > len(data):
+            raise ValueError("invalid JPEG segment length")
+        segment = data[position : position + length]
+        if marker == 0xDA:  # start of scan: copy scan data through EOI verbatim
+            out.extend(b"\xff\xda")
+            out.extend(segment)
+            rest = data[position + length :]
+            eoi = rest.rfind(JPEG_EOI)
+            if eoi < 0:
+                raise ValueError("JPEG scan missing EOI")
+            out.extend(rest[: eoi + 2])
+            return bytes(out)
+        # Drop all APPn (EXIF/XMP/ICC/IPTC/JFIF) and COM metadata segments.
+        if not (0xE0 <= marker <= 0xEF or marker == 0xFE):
+            out.extend(bytes([0xFF, marker]))
+            out.extend(segment)
+        position += length
+    raise ValueError("incomplete JPEG")
+
+
+def sanitize_webp(data: bytes) -> bytes:
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        raise ValueError("not a WebP")
+    position = 12
+    chunks: list[tuple[bytes, bytes]] = []
+    while position + 8 <= len(data):
+        fourcc = data[position : position + 4]
+        size = int.from_bytes(data[position + 4 : position + 8], "little")
+        start = position + 8
+        end = start + size
+        if end > len(data):
+            raise ValueError("truncated WebP chunk")
+        payload = data[start:end]
+        position = end + (size & 1)
+        if fourcc in (b"EXIF", b"XMP ", b"ICCP"):
+            continue
+        if fourcc == b"VP8X" and len(payload) >= 1:
+            # Clear ICC (0x20), EXIF (0x08) and XMP (0x04) feature flags.
+            flags = payload[0] & ~0x2C
+            payload = bytes([flags]) + payload[1:]
+        chunks.append((fourcc, payload))
+    if not any(fourcc in (b"VP8 ", b"VP8L") for fourcc, _ in chunks):
+        raise ValueError("WebP has no pixel chunk")
+    body = bytearray(b"WEBP")
+    for fourcc, payload in chunks:
+        body.extend(fourcc)
+        body.extend(struct.pack("<I", len(payload)))
+        body.extend(payload)
+        if len(payload) & 1:
+            body.append(0)
+    return b"RIFF" + struct.pack("<I", len(body)) + bytes(body)
+
+
+def sanitize_image_bytes(data: bytes, suffix: str) -> bytes:
+    suffix = suffix.lower()
+    if suffix == ".png":
+        return sanitize_png(data)
+    if suffix in (".jpg", ".jpeg"):
+        return sanitize_jpeg(data)
+    if suffix == ".webp":
+        return sanitize_webp(data)
+    raise ValueError(f"unsupported image suffix: {suffix}")

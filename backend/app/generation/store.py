@@ -73,7 +73,9 @@ SCHEMA = (
         error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        finished_at TEXT
+        finished_at TEXT,
+        deleted_at TEXT,
+        deleted_by TEXT
     )""",
     "CREATE INDEX IF NOT EXISTS gen_render_shot_idx ON gen_render(shot_id, type, version)",
     """CREATE TABLE IF NOT EXISTS gen_model_route (
@@ -120,6 +122,24 @@ def init_schema(database: Database) -> None:
             db.execute("ALTER TABLE gen_render ADD COLUMN observed_preset TEXT")
         if "observed_lora_json" not in columns:
             db.execute("ALTER TABLE gen_render ADD COLUMN observed_lora_json TEXT")
+        if "deleted_at" not in columns:
+            db.execute("ALTER TABLE gen_render ADD COLUMN deleted_at TEXT")
+        if "deleted_by" not in columns:
+            db.execute("ALTER TABLE gen_render ADD COLUMN deleted_by TEXT")
+        core_tables = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='render'"
+            ).fetchall()
+        }
+        if "render" in core_tables:
+            core_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(render)").fetchall()
+            }
+            if "deleted_at" not in core_columns:
+                db.execute("ALTER TABLE render ADD COLUMN deleted_at TEXT")
+            if "deleted_by" not in core_columns:
+                db.execute("ALTER TABLE render ADD COLUMN deleted_by TEXT")
 
 
 def iso_ts(ts: float | None) -> str | None:

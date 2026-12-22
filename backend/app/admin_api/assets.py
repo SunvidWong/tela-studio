@@ -388,6 +388,27 @@ def _voice_record(db, data_root: Path, row) -> dict:
     )
 
 
+def _row_deleted(row) -> bool:
+    data = dict(row)
+    if data.get("deleted_at"):
+        return True
+    return str(data.get("status") or "").strip().lower() == "deleted"
+
+
+def _live_rows(db, table: str):
+    columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+    query = f"SELECT * FROM {table}"
+    clauses: list[str] = []
+    if "deleted_at" in columns:
+        clauses.append("deleted_at IS NULL")
+    if "status" in columns:
+        clauses.append("COALESCE(status,'')<>'deleted'")
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+    query += " ORDER BY id"
+    return db.execute(query).fetchall()
+
+
 def _collect_records(db, data_root: Path) -> list[dict]:
     records: list[dict] = []
     seen: set[str] = set()
@@ -404,7 +425,7 @@ def _collect_records(db, data_root: Path) -> list[dict]:
             records.append(record)
 
     if table_exists(db, "delivery_artifact"):
-        for row in db.execute("SELECT * FROM delivery_artifact ORDER BY id"):
+        for row in _live_rows(db, "delivery_artifact"):
             record = _artifact_record(db, data_root, row, series_cache)
             asset_id = str(record["view"]["id"])
             if asset_id in seen:
@@ -413,7 +434,7 @@ def _collect_records(db, data_root: Path) -> list[dict]:
             records.append(record)
 
     if table_exists(db, "gen_render"):
-        for row in db.execute("SELECT * FROM gen_render ORDER BY id"):
+        for row in _live_rows(db, "gen_render"):
             record = _render_record(
                 db,
                 data_root,
@@ -429,7 +450,7 @@ def _collect_records(db, data_root: Path) -> list[dict]:
             records.append(record)
 
     if table_exists(db, "render"):
-        for row in db.execute("SELECT * FROM render ORDER BY id"):
+        for row in _live_rows(db, "render"):
             asset_id = str(dict(row).get("id"))
             if asset_id in seen:
                 continue
@@ -475,11 +496,13 @@ def _load_record(db, data_root: Path, asset_id: str) -> dict | None:
         row = db.execute(
             "SELECT * FROM delivery_artifact WHERE id=?", (asset_id,)
         ).fetchone()
-        if row is not None:
+        if row is not None and not _row_deleted(row):
             return _artifact_record(db, data_root, row, series_cache)
+        if row is not None:
+            return None
     if table_exists(db, "gen_render"):
         row = db.execute("SELECT * FROM gen_render WHERE id=?", (asset_id,)).fetchone()
-        if row is not None:
+        if row is not None and not _row_deleted(row):
             return _render_record(
                 db,
                 data_root,
@@ -488,9 +511,11 @@ def _load_record(db, data_root: Path, asset_id: str) -> dict | None:
                 from_gen=True,
                 episode_cache=episode_cache,
             )
+        if row is not None:
+            return None
     if table_exists(db, "render"):
         row = db.execute("SELECT * FROM render WHERE id=?", (asset_id,)).fetchone()
-        if row is not None:
+        if row is not None and not _row_deleted(row):
             return _render_record(
                 db,
                 data_root,
@@ -499,6 +524,8 @@ def _load_record(db, data_root: Path, asset_id: str) -> dict | None:
                 from_gen=False,
                 episode_cache=episode_cache,
             )
+        if row is not None:
+            return None
     if table_exists(db, "voice_profile"):
         row = db.execute(
             "SELECT * FROM voice_profile WHERE id=?", (asset_id,)

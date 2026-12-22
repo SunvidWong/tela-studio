@@ -331,9 +331,17 @@ def _delivery_summary(
     receipts: list[dict[str, Any]] = []
     if "delivery_artifact" in tables:
         try:
+            artifact_columns = {
+                row[1] for row in db.execute("PRAGMA table_info(delivery_artifact)")
+            }
+            live_clause = (
+                " AND deleted_at IS NULL" if "deleted_at" in artifact_columns else ""
+            )
             rows = db.execute(
                 """SELECT id, cut_id, cut_version, kind, version, sha256, size_bytes, created_at
-                   FROM delivery_artifact WHERE episode_id = ?
+                   FROM delivery_artifact WHERE episode_id = ?"""
+                + live_clause
+                + """
                    ORDER BY created_at DESC, id DESC LIMIT 100""",
                 (episode_id,),
             ).fetchall()

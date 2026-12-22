@@ -210,11 +210,11 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 
 | 頁面／區塊 | 後端缺少的端點（目前 integration branch） |
 | --- | --- |
-| 資產庫 `LiveAssetsPage`（W4 後仍待接） | 角色卡／場景卡 CRUD、模型註冊（checkpoint／LoRA）、Library 上傳／列表／詳情／blob 預覽／license 驗證／軟刪除與 purge 已 live；仍缺：參考圖內容端點（目前只顯示 metadata／路徑）、角色 embedding 相似度（P1）、tela `quantize --lora` 烘焙端點（僅 training fake baker）、模型「設為預設」欄位／端點、章節／分類等擴充欄位 |
-| 剪輯時間線部分區塊 | `license_status` 確認已可用 `POST /library/assets/{id}/license`（在資產庫操作；時間線頁尚未整合快捷動作）、artifact 刪除、cut 片段縮圖／影片播放器（cut 只帶 `render_id`，要播放請到集數詳情查 render）、Resolve Bridge 觸發按鈕／回執檢視 UI（後端 `POST /episodes/{ep}/resolve-bridge` 已實作，見 `docs/RESOLVE_BRIDGE_AND_WEBHOOK.md`） |
+| 資產庫 `LiveAssetsPage`（W4 後仍待接） | 角色卡／場景卡 CRUD、模型註冊（checkpoint／LoRA）、Library 上傳／列表／詳情／blob 預覽／license 驗證／軟刪除與 purge 已 live；仍缺：參考圖內容端點（目前只顯示 metadata／路徑）、角色相似度 UI（後端 `POST /library/characters/{id}/similarity` 已提供，支援外部 command/HTTP 或本地特徵 baseline）、tela `quantize --lora` 烘焙端點（僅 training fake baker）、模型「設為預設」欄位／端點、章節／分類等擴充欄位 |
+| 剪輯時間線部分區塊 | `license_status` 確認已可用 `POST /library/assets/{id}/license`（在資產庫操作；時間線頁尚未整合快捷動作）、artifact 刪除按鈕（後端 `DELETE /artifacts/{id}` 已提供，含 receipt guard／admin force）、cut 片段縮圖／影片播放器（cut 只帶 `render_id`，要播放請到集數詳情查 render）、Resolve Bridge 觸發按鈕／回執檢視 UI（後端 `POST /episodes/{ep}/resolve-bridge` 已實作，見 `docs/RESOLVE_BRIDGE_AND_WEBHOOK.md`） |
 | 音樂與音效部分區塊 | 真實 ACE-Step 1.5／線上供應商 adapter（**預設** fake-ace-step／fake-sfx-step＋placeholder JSON；W5 後端可配置 `http`／`command` adapter，但實際模型／服務未安裝未真跑）、音檔上傳、音樂庫標籤編輯、`license_status` 確認、loop／fade 與多候選（一次生成 2–4 首）、音訊試聽串流 |
 | 配音與聲音部分區塊 | 真實 Qwen3-TTS／VoxCPM2／線上 TTS／Dubbing provider（**預設** fake adapters；W5 可配置 `http`／`command`，實際模型未安裝未真跑）、聲音卡 PATCH／同意 metadata 更新已 live；仍缺：同意文件上傳與 hash 自動計算、撤回單一同意紀錄、多語言翻譯配音、單句重跑、回聽 QA、`POST /audio/lipsync`（P1，501 planned） |
-| 訓練 Skill 工坊部分區塊 | 真實 trainer（miles-diffusion／ai-toolkit／musubi／Unsloth）與 GPU 配置、caption 編輯／item 編輯刪除、A/B 盲審提交端點、tela 升版回歸標記；Skill metadata PATCH 已 live；trainer／evaluator／baker **預設** fake adapters（`result.simulated=true`、placeholder checkpoint、`fake_tela_quantize`）；W5 可配置 `TELA_TRAINING_ADAPTER=command`，但未安裝模型／未真跑 |
+| 訓練 Skill 工坊部分區塊 | 真實 trainer（miles-diffusion／ai-toolkit／musubi／Unsloth）與 GPU 配置、caption 編輯／item 編輯刪除、A/B 盲審 UI（後端 `/training/blind-reviews*` session／next／vote／aggregate 端點已提供，見 `docs/TRAINING_QUALITY_EVAL.md` §1.4）、tela 升版回歸標記；Skill metadata PATCH 已 live；trainer／evaluator／baker **預設** fake adapters（`result.simulated=true`、placeholder checkpoint、`fake_tela_quantize`）；W5 可配置 `TELA_TRAINING_ADAPTER=command`，但未安裝模型／未真跑 |
 | 總覽／設定部分區塊 | 磁碟用量、C: 掃描 baseline 摘要（status=unknown 不偽造）、備份摘要（none）、gpu_lease 列表、**GPU 即時指標（GET /system/gpu）**、`GET /system/principal`、admin-only C: 掃描／備份／還原驗證觸發按鈕（`POST /system/c-scan:run`／`POST /system/backups:run`）與 `GET /system/ops/runs` 回執面板已 live（非 admin 隱藏）；仍缺：GPU 租約申請／釋放 UI（後端 `POST/DELETE /gpu/leases*` 已提供）、Webhook 訂閱管理 UI（後端 `/webhooks*` 已提供）、每日報表 UI（後端 `/system/reports/daily*` 已提供）、路徑 ACL 探測、審核規則模板、C: 守衛開關寫入端點；`GET /approvals`、`GET /api-keys`、`GET /agents/connections`、`GET /audit/events`、`GET /assets` 已接 |
 | 系列部分區塊 | 集數 10 階段逐階段狀態（`EpisodeSummary` 只回 `status`／`current_script_version`）、磁碟用量、批次排產 |
 | 集數詳情部分區塊 | 首幀圖片上傳／換首幀、asset 縮圖、播放器串流；cut／tracks 操作已移到剪輯時間線頁 |
@@ -226,7 +226,7 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 
 ### W4 仍為 mock／缺後端清單（live 模式明確標示，不偽造）
 
-- **仍 mock／缺後端**：Webhook 訂閱管理 UI（後端 `GET/POST/PATCH/DELETE /webhooks*` 已實作）、每日報表 UI（後端 `GET/POST /system/reports/daily*` 已實作）、GPU 租約申請／釋放 UI（後端 `POST/DELETE /gpu/leases*` 已實作）、MCP server 狀態查詢端點與 OpenAPI 摘要 API（MCP 為獨立程序，非 FastAPI 路由）、多語言翻譯配音與時間重排、A/B 盲審提交端點、Resolve Bridge UI（後端 `POST /episodes/{ep}/resolve-bridge` 已實作）、真實 trainer／evaluator／baker 與真實 TTS／音樂 adapters（**預設 fake；W5 可配置 http／command 但模型未安裝未真跑**）、線上音樂／TTS 供應商、同意文件上傳與內容端點（僅 metadata）、參考圖內容端點、角色 embedding 相似度（P1）、artifact／render 刪除、C: 掃描告警歷史、`POST /providers`／金鑰管理／預算調整、多卡 GPU 等（`GET /system/gpu` 已 live；C: 掃描／備份觸發按鈕與 ops 回執面板本 PR 已接，admin-only 顯示）。
+- **仍 mock／缺後端**：Webhook 訂閱管理 UI（後端 `GET/POST/PATCH/DELETE /webhooks*` 已實作）、每日報表 UI（後端 `GET/POST /system/reports/daily*` 已實作）、GPU 租約申請／釋放 UI（後端 `POST/DELETE /gpu/leases*` 已實作）、MCP server 狀態查詢端點與 OpenAPI 摘要 API（MCP 為獨立程序，非 FastAPI 路由）、多語言翻譯配音與時間重排、A/B 盲審 UI（後端 `/training/blind-reviews*` 已提供）、Resolve Bridge UI（後端 `POST /episodes/{ep}/resolve-bridge` 已實作）、真實 trainer／evaluator／baker 與真實 TTS／音樂 adapters（**預設 fake；W5 可配置 http／command 但模型未安裝未真跑**）、線上音樂／TTS 供應商、同意文件上傳與內容端點（僅 metadata）、參考圖內容端點、角色相似度 UI（後端 `POST /library/characters/{id}/similarity` 已提供）、artifact／render 刪除 UI（後端端點已提供）、C: 掃描告警歷史、`POST /providers`／金鑰管理／預算調整、多卡 GPU 等（`GET /system/gpu` 已 live；C: 掃描／備份觸發按鈕與 ops 回執面板本 PR 已接，admin-only 顯示）。
 - **已移除的 mock**：總覽與設定頁的假磁碟數字、假 C: 掃描結果、假 GPU 使用率／租約、假備份狀態；資產庫的 mock 角色卡／場景卡／檢查點展示（live 模式改由 `/library/*` 真實端點載入，無資料即空狀態）；`Still mock` 區塊只剩純規劃文字（路徑規劃表、C: 守衛開關、音訊政策、審核規則、授權資訊）。
 
 ## 後端 admin_api 對照與限制（原 W4 UI 記錄；一致性項目已於後端 W4 Consistency 修正）
@@ -240,7 +240,7 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 - **Audit 查詢限制**：`GET /audit/events` 只有 `after` 往前游標（無 before），`type` 以 `type = ? OR type LIKE ?` 前綴比對（`_`／`%` 仍具 LIKE 語意），`actor` 由 payload 多個鍵推導；`payload` 已由後端 scrub（secret-looking key、`Bearer ...`、`tela_...` 等 redacted）。
 - **`GET /assets` 範圍與安全**：只聚合 `audio_asset`／`delivery_artifact`／`gen_render`／`render`／`voice_profile`，不含角色卡／場景卡／檢查點／training skill；`kind` 篩選是對 `kind`／`type`／`artifact_kind` 做 lower-case 精確比對；`thumb` 對非圖片資產回 200 SVG placeholder；`content` 無安全檔時回 404；metadata 去敏且路徑限制在 `data_root`；沒有上傳／刪除端點。
 - **MCP server**：`backend/app/mcp_server/` 是獨立程序（stdio／Streamable HTTP），FastAPI `main.py` 未掛 `/mcp` 狀態路由；本頁 MCP 狀態／7 工具清單為靜態說明。
-- **仍未接的端點（本 PR 更新）**：artifact／render 刪除、Webhook 訂閱管理 UI、每日報表 UI、GPU 租約申請／釋放 UI、MCP 狀態、C: 掃描告警歷史等；已接上的 Skill PATCH、聲音卡 PATCH／consent、license 驗證、角色／場景卡 CRUD、模型註冊、Library 上傳與資產、磁碟／C: 掃描 baseline／備份／gpu_lease／GPU 即時指標（`GET /system/gpu`）**／`GET /system/principal`／admin C: 掃描與備份觸發按鈕／ops 回執面板**見上節。
+- **仍未接的端點（本 PR 更新）**：Webhook 訂閱管理 UI、每日報表 UI、GPU 租約申請／釋放 UI、MCP 狀態、C: 掃描告警歷史等；artifact／render 刪除、A/B 盲審 session、角色相似度後端端點已提供（`DELETE /artifacts/{id}`、`DELETE /renders/{id}`、`/training/blind-reviews*`、`POST /library/characters/{id}/similarity`）但 UI 尚未接；已接上的 Skill PATCH、聲音卡 PATCH／consent、license 驗證、角色／場景卡 CRUD、模型註冊、Library 上傳與資產、磁碟／C: 掃描 baseline／備份／gpu_lease／GPU 即時指標（`GET /system/gpu`）**／`GET /system/principal`／admin C: 掃描與備份觸發按鈕／ops 回執面板**見上節。
 
 ## W4 後端 library／voice／skill／ops 對照與發現的限制（未改 backend）
 

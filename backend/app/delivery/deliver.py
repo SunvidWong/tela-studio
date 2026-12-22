@@ -116,7 +116,8 @@ def _load_text(path: str | None) -> str | None:
 def _cut_subtitle_artifacts(db, cut_id: str, cut_version: int):
     rows = db.execute(
         """SELECT * FROM delivery_artifact
-           WHERE kind IN ('srt','ass') ORDER BY version DESC, rowid DESC"""
+           WHERE kind IN ('srt','ass') AND deleted_at IS NULL
+           ORDER BY version DESC, rowid DESC"""
     ).fetchall()
     found: dict[str, dict[str, Any]] = {}
     for row in rows:

@@ -328,6 +328,8 @@ def artifact_row_to_dict(row) -> dict[str, Any]:
         "metadata": metadata,
         "created_by": col(row, "created_by"),
         "created_at": col(row, "created_at"),
+        "deleted_at": col(row, "deleted_at"),
+        "deleted_by": col(row, "deleted_by"),
     }
 
 
@@ -384,14 +386,25 @@ def get_artifact_row(db, episode_id: str, artifact_id: str):
         "SELECT * FROM delivery_artifact WHERE id=? AND episode_id=?",
         (artifact_id, episode_id),
     ).fetchone()
-    if not row:
+    if not row or col(row, "deleted_at") is not None:
         raise Error("not_found", 404, artifact_id=artifact_id)
     return row
 
 
-def list_artifact_rows(db, episode_id: str, *, kinds: Iterable[str] | None = None):
+def list_artifact_rows(
+    db,
+    episode_id: str,
+    *,
+    kinds: Iterable[str] | None = None,
+    include_deleted: bool = False,
+):
     query = "SELECT * FROM delivery_artifact WHERE episode_id=?"
     params: list[Any] = [episode_id]
+    live_columns = {
+        row[1] for row in db.execute("PRAGMA table_info(delivery_artifact)")
+    }
+    if not include_deleted and "deleted_at" in live_columns:
+        query += " AND deleted_at IS NULL"
     if kinds is not None:
         kinds = list(kinds)
         if kinds:
@@ -402,7 +415,7 @@ def list_artifact_rows(db, episode_id: str, *, kinds: Iterable[str] | None = Non
 
 
 def next_artifact_version(db, episode_id: str, kinds: Iterable[str]) -> int:
-    rows = list_artifact_rows(db, episode_id, kinds=kinds)
+    rows = list_artifact_rows(db, episode_id, kinds=kinds, include_deleted=True)
     versions = [int(row["version"] or 0) for row in rows]
     return (max(versions) if versions else 0) + 1
 

@@ -24,6 +24,7 @@ from .cuts import (
     patch_cut,
     patch_tracks,
 )
+from .deletion import delete_artifact_request
 from .deliver import deliver_episode
 from .dialogue import run_dialogue_check
 from .ffmpeg_runner import resolve_runner
@@ -111,6 +112,7 @@ Producer = Annotated[object, Depends(require("produce"))]
 Admin = Annotated[object, Depends(require("admin"))]
 ProduceOrReview = Annotated[object, Depends(require_any("produce", "review"))]
 ReadOrProduce = Annotated[object, Depends(require_any("read", "produce"))]
+DeleteUser = Annotated[object, Depends(require_any("produce", "admin"))]
 OptionalKey = Annotated[str | None, Header(alias="Idempotency-Key", max_length=256)]
 
 
@@ -1086,6 +1088,48 @@ def artifact_metadata_route(request: Request, ep: str, artifact_id: str, user: R
         item["url"] = artifact_url(ep, item["id"])
         item["download_url"] = item["url"]
         return item
+
+
+@router.delete("/artifacts/{id}")
+def delete_artifact_route(
+    request: Request,
+    id: str,
+    user: DeleteUser,
+    cascade: bool = Query(False),
+    force: bool = Query(False),
+):
+    database = _db(request)
+    return delete_artifact_request(
+        database,
+        _settings(request),
+        user,
+        id,
+        cascade=cascade,
+        force=force,
+    )
+
+
+@router.delete("/episodes/{ep}/artifacts/{artifact_id}")
+def delete_episode_artifact_route(
+    request: Request,
+    ep: str,
+    artifact_id: str,
+    user: DeleteUser,
+    cascade: bool = Query(False),
+    force: bool = Query(False),
+):
+    database = _db(request)
+    with database.connect() as db:
+        episode_row(db, ep, user)
+    return delete_artifact_request(
+        database,
+        _settings(request),
+        user,
+        artifact_id,
+        cascade=cascade,
+        force=force,
+        expected_episode_id=ep,
+    )
 
 
 @router.get("/episodes/{ep}/artifacts/{artifact_id}/embedded-metadata")

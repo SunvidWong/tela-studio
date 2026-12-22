@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import Response
 
-from ..core.auth import Principal
+from ..core.auth import Principal, require
 from ..core.errors import Error
-from . import datasets, jobs, skills
+from . import blind_reviews, datasets, jobs, skills
 from .common import OptionalKey, ensure_ready, require_any, run_write
 from .schemas import (
     BakeRequest,
+    BlindReviewCreate,
+    BlindReviewVoteIn,
     DatasetCreate,
     DatasetItemCreate,
     EvalRequest,
@@ -34,6 +38,7 @@ router = APIRouter(prefix="/api/v1", dependencies=[Depends(ensure_ready)])
 Reader = Annotated[Principal, Depends(require_any("read", "train", "admin"))]
 Trainer = Annotated[Principal, Depends(require_any("train", "admin"))]
 EvalUser = Annotated[Principal, Depends(require_any("train", "review", "admin"))]
+BlindReviewer = Annotated[Principal, Depends(require("review"))]
 
 
 def _content(request: Request, body) -> list:
@@ -172,6 +177,123 @@ def get_training_job(request: Request, job_id: str, user: Reader):
 def list_checkpoints(request: Request, job_id: str, user: Reader):
     with request.app.state.db.connect() as db:
         return jobs.checkpoints(db, user, job_id)
+
+
+# -- A/B blind review sessions ------------------------------------------
+@router.post("/training/blind-reviews", status_code=201)
+def create_blind_review(
+    request: Request,
+    user: Trainer,
+    body: BlindReviewCreate,
+    key: OptionalKey = None,
+):
+    content = _content(request, body)
+    data_root = Path(request.app.state.settings.data_root)
+    return run_write(
+        request,
+        user,
+        key,
+        content,
+        lambda db: (
+            blind_reviews.create_session(db, user, body, data_root),
+            201,
+        ),
+    )
+
+
+@router.get("/training/blind-reviews/{session_id}")
+def get_blind_review(request: Request, session_id: str, user: Trainer):
+    with request.app.state.db.connect() as db:
+        return blind_reviews.get_session(db, user, session_id)
+
+
+@router.post("/training/blind-reviews/{session_id}/next")
+def next_blind_review_item(request: Request, session_id: str, user: BlindReviewer):
+    with request.app.state.db.connect() as db:
+        return blind_reviews.next_item(db, user, session_id)
+
+
+@router.get(
+    "/training/blind-reviews/{session_id}/items/{item_id}/image/{side}"
+)
+def blind_review_item_image(
+    request: Request,
+    session_id: str,
+    item_id: str,
+    side: str,
+    user: BlindReviewer,
+):
+    with request.app.state.db.connect() as db:
+        content, media_type = blind_reviews.item_image_content(
+            db,
+            user,
+            session_id,
+            item_id,
+            side,
+            Path(request.app.state.settings.data_root),
+        )
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.post("/training/blind-reviews/{session_id}/votes")
+def submit_blind_review_vote(
+    request: Request,
+    session_id: str,
+    user: BlindReviewer,
+    body: BlindReviewVoteIn,
+    key: OptionalKey = None,
+):
+    content = _content(request, body)
+    return run_write(
+        request,
+        user,
+        key,
+        content,
+        lambda db: (
+            blind_reviews.submit_vote(db, user, session_id, body),
+            200,
+        ),
+    )
+
+
+@router.post("/training/blind-reviews/{session_id}/close")
+def close_blind_review(
+    request: Request,
+    session_id: str,
+    user: Trainer,
+    key: OptionalKey = None,
+):
+    content = [request.method, request.url.path, None]
+    return run_write(
+        request,
+        user,
+        key,
+        content,
+        lambda db: (blind_reviews.close_session(db, user, session_id), 200),
+    )
+
+
+@router.get("/training/blind-reviews/{session_id}/aggregate")
+def aggregate_blind_review(
+    request: Request,
+    session_id: str,
+    user: Trainer,
+    include_unblinded: bool = Query(default=False),
+):
+    with request.app.state.db.connect() as db:
+        return blind_reviews.aggregate_session(
+            db,
+            user,
+            session_id,
+            include_unblinded=include_unblinded,
+        )
 
 
 @router.post("/training/jobs/{job_id}/cancel")

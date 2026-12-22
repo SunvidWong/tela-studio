@@ -529,20 +529,190 @@ def test_fcpxml_export_native_cross_dissolve_transitions(dclient):
     assert cached_body["export_layout"] == "fcpxml_transitions"
     assert cached_body["validation"]["passed"] is True
 
-    # EDL keeps the truthful approximate hard-cut 1x fallback (no dissolve export).
+    # EDL exports CMX 3600 DISSOLVE events using the same overlapping layout.
     edl = dclient.get(
         f"{BASE}/episodes/{EP}/resolve-export", params={"format": "edl"}
     )
     assert edl.status_code == 200, edl.text
     edl_body = edl.json()
-    assert edl_body["export_layout"] == "approximate_hard_cut_1x"
-    assert edl_body["effects_not_exported"] == ["transitions"]
-    assert edl_body["timeline"]["total_frames"] == 144
-    assert "transitions" in edl_body["warning"]
+    assert edl_body["export_layout"] == "edl_dissolves"
+    assert edl_body["effects_not_exported"] == []
+    assert edl_body["warning"] is None
+    assert edl_body["timeline"]["total_frames"] == 126
+    assert "126" in edl_body["content"].splitlines()[6]
     assert edl_body["validation"]["passed"] is True
+    edl_export = edl_body["transition_export"]
+    assert edl_export["mode"] == "edl_dissolve"
+    assert edl_export["video_transitions_exported"] is True
+    assert edl_export["edl_dissolve_exported"] is True
+    assert edl_export["nle_import_verified"] is False
+    assert edl_export["nle_import_verified_with"] is None
+    assert len(edl_export["mappings"]) == 2
+    assert {item["mapping"] for item in edl_export["mappings"]} == {
+        "cmx3600_dissolve"
+    }
+    events = re.findall(r"^\d{3}.*$", edl_body["content"], re.MULTILINE)
+    # Standard CMX 3600 two-line dissolves: zero-length C from line + D NNN to line.
+    assert len(events) == 5
+    assert events[0].split()[:4] == ["001", "AX", "V", "C"]
+    assert events[1].split()[:8] == [
+        "002",
+        "AX",
+        "V",
+        "C",
+        "00:00:01:12",
+        "00:00:01:12",
+        "00:00:01:12",
+        "00:00:01:12",
+    ]
+    assert events[2].split()[:6] == [
+        "002",
+        "AX",
+        "V",
+        "D",
+        "012",
+        "00:00:00:00",
+    ]
+    assert events[3].split()[:8] == [
+        "003",
+        "AX",
+        "V",
+        "C",
+        "00:00:01:18",
+        "00:00:01:18",
+        "00:00:03:06",
+        "00:00:03:06",
+    ]
+    assert events[4].split()[:5] == ["003", "AX", "V", "D", "006"]
+    assert edl_body["content"].count("* FROM CLIP NAME:") == 3
+    assert edl_body["content"].count("* TO CLIP NAME:") == 2
+    assert "* TO CLIP NAME: r2" in edl_body["content"]
+    assert "* TO CLIP NAME: r3" in edl_body["content"]
+    assert edl_body["content"].count("* EFFECT NAME:") == 2
+    edl_checks = {
+        check["name"]: check["passed"] for check in edl_body["validation"]["checks"]
+    }
+    assert edl_checks["dissolve_events_match"] is True
+    assert edl_checks["dissolve_effect_names_match"] is True
+    assert edl_checks["record_timecodes_continuous"] is True
+    assert edl_checks["event_line_count_matches"] is True
+    assert edl_checks["event_structure_valid"] is True
+    edl_cached = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "edl"}
+    ).json()
+    assert edl_cached["cached"] is True
+    assert edl_cached["validation"]["passed"] is True
 
 
-def test_fcpxml_export_falls_back_for_unsupported_transition_types(dclient):
+def test_fcpxml_maps_fadeblack_fadewhite_wipe_and_slide_to_builtin_transitions(dclient):
+    for rid in ("r1", "r2", "r3", "r4", "r5"):
+        seed_render(dclient, rid, path=make_file(dclient, f"clips/{rid}.mp4", f"{rid}-bytes"))
+    create_approved_cut(
+        dclient,
+        ("r1", "r2", "r3", "r4", "r5"),
+        tracks=[],
+        clips=[
+            {"render_id": rid, "total_frames": 48}
+            for rid in ("r1", "r2", "r3", "r4", "r5")
+        ],
+        transitions=[
+            {"type": "fadeblack", "duration_frames": 12},
+            {"type": "fadewhite", "duration_frames": 10},
+            {"type": "wipeleft", "duration_frames": 8},
+            {"type": "slideleft", "duration_frames": 6},
+        ],
+    )
+    response = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "fcpxml"}
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["export_layout"] == "fcpxml_transitions"
+    assert body["effects_not_exported"] == []
+    assert body["timeline"]["total_frames"] == 240 - 36
+    transition_export = body["transition_export"]
+    assert transition_export["mode"] == "fcpxml_transition"
+    assert transition_export["video_transitions_exported"] is True
+    # Only Cross Dissolve is verified in Resolve; mixed exports are not
+    # reported as fully verified.
+    assert transition_export["nle_import_verified"] is False
+    assert transition_export["nle_import_verified_with"] is None
+    assert transition_export["nle_import_verified_effects"] == []
+    assert set(transition_export["nle_unverified_effects"]) == {
+        "Fade To Color",
+        "Wipe",
+        "Slide",
+    }
+    assert transition_export["count"] == 4
+    assert transition_export["unsupported_types"] == []
+    mappings = {item["type"]: item for item in transition_export["mappings"]}
+    assert set(mappings) == {"fadeblack", "fadewhite", "wipeleft", "slideleft"}
+    assert mappings["fadeblack"]["effect_name"] == "Fade To Color"
+    assert mappings["fadeblack"]["effect_uid"] == "FxPlug:F779C565-486D-4633-8035-0374B4DB8F5C"
+    assert mappings["fadeblack"]["mapping"] == "closest_builtin"
+    assert mappings["fadeblack"]["verified_in_nle"] is False
+    assert mappings["fadewhite"]["effect_name"] == "Fade To Color"
+    assert mappings["wipeleft"]["effect_name"] == "Wipe"
+    assert mappings["wipeleft"]["effect_uid"] == "FxPlug:857E2FBA-98DB-411B-A88C-CE6ABC1F65D8"
+    assert mappings["slideleft"]["effect_name"] == "Slide"
+    assert mappings["slideleft"]["effect_uid"] == "FxPlug:6AAB0D54-FCD8-4EBD-A62D-D352A5ED1648"
+    transitions = body["timeline"]["transitions"]
+    assert [item["effect_name"] for item in transitions] == [
+        "Fade To Color",
+        "Fade To Color",
+        "Wipe",
+        "Slide",
+    ]
+    root = ET.fromstring(body["content"])
+    effects = root.findall("./resources/effect")
+    # fadeblack and fadewhite share the same Fade To Color effect resource.
+    assert [(effect.get("name"), effect.get("uid")) for effect in effects] == [
+        ("Fade To Color", "FxPlug:F779C565-486D-4633-8035-0374B4DB8F5C"),
+        ("Wipe", "FxPlug:857E2FBA-98DB-411B-A88C-CE6ABC1F65D8"),
+        ("Slide", "FxPlug:6AAB0D54-FCD8-4EBD-A62D-D352A5ED1648"),
+    ]
+    xml_transitions = root.findall(".//transition")
+    assert [item.get("name") for item in xml_transitions] == [
+        "Fade To Color",
+        "Fade To Color",
+        "Wipe",
+        "Slide",
+    ]
+    refs = [item.find("filter-video").get("ref") for item in xml_transitions]
+    assert refs[0] == refs[1] and refs[2] != refs[0] and refs[3] != refs[0]
+    assert body["validation"]["passed"] is True
+    checks = {check["name"]: check["passed"] for check in body["validation"]["checks"]}
+    assert checks["transition_effect_uids_match"] is True
+
+
+def test_fcpxml_mixed_cross_dissolve_and_builtin_reports_partial_verification(dclient):
+    for rid in ("r1", "r2", "r3"):
+        seed_render(dclient, rid, path=make_file(dclient, f"clips/{rid}.mp4", f"{rid}-bytes"))
+    create_approved_cut(
+        dclient,
+        ("r1", "r2", "r3"),
+        tracks=[],
+        clips=[{"render_id": rid, "total_frames": 48} for rid in ("r1", "r2", "r3")],
+        transitions=[
+            {"type": "fade", "duration_frames": 12},
+            {"type": "fadeblack", "duration_frames": 6},
+        ],
+    )
+    body = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "fcpxml"}
+    ).json()
+    assert body["export_layout"] == "fcpxml_transitions"
+    transition_export = body["transition_export"]
+    assert transition_export["nle_import_verified"] is False
+    assert transition_export["nle_import_verified_effects"] == ["Cross Dissolve"]
+    assert transition_export["nle_unverified_effects"] == ["Fade To Color"]
+    assert transition_export["count"] == 2
+    assert body["validation"]["passed"] is True
+
+
+def test_fcpxml_and_edl_fall_back_when_mapping_is_missing(dclient, monkeypatch):
+    import app.delivery.resolve_export as export_module
+
     for rid in ("r1", "r2"):
         seed_render(dclient, rid, path=make_file(dclient, f"clips/{rid}.mp4", f"{rid}-bytes"))
     create_approved_cut(
@@ -554,6 +724,12 @@ def test_fcpxml_export_falls_back_for_unsupported_transition_types(dclient):
             {"render_id": "r2", "total_frames": 48},
         ],
         transitions=[{"type": "wipeleft", "duration_frames": 12}],
+    )
+    original_map = dict(export_module.FCPXML_TRANSITION_MAP)
+    monkeypatch.setattr(
+        export_module,
+        "FCPXML_TRANSITION_MAP",
+        {key: value for key, value in original_map.items() if key != "wipeleft"},
     )
     response = dclient.get(
         f"{BASE}/episodes/{EP}/resolve-export", params={"format": "fcpxml"}
@@ -575,6 +751,144 @@ def test_fcpxml_export_falls_back_for_unsupported_transition_types(dclient):
     assert root.findall(".//transition") == []
     assert root.findall("./resources/effect") == []
     assert body["validation"]["passed"] is True
+    # EDL for wipe/slide (no faithful CMX 3600 mapping here) also uses the
+    # truthful approximate hard-cut fallback.
+    monkeypatch.setattr(export_module, "FCPXML_TRANSITION_MAP", original_map)
+    edl = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "edl"}
+    )
+    assert edl.status_code == 200, edl.text
+    edl_body = edl.json()
+    assert edl_body["export_layout"] == "approximate_hard_cut_1x"
+    assert edl_body["effects_not_exported"] == ["transitions"]
+    assert edl_body["transition_export"]["mode"] == "approximate_hard_cut"
+    assert edl_body["transition_export"]["unsupported_types"] == ["wipeleft"]
+    assert edl_body["timeline"]["total_frames"] == 96
+    assert not re.search(r"\bD\s+\d{3}\b", edl_body["content"])
+    assert edl_body["validation"]["passed"] is True
+
+
+def test_edl_dissolve_export_and_wipe_fallback(dclient):
+    for rid in ("r1", "r2", "r3"):
+        seed_render(dclient, rid, path=make_file(dclient, f"clips/{rid}.mp4", f"{rid}-bytes"))
+    create_approved_cut(
+        dclient,
+        ("r1", "r2", "r3"),
+        tracks=[],
+        clips=[{"render_id": rid, "total_frames": 48} for rid in ("r1", "r2", "r3")],
+        transitions=[
+            {"type": "fade", "duration_frames": 12},
+            {"type": "fadeblack", "duration_frames": 6},
+        ],
+    )
+    response = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "edl"}
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["export_layout"] == "edl_dissolves"
+    assert body["effects_not_exported"] == []
+    assert body["timeline"]["total_frames"] == 126
+    transition_export = body["transition_export"]
+    assert transition_export["mode"] == "edl_dissolve"
+    assert transition_export["video_transitions_exported"] is True
+    assert transition_export["edl_dissolve_exported"] is True
+    assert transition_export["edl_standard"] == "CMX 3600"
+    assert transition_export["nle_import_verified"] is False
+    assert transition_export["unsupported_types"] == []
+    assert [item["edl_effect_name"] for item in body["timeline"]["transitions"]] == [
+        "CROSS DISSOLVE",
+        "DIP TO BLACK",
+    ]
+    mappings = {item["type"]: item for item in transition_export["mappings"]}
+    assert mappings["fade"]["mapping"] == "cmx3600_dissolve"
+    assert mappings["fadeblack"]["mapping"] == "approximate_dissolve"
+    assert mappings["fadeblack"]["verified_in_nle"] is False
+    lines = body["content"].splitlines()
+    event_lines = [line for line in lines if re.match(r"^\d{3}\s+", line)]
+    assert len(event_lines) == 5
+    assert event_lines[0].split()[:4] == ["001", "AX", "V", "C"]
+    # Event 002: zero-length C for outgoing r1 at 36 frames, then D 012 for r2.
+    assert event_lines[1].split()[:8] == [
+        "002",
+        "AX",
+        "V",
+        "C",
+        "00:00:01:12",
+        "00:00:01:12",
+        "00:00:01:12",
+        "00:00:01:12",
+    ]
+    assert event_lines[2].split()[:6] == [
+        "002",
+        "AX",
+        "V",
+        "D",
+        "012",
+        "00:00:00:00",
+    ]
+    assert event_lines[2].split()[6:] == [
+        "00:00:01:18",
+        "00:00:01:12",
+        "00:00:03:06",
+    ]
+    # Event 003: zero-length C for outgoing r2 at 78 frames, then D 006 for r3.
+    assert event_lines[3].split()[:8] == [
+        "003",
+        "AX",
+        "V",
+        "C",
+        "00:00:01:18",
+        "00:00:01:18",
+        "00:00:03:06",
+        "00:00:03:06",
+    ]
+    assert event_lines[4].split()[:5] == ["003", "AX", "V", "D", "006"]
+    assert "01:00" not in body["content"]
+    assert "* EFFECT NAME: CROSS DISSOLVE" in lines
+    assert "* EFFECT NAME: DIP TO BLACK" in lines
+    assert "* FROM CLIP NAME: r1" in lines
+    assert "* TO CLIP NAME: r2" in lines
+    assert "* TO CLIP NAME: r3" in lines
+    checks = {check["name"]: check["passed"] for check in body["validation"]["checks"]}
+    assert body["validation"]["passed"] is True
+    assert checks["dissolve_events_match"] is True
+    assert checks["dissolve_effect_names_match"] is True
+    assert checks["transition_duration_fields_valid"] is True
+    assert checks["event_line_count_matches"] is True
+    assert checks["event_structure_valid"] is True
+    cached = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export", params={"format": "edl"}
+    ).json()
+    assert cached["cached"] is True
+    assert cached["export_layout"] == "edl_dissolves"
+
+    # Wipe/slide remain approximate in EDL (no CMX 3600 mapping).
+    for rid in ("w1", "w2"):
+        seed_render(dclient, rid, path=make_file(dclient, f"clips/{rid}.mp4", f"{rid}-bytes"))
+    create_approved_cut(
+        dclient,
+        ("w1", "w2"),
+        tracks=[],
+        clips=[
+            {"render_id": "w1", "total_frames": 48},
+            {"render_id": "w2", "total_frames": 48},
+        ],
+        transitions=[{"type": "wipeleft", "duration_frames": 12}],
+    )
+    # Use explicit cut_id because the newest cut is now the wipe cut.
+    wipe_cut = dclient.get(f"{BASE}/episodes/{EP}/cuts").json()["cuts"][-1]
+    wipe = dclient.get(
+        f"{BASE}/episodes/{EP}/resolve-export",
+        params={"format": "edl", "cut_id": wipe_cut["id"]},
+    )
+    assert wipe.status_code == 200, wipe.text
+    wipe_body = wipe.json()
+    assert wipe_body["export_layout"] == "approximate_hard_cut_1x"
+    assert wipe_body["effects_not_exported"] == ["transitions"]
+    assert wipe_body["transition_export"]["unsupported_types"] == ["wipeleft"]
+    assert wipe_body["transition_export"]["mappings"][0]["mapping"] == "unsupported"
+    assert wipe_body["validation"]["passed"] is True
 
 
 def test_fcpxml_cache_invalidated_when_transition_layout_changes(dclient, monkeypatch):
