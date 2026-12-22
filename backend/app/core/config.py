@@ -31,6 +31,7 @@ class Settings(BaseModel):
     tts_adapter_mode: str | None = None
     voice_design_adapter_mode: str | None = None
     voice_clone_adapter_mode: str | None = None
+    translation_adapter_mode: str | None = None
     training_adapter: str | None = None
     trainer_adapter: str | None = None
     evaluator_adapter: str | None = None

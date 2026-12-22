@@ -107,7 +107,17 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
   `require_immediate: true` turns a denial into 409 `gpu_busy`. Denied jobs are
   deferred by the scheduler until admitted.
 * **Providers / routes / usage** — providers come from an injectable registry
-  (`FakeProvider` by default; no network). Routes live in `gen_model_route`
+  (`FakeProvider` by default). At startup `app.main` lifespan calls
+  `ProviderRuntime.auto_register()` (`app/providers/autoregister.py`): when
+  configured via env (`OLLAMA_HOST`/`TELA_OLLAMA_URL`/`TELA_OLLAMA_MODELS`,
+  `TELA_ONLINE_PROVIDERS` JSON or `TELA_OPENAI_COMPATIBLE_*`) it probes
+  `/api/tags` / `/v1/models` and registers `OllamaProvider` /
+  `OpenAICompatibleProvider`; failures never break startup and are exposed as
+  `GET /providers` → `registration` (`entries[]` with `ok`/`error`/`models`/
+  `registered`). No provider env means a pure no-op. `OllamaProvider` passes
+  `think`, `options` (`temperature`/`num_ctx`/`num_predict`/...), `timeout`,
+  `retries` and `retry_backoff`; see `providers/ollama.py` and
+  `docs/LIPSYNC_AND_MULTILINGUAL_DUBBING_REPORT.md`. Routes live in `gen_model_route`
   with `version`/`expected_version`; `ProviderRuntime.routes_map()` converts them
   to `providers.routing.TaskRoute` for `ProviderRouter`. Usage uses the
   providers `SqliteLedger` (`provider_call_ledger`) as the authoritative ledger

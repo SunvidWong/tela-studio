@@ -1,4 +1,5 @@
 import base64
+from time import sleep
 from uuid import uuid4
 
 import httpx
@@ -25,6 +26,8 @@ class HttpProvider(AllowedModels):
         timeout=60,
         transport=None,
         vision_models=(),
+        retries=0,
+        retry_backoff=0.5,
     ):
         super().__init__(provider_id, models, vision_models)
         self.url = httpx.URL(base_url.rstrip("/"))
@@ -36,37 +39,86 @@ class HttpProvider(AllowedModels):
             or self.url.fragment
         ):
             raise ProviderError("invalid endpoint")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not timeout > 0
+            or timeout != timeout
+            or timeout in (float("inf"),)
+        ):
+            raise ProviderError("invalid timeout")
+        if type(retries) is not int or not 0 <= retries <= 10:
+            raise ProviderError("invalid retries")
+        if (
+            isinstance(retry_backoff, bool)
+            or not isinstance(retry_backoff, (int, float))
+            or not 0 <= retry_backoff <= 60
+            or retry_backoff != retry_backoff
+        ):
+            raise ProviderError("invalid retry_backoff")
         self.timeout = timeout
         self.transport = transport
+        self.retries = retries
+        self.retry_backoff = float(retry_backoff)
 
     def request(self, path, payload=None, timeout=None):
         headers = {}
         if self.key is not None:
             headers["Authorization"] = "Bearer " + self.key.resolve()
-        try:
-            with httpx.Client(
-                transport=self.transport,
-                timeout=timeout or self.timeout,
-                trust_env=False,
-            ) as client:
-                res = client.request(
-                    "POST" if payload else "GET",
-                    str(self.url) + path,
-                    headers=headers,
-                    json=payload,
-                )
-            if payload and res.status_code in (408, 504):
-                raise ProviderTimeout("upstream timeout")
-            if not res.is_success:
-                raise ProviderError(f"HTTP {res.status_code}")
-            data = res.json()
-            if not isinstance(data, dict) or "error" in data:
-                raise ProviderError("provider error")
-            return data, res.headers.get("x-request-id")
-        except (httpx.TimeoutException, TimeoutError):
-            raise ProviderTimeout("provider timeout") from None
-        except (httpx.HTTPError, ValueError):
-            raise ProviderError("provider request failed") from None
+        method = "POST" if payload else "GET"
+        url = str(self.url) + path
+        effective_timeout = timeout or self.timeout
+        attempts = self.retries + 1
+        for attempt in range(attempts):
+            retry_sleep = attempt < attempts - 1
+            try:
+                with httpx.Client(
+                    transport=self.transport,
+                    timeout=effective_timeout,
+                    trust_env=False,
+                ) as client:
+                    res = client.request(
+                        method,
+                        url,
+                        headers=headers,
+                        json=payload,
+                    )
+                if payload and res.status_code in (408, 504):
+                    raise ProviderTimeout("upstream timeout")
+                if payload and res.status_code in (502, 503):
+                    if retry_sleep:
+                        self._backoff(attempt)
+                        continue
+                    raise ProviderError(f"HTTP {res.status_code}")
+                if not res.is_success:
+                    raise ProviderError(f"HTTP {res.status_code}")
+                data = res.json()
+                if not isinstance(data, dict) or "error" in data:
+                    raise ProviderError("provider error")
+                return data, res.headers.get("x-request-id")
+            except ProviderTimeout:
+                if retry_sleep:
+                    self._backoff(attempt)
+                    continue
+                raise
+            except (httpx.TimeoutException, TimeoutError):
+                if retry_sleep:
+                    self._backoff(attempt)
+                    continue
+                raise ProviderTimeout("provider timeout") from None
+            except httpx.TransportError:
+                # Connect/read/write/remote-protocol errors are transient.
+                if retry_sleep:
+                    self._backoff(attempt)
+                    continue
+                raise ProviderError("provider request failed") from None
+            except (httpx.HTTPError, ValueError):
+                raise ProviderError("provider request failed") from None
+        raise ProviderError("provider request failed")  # pragma: no cover
+
+    def _backoff(self, attempt):
+        if self.retry_backoff:
+            sleep(min(self.retry_backoff * (2 ** attempt), 10.0))
 
     def list_models(self):
         data, _ = self.request(self.models_path)
@@ -77,7 +129,22 @@ class HttpProvider(AllowedModels):
         except (KeyError, TypeError):
             raise ProviderError("invalid model list") from None
 
-    def chat(self, messages, model, response_format=None, timeout=None, *, frames=()):
+    def _apply_extra(self, payload, extra):
+        """Hook for provider-specific request options (e.g. Ollama think)."""
+
+        if extra:
+            raise ProviderError("unsupported chat options")
+
+    def chat(
+        self,
+        messages,
+        model,
+        response_format=None,
+        timeout=None,
+        *,
+        frames=(),
+        **extra,
+    ):
         caps = self.capabilities(model)
         messages = normalize(messages)
         if frames and (not caps.vision or messages[-1]["role"] != "user"):
@@ -94,6 +161,7 @@ class HttpProvider(AllowedModels):
         payload = {"model": model, "messages": messages, "stream": False}
         try:
             self.prepare(payload, response_format, images)
+            self._apply_extra(payload, extra)
             data, rid = self.request(self.chat_path, payload, timeout)
             text, usage, metadata = self.parse(data)
             snapshot = data["model"]

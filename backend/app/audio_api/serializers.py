@@ -193,6 +193,7 @@ def serialize_dubbing_job(db, row: Any) -> dict[str, Any]:
             if value
         }
     )
+    translation = metrics.get("translation") if isinstance(metrics, dict) else None
     consent = {}
     for voice_id in voice_ids:
         voice_row = db.execute(
@@ -213,6 +214,8 @@ def serialize_dubbing_job(db, row: Any) -> dict[str, Any]:
         "voice_map": voice_map if isinstance(voice_map, dict) else {},
         "status": data.get("status"),
         "lip_sync": bool(data.get("lip_sync")),
+        "translated": bool(translation),
+        "translation": translation if isinstance(translation, dict) else None,
         "version": int(data.get("version") or 1),
         "lines": lines if isinstance(lines, list) else [],
         "results": results if isinstance(results, list) else [],

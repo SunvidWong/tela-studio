@@ -36,6 +36,7 @@ from .http_adapters import (
     HttpVoiceDesigner,
     load_http_config,
 )
+from .translation import build_translation_adapter
 
 AUDIO_ADAPTER_MODES = ("mock", "http", "command")
 CAPABILITIES = ("music", "sfx", "tts", "voice_design", "voice_clone")
@@ -165,6 +166,7 @@ def build_audio_adapters(
         tts=tts,
         voice_designer=designer,
         voice_cloner=cloner,
+        translator=build_translation_adapter(settings, transport=transport),
     )
 
 

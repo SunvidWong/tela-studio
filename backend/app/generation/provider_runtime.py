@@ -17,6 +17,8 @@ Wiring decisions
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import sqlite3
 import time
@@ -26,6 +28,7 @@ from typing import Any
 
 from app.core.db import Database
 from app.core.errors import Error
+from app.providers import autoregister
 from app.providers.base import ModelProvider, Usage
 from app.providers.fake import FakeProvider
 from app.providers.ledger import Budget, Price, SqliteLedger
@@ -38,6 +41,7 @@ from .util import safe_error
 
 MICRO = 1_000_000
 TASK_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+logger = logging.getLogger("tela.providers")
 
 
 def _created_at_sqlite(value: str | None) -> str:
@@ -64,6 +68,13 @@ class ProviderRuntime:
         self._providers: dict[str, ModelProvider] = {}
         self._ledger: SqliteLedger | None = None
         self._ledger_conn: sqlite3.Connection | None = None
+        self._auto_registration: dict[str, Any] = {
+            "enabled": True,
+            "ran": False,
+            "reason": None,
+            "entries": [],
+        }
+        self._auto_registration_done = False
         if providers is None:
             self.register(
                 FakeProvider("fake", ["fake-chat", "fake-vl"], local=True)
@@ -88,6 +99,144 @@ class ProviderRuntime:
 
     def ids(self) -> list[str]:
         return sorted(self._providers)
+
+    # -- startup auto-registration ---------------------------------------
+    def auto_register(self, *, transport=None, force: bool = False) -> dict[str, Any]:
+        """Probe env/config providers at startup and register reachable ones.
+
+        Failures never raise: each attempt (success, skip or error) is stored
+        in ``self._auto_registration`` and exposed by ``GET /providers``.
+        Calling this again after a completed run is a no-op unless ``force``.
+        """
+
+        if self._auto_registration_done and not force:
+            return self.registration_status()
+        started = time.monotonic()
+        started_at = now_iso()
+        raw_mode = os.getenv(autoregister.AUTOREGISTER_ENV)
+        disabled = False
+        if raw_mode is not None and raw_mode.strip():
+            try:
+                disabled = (
+                    autoregister.parse_bool(
+                        raw_mode, field=autoregister.AUTOREGISTER_ENV
+                    )
+                    is False
+                )
+            except Exception as exc:
+                self._auto_registration = {
+                    "enabled": True,
+                    "ran": True,
+                    "reason": None,
+                    "started_at": started_at,
+                    "finished_at": now_iso(),
+                    "duration_ms": 0.0,
+                    "entries": [
+                        {
+                            "id": "auto-register",
+                            "kind": "config",
+                            "source": f"env:{autoregister.AUTOREGISTER_ENV}",
+                            "configured": True,
+                            "registered": False,
+                            "ok": False,
+                            "models": [],
+                            "error": str(exc),
+                            "duration_ms": 0.0,
+                            "checked_at": now_iso(),
+                        }
+                    ],
+                }
+                self._auto_registration_done = True
+                return self.registration_status()
+        if disabled:
+            self._auto_registration = {
+                "enabled": False,
+                "ran": False,
+                "reason": "disabled by TELA_PROVIDER_AUTOREGISTER",
+                "started_at": started_at,
+                "finished_at": now_iso(),
+                "duration_ms": 0.0,
+                "entries": [],
+            }
+            self._auto_registration_done = True
+            return self.registration_status()
+        entries: list[dict[str, Any]] = []
+        try:
+            plans = autoregister.discover_providers(transport=transport)
+        except Exception as exc:  # pragma: no cover - discover is defensive
+            logger.warning("provider auto-registration failed: %s", type(exc).__name__)
+            plans = [
+                (
+                    {
+                        "id": "auto-register",
+                        "kind": "config",
+                        "source": "env",
+                        "configured": True,
+                        "registered": False,
+                        "ok": False,
+                        "models": [],
+                        "error": type(exc).__name__,
+                        "duration_ms": 0.0,
+                        "checked_at": now_iso(),
+                    },
+                    None,
+                )
+            ]
+        for entry, provider in plans:
+            item = dict(entry)
+            if provider is None:
+                item["registered"] = False
+                entries.append(item)
+                continue
+            provider_id = provider.provider_id
+            if provider_id in self._providers:
+                item.update(
+                    registered=False,
+                    skipped=True,
+                    reason="already_registered",
+                )
+                entries.append(item)
+                continue
+            try:
+                self.register(provider)
+            except Exception as exc:
+                item.update(
+                    registered=False,
+                    ok=False,
+                    error=type(exc).__name__,
+                )
+                entries.append(item)
+                continue
+            item["registered"] = True
+            entries.append(item)
+            logger.info(
+                "auto-registered provider %s (%s models)",
+                provider_id,
+                len(item.get("models") or []),
+            )
+        if plans:
+            self._auto_registration_done = True
+        self._auto_registration = {
+            "enabled": True,
+            "ran": bool(plans),
+            "reason": None if plans else "no provider config env",
+            "started_at": started_at,
+            "finished_at": now_iso(),
+            "duration_ms": round((time.monotonic() - started) * 1000, 3),
+            "entries": entries,
+        }
+        return self.registration_status()
+
+    def registration_status(self) -> dict[str, Any]:
+        """Return a copy of the last auto-registration status."""
+
+        status = dict(self._auto_registration)
+        status["entries"] = [dict(item) for item in status.get("entries") or []]
+        status.setdefault("enabled", True)
+        status.setdefault("ran", False)
+        status.setdefault("reason", None)
+        status.setdefault("entries", [])
+        return status
 
     def _describe(self, provider: ModelProvider) -> dict[str, Any]:
         models: list[str] = []

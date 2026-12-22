@@ -253,7 +253,10 @@ def patch_job(job_id: str, body: JobPatchRequest, request: Request, user: Produc
 def list_providers(request: Request, user: Reader):
     runtime = _rt(request)
     runtime.init()
-    return {"providers": runtime.providers.list_providers()}
+    return {
+        "providers": runtime.providers.list_providers(),
+        "registration": runtime.providers.registration_status(),
+    }
 
 
 @router.get("/providers/{provider_id}/models")
