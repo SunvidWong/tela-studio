@@ -781,6 +781,71 @@ def test_non_json_empty_or_malformed_2xx_raises_invalid_response():
     )
     assert client.health() == {"ok": True}
 
+    # Missing content-type is tolerated only when the body is valid JSON.
+    client, _transport, _sleeps = make_client([HttpResponse(200, {}, b'{"ok": true}')])
+    assert client.health() == {"ok": True}
+    client, _transport, _sleeps = make_client([HttpResponse(200, {}, b"<html>login</html>")])
+    with pytest.raises(ApiError) as excinfo:
+        client.health()
+    assert excinfo.value.code == "invalid_response"
+    assert excinfo.value.details["content_type"] is None
+
+
+def test_low_level_request_accepts_raw_non_json_and_sse_responses():
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg"><circle r="2"/></svg>'
+    client, _transport, _sleeps = make_client(
+        [response(raw=svg, status=200, headers={"content-type": "image/svg+xml"})]
+    )
+    raw = client.request("GET", "/assets/a1/thumb")
+    assert raw.status_code == 200
+    assert raw.data is None
+    assert raw.body == svg and raw.content == svg
+    assert raw.text == svg.decode("utf-8")
+    assert raw.header("Content-Type") == "image/svg+xml"
+    assert raw.ok is True
+
+    # expect_json=True opts into the strict wrapped-method validation.
+    client, _transport, _sleeps = make_client(
+        [response(raw=svg, status=200, headers={"content-type": "image/svg+xml"})]
+    )
+    with pytest.raises(ApiError) as excinfo:
+        client.request("GET", "/assets/a1/thumb", expect_json=True)
+    assert excinfo.value.code == "invalid_response"
+    assert excinfo.value.status_code == 200
+
+    # SSE text/event-stream is returned raw for manual parsing.
+    sse = b'retry: 2000\nid: 1\ndata: {"type": "job.done"}\n\n'
+    client, _transport, _sleeps = make_client(
+        [response(raw=sse, status=200, headers={"content-type": "text/event-stream"})]
+    )
+    raw = client.request("GET", "/events", params={"since": 0})
+    assert raw.data is None
+    assert raw.text == sse.decode("utf-8")
+    assert raw.body == sse
+
+    # Empty non-JSON 200 bodies are also fine for raw callers; JSON is parsed
+    # opportunistically when the content type is JSON.
+    client, _transport, _sleeps = make_client(
+        [response(raw=b"", status=200, headers={"content-type": "text/plain"})]
+    )
+    raw = client.request("GET", "/empty")
+    assert raw.status_code == 200 and raw.body == b"" and raw.text == "" and raw.data is None
+
+    client, _transport, _sleeps = make_client([response({"ok": True})])
+    raw = client.request("GET", "/json")
+    assert raw.data == {"ok": True}
+    assert raw.body == b'{"ok": true}'
+
+    # Raw bytes are scrubbed if they contain the configured token.
+    leak = f'data: {{"token": "{TOKEN}"}}\n\n'.encode()
+    client, _transport, _sleeps = make_client(
+        [response(raw=leak, status=200, headers={"content-type": "text/event-stream"})]
+    )
+    raw = client.request("GET", "/events")
+    assert TOKEN not in raw.text
+    assert TOKEN.encode() not in raw.body
+    assert b"[REDACTED]" in raw.body
+
 
 def test_public_request_escape_hatch_and_path_validation():
     client, transport, _sleeps = make_client(

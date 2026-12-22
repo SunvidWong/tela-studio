@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from .client import (
     DEFAULT_BASE_URL,
+    ApiResponse,
     Client,
     Page,
     normalize_base_url,
@@ -29,6 +30,7 @@ __version__ = "0.1.0"
 __all__ = [
     "DEFAULT_BASE_URL",
     "ApiError",
+    "ApiResponse",
     "Client",
     "HttpResponse",
     "HttpTransport",

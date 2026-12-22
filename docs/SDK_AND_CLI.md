@@ -95,7 +95,15 @@ except ApiError as exc:
 | `list_assets(limit=, offset=, ...)` | `GET /assets` | 可選 `kind`／`episode_id`／`license_status`／`status`／`source`（後端實際過濾）；回傳 `Page`（讀 `X-Total-Count`／`X-Limit`／`X-Offset`／`X-Next-Offset`） |
 | `iter_assets(...)`（輔助） | 多頁 `GET /assets` | 依 `X-Next-Offset` 迭代全部資產（防止原地迴圈） |
 
-另有公開低階入口 `client.request(method, path, params=…, json_body=…, idempotency_key=…, timeout=…) -> ApiResponse`（`status_code`／`headers`／`data`／`text`）供未包裝端點使用；`ApiResponse.ok`／`header(name)` 可讀 header。`Client` 參數：`timeout`（預設 10s）、`retries`（預設 2）、`retry_backoff`（0.5s）、`retry_backoff_max`（8s）、`retry_statuses`（408/429/502/503/504）、`transport`、`sleep`、`clock`、`user_agent`。
+另有公開低階入口 `client.request(method, path, params=…, json_body=…, idempotency_key=…, timeout=…, expect_json=False) -> ApiResponse`（`status_code`／`headers`／`data`／`text`／`body` raw bytes，`content` 為 `body` 別名）供未包裝端點使用；預設 `expect_json=False` 不強制 JSON，適合 SVG 縮圖、檔案下載與 SSE，JSON 回應仍會在 `data` 提供解析結果；`expect_json=True` 才套用與包裝方法相同的嚴格 JSON 驗證。`ApiResponse.ok`／`header(name)` 可讀 header。`Client` 參數：`timeout`（預設 10s）、`retries`（預設 2）、`retry_backoff`（0.5s）、`retry_backoff_max`（8s）、`retry_statuses`（408/429/502/503/504）、`transport`、`sleep`、`clock`、`user_agent`。
+
+```python
+# Low-level raw access (non-JSON 2xx allowed by default):
+thumb = client.request("GET", "/assets/r1/thumb")
+assert thumb.body.startswith(b"<svg")          # raw bytes; .text is decoded text
+events = client.request("GET", "/events", params={"since": 0})  # text/event-stream raw
+strict = client.request("GET", "/health", expect_json=True)      # strict JSON
+```
 
 ### 3.3 錯誤型別
 
@@ -107,7 +115,7 @@ TelaStudioError(Exception)
 ```
 
 - `ApiError`：`code` 取後端 `ApiError` body 的 `code`（如 `delivery_gate_failed`、`stale_version`、`idempotency_conflict`、`job_not_cancellable`、`forbidden`、`unauthorized`、`invalid_input`）；`details` 保留結構化內容（`gates`／`reasons`／`fields`／`current_version` 等）；`request_id` 取 body 或 `X-Request-ID`；非 JSON 的錯誤回應 fallback `code="http_<status>"`、message `Tela Studio API returned HTTP <status>`，若是 5xx 且 body 非 JSON，`details.body` 會附上 scrub 後的前 500 字元方便排障。`ApiError.retryable` 對 408／429／502／503／504 為 true，與預設 `retry_statuses` 一致（重試耗盡後仍會拋出最後一個錯誤）。
-- **2xx 回應驗證**：2xx body 必須是 JSON（`Content-Type` 為 `application/json` 或 `*+json`，且可解析）；否則拋 `ApiError(code="invalid_response", status_code=<2xx>)`，不再靜默回傳 `{}`。空 body 只允許 `204`／`205`（及 `HEAD`）；`204` 經 `_json` 包裝的方法回 `{}`，其他空 body 2xx 也會拋 `invalid_response`。JSON 解析失敗時 `details.body` 附 scrub 後的前 500 字元。
+- **2xx 回應驗證**：包裝方法（`_json`）與 `request(..., expect_json=True)` 嚴格要求 JSON——2xx body 必須可解析 JSON；`Content-Type` 非 JSON（`application/json` 或 `*+json` 以外）或解析失敗會拋 `ApiError(code="invalid_response", status_code=<2xx>)`，不再靜默回傳 `{}`；`Content-Type` 缺失但 body 是合法 JSON 仍可接受（非 JSON 則 `invalid_response`）。空 body 只允許 `204`／`205`（及空 body `HEAD`）；`204` 經 `_json` 包裝的方法回 `{}`，其他空 body 2xx 會拋 `invalid_response`。JSON 解析失敗時 `details.body` 附 scrub 後的前 500 字元。低階 `request()` 預設 `expect_json=False` 不套用上述檢查，回傳 raw `body`／`text`／`headers`（JSON content-type 仍嘗試填 `data`），可用來打 `/assets/{id}/thumb`（SVG）、`/assets/{id}/content`／交付下載（`FileResponse`）與 `/events`（`text/event-stream`）。
 - 客戶端本地驗證錯誤（空 id、非法 `Idempotency-Key`、非 `/` 開頭 path、非法 `timeout`／`poll_interval`）為 `TelaStudioError(code="invalid_input")`，不會送出請求。CLI 的本機設定錯誤（非法 `--base-url`／`--timeout`／`--retries` 或非法 env base URL）會包成同樣的 `invalid_input` 錯誤並輸出正常錯誤格式（即使 `--json` 也不會有 raw traceback）；`resolve-export --out` 寫檔失敗為 `TelaStudioError(code="io_error", details.path=…)`。
 - `to_dict()` 產生穩定的 `{code, message, details, status_code?, request_id?, method?, path?}`，CLI 的 `--json` 錯誤即使用此形狀。
 
@@ -141,6 +149,7 @@ for asset in client.iter_assets(limit=100, kind="render"):
 - `status`：比對各家族自己的 `status`（audio 的 `ready`、artifact 的 `ready`、render 的 `succeeded`／`rendered`、voice 的 `active` 等）。
 - `source`：聚合來源家族標籤，值為 `audio_asset`／`delivery_artifact`／`render`／`voice_profile`（view 同步回傳 `source`）。
 - 空字串、超過長度或含控制字元的過濾值回 422 `invalid_input`（`details.fields` 指欄位）。
+- 命名注意：`/assets` 的 `source` 是**聚合記錄來源（record origin）**；`/library/assets` 的 `source` 是**素材出處（provenance）**（例如前端顯示的 `'ACE-Step 1.5（MIT）'`）。兩端點同名不同義，`list_assets(source=...)` 只作用於 `/assets`（record origin），不會過濾 `/library/assets` 的 provenance。
 
 `list_assets` 若後端未給 `X-Next-Offset` 但 `X-Total-Count` > 目前已取數量，會自行推算下一頁 offset；`iter_assets` 遇空頁、無下一頁或 `next_offset <= offset` 即停。CLI `assets list` 同樣輸出 `items`／`total`／`limit`／`offset`／`next_offset`／`has_more`，加 `--all` 時走 `iter_assets` 取全部。
 
@@ -199,7 +208,7 @@ tela-studio assets list --limit 100 --kind render
 
 | 測試檔 | 內容 |
 | --- | --- |
-| `test_sdk_client.py`（32 tests） | Fake transport 單元測試：base URL 正規化／env／`repr` 不洩漏 token、系列／集數／劇本讀寫、render 提交／查詢／取消、`wait_for_job`（成功／failed／cancelled／parked／逾時）、QA 佇列／audit report、deliver／resolve-export、webhooks、GPU／leases／ops runs、`Page` 與 `iter_assets` 分頁、API 錯誤 code／details／request_id（含 5xx 非 JSON `details.body` 與 scrub）、2xx 非 JSON／空 body 的 `invalid_response`（204／HEAD 例外）、`retry`（408／503／429＋Retry-After 上限）／不重試 4xx 與無 key POST、逾時／連線錯誤映射與重試上限、per-request timeout 覆寫。 |
+| `test_sdk_client.py`（33 tests） | Fake transport 單元測試：base URL 正規化／env／`repr` 不洩漏 token、系列／集數／劇本讀寫、render 提交／查詢／取消、`wait_for_job`（成功／failed／cancelled／parked／逾時）、QA 佇列／audit report、deliver／resolve-export、webhooks、GPU／leases／ops runs、`Page` 與 `iter_assets` 分頁、API 錯誤 code／details／request_id（含 5xx 非 JSON `details.body` 與 scrub）、包裝方法 2xx 非 JSON／空 body 的 `invalid_response`（204／205／HEAD 例外、缺 content-type 的合法 JSON 可接受）、低階 `request()` raw SVG／SSE／空 body／`expect_json=True` 對照、`retry`（408／503／429＋Retry-After 上限）／不重試 4xx 與無 key POST、逾時／連線錯誤映射與重試上限、per-request timeout 覆寫。 |
 | `test_sdk_integration.py`（3 tests） | 以 `TestClient` 轉接器打真 `create_app()`（真 auth／scope、SQLite、mock 生成 worker、delivery pipeline、resolve-export、assets 分頁與過濾）：完整 series→episode→script→render→wait、idempotency replay／conflict、401／403／404／422、deliver gate 409 details、成功 deliver＋replay＋resolve-export FCPXML＋assets 分頁，以及 `episode_id`／`license_status`／`status`／`source` 過濾確實縮小結果（render 的 `episode_id` 由 shot 補齊）。 |
 | `test_sdk_cli.py`（11 tests） | Stub client 驗 CLI 參數映射／人類與 JSON 輸出／錯誤格式與 exit code／help／env／timeout／本機設定錯誤（無 traceback、`--json` 結構化）／`--out` 寫檔失敗 `io_error`；另起 **uvicorn 隨機埠**（`127.0.0.1:0`，不用 8765／17860）跑真 app，以真 `urllib` transport 執行 `status`、`series create`、`episodes create/list/show`、`render submit → run_once → wait`、`render submit → cancel`（重複取消 409）、`qa report/queue`、`gpu`／`gpu-leases`、`ops runs`、`assets list`（含 `--all` 與 `--source`／`--episode-id` 過濾）、`webhooks list`、`deliver`／`resolve-export` 錯誤路徑，並以 `python -m tela_studio` 子行程驗 env 設定與 `--help`。 |
 
@@ -234,7 +243,7 @@ PR #91 複核修正後另以 uvicorn 隨機埠（實測 port 55281）冒煙過�
 
 （自動測試 `test_cli_real_app_smoke_over_http` 亦在每次 pytest 重跑此流程，且包含 `python -m tela_studio` 子行程。）
 
-本分支本機（macOS、Python 3.15.2）完整結果：`ruff check . ../sdk ../scripts/adapters ../scripts/resolve` 0 issues、`compileall` OK、完整 `pytest -q` **1800 passed, 6 skipped in 264.43s**（含本分支新增 46 SDK/CLI tests＝32＋3＋11，以及 `test_admin_api_assets.py` 新增 1 個 `/assets` 過濾測試）；同步記於 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) §3.2。
+本分支本機（macOS、Python 3.15.2）完整結果：`ruff check . ../sdk ../scripts/adapters ../scripts/resolve` 0 issues、`compileall` OK、完整 `pytest -q` **1801 passed, 6 skipped in 226.25s**（含本分支新增 47 SDK/CLI tests＝33＋3＋11，以及 `test_admin_api_assets.py` 新增 1 個 `/assets` 過濾測試）；同步記於 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) §3.2。
 
 ## 6. 限制與未覆蓋
 

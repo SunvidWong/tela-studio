@@ -16,6 +16,11 @@ Design highlights:
   retried so non-idempotent writes are never silently replayed.
 - Offset/limit pagination helpers (:class:`Page`, :meth:`Client.iter_assets`)
   reading ``X-Total-Count`` / ``X-Next-Offset`` headers.
+- Wrapped methods (``_json``) require JSON 2xx responses and surface
+  malformed/non-JSON bodies as ``ApiError(invalid_response)``. The low-level
+  :meth:`Client.request` defaults to ``expect_json=False`` and returns raw
+  ``body`` / ``text`` / ``headers`` so binary content, SVG thumbnails and SSE
+  endpoints remain reachable; pass ``expect_json=True`` for strict parsing.
 """
 
 from __future__ import annotations
@@ -221,10 +226,17 @@ class ApiResponse:
     headers: dict[str, str] = field(default_factory=dict)
     data: Any = None
     text: str = ""
+    body: bytes = b""
 
     @property
     def ok(self) -> bool:
         return 200 <= self.status_code < 300
+
+    @property
+    def content(self) -> bytes:
+        """Alias for raw :attr:`body` bytes (useful for binary downloads)."""
+
+        return self.body
 
     def header(self, name: str) -> str | None:
         return self.headers.get(name.lower())
@@ -446,6 +458,7 @@ class Client:
         json_body: Any = _UNSET,
         idempotency_key: str | None = None,
         timeout: float | None = None,
+        expect_json: bool = True,
     ) -> ApiResponse:
         method_upper = method.upper()
         if not path.startswith("/"):
@@ -515,56 +528,75 @@ class Client:
                     continue
                 raise self._api_error(raw_response, method=method_upper, path=path)
             token = self._token
-            text = raw_response.text
+            raw_body = raw_response.body
+            if token:
+                token_bytes = token.encode("utf-8")
+                if token_bytes and token_bytes in raw_body:
+                    raw_body = raw_body.replace(token_bytes, b"[REDACTED]")
             if raw_response.status_code in (204, 205) or (
-                method_upper == "HEAD" and not text.strip()
+                method_upper == "HEAD" and not raw_body
             ):
                 data: Any = None
                 text = ""
+                raw_body = b""
             else:
+                text = raw_body.decode("utf-8", errors="replace")
                 content_type = headers_norm.get("content-type")
-                if not text.strip():
-                    raise ApiError(
-                        "invalid_response",
-                        "Tela Studio API returned an empty response body",
-                        status_code=raw_response.status_code,
-                        details={"content_type": content_type},
-                        method=method_upper,
-                        path=path,
-                    )
-                if not _is_json_content_type(content_type):
-                    raise ApiError(
-                        "invalid_response",
-                        "Tela Studio API returned a non-JSON response"
-                        + (f" ({content_type})" if content_type else ""),
-                        status_code=raw_response.status_code,
-                        details={"content_type": content_type},
-                        method=method_upper,
-                        path=path,
-                    )
-                try:
-                    data = json.loads(text)
-                except ValueError:
-                    excerpt = _scrub_text(text, token)[:500]
-                    raise ApiError(
-                        "invalid_response",
-                        "Tela Studio API returned invalid JSON",
-                        status_code=raw_response.status_code,
-                        details={
-                            "content_type": content_type,
-                            "body": excerpt,
-                        },
-                        method=method_upper,
-                        path=path,
-                    ) from None
+                json_content_type = _is_json_content_type(content_type)
+                if expect_json:
+                    if not text.strip():
+                        raise ApiError(
+                            "invalid_response",
+                            "Tela Studio API returned an empty response body",
+                            status_code=raw_response.status_code,
+                            details={"content_type": content_type},
+                            method=method_upper,
+                            path=path,
+                        )
+                    if content_type is not None and not json_content_type:
+                        raise ApiError(
+                            "invalid_response",
+                            "Tela Studio API returned a non-JSON response"
+                            + (f" ({content_type})" if content_type else ""),
+                            status_code=raw_response.status_code,
+                            details={"content_type": content_type},
+                            method=method_upper,
+                            path=path,
+                        )
+                    try:
+                        data = json.loads(text)
+                    except ValueError:
+                        excerpt = _scrub_text(text, token)[:500]
+                        raise ApiError(
+                            "invalid_response",
+                            "Tela Studio API returned invalid JSON",
+                            status_code=raw_response.status_code,
+                            details={
+                                "content_type": content_type,
+                                "body": excerpt,
+                            },
+                            method=method_upper,
+                            path=path,
+                        ) from None
+                else:
+                    # Low-level request(): keep raw bytes/text; opportunistically
+                    # parse JSON when the content type says so, never raise.
+                    data = None
+                    if json_content_type and text.strip():
+                        try:
+                            data = json.loads(text)
+                        except ValueError:
+                            data = None
             if token:
                 data = _scrub_value(data, token)
-                text = _scrub_text(text, token)
+                if token in text or "bearer" in text.lower():
+                    text = _scrub_text(text, token)
             return ApiResponse(
                 status_code=raw_response.status_code,
                 headers=headers_norm,
                 data=data,
                 text=text,
+                body=raw_body,
             )
         raise AssertionError("unreachable retry loop exit")  # pragma: no cover
 
@@ -577,11 +609,19 @@ class Client:
         json_body: Any = _UNSET,
         idempotency_key: str | None = None,
         timeout: float | None = None,
+        expect_json: bool = False,
     ) -> ApiResponse:
-        """Send one request and return the parsed :class:`ApiResponse`.
+        """Send one request and return a low-level :class:`ApiResponse`.
 
         Public escape hatch for endpoints not wrapped explicitly; non-2xx
-        responses raise :class:`ApiError`.
+        responses raise :class:`ApiError`. By default (``expect_json=False``)
+        any 2xx body is accepted and exposed raw as ``response.body`` bytes,
+        ``response.text`` and normalized ``response.headers`` (JSON bodies are
+        still parsed into ``response.data`` when the content type is JSON) so
+        SVG thumbnails, file downloads and SSE streams work. Pass
+        ``expect_json=True`` to enforce the same strict JSON validation used
+        by the wrapped methods (``invalid_response`` on non-JSON/empty/bad
+        JSON bodies, with 204/205/empty HEAD exceptions).
         """
 
         return self._response(
@@ -591,6 +631,7 @@ class Client:
             json_body=json_body,
             idempotency_key=idempotency_key,
             timeout=timeout,
+            expect_json=expect_json,
         )
 
     def _json(

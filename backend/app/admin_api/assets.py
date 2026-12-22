@@ -48,6 +48,11 @@ _METADATA_IMAGE_KEYS = (
     "contact_sheet_path",
 )
 
+# ``source`` on aggregate ``/assets`` views is the record-origin family label
+# (audio_asset / delivery_artifact / render / voice_profile). It is
+# intentionally distinct from ``library_asset.source`` (asset provenance shown
+# by ``/library/assets``, e.g. "ACE-Step 1.5（MIT）").
+
 
 def _query_filter(value: str | None, field: str, *, max_length: int = 120) -> str | None:
     if value is None:
@@ -523,7 +528,14 @@ def list_assets(
     episode_id: str | None = Query(default=None),
     license_status: str | None = Query(default=None),
     status: str | None = Query(default=None),
-    source: str | None = Query(default=None),
+    source: str | None = Query(
+        default=None,
+        description=(
+            "Aggregate record-origin family (audio_asset/delivery_artifact/"
+            "render/voice_profile); distinct from library_asset provenance "
+            "used by /library/assets?source=."
+        ),
+    ),
 ):
     kind = _query_filter(kind, "kind", max_length=100)
     episode_id = _query_filter(episode_id, "episode_id")
