@@ -8,6 +8,7 @@ import pytest
 from test_delivery_support import (
     BASE,
     EP,
+    approve_cut,
     create_approved_cut,
     create_cut,
     make_delivery_client,
@@ -445,6 +446,12 @@ def test_fcpxml_export_native_cross_dissolve_transitions(dclient):
     assert transition_export["count"] == 2
     assert transition_export["audio_crossfades_exported"] is False
     assert transition_export["unsupported_types"] == []
+    assert transition_export["nle_import_verified_effects"] == ["Cross Dissolve"]
+    assert transition_export["nle_unverified_effects"] == []
+    assert transition_export["nle_import_caveats"] == []
+    assert transition_export["nle_import_exact"] is True
+    assert transition_export["nle_import_verification_level"] == "exact"
+    assert "parameters not encoded" not in transition_export["nle_import_verified_with"]
     # 48 + 48 + 48 - 12 - 6 = 126 frames = 5.25s.
     assert body["timeline"]["total_frames"] == 126
     assert body["timeline"]["total_duration_sec"] == pytest.approx(5.25)
@@ -457,6 +464,12 @@ def test_fcpxml_export_native_cross_dissolve_transitions(dclient):
     assert [item["after_clip"] for item in transitions] == ["r1", "r2"]
     assert [item["before_clip"] for item in transitions] == ["r2", "r3"]
     assert all(item["effect_name"] == "Cross Dissolve" for item in transitions)
+    assert all(item["resolve_effect_name"] == "交叉叠化" for item in transitions)
+    assert all(
+        item["resolve_transition_type"] == "Cross Dissolve" for item in transitions
+    )
+    assert all(item["parameter_fidelity"] == "exact" for item in transitions)
+    assert all(item["verification_level"] == "exact" for item in transitions)
 
     validation = body["validation"]
     assert validation["passed"] is True
@@ -545,12 +558,34 @@ def test_fcpxml_export_native_cross_dissolve_transitions(dclient):
     assert edl_export["mode"] == "edl_dissolve"
     assert edl_export["video_transitions_exported"] is True
     assert edl_export["edl_dissolve_exported"] is True
-    assert edl_export["nle_import_verified"] is False
-    assert edl_export["nle_import_verified_with"] is None
+    # CMX 3600 dissolve EDL was imported into DaVinci Resolve Studio 21.2.0.5
+    # headless: Cross Dissolve items landed at the exact offsets/durations,
+    # with documented caveats (center alignment, offline clips, default
+    # 1920x1080, no audio track).
+    assert edl_export["nle_import_verified"] is True
+    assert "EDL import" in edl_export["nle_import_verified_with"]
+    assert "DaVinci Resolve Studio 21.2.0.5" in edl_export["nle_import_verified_with"]
+    assert "caveats: center_aligned_offline_default_1080p_no_audio" in edl_export[
+        "nle_import_verified_with"
+    ]
+    assert edl_export["nle_import_exact"] is False
+    assert edl_export["nle_import_verification_level"] == "with_caveats"
+    assert edl_export["nle_import_verified_effects"] == ["CROSS DISSOLVE"]
+    assert edl_export["nle_unverified_effects"] == []
+    assert edl_export["nle_import_caveats"] == [
+        "center_aligned_offline_default_1080p_no_audio"
+    ]
     assert len(edl_export["mappings"]) == 2
     assert {item["mapping"] for item in edl_export["mappings"]} == {
         "cmx3600_dissolve"
     }
+    assert all(item["verified_in_nle"] is True for item in edl_export["mappings"])
+    assert all(
+        item["resolve_effect_name"] == "交叉叠化"
+        and item["resolve_transition_type"] == "Cross Dissolve"
+        and item["verification_level"] == "with_caveats"
+        for item in edl_export["mappings"]
+    )
     events = re.findall(r"^\d{3}.*$", edl_body["content"], re.MULTILINE)
     # Standard CMX 3600 two-line dissolves: zero-length C from line + D NNN to line.
     assert len(events) == 5
@@ -633,15 +668,22 @@ def test_fcpxml_maps_fadeblack_fadewhite_wipe_and_slide_to_builtin_transitions(d
     transition_export = body["transition_export"]
     assert transition_export["mode"] == "fcpxml_transition"
     assert transition_export["video_transitions_exported"] is True
-    # Only Cross Dissolve is verified in Resolve; mixed exports are not
-    # reported as fully verified.
+    # Fade To Color and Wipe are verified in Resolve (as Dip To Color
+    # Dissolve / Edge Wipe), but Slide is NOT: Resolve imports it as Edge
+    # Wipe, so the mixed export stays unverified overall.
     assert transition_export["nle_import_verified"] is False
+    assert transition_export["nle_import_exact"] is False
+    assert transition_export["nle_import_verification_level"] == "unverified"
     assert transition_export["nle_import_verified_with"] is None
-    assert transition_export["nle_import_verified_effects"] == []
-    assert set(transition_export["nle_unverified_effects"]) == {
+    assert transition_export["nle_import_verified_effects"] == [
         "Fade To Color",
         "Wipe",
-        "Slide",
+    ]
+    assert transition_export["nle_unverified_effects"] == ["Slide"]
+    assert set(transition_export["nle_import_caveats"]) == {
+        "colour_not_encoded",
+        "direction_softness_not_encoded",
+        "direction_not_encoded_resolve_substitutes_edge_wipe",
     }
     assert transition_export["count"] == 4
     assert transition_export["unsupported_types"] == []
@@ -650,18 +692,57 @@ def test_fcpxml_maps_fadeblack_fadewhite_wipe_and_slide_to_builtin_transitions(d
     assert mappings["fadeblack"]["effect_name"] == "Fade To Color"
     assert mappings["fadeblack"]["effect_uid"] == "FxPlug:F779C565-486D-4633-8035-0374B4DB8F5C"
     assert mappings["fadeblack"]["mapping"] == "closest_builtin"
-    assert mappings["fadeblack"]["verified_in_nle"] is False
+    assert mappings["fadeblack"]["verified_in_nle"] is True
+    assert mappings["fadeblack"]["resolve_effect_name"] == "浸入颜色叠化"
+    assert mappings["fadeblack"]["resolve_transition_type"] == "Dip To Color Dissolve"
+    assert mappings["fadeblack"]["parameter_fidelity"] == "default_black_matches"
+    assert mappings["fadeblack"]["verification_level"] == "exact"
     assert mappings["fadewhite"]["effect_name"] == "Fade To Color"
+    assert mappings["fadewhite"]["verified_in_nle"] is True
+    assert mappings["fadewhite"]["parameter_fidelity"] == "colour_not_encoded"
+    assert mappings["fadewhite"]["verification_level"] == "with_caveats"
     assert mappings["wipeleft"]["effect_name"] == "Wipe"
     assert mappings["wipeleft"]["effect_uid"] == "FxPlug:857E2FBA-98DB-411B-A88C-CE6ABC1F65D8"
+    assert mappings["wipeleft"]["verified_in_nle"] is True
+    assert mappings["wipeleft"]["resolve_effect_name"] == "边缘划像"
+    assert mappings["wipeleft"]["resolve_transition_type"] == "Edge Wipe"
+    assert mappings["wipeleft"]["parameter_fidelity"] == "direction_softness_not_encoded"
+    assert mappings["wipeleft"]["verification_level"] == "with_caveats"
     assert mappings["slideleft"]["effect_name"] == "Slide"
     assert mappings["slideleft"]["effect_uid"] == "FxPlug:6AAB0D54-FCD8-4EBD-A62D-D352A5ED1648"
+    # Resolve substitutes Edge Wipe for the FCP Slide effect; unverified.
+    assert mappings["slideleft"]["verified_in_nle"] is False
+    assert mappings["slideleft"]["verification_level"] == "unverified"
+    assert mappings["slideleft"]["resolve_effect_name"] == "边缘划像"
+    assert mappings["slideleft"]["resolve_transition_type"] == "Edge Wipe"
+    assert (
+        mappings["slideleft"]["parameter_fidelity"]
+        == "direction_not_encoded_resolve_substitutes_edge_wipe"
+    )
     transitions = body["timeline"]["transitions"]
     assert [item["effect_name"] for item in transitions] == [
         "Fade To Color",
         "Fade To Color",
         "Wipe",
         "Slide",
+    ]
+    assert [item["resolve_effect_name"] for item in transitions] == [
+        "浸入颜色叠化",
+        "浸入颜色叠化",
+        "边缘划像",
+        "边缘划像",
+    ]
+    assert [item["verified_in_nle"] for item in transitions] == [
+        True,
+        True,
+        True,
+        False,
+    ]
+    assert [item["verification_level"] for item in transitions] == [
+        "exact",
+        "with_caveats",
+        "with_caveats",
+        "unverified",
     ]
     root = ET.fromstring(body["content"])
     effects = root.findall("./resources/effect")
@@ -695,7 +776,7 @@ def test_fcpxml_mixed_cross_dissolve_and_builtin_reports_partial_verification(dc
         clips=[{"render_id": rid, "total_frames": 48} for rid in ("r1", "r2", "r3")],
         transitions=[
             {"type": "fade", "duration_frames": 12},
-            {"type": "fadeblack", "duration_frames": 6},
+            {"type": "slideleft", "duration_frames": 6},
         ],
     )
     body = dclient.get(
@@ -704,8 +785,11 @@ def test_fcpxml_mixed_cross_dissolve_and_builtin_reports_partial_verification(dc
     assert body["export_layout"] == "fcpxml_transitions"
     transition_export = body["transition_export"]
     assert transition_export["nle_import_verified"] is False
+    assert transition_export["nle_import_exact"] is False
+    assert transition_export["nle_import_verification_level"] == "unverified"
+    assert transition_export["nle_import_verified_with"] is None
     assert transition_export["nle_import_verified_effects"] == ["Cross Dissolve"]
-    assert transition_export["nle_unverified_effects"] == ["Fade To Color"]
+    assert transition_export["nle_unverified_effects"] == ["Slide"]
     assert transition_export["count"] == 2
     assert body["validation"]["passed"] is True
 
@@ -796,14 +880,29 @@ def test_edl_dissolve_export_and_wipe_fallback(dclient):
     assert transition_export["edl_standard"] == "CMX 3600"
     assert transition_export["nle_import_verified"] is False
     assert transition_export["unsupported_types"] == []
+    assert transition_export["nle_import_verified_effects"] == ["CROSS DISSOLVE"]
+    assert transition_export["nle_unverified_effects"] == ["DIP TO BLACK"]
+    assert set(transition_export["nle_import_caveats"]) == {
+        "center_aligned_offline_default_1080p_no_audio",
+        "dip_colour_not_represented",
+    }
     assert [item["edl_effect_name"] for item in body["timeline"]["transitions"]] == [
         "CROSS DISSOLVE",
         "DIP TO BLACK",
     ]
     mappings = {item["type"]: item for item in transition_export["mappings"]}
     assert mappings["fade"]["mapping"] == "cmx3600_dissolve"
+    assert mappings["fade"]["verified_in_nle"] is True
+    assert mappings["fade"]["resolve_effect_name"] == "交叉叠化"
+    assert mappings["fade"]["resolve_transition_type"] == "Cross Dissolve"
+    assert mappings["fade"]["verification_level"] == "with_caveats"
     assert mappings["fadeblack"]["mapping"] == "approximate_dissolve"
     assert mappings["fadeblack"]["verified_in_nle"] is False
+    assert mappings["fadeblack"]["resolve_effect_name"] == "交叉叠化"
+    assert mappings["fadeblack"]["parameter_fidelity"] == "dip_colour_not_represented"
+    assert mappings["fadeblack"]["verification_level"] == "unverified"
+    assert transition_export["nle_import_exact"] is False
+    assert transition_export["nle_import_verification_level"] == "unverified"
     lines = body["content"].splitlines()
     event_lines = [line for line in lines if re.match(r"^\d{3}\s+", line)]
     assert len(event_lines) == 5
@@ -889,6 +988,262 @@ def test_edl_dissolve_export_and_wipe_fallback(dclient):
     assert wipe_body["transition_export"]["unsupported_types"] == ["wipeleft"]
     assert wipe_body["transition_export"]["mappings"][0]["mapping"] == "unsupported"
     assert wipe_body["validation"]["passed"] is True
+
+
+def test_transition_mapping_table_matches_resolve_verification():
+    """Per-class Resolve verification results recorded in the mapping table.
+
+    FCPXML (DaVinci Resolve Studio 21.2.0.5 headless, gpu-host 2026-12-22):
+    all 12 types imported at the exact offsets/durations; Cross Dissolve,
+    Dip To Color Dissolve (Fade To Color) and Edge Wipe (Wipe) are verified,
+    while FCP Slide was imported as Edge Wipe (not a slide) and stays
+    unverified.  EDL dissolves imported as Cross Dissolve with caveats;
+    fadeblack/fadewhite remain approximate (the DIP TO BLACK/WHITE comment
+    is ignored by Resolve).
+    """
+    import app.delivery.resolve_export as export_module
+
+    expected_fcpxml = {
+        "fade": ("Cross Dissolve", "交叉叠化", "Cross Dissolve", True, "exact"),
+        "dissolve": (
+            "Cross Dissolve",
+            "交叉叠化",
+            "Cross Dissolve",
+            True,
+            "exact",
+        ),
+        "fadeblack": (
+            "Fade To Color",
+            "浸入颜色叠化",
+            "Dip To Color Dissolve",
+            True,
+            "default_black_matches",
+        ),
+        "fadewhite": (
+            "Fade To Color",
+            "浸入颜色叠化",
+            "Dip To Color Dissolve",
+            True,
+            "colour_not_encoded",
+        ),
+        "wipeleft": (
+            "Wipe",
+            "边缘划像",
+            "Edge Wipe",
+            True,
+            "direction_softness_not_encoded",
+        ),
+        "wiperight": (
+            "Wipe",
+            "边缘划像",
+            "Edge Wipe",
+            True,
+            "direction_softness_not_encoded",
+        ),
+        "wipeup": (
+            "Wipe",
+            "边缘划像",
+            "Edge Wipe",
+            True,
+            "direction_softness_not_encoded",
+        ),
+        "wipedown": (
+            "Wipe",
+            "边缘划像",
+            "Edge Wipe",
+            True,
+            "direction_softness_not_encoded",
+        ),
+        "smoothleft": (
+            "Wipe",
+            "边缘划像",
+            "Edge Wipe",
+            True,
+            "direction_softness_not_encoded",
+        ),
+        "smoothright": (
+            "Wipe",
+            "边缘划像",
+            "Edge Wipe",
+            True,
+            "direction_softness_not_encoded",
+        ),
+        "slideleft": (
+            "Slide",
+            "边缘划像",
+            "Edge Wipe",
+            False,
+            "direction_not_encoded_resolve_substitutes_edge_wipe",
+        ),
+        "slideright": (
+            "Slide",
+            "边缘划像",
+            "Edge Wipe",
+            False,
+            "direction_not_encoded_resolve_substitutes_edge_wipe",
+        ),
+    }
+    assert set(export_module.FCPXML_TRANSITION_MAP) == set(expected_fcpxml)
+    for transition_type, expected in expected_fcpxml.items():
+        entry = export_module._transition_mapping_entry("fcpxml", transition_type)
+        assert (
+            entry["effect_name"],
+            entry["resolve_effect_name"],
+            entry["resolve_transition_type"],
+            entry["verified_in_nle"],
+            entry["parameter_fidelity"],
+        ) == expected, transition_type
+        if not expected[3]:
+            assert entry["verification_level"] == "unverified"
+        elif expected[4] in ("exact", "default_black_matches"):
+            assert entry["verification_level"] == "exact"
+        else:
+            assert entry["verification_level"] == "with_caveats"
+
+    # Only Slide remains unverified in FCPXML.
+    assert export_module.FCPXML_EFFECTS["cross_dissolve"]["verified_in_nle"] is True
+    assert export_module.FCPXML_EFFECTS["fade_to_color"]["verified_in_nle"] is True
+    assert export_module.FCPXML_EFFECTS["wipe"]["verified_in_nle"] is True
+    assert export_module.FCPXML_EFFECTS["slide"]["verified_in_nle"] is False
+    assert all(
+        spec["verified_in_nle"] for key, spec in export_module.FCPXML_EFFECTS.items()
+        if key != "slide"
+    )
+
+    expected_edl = {
+        "fade": ("CROSS DISSOLVE", True, "交叉叠化", "Cross Dissolve"),
+        "dissolve": ("CROSS DISSOLVE", True, "交叉叠化", "Cross Dissolve"),
+        "fadeblack": ("DIP TO BLACK", False, "交叉叠化", "Cross Dissolve"),
+        "fadewhite": ("DIP TO WHITE", False, "交叉叠化", "Cross Dissolve"),
+    }
+    for transition_type, expected in expected_edl.items():
+        entry = export_module._transition_mapping_entry("edl", transition_type)
+        assert (
+            entry["effect_name"],
+            entry["verified_in_nle"],
+            entry["resolve_effect_name"],
+            entry["resolve_transition_type"],
+        ) == expected, transition_type
+        assert entry["verification_level"] == (
+            "with_caveats" if expected[1] else "unverified"
+        )
+    assert (
+        export_module._transition_mapping_entry("edl", "fadeblack")[
+            "parameter_fidelity"
+        ]
+        == "dip_colour_not_represented"
+    )
+    assert (
+        export_module._transition_mapping_entry("edl", "fade")["parameter_fidelity"]
+        == "center_aligned_offline_default_1080p_no_audio"
+    )
+    assert (
+        export_module._transition_mapping_entry("edl", "wipeleft")["verified_in_nle"]
+        is False
+    )
+
+
+def test_single_transition_export_verification_levels(dclient):
+    """Top-level nle_import_exact / verification_level per single-type export."""
+    for rid in ("r1", "r2"):
+        seed_render(
+            dclient, rid, path=make_file(dclient, f"clips/{rid}.mp4", f"{rid}-bytes")
+        )
+
+    exports = []
+
+    def export(transition_type: str, fmt: str) -> tuple[dict, dict]:
+        cut = create_cut(
+            dclient,
+            ("r1", "r2"),
+            tracks=[],
+            clips=[
+                {"render_id": "r1", "total_frames": 48},
+                {"render_id": "r2", "total_frames": 48},
+            ],
+            transitions=[{"type": transition_type, "duration_frames": 12}],
+        )
+        approve_cut(dclient, cut["id"], cut["version"])
+        response = dclient.get(
+            f"{BASE}/episodes/{EP}/resolve-export",
+            params={"format": fmt, "cut_id": cut["id"]},
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["export_layout"] == (
+            "fcpxml_transitions" if fmt == "fcpxml" else "edl_dissolves"
+        )
+        exports.append(body)
+        return body["transition_export"], body["timeline"]["transitions"][0]
+
+    te, tr = export("fade", "fcpxml")
+    assert te["nle_import_verified"] is True
+    assert te["nle_import_exact"] is True
+    assert te["nle_import_verification_level"] == "exact"
+    assert te["nle_import_caveats"] == []
+    assert "parameters not encoded" not in te["nle_import_verified_with"]
+    assert tr["verification_level"] == "exact"
+
+    te, tr = export("fadeblack", "fcpxml")
+    assert te["nle_import_verified"] is True
+    assert te["nle_import_exact"] is True
+    assert te["nle_import_verification_level"] == "exact"
+    assert te["nle_import_caveats"] == []
+    assert te["mappings"][0]["parameter_fidelity"] == "default_black_matches"
+    assert "parameters not encoded" not in te["nle_import_verified_with"]
+    assert tr["verification_level"] == "exact"
+
+    te, tr = export("fadewhite", "fcpxml")
+    assert te["nle_import_verified"] is True
+    assert te["nle_import_exact"] is False
+    assert te["nle_import_verification_level"] == "with_caveats"
+    assert te["nle_import_caveats"] == ["colour_not_encoded"]
+    assert te["nle_import_verified_with"].endswith(
+        "parameters not encoded: colour_not_encoded"
+    )
+    assert tr["verification_level"] == "with_caveats"
+
+    te, tr = export("wipeleft", "fcpxml")
+    assert te["nle_import_verified"] is True
+    assert te["nle_import_exact"] is False
+    assert te["nle_import_verification_level"] == "with_caveats"
+    assert te["nle_import_caveats"] == ["direction_softness_not_encoded"]
+    assert te["nle_import_verified_with"].endswith(
+        "parameters not encoded: direction_softness_not_encoded"
+    )
+    assert tr["verification_level"] == "with_caveats"
+
+    te, tr = export("slideleft", "fcpxml")
+    assert te["nle_import_verified"] is False
+    assert te["nle_import_exact"] is False
+    assert te["nle_import_verification_level"] == "unverified"
+    assert te["nle_import_verified_with"] is None
+    assert te["nle_import_caveats"] == [
+        "direction_not_encoded_resolve_substitutes_edge_wipe"
+    ]
+    assert tr["verification_level"] == "unverified"
+
+    for transition_type in ("fade", "dissolve"):
+        te, tr = export(transition_type, "edl")
+        assert te["nle_import_verified"] is True
+        assert te["nle_import_exact"] is False
+        assert te["nle_import_verification_level"] == "with_caveats"
+        assert te["nle_import_caveats"] == [
+            "center_aligned_offline_default_1080p_no_audio"
+        ]
+        assert te["nle_import_verified_with"].endswith(
+            "caveats: center_aligned_offline_default_1080p_no_audio"
+        )
+        assert tr["verification_level"] == "with_caveats"
+
+    for transition_type in ("fadeblack", "fadewhite"):
+        te, tr = export(transition_type, "edl")
+        assert te["nle_import_verified"] is False
+        assert te["nle_import_exact"] is False
+        assert te["nle_import_verification_level"] == "unverified"
+        assert te["nle_import_verified_with"] is None
+        assert te["nle_import_caveats"] == ["dip_colour_not_represented"]
+        assert tr["verification_level"] == "unverified"
 
 
 def test_fcpxml_cache_invalidated_when_transition_layout_changes(dclient, monkeypatch):

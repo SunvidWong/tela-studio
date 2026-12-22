@@ -59,4 +59,4 @@ python scripts\resolve\resolve_bridge.py --export ... --project ... --timeline .
 * Resolve 啟動需要完整系統環境變數；bridge 以完整 env 啟動，但會過濾 `PYTHON*`／`RESOLVE_SCRIPT_*` 避免影響 Resolve 內嵌 Python。
 * `--project`／`--timeline` 限 `^[\w .\-()]+$`、≤120 字、不得以 `-` 開頭；`TELA_RESOLVE_BRIDGE_CMD` 模板雖逐 token 替換，**不要**把 placeholder 包進 `cmd /c`／`powershell -Command` 等 shell。
 * API `POST /resolve-bridge` 另有同 data_root 進程內鎖（並發 409 `resolve_bridge_busy`）與 `Idempotency-Key` 支援；本 CLI 本身不處理解決方案鎖。
-* 真機演練只驗證 FCPXML；EDL 匯入與渲染輸出未在 Resolve 實測。
+* 真機演練已驗證 FCPXML（12 類轉場＋混合時間線）與 EDL dissolve（`MediaPool.ImportTimelineFromFile` 直接支援 `.edl`；Resolve 會置中 dissolve、clip 離線、timeline 預設 1920×1080、無音軌事件、`DIP TO BLACK/WHITE` 註解被忽略），詳見 [`../../docs/NLE_IMPORT_VERIFICATION.md`](../../docs/NLE_IMPORT_VERIFICATION.md)；Resolve 內渲染輸出仍未實測。

@@ -65,40 +65,74 @@ FCPXML_EFFECT_CROSS_DISSOLVE = {
 # FCP X built-in transitions (display name + FxPlug UID) used for mapping the
 # ffmpeg xfade types. The UIDs come from Final Cut Pro's own Filters.bundle
 # plugin list (every built-in FxTransition); Final Cut writes them with the
-# ``FxPlug:`` prefix. Only Cross Dissolve has been verified end-to-end in
-# DaVinci Resolve Studio 21.2.0.5 headless (gpu-host, 2026-12-22); the other
-# built-ins are emitted as *closest built-in* mappings and flagged unverified.
+# ``FxPlug:`` prefix.
+#
+# Real-device verification (gpu-host 2026-12-22, DaVinci Resolve Studio
+# 21.2.0.5 headless, 12 per-type FCPXML exports + a mixed 5-clip export):
+# every FCPXML import succeeded and placed each transition item at the exact
+# expected offset/duration.  Resolve's own transition names (TimelineItem
+# GetName()/GetProperties()["TransitionType"]) are recorded below:
+#   * Cross Dissolve -> "交叉叠化" / "Cross Dissolve" (exact)
+#   * Fade To Color  -> "浸入颜色叠化" / "Dip To Color Dissolve"
+#     (fadeblack matches Resolve's default black dip; fadewhite colour is
+#      not encoded)
+#   * Wipe           -> "边缘划像" / "Edge Wipe" (direction/softness not
+#     encoded; the direction of Resolve's default Edge Wipe relative to the
+#     ffmpeg wipe directions is not visually verified)
+#   * Slide          -> "边缘划像" / "Edge Wipe"  (Resolve substitutes Edge
+#     Wipe instead of a slide transition; NOT verified)
+# Parameters that FCPXML does not encode (fadewhite colour, wipe direction /
+# smoothness, slide direction) are recorded in ``parameter_fidelity``.
 FCPXML_EFFECTS: dict[str, dict[str, Any]] = {
     "cross_dissolve": {
         "name": FCPXML_EFFECT_CROSS_DISSOLVE["name"],
         "uid": FCPXML_EFFECT_CROSS_DISSOLVE["uid"],
         "mapping": "exact",
         "verified_in_nle": True,
+        "resolve_effect_name": "交叉叠化",
+        "resolve_transition_type": "Cross Dissolve",
+        "parameter_fidelity": "exact",
         "note": (
-            "FCP built-in Cross Dissolve; imported and inspected in DaVinci "
-            "Resolve Studio 21.2.0.5 headless (Final Cut Pro not tested)"
+            "FCP built-in Cross Dissolve; DaVinci Resolve Studio 21.2.0.5 "
+            "headless imports it as 交叉叠化 (Cross Dissolve) at the exact "
+            "offsets/durations (Final Cut Pro not tested)"
         ),
     },
     "fade_to_color": {
         "name": "Fade To Color",
         "uid": "FxPlug:F779C565-486D-4633-8035-0374B4DB8F5C",
         "mapping": "closest_builtin",
-        "verified_in_nle": False,
+        "verified_in_nle": True,
+        "resolve_effect_name": "浸入颜色叠化",
+        "resolve_transition_type": "Dip To Color Dissolve",
+        "parameter_fidelity": "colour_not_encoded",
         "note": (
-            "FCP built-in Fade To Color (dip through colour; defaults to "
-            "black). fadeblack is the closest match; fadewhite colour "
-            "parameter is not encoded and NLE import is unverified"
+            "FCP built-in Fade To Color; DaVinci Resolve Studio 21.2.0.5 "
+            "headless imports it as 浸入颜色叠化 (Dip To Color Dissolve) at "
+            "the exact offsets/durations. Resolve uses the default (black) "
+            "dip colour: fadeblack matches (parameter_fidelity="
+            "default_black_matches), while fadewhite's white colour is not "
+            "encoded (parameter_fidelity=colour_not_encoded) and must be set "
+            "in the NLE (Final Cut Pro not tested)"
         ),
     },
     "wipe": {
         "name": "Wipe",
         "uid": "FxPlug:857E2FBA-98DB-411B-A88C-CE6ABC1F65D8",
         "mapping": "closest_builtin",
-        "verified_in_nle": False,
+        "verified_in_nle": True,
+        "resolve_effect_name": "边缘划像",
+        "resolve_transition_type": "Edge Wipe",
+        "parameter_fidelity": "direction_softness_not_encoded",
         "note": (
-            "FCP built-in Wipe (edge wipe). wipeleft/wiperight/wipeup/"
-            "wipedown and smoothleft/smoothright direction and softness "
-            "parameters are not encoded; NLE import is unverified"
+            "FCP built-in Wipe (edge wipe); DaVinci Resolve Studio 21.2.0.5 "
+            "headless imports it as 边缘划像 (Edge Wipe) at the exact "
+            "offsets/durations. wipeleft/wiperight/wipeup/wipedown and "
+            "smoothleft/smoothright direction and softness parameters are "
+            "not encoded (all import as the default Edge Wipe; Final Cut "
+            "Pro not tested). The direction of Resolve's default Edge Wipe "
+            "relative to the ffmpeg wipe directions is not visually verified "
+            "(unknown)"
         ),
     },
     "slide": {
@@ -106,9 +140,15 @@ FCPXML_EFFECTS: dict[str, dict[str, Any]] = {
         "uid": "FxPlug:6AAB0D54-FCD8-4EBD-A62D-D352A5ED1648",
         "mapping": "closest_builtin",
         "verified_in_nle": False,
+        "resolve_effect_name": "边缘划像",
+        "resolve_transition_type": "Edge Wipe",
+        "parameter_fidelity": "direction_not_encoded_resolve_substitutes_edge_wipe",
         "note": (
-            "FCP built-in Slide. slideleft/slideright direction parameters "
-            "are not encoded; NLE import is unverified"
+            "FCP built-in Slide. DaVinci Resolve Studio 21.2.0.5 headless "
+            "imports it as 边缘划像 (Edge Wipe), NOT a slide transition, at "
+            "the exact offsets/durations; direction parameters are not "
+            "encoded. Treated as unverified in Resolve (Final Cut Pro not "
+            "tested)"
         ),
     },
 }
@@ -143,6 +183,12 @@ FCPXML_TRANSITION_MAP: dict[str, str] = {
     "smoothleft": "wipe",
     "smoothright": "wipe",
 }
+# Per-transition overrides for the effect-level ``parameter_fidelity``.
+# fadeblack matches Resolve's default black Dip To Color Dissolve, so it is
+# not flagged as colour-lossy (fadewhite keeps colour_not_encoded).
+FCPXML_TRANSITION_FIDELITY_OVERRIDES: dict[str, str] = {
+    "fadeblack": "default_black_matches",
+}
 
 # CMX 3600 EDL only has a dissolve transition (``D NNN``); ffmpeg's dip-to-
 # colour transitions are represented as dissolves with an EFFECT NAME comment.
@@ -157,10 +203,57 @@ EDL_EFFECT_NAMES: dict[str, str] = {
     "fadeblack": "DIP TO BLACK",
     "fadewhite": "DIP TO WHITE",
 }
+# Real-device verification (gpu-host 2026-12-22, DaVinci Resolve Studio
+# 21.2.0.5 headless): MediaPool.ImportTimelineFromFile() DOES accept EDL files
+# (the scripting API documents AAF/EDL/XML/FCPXML/DRT/ADL/OTIO).  The two-line
+# CMX 3600 dissolve EDL sample (fade 12 + fadeblack 6 and a dissolve-only
+# sample) imported as a timeline with Cross Dissolve (交叉叠化) at the exact
+# expected transition offsets/durations and matching total frames, but:
+#   * Resolve centers the dissolve: clip edit points sit at rec_in + dur/2
+#     (half the dissolve length later than the FCPXML layout), with the
+#     transition item still spanning [rec_in, rec_in + dur];
+#   * the clips are offline (no media pool items; ``* SOURCE FILE`` comments
+#     are ignored), the timeline defaults to 1920x1080 and the audio track is
+#     empty (the EDL carries no audio events);
+#   * the ``* EFFECT NAME: DIP TO BLACK/WHITE`` comment is ignored: fadeblack/
+#     fadewhite import as a plain Cross Dissolve, so the colour dip is NOT
+#     represented.
+EDL_DISSOLVE_VERIFICATION: dict[str, dict[str, Any]] = {
+    "fade": {
+        "verified_in_nle": True,
+        "resolve_effect_name": "交叉叠化",
+        "resolve_transition_type": "Cross Dissolve",
+        "parameter_fidelity": "center_aligned_offline_default_1080p_no_audio",
+    },
+    "dissolve": {
+        "verified_in_nle": True,
+        "resolve_effect_name": "交叉叠化",
+        "resolve_transition_type": "Cross Dissolve",
+        "parameter_fidelity": "center_aligned_offline_default_1080p_no_audio",
+    },
+    "fadeblack": {
+        "verified_in_nle": False,
+        "resolve_effect_name": "交叉叠化",
+        "resolve_transition_type": "Cross Dissolve",
+        "parameter_fidelity": "dip_colour_not_represented",
+    },
+    "fadewhite": {
+        "verified_in_nle": False,
+        "resolve_effect_name": "交叉叠化",
+        "resolve_transition_type": "Cross Dissolve",
+        "parameter_fidelity": "dip_colour_not_represented",
+    },
+}
 EDL_MAX_DISSOLVE_FRAMES = 999
 RESOLVE_VERIFIED_WITH = (
     "DaVinci Resolve Studio 21.2.0.5 headless FCPXML import "
     "(gpu-host, 2026-12-22; Final Cut Pro not tested)"
+)
+RESOLVE_EDL_VERIFIED_WITH = (
+    "DaVinci Resolve Studio 21.2.0.5 headless EDL import "
+    "(gpu-host, 2026-12-22; Resolve centers dissolves, clips are offline, "
+    "timeline defaults to 1920x1080 and has no audio events; Final Cut Pro "
+    "not tested)"
 )
 
 
@@ -181,25 +274,66 @@ def _transition_mapping_entry(fmt: str, transition_type: str) -> dict[str, Any]:
                 "effect_uid": None,
                 "mapping": "unsupported",
                 "verified_in_nle": False,
+                "verification_level": "unverified",
+                "resolve_effect_name": None,
+                "resolve_transition_type": None,
+                "parameter_fidelity": None,
                 "note": "no FCPXML transition mapping; approximate hard-cut fallback",
             }
+        fidelity = FCPXML_TRANSITION_FIDELITY_OVERRIDES.get(
+            transition_type, spec.get("parameter_fidelity")
+        )
+        verified = bool(spec["verified_in_nle"])
+        if not verified:
+            level = "unverified"
+        elif fidelity in (None, "exact", "default_black_matches"):
+            level = "exact"
+        else:
+            level = "with_caveats"
         return {
             "type": transition_type,
             "effect_name": spec["name"],
             "effect_uid": spec["uid"],
             "mapping": spec["mapping"],
-            "verified_in_nle": spec["verified_in_nle"],
+            "verified_in_nle": verified,
+            "verification_level": level,
+            "resolve_effect_name": spec.get("resolve_effect_name"),
+            "resolve_transition_type": spec.get("resolve_transition_type"),
+            "parameter_fidelity": fidelity,
             "note": spec["note"],
         }
     if transition_type in EDL_DISSOLVE_TRANSITION_TYPES:
+        verification = EDL_DISSOLVE_VERIFICATION.get(transition_type, {})
         approximate_colour = transition_type in ("fadeblack", "fadewhite")
         note = (
             "CMX 3600 two-line dissolve event (zero-length C from line + D NNN "
             "to line) with EFFECT NAME comment"
         )
         if approximate_colour:
-            note += "; dip-to-colour is only approximated by a standard dissolve"
-        note += "; not yet verified in DaVinci Resolve / Final Cut Pro"
+            note += (
+                "; dip-to-colour is only approximated by a standard dissolve: "
+                "DaVinci Resolve Studio 21.2.0.5 ignores the EFFECT NAME "
+                "comment and imports a plain Cross Dissolve (交叉叠化), so "
+                "the colour dip is not represented"
+            )
+        else:
+            note += (
+                "; DaVinci Resolve Studio 21.2.0.5 headless imports the "
+                "two-line event as 交叉叠化 (Cross Dissolve) at the exact "
+                "transition offsets/durations, but centers the dissolve "
+                "(clip edit points shift by half its length), ties clips "
+                "offline, defaults to 1920x1080 and leaves the audio track "
+                "empty"
+            )
+        note += "; Final Cut Pro not tested"
+        verified = bool(verification.get("verified_in_nle"))
+        fidelity = verification.get("parameter_fidelity")
+        if not verified:
+            level = "unverified"
+        elif fidelity in (None, "exact"):
+            level = "exact"
+        else:
+            level = "with_caveats"
         return {
             "type": transition_type,
             "effect_name": EDL_EFFECT_NAMES[transition_type],
@@ -207,7 +341,11 @@ def _transition_mapping_entry(fmt: str, transition_type: str) -> dict[str, Any]:
             "mapping": (
                 "approximate_dissolve" if approximate_colour else "cmx3600_dissolve"
             ),
-            "verified_in_nle": False,
+            "verified_in_nle": verified,
+            "verification_level": level,
+            "resolve_effect_name": verification.get("resolve_effect_name"),
+            "resolve_transition_type": verification.get("resolve_transition_type"),
+            "parameter_fidelity": fidelity,
             "note": note,
         }
     return {
@@ -216,6 +354,10 @@ def _transition_mapping_entry(fmt: str, transition_type: str) -> dict[str, Any]:
         "effect_uid": None,
         "mapping": "unsupported",
         "verified_in_nle": False,
+        "verification_level": "unverified",
+        "resolve_effect_name": None,
+        "resolve_transition_type": None,
+        "parameter_fidelity": None,
         "note": "CMX 3600 dissolve export does not map this transition type",
     }
 
@@ -434,6 +576,12 @@ def build_export_context(
                     "mapping": mapping["mapping"],
                     "mapping_note": mapping["note"],
                     "verified_in_nle": mapping["verified_in_nle"],
+                    "verification_level": mapping.get("verification_level"),
+                    "resolve_effect_name": mapping.get("resolve_effect_name"),
+                    "resolve_transition_type": mapping.get(
+                        "resolve_transition_type"
+                    ),
+                    "parameter_fidelity": mapping.get("parameter_fidelity"),
                     "edl_effect_name": (
                         EDL_EFFECT_NAMES.get(transition.type)
                         if fmt == "edl"
@@ -493,25 +641,74 @@ def build_export_context(
     )
     all_exported_verified = bool(
         native_transitions
-        and fmt == "fcpxml"
+        and fmt in ("fcpxml", "edl")
         and exported_effects
         and all(effect["verified_in_nle"] for effect in exported_effects)
     )
+    # ``parameter_fidelity`` values that carry no information loss (exact
+    # mapping, or fadeblack matching Resolve's default black dip) are not
+    # reported as caveats.
+    fidelity_without_loss = {"exact", "default_black_matches"}
+    nle_import_caveats: list[str] = []
+    for item in transition_items:
+        fidelity = item.get("parameter_fidelity")
+        if (
+            fidelity
+            and fidelity not in fidelity_without_loss
+            and fidelity not in nle_import_caveats
+        ):
+            nle_import_caveats.append(str(fidelity))
+    if not all_exported_verified:
+        verification_level = "unverified"
+    elif nle_import_caveats:
+        verification_level = "with_caveats"
+    else:
+        verification_level = "exact"
+    nle_import_exact = bool(all_exported_verified and not nle_import_caveats)
+    verified_with: str | None = None
+    if all_exported_verified:
+        if fmt == "fcpxml":
+            verified_with = RESOLVE_VERIFIED_WITH
+        elif fmt == "edl":
+            verified_with = RESOLVE_EDL_VERIFIED_WITH
+        if verified_with is not None and nle_import_caveats:
+            caveat_label = (
+                "parameters not encoded"
+                if fmt == "fcpxml"
+                else "caveats"
+            )
+            verified_with = (
+                f"{verified_with}; {caveat_label}: "
+                + ", ".join(nle_import_caveats)
+            )
     if native_transitions and fmt == "fcpxml":
         transition_mode = "fcpxml_transition"
         transition_note = (
             "FCPXML transitions export video transitions; audio acrossfades "
-            "are not represented (audio is hard-cut). Only Cross Dissolve is "
-            "verified in DaVinci Resolve Studio 21.2.0.5; other effects are "
-            "closest FCP built-in mappings (see mappings) and unverified."
+            "are not represented (audio is hard-cut). DaVinci Resolve Studio "
+            "21.2.0.5 headless imported every mapped effect at the exact "
+            "offsets/durations: Cross Dissolve (交叉叠化), Fade To Color "
+            "(浸入颜色叠化 / Dip To Color Dissolve) and Wipe (边缘划像 / Edge "
+            "Wipe) are verified; Slide is NOT verified because Resolve "
+            "substitutes Edge Wipe (边缘划像) instead of a slide. Parameters "
+            "not encoded in FCPXML (fadewhite colour, wipe direction/softness, "
+            "slide direction) are listed in parameter_fidelity / "
+            "nle_import_caveats; Final Cut Pro was not tested."
         )
     elif native_transitions and fmt == "edl":
         transition_mode = "edl_dissolve"
         transition_note = (
             "CMX 3600 EDL dissolve export: incoming clip events use 'D NNN' "
             "with record-in at the transition offset and an EFFECT NAME "
-            "comment; audio acrossfades are not represented. Not yet verified "
-            "in DaVinci Resolve / Final Cut Pro."
+            "comment; audio acrossfades are not represented. DaVinci Resolve "
+            "Studio 21.2.0.5 headless imported the two-line dissolve events "
+            "as Cross Dissolve (交叉叠化) at the exact transition "
+            "offsets/durations and frame count, but centers dissolves (clip "
+            "edit points shift by half the dissolve length), leaves clips "
+            "offline, defaults to 1920x1080 and has an empty audio track. The "
+            "EFFECT NAME DIP TO BLACK/WHITE comment is ignored (plain Cross "
+            "Dissolve), so fadeblack/fadewhite stay unverified/approximate. "
+            "Final Cut Pro was not tested."
         )
     else:
         transition_mode = "approximate_hard_cut" if has_transitions else "none"
@@ -532,21 +729,28 @@ def build_export_context(
             "format": fmt,
             "mode": transition_mode,
             "video_transitions_exported": bool(native_transitions),
-            # Cross Dissolve placement (offset at the cut, duration = outgoing
-            # overlap) was imported and inspected in DaVinci Resolve Studio
-            # 21.2.0.5 (gpu-host headless): transitions appeared between the
-            # clips at the exact offsets/durations and with the expected frame
-            # count and no warnings. Final Cut Pro itself was not exercised.
-            # Any export containing an unverified effect is reported as not
-            # NLE-import-verified overall (see nle_import_verified_effects).
+            # Verification facts from DaVinci Resolve Studio 21.2.0.5 headless
+            # (gpu-host, 2026-12-22; see docs/NLE_IMPORT_VERIFICATION.md):
+            # every FCPXML transition type imported at the exact
+            # offsets/durations; Cross Dissolve, Dip To Color Dissolve (Fade To
+            # Color) and Edge Wipe (Wipe) are verified, while FCP Slide is
+            # substituted by Edge Wipe and stays unverified.  EDL dissolves
+            # import as Cross Dissolve at the exact offsets/durations but with
+            # center-aligned edits / offline clips / default 1920x1080 / no
+            # audio track (fadeblack/fadewhite stay unverified).  Final Cut
+            # Pro was not exercised.
+            # ``nle_import_verified`` is true only when every effect used is
+            # verified (see nle_import_verified_effects); ``nle_import_exact``
+            # / ``nle_import_verification_level`` distinguish exact
+            # verification from verified-with-caveats so callers do not need
+            # to inspect ``nle_import_caveats`` manually.
             "nle_import_verified": all_exported_verified,
-            "nle_import_verified_with": (
-                RESOLVE_VERIFIED_WITH
-                if all_exported_verified
-                else None
-            ),
+            "nle_import_exact": nle_import_exact,
+            "nle_import_verification_level": verification_level,
+            "nle_import_verified_with": verified_with,
             "nle_import_verified_effects": verified_exported,
             "nle_unverified_effects": unverified_exported,
+            "nle_import_caveats": nle_import_caveats,
             "count": len(transition_items),
             "audio_crossfades_exported": False,
             "edl_dissolve_exported": bool(native_transitions and fmt == "edl"),
