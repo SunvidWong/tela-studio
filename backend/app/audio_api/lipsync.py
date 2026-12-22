@@ -1,9 +1,11 @@
 """Lip-sync availability metadata, missing components and install guidance.
 
-``POST /api/v1/audio/lipsync`` stays a structured 501 ``lipsync_planned`` on
-this branch: no lip-sync backend is wired yet.  The API response stays generic
-(no host paths or scan artefacts); the concrete host audit and commands live
-in ``docs/LIPSYNC_AND_MULTILINGUAL_DUBBING_REPORT.md``.
+``POST /api/v1/audio/lipsync`` keeps a structured 501 ``lipsync_planned`` by
+default (mode ``unavailable``).  When an operator configures
+``TELA_LIPSYNC_ADAPTER_MODE=command`` (or ``mock`` for tests) the route hands
+off to ``routes_lipsync.py`` and returns a 202 async job instead.  The error
+response stays generic (no host paths or scan artefacts); the concrete host
+audit and commands live in ``docs/LIPSYNC_AND_MULTILINGUAL_DUBBING_REPORT.md``.
 """
 
 from __future__ import annotations

@@ -70,6 +70,41 @@ NEW_TABLES: tuple[str, ...] = (
         revoked_at TEXT
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS series_glossary (
+        series_id TEXT PRIMARY KEY,
+        entries_json TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_by TEXT,
+        updated_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS lipsync_job (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        episode_id TEXT,
+        series_id TEXT,
+        dubbing_job_id TEXT,
+        video_path TEXT NOT NULL,
+        audio_path TEXT NOT NULL,
+        backend TEXT,
+        provider TEXT,
+        model TEXT,
+        model_snapshot TEXT,
+        provider_request_id TEXT,
+        asset_id TEXT REFERENCES audio_asset,
+        request_json TEXT,
+        qa_json TEXT,
+        result_json TEXT,
+        error TEXT,
+        created_by TEXT,
+        created_at TEXT,
+        started_at TEXT,
+        finished_at TEXT,
+        updated_at TEXT
+    )
+    """,
 )
 
 INDEXES: tuple[str, ...] = (
@@ -80,6 +115,8 @@ INDEXES: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS audio_asset_type_license ON audio_asset(type, license_status)",
     "CREATE INDEX IF NOT EXISTS audio_asset_episode ON audio_asset(episode_id)",
     "CREATE INDEX IF NOT EXISTS dubbing_job_episode ON dubbing_job(episode_id)",
+    "CREATE INDEX IF NOT EXISTS lipsync_job_episode ON lipsync_job(episode_id)",
+    "CREATE INDEX IF NOT EXISTS lipsync_job_status ON lipsync_job(status)",
 )
 
 # table -> {column: sqlite type/default fragment}

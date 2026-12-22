@@ -194,6 +194,7 @@ def serialize_dubbing_job(db, row: Any) -> dict[str, Any]:
         }
     )
     translation = metrics.get("translation") if isinstance(metrics, dict) else None
+    subtitles = metrics.get("subtitles") if isinstance(metrics, dict) else None
     consent = {}
     for voice_id in voice_ids:
         voice_row = db.execute(
@@ -216,6 +217,7 @@ def serialize_dubbing_job(db, row: Any) -> dict[str, Any]:
         "lip_sync": bool(data.get("lip_sync")),
         "translated": bool(translation),
         "translation": translation if isinstance(translation, dict) else None,
+        "subtitles": subtitles if isinstance(subtitles, dict) else None,
         "version": int(data.get("version") or 1),
         "lines": lines if isinstance(lines, list) else [],
         "results": results if isinstance(results, list) else [],
@@ -231,6 +233,42 @@ def serialize_dubbing_job(db, row: Any) -> dict[str, Any]:
         "stale_at": data.get("stale_at"),
         "stale_reason": data.get("stale_reason"),
         "voice_consent": consent,
+        "created_by": data.get("created_by"),
+        "created_at": data.get("created_at"),
+        "started_at": data.get("started_at"),
+        "finished_at": data.get("finished_at"),
+        "updated_at": data.get("updated_at"),
+    }
+
+
+def serialize_lipsync_job(db, row: Any) -> dict[str, Any]:
+    data = dict(row)
+    asset = None
+    if data.get("asset_id"):
+        asset_row = db.execute(
+            "SELECT * FROM audio_asset WHERE id=?", (data["asset_id"],)
+        ).fetchone()
+        if asset_row is not None:
+            asset = serialize_asset(db, asset_row)
+    return {
+        "id": data.get("id"),
+        "status": data.get("status"),
+        "episode_id": data.get("episode_id"),
+        "series_id": data.get("series_id"),
+        "dubbing_job_id": data.get("dubbing_job_id"),
+        "video_path": data.get("video_path"),
+        "audio_path": data.get("audio_path"),
+        "backend": data.get("backend"),
+        "provider": data.get("provider"),
+        "model": data.get("model"),
+        "model_snapshot": data.get("model_snapshot"),
+        "provider_request_id": data.get("provider_request_id"),
+        "output_asset_id": data.get("asset_id"),
+        "asset": asset,
+        "qa": load_json(data.get("qa_json"), None),
+        "result": load_json(data.get("result_json"), None),
+        "request": load_json(data.get("request_json"), {}),
+        "error": data.get("error"),
         "created_by": data.get("created_by"),
         "created_at": data.get("created_at"),
         "started_at": data.get("started_at"),

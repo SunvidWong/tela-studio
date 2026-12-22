@@ -1,6 +1,6 @@
 # Adapter CLI bridges (`TELA_<CAP>_CMD`, `TELA_*_CMD`)
 
-Three standalone audio/ASR CLIs that follow the Tela command-adapter contract
+Four standalone audio/ASR/lip-sync CLIs that follow the Tela command-adapter contract (or the Whisper CLI contract)
 (`backend/app/audio_api/command_adapters.py`) so the default-mock audio API can
 run real local models on gpu-host:
 
@@ -8,6 +8,7 @@ run real local models on gpu-host:
 | --- | --- | --- |
 | `comfyui_audio.py` | `music`, `sfx` (experimental / unverified: `tts`, `voice_design` — blocked by the upstream `tts_audio_suite` worker bug, see below) | ComfyUI 0.48.0 HTTP API: **MiniMax Music 3** (`UNETLoader` + `MiniMaxMusic3TextEncode` + `KSampler` + `VAEDecodeAudio`) and **MOSS-SoundEffect v2.0** (`tts_audio_suite` `MossSoundEffectV2EngineNode` + `UnifiedSoundEffectsNode`) |
 | `qwen3_tts_local.py` | `tts`, `voice_design`, `voice_clone` | **Qwen3-TTS 12Hz 1.7B VoiceDesign** (`tts` / `voice_design`) and **Qwen3-TTS-12Hz-1.7B-Base** (`voice_clone`) via the `qwen_tts` implementation bundled in `tts_audio_suite` v5.8.3 (`engines/qwen3_tts/impl`), run with the suite's legacy Transformers 4 runtime |
+| `wav2lip_lipsync.py` | `lipsync` (**`TELA_LIPSYNC_CMD`**) | **Wav2Lip** (`wav2lip_gan.pth` + SFD/YuNet/box face crop) under `D:\AI-Models\lipsync\wav2lip` (research/personal/non-commercial license; see below) |
 | `whisper_faster.py` | — (**`TELA_WHISPER_CMD`**, not an audio command adapter) | Offline **faster-whisper** (CTranslate2) using local models under `D:\T8\hf\hub` (`Systran/faster-whisper-small.en` default, `medium` optional; MIT); prints segments JSON to stdout / `<out-dir>/<stem>.json` for subtitles re-align + dialogue-check |
 
 Real-run results, exact gpu-host paths and the env templates are documented
@@ -481,3 +482,70 @@ Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
   votes.json is rejected; recomputes candidate/base win rate, tie rate,
   both_bad, skips, `preference_score = (candidate_wins + 0.5 * ties) / scored`
   and conclusion.
+
+## Wav2Lip lip-sync (`wav2lip_lipsync.py`, `TELA_LIPSYNC_CMD`)
+
+> **License warning:** upstream Wav2Lip code/weights are **personal/research/non-commercial only**. Tela forces every lipsync asset to `license_status=unverified` (delivery gate blocks it); the raw output mp4 is not part of the delivery gate pipeline — do not distribute it externally without a license decision.
+
+
+`wav2lip_lipsync.py` is the lip-sync command adapter behind
+`TELA_LIPSYNC_ADAPTER_MODE=command` (`backend/app/audio_api/lipsync_backends.py`)
+and `POST /api/v1/audio/lipsync` (202 async job; default mode stays
+`unavailable` → structured 501).  It invokes the upstream Wav2Lip generator
+(`wav2lip_gan.pth`) plus a face detector and muxes the generated frames with
+the (padded/trimmed) audio into an H.264/AAC mp4.
+
+gpu-host install (P: only, ~526 MB; no C: writes):
+
+- code + weights under `D:\AI-Models\lipsync\wav2lip\` (`camenduru/Wav2Lip`
+  HF mirror; `checkpoints/wav2lip_gan.pth` 435,801,865 B sha256
+  `ca9ab7b7b812c0e80a6e70a5977c545a1e8a365a6c49d5e533023c034d7ac3d8`,
+  `face_detection/detection/sfd/s3fd.pth` 89,843,225 B sha256
+  `619a31681264d3f7f7fc7a16a42cbbe8b23f31a256f75a366e5a1bcd59b33543`)
+- runtime: existing ComfyUI `.venv` Python 3.13 (`torch 2.12.1+cu130`,
+  `cv2 5.0.0`, `librosa 1.0.0`, `numpy 2.3.2`); no pip changes to that venv
+- **license**: upstream Wav2Lip code/weights are personal/research/non-commercial
+  only; Tela records every lipsync asset with `license_status=unverified`
+  (delivery gate blocks) and `license_notes` in the sidecar.
+- face detection: `--detector auto|sfd|yunet|box`; SFD/YuNet fail on stylized
+  cartoon faces (Ollie chick: 285/294 frames missed), so pass an explicit
+  `--box top bottom left right` (via request `options.box`) for cartoons.  The
+  script preserves the source video duration/frame count by padding/trimming
+  the audio to the video length and writes a sidecar with structural
+  `lip_sync_metrics` (`face_detected_ratio`, `mouth_changed_frames`,
+  `mouth_region_mean_abs_diff`, ...) used by `lipsync_qa.py`
+  (`method=structural`, **not** SyncNet LSE-C/LSE-D).
+- **security/PR #98 review**: request `options` only accept `box`/`pads`/
+  `detector`/`device`/`resize_factor` (unknown keys including `repo_dir`/
+  `checkpoint`/`yunet_model` are rejected with 422).  `repo_dir`/
+  `checkpoint`/`yunet_model` are server-side env only (`TELA_WAV2LIP_DIR`,
+  `TELA_WAV2LIP_CHECKPOINT`, `TELA_YUNET_MODEL`); the script rejects UNC /
+  option-like paths, verifies the checkpoint sha256 allowlist
+  (`ca9ab7b7…`) and only calls `torch.load(..., weights_only=True)` (no
+  `weights_only=False` fallback).  Series-scoped keys may only use raw paths
+  under `projects/<allowed series>/...`; lipsync `license_status` is forced to
+  `unverified` server-side (adapter sidecar claims are ignored).
+
+```powershell
+. <tela-root>\scripts\windows\env.ps1 -Quiet
+$comfy_py = "<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe"
+$env:TELA_LIPSYNC_ADAPTER_MODE = "command"
+$env:TELA_LIPSYNC_CMD = '["' + $comfy_py + '","<tela-root>\app\scripts\adapters\wav2lip_lipsync.py","--video","{video_path}","--audio","{audio_path}","--out-path","{out_path}","--repo-dir","{repo_dir}","--checkpoint","{checkpoint}","--device","{device}","--detector","{detector}","--box","{box}","--pads","{pads}","--resize-factor","{resize_factor}","--yunet-model","{yunet_model}"]'
+$env:TELA_WAV2LIP_DIR = "D:\AI-Models\lipsync\wav2lip"
+$env:TELA_YUNET_MODEL = "<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\custom_nodes\comfyui-vrgamedevgirl\assets\face_detection_yunet_2023mar.onnx"
+$env:TELA_LIPSYNC_CMD_TIMEOUT = "900"
+
+# Request options (only box/pads/detector/device/resize_factor; box derived for Ollie):
+# POST /api/v1/audio/lipsync
+# {"episode_id":"ep1","video_path":"renders/ollie.mp4","audio_path":"renders/ollie.mp4",
+#  "backend":"wav2lip","options":{"box":[120,410,440,900],"detector":"box","device":"cuda"}}
+# repo_dir / checkpoint / yunet_model are NOT valid request options (422); set env only:
+# $env:TELA_WAV2LIP_CHECKPOINT = 'D:\AI-Models\lipsync\wav2lip\checkpoints\wav2lip_gan.pth'
+```
+
+Exit codes: `0` ok, `2` request/config error, `3` model/inference/output error.
+Sidecar fields include `duration_sec`, `frames`, `fps`, `width`, `height`,
+`detector`, `device`, `face_detected_ratio`, `frames_changed`,
+`mouth_changed_frames`, `face_region_mean_abs_diff`,
+`mouth_region_mean_abs_diff`, `checkpoint_sha256`, `lip_sync_metrics`,
+`license_status`, `license_notes` (route sidecar also records `reported_license_status`, but the asset is always server-forced to `unverified`).

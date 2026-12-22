@@ -26,7 +26,12 @@ from ..audio.dubbing import (
     check_clip_hard_limit,
     fit_dubbing_line,
 )
-from ..audio.timeline import TimelineError, sentence_windows
+from ..audio.subtitle_retime import (
+    SubtitleRetimeError,
+    render_cues_srt,
+    retime_cues_to_durations,
+)
+from ..audio.timeline import SubtitleCue, TimelineError, sentence_windows
 from ..core import events, idempotency
 from ..core.auth import Principal, require
 from ..core.config import adapter_flag
@@ -54,13 +59,21 @@ from .errors import (
     AdapterInputTooLarge,
     AdapterNotConfigured,
 )
-from .lipsync import lipsync_error_details
+from .glossary import (
+    GlossaryError,
+    normalize_glossary_mode,
+    parse_glossary_flexible,
+    resolve_series_glossary,
+    validate_glossary_field,
+    validate_glossary_translation,
+)
 from .serializers import serialize_dubbing_job
 from .translation import (
     MAX_TRANSLATION_CHARS,
     MAX_TRANSLATION_LINES,
     TranslationRequest,
     count_translation_batches,
+    glossary_settings,
     translation_limits,
     translator_is_local,
 )
@@ -123,6 +136,11 @@ class DubbingBaseRequest(BaseModel):
     ]
     lines: list[DubbingLine] = Field(default_factory=list, max_length=200)
     lip_sync: bool = False
+    glossary: Any = None
+    glossary_mode: Annotated[str, StringConstraints(strip_whitespace=True, max_length=20)] | None = None
+    backcheck: bool = False
+    retime_subtitles: bool = True
+    subtitle_segments: list[dict[str, Any]] | None = Field(default=None, max_length=500)
 
     @field_validator("voice_map")
     @classmethod
@@ -132,6 +150,21 @@ class DubbingBaseRequest(BaseModel):
         if len(value) > 50:
             raise ValueError("voice_map supports at most 50 speakers")
         return value
+
+    @field_validator("glossary")
+    @classmethod
+    def _glossary(cls, value):
+        return validate_glossary_field(value)
+
+    @field_validator("glossary_mode")
+    @classmethod
+    def _glossary_mode(cls, value):
+        if value is None:
+            return None
+        try:
+            return normalize_glossary_mode(value)
+        except GlossaryError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class DubbingJobRequest(DubbingBaseRequest):
@@ -184,6 +217,24 @@ class TranslateRequest(BaseModel):
     series_id: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
     ] | None = None
+    glossary: Any = None
+    glossary_mode: Annotated[str, StringConstraints(strip_whitespace=True, max_length=20)] | None = None
+    backcheck: bool = False
+
+    @field_validator("glossary")
+    @classmethod
+    def _glossary(cls, value):
+        return validate_glossary_field(value)
+
+    @field_validator("glossary_mode")
+    @classmethod
+    def _glossary_mode(cls, value):
+        if value is None:
+            return None
+        try:
+            return normalize_glossary_mode(value)
+        except GlossaryError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 def _storyboard_beats(db, episode_id: str) -> list[Any]:
@@ -270,6 +321,10 @@ def _translate_texts(
     target_language: str,
     context: str | None = None,
     require_local: bool | None = None,
+    db: Any = None,
+    glossary: Any = None,
+    glossary_mode: str | None = None,
+    backcheck: bool = False,
 ):
     translator = getattr(adapters, "translator", None)
     if translator is None:
@@ -308,6 +363,18 @@ def _translate_texts(
         raise AdapterEgressBlocked(
             detail="translation provider is remote but local-only policy is active"
         )
+    glossary_defaults = glossary_settings(settings)
+    try:
+        mode = normalize_glossary_mode(
+            glossary_mode, default=glossary_defaults["mode"]
+        )
+        if db is not None:
+            entries = resolve_series_glossary(db, series_id, glossary)
+        else:
+            entries = parse_glossary_flexible(glossary)
+    except GlossaryError as exc:
+        raise Error("invalid_input", 422, fields=["glossary"], detail=str(exc)) from exc
+    use_backcheck = bool(backcheck or glossary_defaults["backcheck"])
     provider = getattr(translator, "provider_id", "translator")
     model = getattr(translator, "model", "translator")
     payload = TranslationRequest(
@@ -315,6 +382,9 @@ def _translate_texts(
         target_language=target_language,
         source_language=source_language,
         context=context,
+        glossary=entries,
+        glossary_mode=mode,
+        backcheck=use_backcheck,
     )
     hash_value = content_hash(
         {
@@ -322,6 +392,9 @@ def _translate_texts(
             "target_language": target_language,
             "source_language": source_language,
             "context": context,
+            "glossary": [entry.to_dict() for entry in entries],
+            "glossary_mode": mode,
+            "backcheck": use_backcheck,
         }
     )
     chars = sum(len(text) for text in texts)
@@ -346,6 +419,24 @@ def _translate_texts(
     if translations is None or len(translations) != len(texts):
         raise AdapterBadOutput(detail="translation result line count mismatch")
     meta = dict(getattr(result, "metadata", {}) or {})
+    glossary_meta = meta.get("glossary")
+    if glossary_meta is None and entries:
+        validation = validate_glossary_translation(
+            texts, [str(item) for item in translations], entries, mode=mode
+        )
+        glossary_meta = validation.to_dict()
+        if mode == "enforce" and validation.violations:
+            raise AdapterBadOutput(
+                detail="glossary terms missing after translation"
+            )
+    backcheck_meta = meta.get("backcheck")
+    if backcheck_meta is None:
+        backcheck_meta = {
+            "enabled": use_backcheck,
+            "skipped": True,
+            "reason": "translator_does_not_report_backcheck",
+            "passed": None,
+        }
     doc = {
         "provider": result.provider,
         "model": result.model,
@@ -359,6 +450,19 @@ def _translate_texts(
         "placeholder": bool(meta.get("placeholder")),
         "adapter_mode": meta.get("adapter_mode"),
         "batches": meta.get("batches"),
+        "glossary_mode": mode,
+        "glossary": glossary_meta
+        or {
+            "mode": mode,
+            "term_count": len(entries),
+            "entries": [entry.to_dict() for entry in entries],
+            "matched_lines": [],
+            "term_hits": 0,
+            "violation_count": 0,
+            "violations": [],
+            "consistent": True,
+        },
+        "backcheck": backcheck_meta,
     }
     return result, doc, hash_value
 
@@ -463,6 +567,29 @@ def _ensure_translation_matches_tts(adapters: Any, translation_doc: dict[str, An
     )
 
 
+def _subtitle_segments(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    segments: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        raw_start = item.get("start_sec", item.get("start"))
+        raw_end = item.get("end_sec", item.get("end"))
+        try:
+            start = float(raw_start)
+            end = float(raw_end)
+        except (TypeError, ValueError):
+            continue
+        if end <= start:
+            continue
+        segments.append({"start_sec": start, "end_sec": end, "text": text.strip()})
+    return segments
+
+
 def _translate_dubbing(
     request: Request,
     db,
@@ -481,6 +608,10 @@ def _translate_dubbing(
         texts=[window.text for window in windows],
         source_language=body.source_language,
         target_language=body.target_language,
+        db=db,
+        glossary=body.glossary,
+        glossary_mode=body.glossary_mode,
+        backcheck=body.backcheck,
     )
     _ensure_translation_matches_tts(adapters, doc)
     translated_by_index = {
@@ -780,6 +911,70 @@ def _job_action(
             result_item["translated"] = True
         results.append(result_item)
 
+    subtitles_doc: dict[str, Any] | None = None
+    subtitle_srt_info: dict[str, Any] | None = None
+    if body.retime_subtitles and results:
+        try:
+            cue_list = [
+                SubtitleCue(
+                    index=int(item["index"]),
+                    start_sec=float(item["start_sec"]),
+                    end_sec=float(item["end_sec"]),
+                    text=str(item["text"]),
+                    speaker=item.get("speaker"),
+                    meta={
+                        k: item[k]
+                        for k in ("line_index", "beat_index", "source_text", "translated")
+                        if k in item
+                    },
+                )
+                for item in results
+            ]
+            tts_durations = {
+                int(item["index"]): float(item["tts_duration_sec"]) for item in results
+            }
+            segments = _subtitle_segments(body.subtitle_segments)
+            retimed = retime_cues_to_durations(
+                cue_list,
+                tts_durations,
+                total_duration_sec=round(frame_count / fps, 6),
+                segments=segments,
+                min_cue_sec=0.12,
+            )
+        except (SubtitleRetimeError, TimelineError, ValueError, TypeError) as exc:
+            raise Error("invalid_input", 422, fields=["subtitle_segments"], detail=str(exc)) from exc
+        by_index = {entry.cue.index: entry for entry in retimed.entries}
+        for item in results:
+            entry = by_index.get(int(item["index"]))
+            if entry is not None:
+                item["subtitle"] = {
+                    "start_sec": entry.cue.start_sec,
+                    "end_sec": entry.cue.end_sec,
+                    "text": entry.cue.text,
+                    "aligned": entry.aligned,
+                }
+        srt_bytes = render_cues_srt(retimed.cues).encode("utf8")
+        srt_path = audio_dir / f"{safe_component(job_id, 'job_id')}.srt"
+        atomic_write_bytes(root, srt_path, srt_bytes)
+        srt_sha = hashlib.sha256(srt_bytes).hexdigest()
+        subtitle_srt_info = {
+            "name": "subtitles",
+            "kind": "subtitle",
+            "status": "ready",
+            "path": str(srt_path),
+            "sha256": srt_sha,
+            "size_bytes": len(srt_bytes),
+            "cue_count": len(retimed.cues),
+        }
+        subtitles_doc = {
+            "schema": "tela.audio.subtitles.retime.v1",
+            **retimed.to_dict(),
+            "srt_path": str(srt_path),
+            "srt_sha256": srt_sha,
+            "srt_size_bytes": len(srt_bytes),
+            "whisper_used": bool(segments),
+        }
+
     status_counts: dict[str, int] = {}
     for item in results:
         status_counts[item["status"]] = status_counts.get(item["status"], 0) + 1
@@ -806,6 +1001,8 @@ def _job_action(
         metrics["translated"] = True
         metrics["translation_line_count"] = len(results)
         metrics["translation"] = translation_doc
+    if subtitles_doc is not None:
+        metrics["subtitles"] = subtitles_doc
     sidecar_path = audio_dir / f"{safe_component(job_id, 'job_id')}.json"
     stems: list[dict[str, Any]] = []
     for item in results:
@@ -869,6 +1066,10 @@ def _job_action(
     if translation_doc is not None:
         output_meta["translated"] = True
         output_meta["translation"] = translation_doc
+    if subtitles_doc is not None:
+        output_meta["subtitles"] = subtitles_doc
+        if subtitle_srt_info is not None:
+            output_meta["artifacts"] = {"subtitles": subtitle_srt_info}
     sidecar_bytes = dumps(output_meta).encode("utf8")
     atomic_write_bytes(root, sidecar_path, sidecar_bytes)
     sha256 = hashlib.sha256(sidecar_bytes).hexdigest()
@@ -955,6 +1156,14 @@ def _job_action(
             "needs_human_count": needs_human_count,
             "lip_sync": bool(body.lip_sync),
             "license_status": "unverified",
+            **(
+                {
+                    "subtitles_retimed": True,
+                    "subtitle_cue_count": len(subtitles_doc.get("cues") or []),
+                }
+                if subtitles_doc is not None
+                else {}
+            ),
             **({"translated": True} if translate else {}),
         },
         series_id,
@@ -1103,19 +1312,6 @@ def dub_episode(
     )
 
 
-@router.post("/audio/lipsync")
-def lipsync_stub(
-    request: Request,
-    user: Producer,
-    body: dict[str, Any] | None = None,
-):
-    raise Error(
-        "lipsync_planned",
-        501,
-        **lipsync_error_details(),
-    )
-
-
 @router.post("/audio/translate")
 def translate_dialogue(
     request: Request,
@@ -1125,30 +1321,34 @@ def translate_dialogue(
     """Translate dialogue / subtitle lines (provider or mock translator)."""
 
     adapters = request.app.state.audio_adapters
-    if body.series_id:
-        with request.app.state.db.connect() as db:
+    with request.app.state.db.connect() as db:
+        if body.series_id:
             row = db.execute(
                 "SELECT id FROM series WHERE id=?", (body.series_id,)
             ).fetchone()
-        if row is None:
-            raise Error("not_found", 404, resource="series", id=body.series_id)
-        user.check(body.series_id)
-    try:
-        result, doc, hash_value = _translate_texts(
-            request,
-            adapters,
-            episode_id=None,
-            series_id=body.series_id,
-            texts=list(body.texts),
-            source_language=body.source_language,
-            target_language=body.target_language,
-            context=body.context,
-        )
-    except AdapterError as exc:
-        raise Error(exc.code, exc.status, detail=exc.detail[:300]) from exc
-    except Exception as exc:
-        logger.exception("translation request failed")
-        raise Error("translation_failed", 502, detail=type(exc).__name__) from exc
+            if row is None:
+                raise Error("not_found", 404, resource="series", id=body.series_id)
+            user.check(body.series_id)
+        try:
+            result, doc, hash_value = _translate_texts(
+                request,
+                adapters,
+                episode_id=None,
+                series_id=body.series_id,
+                texts=list(body.texts),
+                source_language=body.source_language,
+                target_language=body.target_language,
+                context=body.context,
+                db=db,
+                glossary=body.glossary,
+                glossary_mode=body.glossary_mode,
+                backcheck=body.backcheck,
+            )
+        except AdapterError as exc:
+            raise Error(exc.code, exc.status, detail=exc.detail[:300]) from exc
+        except Exception as exc:
+            logger.exception("translation request failed")
+            raise Error("translation_failed", 502, detail=type(exc).__name__) from exc
     with request.app.state.db.write() as db:
         record_provider_call(
             db,
@@ -1185,4 +1385,7 @@ def translate_dialogue(
         "placeholder": doc["placeholder"],
         "adapter_mode": doc["adapter_mode"],
         "batches": doc.get("batches"),
+        "glossary_mode": doc.get("glossary_mode"),
+        "glossary": doc.get("glossary"),
+        "backcheck": doc.get("backcheck"),
     }
