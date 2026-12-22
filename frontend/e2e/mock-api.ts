@@ -892,6 +892,13 @@ export class MockTelaApi {
   unhandled: string[] = [];
   failures: Failure[] = [];
   persistentFailures: Failure[] = [];
+  /** Current token principal returned by GET /system/principal (tests may override). */
+  principal: Json = {
+    agent: 'e2e-admin',
+    scopes: ['read', 'produce', 'review', 'models', 'train', 'voice', 'admin'],
+    admin: true,
+    series_restricted: false,
+  };
 
   engines: Json[] = [
     engine('mock'),
@@ -1597,6 +1604,9 @@ export class MockTelaApi {
     checked_at: T,
   };
 
+  opsRuns: Json[] = [];
+  private opsRunCounter = 0;
+
   audioAssets: Json[] = cloneFixture(fixtureSamples.audio_tracks);
 
   generations: Record<string, Json> = {};
@@ -1766,10 +1776,51 @@ export class MockTelaApi {
         return json({ status: 'ok' });
       case 'system': {
         if (seg[1] === 'host') return json({ system: 'Linux', machine: 'x86_64', python: '3.12.8' });
-        if (seg[1] === 'disk') return json(this.disk);
+        if (seg[1] === 'principal' && method === 'GET') return json(this.principal);
+        if (seg[1] === 'disk' && method === 'GET') return json(this.disk);
         if (seg[1] === 'c-scan') return json(this.cscan);
         if (seg[1] === 'backups') return json(this.backups);
         if (seg[1] === 'gpu') return json(this.gpuMetrics);
+        if ((seg[1] === 'c-scan:run' || (seg[1] === 'disk' && seg[2] === 'scan')) && method === 'POST') {
+          if (!this.principal.admin) return apiError(403, 'forbidden', 'admin scope required');
+          const params = {
+            hours: body?.hours ?? 24,
+            max_list: body?.max_list ?? 100,
+            update_baseline: body?.update_baseline ?? false,
+          };
+          return json(this.createOpsRun('c_scan', 'c_scan', params), 202);
+        }
+        if (seg[1] === 'backups:run' && method === 'POST') {
+          if (!this.principal.admin) return apiError(403, 'forbidden', 'admin scope required');
+          const params = {
+            force: Boolean(body?.force),
+            verify_only: Boolean(body?.verify_only),
+          };
+          return json(
+            this.createOpsRun(
+              'backup',
+              params.verify_only ? 'backup_verify' : 'backup',
+              params,
+            ),
+            202,
+          );
+        }
+        if (seg[1] === 'ops' && seg[2] === 'runs') {
+          if (!this.principal.admin) return apiError(403, 'forbidden', 'admin scope required');
+          if (seg.length === 3 && method === 'GET') {
+            const kind = query.kind;
+            const limit = Math.max(1, Math.min(100, Number(query.limit ?? 20) || 20));
+            const runs = this.opsRuns
+              .filter((run) => (kind ? run.kind === kind : true))
+              .slice(0, limit);
+            return json({ runs, count: runs.length, checked_at: T });
+          }
+          if (seg.length === 4 && method === 'GET') {
+            const found = this.opsRuns.find((run) => run.run_id === seg[3]);
+            if (!found) return apiError(404, 'ops_run_not_found', '找不到 ops run');
+            return json(found);
+          }
+        }
         return null;
       }
       case 'engines': {
@@ -4203,6 +4254,34 @@ export class MockTelaApi {
     this.generations[generationId] = generation;
     this.audioAssets.unshift(asset);
     return json(generation, 201);
+  }
+
+  private createOpsRun(kind: 'c_scan' | 'backup', action: string, params: Json): Json {
+    this.opsRunCounter += 1;
+    const runId = `${kind.replace('_', '-')}-e2e-${this.opsRunCounter}`;
+    const run = {
+      run_id: runId,
+      kind,
+      action,
+      status: 'running',
+      outcome: null,
+      returncode: null,
+      timed_out: false,
+      started_at: T2,
+      finished_at: null,
+      duration_sec: null,
+      params,
+      actor: 'e2e-admin',
+      script: kind === 'c_scan' ? 'zero-c-scan.ps1' : 'backup-tela-workbench.ps1',
+      argv: [],
+      timeout_sec: kind === 'c_scan' ? 900 : 1800,
+      error: null,
+      stdout_tail: null,
+      stderr_tail: null,
+      receipt_path: `logs/ops-runs/${runId}.json`,
+    };
+    this.opsRuns.unshift(run);
+    return run;
   }
 
   private buildDubbingJob(id: string, episodeId: string, body: any): Json {

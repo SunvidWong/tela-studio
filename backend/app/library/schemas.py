@@ -8,7 +8,7 @@ a character) cannot be smuggled through ``PATCH`` endpoints.
 from __future__ import annotations
 
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -425,6 +425,44 @@ class BackupRunRequest(BaseModel):
 
     force: bool = False
     verify_only: bool = False
+
+
+class DailyReportRequest(BaseModel):
+    """Generate (and optionally push) the daily operations report."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    day: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    push: bool = True
+
+
+class GpuLeaseCreateRequest(BaseModel):
+    """Request a GPU lease through the shared core GpuLeaseManager."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_type: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True,
+            min_length=1,
+            max_length=64,
+            pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+        ),
+    ]
+    target: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True,
+            min_length=1,
+            max_length=200,
+            pattern=r"^[^\x00-\x1f\x7f]+$",
+        ),
+    ]
+    vram_mb: int = Field(gt=0, le=1_048_576)
+    mode: Literal["shared", "exclusive"] = "shared"
+    preemptible: bool = False
+    ttl_sec: int = Field(default=60, ge=1, le=3600)
 
 
 class LicenseUpdate(BaseModel):

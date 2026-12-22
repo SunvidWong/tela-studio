@@ -13,7 +13,7 @@ from fastapi.security import HTTPBearer
 from ..core import idempotency
 from ..core.auth import Principal, require
 from ..core.errors import Error
-from . import ops, schemas, service
+from . import ops, reports, schemas, service
 from .models import (
     ASSET_KINDS,
     DEFAULT_UPLOAD_MAX_BYTES,
@@ -64,6 +64,7 @@ Producer = Annotated[Principal, Depends(require_any("produce", "admin"))]
 ModelWriter = Annotated[Principal, Depends(require_any("models", "train", "produce", "admin"))]
 OpsReader = Annotated[Principal, Depends(require_any("read", "admin"))]
 OpsAdmin = Annotated[Principal, Depends(require_any("admin"))]
+LeaseWriter = Annotated[Principal, Depends(require_any("produce", "train", "admin"))]
 
 PLACEHOLDER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180" role="img" aria-label="Tela Studio library asset placeholder">
 <rect width="320" height="180" fill="#111827"/>
@@ -664,6 +665,17 @@ def system_gpu(request: Request, user: OpsReader):
     return ops.gpu_metrics(state=request.app.state)
 
 
+@router.get("/system/principal")
+def system_principal(user: OpsReader):
+    scopes = sorted(user.scopes)
+    return {
+        "agent": user.agent,
+        "scopes": scopes,
+        "admin": "admin" in user.scopes,
+        "series_restricted": user.series is not None,
+    }
+
+
 @router.post("/system/c-scan:run", status_code=202)
 @router.post("/system/disk/scan", status_code=202)
 def system_c_scan_run(
@@ -717,6 +729,49 @@ def system_ops_run(request: Request, run_id: str, user: OpsReader):
     return ops.get_ops_run(_data_root(request), request.app.state, run_id)
 
 
+@router.post("/system/reports:daily")
+def system_daily_report_run(
+    request: Request,
+    user: OpsAdmin,
+    body: schemas.DailyReportRequest | None = None,
+):
+    """Generate (and optionally push) the daily operations report."""
+
+    params = body or schemas.DailyReportRequest()
+    reports.ensure_report_schema(request.app.state.db)
+    transport = getattr(request.app.state, "webhook_transport", None)
+    return reports.generate_daily_report(
+        request.app.state.db,
+        _data_root(request),
+        request.app.state,
+        day=params.day,
+        trigger="api",
+        generated_by=getattr(user, "agent", None),
+        push=bool(params.push),
+        settings=request.app.state.settings,
+        transport=transport,
+    )
+
+
+@router.get("/system/reports/daily")
+def system_daily_report_get(
+    request: Request,
+    user: OpsReader,
+    day: str | None = Query(default=None),
+    refresh: bool = Query(default=False),
+):
+    """Return the stored daily report or lazily compute a live summary."""
+
+    return reports.get_daily_report(
+        request.app.state.db,
+        _data_root(request),
+        request.app.state,
+        day=day,
+        refresh=refresh,
+        generated_by=getattr(user, "agent", None),
+    )
+
+
 @router.get("/gpu/leases")
 def gpu_leases(
     request: Request,
@@ -731,4 +786,57 @@ def gpu_leases(
     with request.app.state.db.connect() as db:
         return ops.gpu_leases(
             db, state=state, job_type=job_type, active=active, limit=limit
+        )
+
+
+@router.post("/gpu/leases", status_code=201)
+def gpu_lease_acquire(
+    request: Request,
+    user: LeaseWriter,
+    body: schemas.GpuLeaseCreateRequest,
+):
+    """Acquire a GPU lease through the shared core GpuLeaseManager."""
+
+    wants_exclusive = body.mode == "exclusive" or body.job_type.strip().lower() in (
+        "train",
+        "training",
+    )
+    if wants_exclusive and not (
+        user.has_scope("train") or user.has_scope("admin")
+    ):
+        raise Error(
+            "forbidden",
+            403,
+            required_scopes=["train", "admin"],
+            reason="exclusive or training GPU leases require train or admin scope",
+        )
+    with request.app.state.db.write() as db:
+        return ops.acquire_gpu_lease(
+            request.app.state,
+            db,
+            job_type=body.job_type,
+            target=body.target,
+            vram_mb=body.vram_mb,
+            mode=body.mode,
+            preemptible=body.preemptible,
+            ttl_sec=body.ttl_sec,
+            actor=getattr(user, "agent", None),
+        )
+
+
+@router.delete("/gpu/leases/{lease_id}")
+def gpu_lease_release(
+    request: Request,
+    lease_id: str,
+    user: LeaseWriter,
+):
+    """Release a GPU lease by its public lease id (never the secret token)."""
+
+    with request.app.state.db.write() as db:
+        return ops.release_gpu_lease(
+            request.app.state,
+            db,
+            lease_id,
+            actor=getattr(user, "agent", None),
+            is_admin=user.has_scope("admin"),
         )

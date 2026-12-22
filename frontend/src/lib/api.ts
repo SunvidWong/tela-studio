@@ -38,8 +38,10 @@ import type {
   AuditEventOut,
   AuditEventsResponse,
   BackupsStatusOut,
+  BackupRunBody,
   ClaimResponse,
   ClipEditOut,
+  CScanRunBody,
   CScanStatusOut,
   CutApproveBody,
   CutCreateBody,
@@ -89,12 +91,16 @@ import type {
   MusicGenerateBody,
   MusicSelectBody,
   MusicSelectOut,
+  OpsRunFilters,
+  OpsRunOut,
+  OpsRunsResponse,
   ResolveExportOut,
   SfxGenerateBody,
   SubtitlesBody,
   SubtitlesOut,
   SubtitleArtifactOut,
   SystemDiskOut,
+  SystemPrincipalOut,
   TracksPatchBody,
   TrainingBakeBody,
   TrainingBakeOut,
@@ -1026,6 +1032,11 @@ export interface TelaApiClient {
   systemBackups(): Promise<BackupsStatusOut>;
   systemGpu(): Promise<GpuMetricsOut>;
   listGpuLeases(filters?: GpuLeaseFilters): Promise<GpuLeasesResponse>;
+  systemPrincipal(): Promise<SystemPrincipalOut>;
+  runCScan(body?: CScanRunBody): Promise<OpsRunOut>;
+  runBackup(body?: BackupRunBody): Promise<OpsRunOut>;
+  listOpsRuns(filters?: OpsRunFilters): Promise<OpsRunsResponse>;
+  getOpsRun(runId: string): Promise<OpsRunOut>;
 }
 
 /* ── HttpTelaApi ─────────────────────────────────────────── */
@@ -2501,6 +2512,31 @@ export class HttpTelaApi implements TelaApiClient {
       })}`,
     );
   }
+
+  systemPrincipal(): Promise<SystemPrincipalOut> {
+    return this.get<SystemPrincipalOut>('/system/principal');
+  }
+
+  runCScan(body: CScanRunBody = {}): Promise<OpsRunOut> {
+    return this.post<OpsRunOut>('/system/c-scan:run', body);
+  }
+
+  runBackup(body: BackupRunBody = {}): Promise<OpsRunOut> {
+    return this.post<OpsRunOut>('/system/backups:run', body);
+  }
+
+  listOpsRuns(filters: OpsRunFilters = {}): Promise<OpsRunsResponse> {
+    return this.get<OpsRunsResponse>(
+      `/system/ops/runs${this.query({
+        kind: filters.kind,
+        limit: filters.limit,
+      })}`,
+    );
+  }
+
+  getOpsRun(runId: string): Promise<OpsRunOut> {
+    return this.get<OpsRunOut>(`/system/ops/runs/${encodeURIComponent(runId)}`);
+  }
 }
 
 /* ── MockTelaApi（預設；不發網路請求） ───────────────────── */
@@ -3950,6 +3986,7 @@ class MockTelaApi implements TelaApiClient {
   private libraryDeleted = new Map<string, string>();
   private voiceOverrides = new Map<string, Partial<VoiceOut>>();
   private skillOverrides = new Map<string, Partial<TrainingSkillOut>>();
+  private opsRuns: OpsRunOut[] = [];
 
   private appendMockAudit(
     type: string,
@@ -6541,6 +6578,90 @@ class MockTelaApi implements TelaApiClient {
     });
     const page = leases.slice(0, filters.limit ?? 200);
     return { ...response, leases: page, count: page.length };
+  }
+
+  async systemPrincipal(): Promise<SystemPrincipalOut> {
+    await delay(10);
+    return {
+      agent: 'mock-admin',
+      scopes: [...MOCK_SCOPES],
+      admin: true,
+      series_restricted: false,
+    };
+  }
+
+  private recordMockOpsRun(
+    kind: 'c_scan' | 'backup',
+    action: string,
+    params: Record<string, unknown>,
+  ): OpsRunOut {
+    const now = new Date().toISOString();
+    const runId = `${kind.replace('_', '-')}-mock-${this.opsRuns.length + 1}`;
+    const outcome = kind === 'c_scan' ? 'clean' : 'completed';
+    const run: OpsRunOut = {
+      run_id: runId,
+      kind,
+      action,
+      status: 'completed',
+      outcome,
+      returncode: 0,
+      timed_out: false,
+      started_at: now,
+      finished_at: now,
+      duration_sec: 0.01,
+      params,
+      actor: 'mock-admin',
+      script: kind === 'c_scan' ? 'zero-c-scan.ps1' : 'backup-tela-workbench.ps1',
+      argv: [],
+      timeout_sec: kind === 'c_scan' ? 900 : 1800,
+      error: null,
+      stdout_tail: 'mock run（不執行真實腳本）',
+      stderr_tail: null,
+      receipt_path: `logs/ops-runs/${runId}.json`,
+    };
+    this.opsRuns.unshift(run);
+    return run;
+  }
+
+  async runCScan(body: CScanRunBody = {}): Promise<OpsRunOut> {
+    await delay(60);
+    const params = {
+      hours: body.hours ?? 24,
+      max_list: body.max_list ?? 100,
+      update_baseline: body.update_baseline ?? false,
+    };
+    if (params.hours < 1 || params.hours > 720 || params.max_list < 1 || params.max_list > 1000) {
+      this.fail(422, 'invalid_input', 'hours 1–720 / max_list 1–1000');
+    }
+    return this.recordMockOpsRun('c_scan', 'c_scan', params);
+  }
+
+  async runBackup(body: BackupRunBody = {}): Promise<OpsRunOut> {
+    await delay(60);
+    const params = {
+      force: Boolean(body.force),
+      verify_only: Boolean(body.verify_only),
+    };
+    return this.recordMockOpsRun(
+      'backup',
+      params.verify_only ? 'backup_verify' : 'backup',
+      params,
+    );
+  }
+
+  async listOpsRuns(filters: OpsRunFilters = {}): Promise<OpsRunsResponse> {
+    await delay(20);
+    const runs = this.opsRuns
+      .filter((run) => (filters.kind ? run.kind === filters.kind : true))
+      .slice(0, filters.limit ?? 20);
+    return { runs, count: runs.length, checked_at: new Date().toISOString() };
+  }
+
+  async getOpsRun(runId: string): Promise<OpsRunOut> {
+    await delay(20);
+    const found = this.opsRuns.find((run) => run.run_id === runId);
+    if (!found) this.fail(404, 'ops_run_not_found', `找不到 ops run ${runId}`);
+    return found as OpsRunOut;
   }
 }
 

@@ -156,6 +156,11 @@
     { "method": "GET", "path": "/api/v1/library/assets/{asset_id}/thumb" },
     { "method": "GET", "path": "/api/v1/library/assets/{asset_id}/content" },
     { "method": "POST", "path": "/api/v1/library/assets/{asset_id}/license" },
-    { "method": "GET", "path": "/api/v1/library/music" }
+    { "method": "GET", "path": "/api/v1/library/music" },
+    { "method": "GET", "path": "/api/v1/system/principal" },
+    { "method": "POST", "path": "/api/v1/system/c-scan:run" },
+    { "method": "POST", "path": "/api/v1/system/backups:run" },
+    { "method": "GET", "path": "/api/v1/system/ops/runs" },
+    { "method": "GET", "path": "/api/v1/system/ops/runs/{run_id}" }
   ]
 }

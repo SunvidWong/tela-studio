@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from uuid import uuid4
 
 from app.core.db import Database
 from app.core.errors import Error
@@ -93,10 +94,9 @@ class CoreGpuLeaseClient:
 
     # -- GpuLeaseClient protocol -----------------------------------------
     def acquire(self, request: LeaseRequest, *, ttl: float = 60.0) -> GpuLease | None:
-        self.manager.ttl = ttl
         core_request = self._to_core(request)
         try:
-            grant = self.manager.acquire(core_request)
+            grant = self.manager.acquire(core_request, ttl=ttl)
         except Error as exc:
             details = dict(exc.details or {})
             self._deny(request, exc.code, details)
@@ -107,7 +107,6 @@ class CoreGpuLeaseClient:
         )
 
     def heartbeat(self, lease_id: str, *, ttl: float = 60.0) -> bool:
-        self.manager.ttl = ttl
         try:
             grant = self.manager.heartbeat(lease_id)
         except Error as exc:
@@ -152,7 +151,8 @@ class CoreGpuLeaseClient:
                 ON CONFLICT(id) DO UPDATE SET state='active',
                 lease_expires_at=excluded.lease_expires_at,heartbeat_at=excluded.heartbeat_at""",
                 (
-                    grant.lease_token,
+                    # Public handle distinct from the secret lease_token.
+                    "gl_" + uuid4().hex[:16],
                     request.job_type,
                     request.target,
                     request.vram_mb,

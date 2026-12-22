@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   ActionRow,
   Badge,
@@ -19,7 +20,10 @@ import type {
   GpuLeasesResponse,
   GpuMetricOut,
   GpuMetricsOut,
+  OpsRunOut,
+  OpsRunsResponse,
   SystemDiskOut,
+  SystemPrincipalOut,
 } from '../lib/backendTypes';
 import { formatBytes, formatEpochSeconds, formatTimestamp, prettyJson } from '../lib/format';
 import { useLiveResource, type LiveResource } from '../lib/useLive';
@@ -31,6 +35,9 @@ export interface LiveOperationsState {
   backups: LiveResource<BackupsStatusOut>;
   leases: LiveResource<GpuLeasesResponse>;
   gpu: LiveResource<GpuMetricsOut>;
+  principal: LiveResource<SystemPrincipalOut>;
+  opsRuns: LiveResource<OpsRunsResponse>;
+  isAdmin: boolean;
   reloadAll: () => void;
 }
 
@@ -44,6 +51,13 @@ export function useLiveOperations(enabled = true): LiveOperationsState {
   const backups = useLiveResource(() => api.systemBackups(), [], enabled);
   const leases = useLiveResource(() => api.listGpuLeases({ limit: 100 }), [], enabled);
   const gpu = useLiveResource(() => api.systemGpu(), [], enabled);
+  const principal = useLiveResource(() => api.systemPrincipal(), [], enabled);
+  const isAdmin = Boolean(principal.data?.admin);
+  const opsRuns = useLiveResource(
+    () => api.listOpsRuns({ limit: 20 }),
+    [],
+    enabled && isAdmin,
+  );
   return {
     enabled,
     disk,
@@ -51,14 +65,63 @@ export function useLiveOperations(enabled = true): LiveOperationsState {
     backups,
     leases,
     gpu,
+    principal,
+    opsRuns,
+    isAdmin,
     reloadAll: () => {
       disk.reload();
       cscan.reload();
       backups.reload();
       leases.reload();
       gpu.reload();
+      principal.reload();
+      opsRuns.reload();
     },
   };
+}
+
+function useOpsTrigger(ops: LiveOperationsState) {
+  const [pending, setPending] = useState<'c_scan' | 'backup' | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<Error | null>(null);
+  const run = async (kind: 'c_scan' | 'backup', verifyOnly = false) => {
+    if (!ops.isAdmin) return;
+    setPending(kind);
+    setNotice(null);
+    setError(null);
+    try {
+      const result =
+        kind === 'c_scan'
+          ? await api.runCScan({})
+          : await api.runBackup({ force: false, verify_only: verifyOnly });
+      setNotice(
+        `已送出 ${result.kind}：${result.run_id}（status ${result.status}，action ${result.action ?? '—'}）；回執列於下方 Ops 執行紀錄。`,
+      );
+      ops.opsRuns.reload();
+      if (kind === 'c_scan') ops.cscan.reload();
+      else ops.backups.reload();
+    } catch (err) {
+      setError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setPending(null);
+    }
+  };
+  return { pending, notice, error, run };
+}
+
+function TriggerFeedback({ state }: { state: ReturnType<typeof useOpsTrigger> }) {
+  const info = state.error ? describeApiError(state.error) : null;
+  return (
+    <>
+      {state.notice && <InfoNote tone="info">{state.notice}</InfoNote>}
+      {info && (
+        <InfoNote tone="danger">
+          {info.title}
+          {info.message ? ` — ${info.message}` : ''}
+        </InfoNote>
+      )}
+    </>
+  );
 }
 
 function loadingOrError(state: { loading: boolean; error: Error | null; data: unknown }, retry: () => void, title: string, label: string) {
@@ -193,19 +256,38 @@ export function LiveDiskPanel({ ops }: { ops: LiveOperationsState }) {
 export function LiveCScanPanel({ ops }: { ops: LiveOperationsState }) {
   const { cscan } = ops;
   const data = cscan.data;
+  const trigger = useOpsTrigger(ops);
   const statusTone = (status: string): 'ok' | 'warn' | 'danger' | 'muted' =>
     status === 'available' ? 'ok' : status === 'invalid' ? 'danger' : 'muted';
   return (
     <Panel
       title="C: 零寫入掃描 baseline（GET /system/c-scan；唯讀）"
-      subtitle="後端只讀 logs／config 下的 baseline JSON 與 allowlist 摘要；不回傳掃描結果時 status=unknown、scan_executed=false，UI 不假裝已掃描。"
+      subtitle="後端只讀 logs／config 下的 baseline JSON 與 allowlist 摘要；不回傳掃描結果時 status=unknown、scan_executed=false。admin 可用 POST /system/c-scan:run 觸發背景掃描（202＋回執）。"
       actions={
-        <button type="button" className="btn btn-sm" onClick={cscan.reload} disabled={cscan.loading}>
-          {cscan.loading ? '載入中…' : '重新查詢 baseline'}
-        </button>
+        <>
+          <button type="button" className="btn btn-sm" onClick={cscan.reload} disabled={cscan.loading}>
+            {cscan.loading ? '載入中…' : '重新查詢 baseline'}
+          </button>
+          {ops.isAdmin && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => trigger.run('c_scan')}
+              disabled={trigger.pending !== null}
+            >
+              {trigger.pending === 'c_scan' ? '送出中…' : '執行 C: 掃描'}
+            </button>
+          )}
+        </>
       }
     >
       {loadingOrError(cscan, cscan.reload, '讀取 C: 掃描 baseline 失敗', '讀取 C: 掃描 baseline 中…')}
+      <TriggerFeedback state={trigger} />
+      {!ops.isAdmin && (
+        <InfoNote tone="info">
+          C: 掃描觸發（POST /system/c-scan:run）與執行回執需要本機 admin token；目前 token 僅能檢視唯讀 baseline 摘要。
+        </InfoNote>
+      )}
       {!data && !cscan.loading && !cscan.error && (
         <InfoNote tone="warn">C: 掃描狀態 unknown：尚無 baseline 資料或端點未回傳。</InfoNote>
       )}
@@ -277,17 +359,46 @@ export function LiveCScanPanel({ ops }: { ops: LiveOperationsState }) {
 export function LiveBackupsPanel({ ops }: { ops: LiveOperationsState }) {
   const { backups } = ops;
   const data = backups.data;
+  const trigger = useOpsTrigger(ops);
   return (
     <Panel
       title="備份狀態（GET /system/backups；唯讀）"
-      subtitle="掃描 data_root/logs 下的 *backup*.json manifest 摘要；status=none 表示尚未有備份紀錄（不會偽造）。備份執行端點尚未提供。"
+      subtitle="掃描 data_root/logs 下的 *backup*.json manifest 摘要；status=none 表示尚未有備份紀錄（不會偽造）。admin 可用 POST /system/backups:run 觸發備份／還原驗證。"
       actions={
-        <button type="button" className="btn btn-sm" onClick={backups.reload} disabled={backups.loading}>
-          {backups.loading ? '載入中…' : '重新整理'}
-        </button>
+        <>
+          <button type="button" className="btn btn-sm" onClick={backups.reload} disabled={backups.loading}>
+            {backups.loading ? '載入中…' : '重新整理'}
+          </button>
+          {ops.isAdmin && (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => trigger.run('backup', false)}
+                disabled={trigger.pending !== null}
+              >
+                {trigger.pending === 'backup' ? '送出中…' : '執行備份'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => trigger.run('backup', true)}
+                disabled={trigger.pending !== null}
+              >
+                執行還原驗證
+              </button>
+            </>
+          )}
+        </>
       }
     >
       {loadingOrError(backups, backups.reload, '讀取備份狀態失敗', '讀取備份狀態中…')}
+      <TriggerFeedback state={trigger} />
+      {!ops.isAdmin && (
+        <InfoNote tone="info">
+          備份／還原驗證觸發（POST /system/backups:run）與執行回執需要本機 admin token；目前 token 僅能檢視唯讀備份摘要。
+        </InfoNote>
+      )}
       {!data && !backups.loading && !backups.error && <InfoNote tone="warn">備份狀態 unknown。</InfoNote>}
       {data && (
         <>
@@ -302,7 +413,7 @@ export function LiveBackupsPanel({ ops }: { ops: LiveOperationsState }) {
             <EmptyState
               icon="⛁"
               title="尚無備份紀錄（none）"
-              description="後端在 data_root/logs 找不到 *backup*.json；備份與還原驗證端點不在本里程碑，UI 不顯示 mock 備份時間。"
+              description="後端在 data_root/logs 找不到 *backup*.json；可由 admin 觸發 POST /system/backups:run 背景備份，UI 不顯示 mock 備份時間。"
             />
           ) : (
             <div className="stack">
@@ -530,10 +641,133 @@ export function LiveGpuLeasesPanel({ ops }: { ops: LiveOperationsState }) {
             <Table columns={columns} rows={data.leases} rowKey={(lease, index) => lease.id ?? `lease-${index}`} dense />
           )}
           <div className="panel-foot-note">
-            後端只讀 gpu_lease 表（table 不存在時回空列表）；不提供申請／釋放端點，UI 不顯示 mock GPU 使用率。
+            後端只讀 gpu_lease 表（table 不存在時回空列表）；申請／釋放端點為 POST /gpu/leases（produce／train／admin scope）與 DELETE /gpu/leases/&#123;lease_id&#125;（回傳公開 lease id，永不回 lease_token）；本面板維持唯讀列表。
           </div>
         </>
       )}
+    </Panel>
+  );
+}
+
+export function LiveOpsRunsPanel({ ops }: { ops: LiveOperationsState }) {
+  const data = ops.opsRuns.data;
+  const columns: Column<OpsRunOut>[] = [
+    {
+      key: 'run',
+      header: 'run',
+      render: (run) => (
+        <div>
+          <div className="cell-strong mono">{run.run_id}</div>
+          <div className="cell-sub">
+            {run.kind} · {run.action ?? '—'} · {run.actor ?? '—'}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'status',
+      header: '狀態 / 結果',
+      render: (run) => (
+        <div className="inline-tags">
+          <Badge
+            tone={
+              run.status === 'completed'
+                ? 'ok'
+                : run.status === 'running'
+                  ? 'info'
+                  : run.status === 'timeout'
+                    ? 'warn'
+                    : 'danger'
+            }
+            dot
+          >
+            {run.status}
+          </Badge>
+          {run.outcome && <Badge tone="neutral">{run.outcome}</Badge>}
+          {run.returncode !== null && <Badge tone="neutral">rc {run.returncode}</Badge>}
+        </div>
+      ),
+    },
+    {
+      key: 'time',
+      header: 'started / duration',
+      render: (run) => (
+        <span className="mono small">
+          {formatTimestamp(run.started_at)} /{' '}
+          {run.duration_sec === null ? '—' : `${run.duration_sec}s`}
+        </span>
+      ),
+    },
+    {
+      key: 'error',
+      header: '錯誤 / 備註',
+      render: (run) => (
+        <div>
+          <div className="cell-sub">{run.error ?? '—'}</div>
+          {run.backup_receipt && (
+            <div className="cell-sub mono small">{run.backup_receipt}</div>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'receipt',
+      header: 'receipt',
+      render: (run) => <span className="mono small">{run.receipt_path ?? '—'}</span>,
+    },
+  ];
+  const title = 'Ops 執行紀錄（GET /system/ops/runs；admin）';
+  if (ops.principal.loading && !ops.principal.data) {
+    return (
+      <Panel title={title} subtitle="查詢 C: 掃描／備份背景執行回執（GET /system/ops/runs）。">
+        <LoadingBlock label="讀取目前 token 權限中…" />
+      </Panel>
+    );
+  }
+  if (!ops.isAdmin) {
+    return (
+      <Panel title={title} subtitle="C: 掃描／備份背景執行回執與觸發按鈕僅限本機 admin token。">
+        <InfoNote tone="info">
+          目前 token 不是 admin：隱藏 ops runs 回執列表與 POST /system/c-scan:run／POST /system/backups:run 觸發按鈕。需要時請在設定／Agent 與 API 頁輸入本機 admin token。
+        </InfoNote>
+      </Panel>
+    );
+  }
+  return (
+    <Panel
+      title={title}
+      subtitle="合併記憶體即時狀態與 logs/ops-runs/*.json 回執；202 背景執行，完成後狀態轉 completed／failed／timeout。"
+      padded={false}
+      actions={
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={ops.opsRuns.reload}
+          disabled={ops.opsRuns.loading}
+        >
+          {ops.opsRuns.loading ? '載入中…' : '重新整理回執'}
+        </button>
+      }
+    >
+      {loadingOrError(
+        ops.opsRuns,
+        ops.opsRuns.reload,
+        '讀取 ops 執行回執失敗',
+        '讀取 ops 執行回執中…',
+      )}
+      {data && data.runs.length === 0 && (
+        <EmptyState
+          icon="⛨"
+          title="尚無 ops 執行紀錄"
+          description="尚未執行 C: 掃描或備份；按上方「執行 C: 掃描」或「執行備份」後重新整理。"
+        />
+      )}
+      {data && data.runs.length > 0 && (
+        <Table columns={columns} rows={data.runs} rowKey={(run) => run.run_id} dense />
+      )}
+      <div className="panel-foot-note">
+        非 admin token 不顯示本列表與觸發按鈕；GET /system/ops/runs 與 POST 端點由後端 scope 把關（admin 僅限 127.0.0.1／::1）。
+      </div>
     </Panel>
   );
 }
@@ -553,6 +787,7 @@ export function LiveOperationsPanel() {
         <LiveBackupsPanel ops={ops} />
       </div>
       <LiveGpuLeasesPanel ops={ops} />
+      <LiveOpsRunsPanel ops={ops} />
       <Panel title="Operations 區塊說明" subtitle="唯讀 operations 端點；沒有資料時顯示 unknown／尚未執行。">
         <ActionRow>
           <button
@@ -568,7 +803,7 @@ export function LiveOperationsPanel() {
           </span>
         </ActionRow>
         <InfoNote tone="info">
-          以上皆為唯讀端點；C: 掃描執行與備份執行為 admin-only 背景端點（POST /system/c-scan:run、POST /system/backups:run，202＋回執查詢），UI 尚未提供觸發按鈕；GPU 租約申請／釋放仍無端點。總覽與設定頁不顯示 mock 掃描結果或假裝的磁碟／GPU 數字。
+          磁碟／baseline／備份／GPU 指標與租約列表為唯讀摘要；C: 掃描與備份觸發按鈕、GET /system/ops/runs 回執列表僅對本機 admin token 顯示（非 admin 隱藏並說明）。GPU 租約申請／釋放與每日報表已提供 HTTP 端點（POST／DELETE /gpu/leases、GET／POST /system/reports/daily）。總覽與設定頁不顯示 mock 掃描結果或假裝的磁碟／GPU 數字。
         </InfoNote>
       </Panel>
     </>
