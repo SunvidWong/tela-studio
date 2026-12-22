@@ -24,6 +24,7 @@ push; it never talks to the gpu-host host or modifies datasets.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 import re
@@ -49,6 +50,23 @@ REPORT_EVENT = "report.daily"
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_FAILURE_ITEMS = 50
 MAX_DELIVERY_ITEMS = 20
+
+_WIRE_REDACT_PATTERNS = (
+    (re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{6,}"), "Bearer [REDACTED]"),
+    (
+        re.compile(
+            r"(?i)\b(sk|pk|rk|api[_-]?key|secret|token|password|passwd)"
+            r"[-_:= ]+[A-Za-z0-9._\-]{4,}"
+        ),
+        r"\1=[REDACTED]",
+    ),
+    (re.compile(r"(?i)\btela_[A-Za-z0-9._\-]{8,}"), "[REDACTED]"),
+    (re.compile(r"(?i)\bwhsec_[A-Za-z0-9._\-]{6,}"), "[REDACTED]"),
+    (re.compile(r"https?://[^\s\"'<>]+"), "<url>"),
+    (re.compile(r"[A-Za-z]:\\[^\s\"'<>]+"), "<path>"),
+    (re.compile(r"(?<![\w~])~/[^\s\"'<>]+"), "<path>"),
+    (re.compile(r"(?<![\w:])/(?:[^\s\"'<>/]+/)+[^\s\"'<>]*"), "<path>"),
+)
 
 
 def today_utc() -> str:
@@ -77,6 +95,24 @@ def _window(day: str) -> dict[str, str]:
 
 def report_id_for_day(day: str) -> str:
     return "dr_" + day.replace("-", "")
+
+
+def _redact_wire_text(value: Any, *, limit: int = 240) -> Any:
+    if value is None:
+        return None
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    for pattern, replacement in _WIRE_REDACT_PATTERNS:
+        text = pattern.sub(replacement, text)
+    if len(text) > limit:
+        text = text[: limit - 3] + "..."
+    return text
+
+
+def _basename(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    cleaned = value.replace("\\", "/").rstrip("/")
+    return cleaned.rsplit("/", 1)[-1] if cleaned else value
 
 
 def _columns(db, table: str) -> set[str]:
@@ -499,7 +535,8 @@ def build_daily_summary(
 ) -> dict[str, Any]:
     selected_day = validate_day(day)
     stamp = now_iso()
-    return {
+    is_current_day = selected_day == today_utc()
+    summary: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
         "id": report_id_for_day(selected_day),
         "day": selected_day,
@@ -518,6 +555,76 @@ def build_daily_summary(
         "gpu_leases": _gpu_leases_summary(db),
         "backups": _backups_summary(data_root),
     }
+    snapshot_meta = {
+        "captured_at": stamp,
+        "is_current_day": is_current_day,
+        "note": (
+            "disk/gpu/gpu_leases/backups/jobs.backlog/qa.pending_current are "
+            "live values captured at captured_at; for past days they are not "
+            "historical measurements of that day"
+        ),
+    }
+    summary["snapshot"] = snapshot_meta
+    for key in ("disk", "gpu", "gpu_leases", "backups"):
+        if isinstance(summary.get(key), dict):
+            summary[key]["snapshot_at"] = stamp
+            summary[key]["snapshot_is_current_day"] = is_current_day
+    if isinstance(summary.get("jobs"), dict):
+        summary["jobs"]["backlog_snapshot_at"] = stamp
+        summary["jobs"]["backlog_snapshot_is_current_day"] = is_current_day
+    if isinstance(summary.get("qa"), dict):
+        summary["qa"]["pending_current_snapshot_at"] = stamp
+        summary["qa"]["pending_current_snapshot_is_current_day"] = is_current_day
+    return summary
+
+
+def _preserve_past_snapshot(
+    summary: dict[str, Any], existing: dict[str, Any]
+) -> dict[str, Any]:
+    """Keep an existing stored snapshot when regenerating a past day."""
+
+    merged = dict(summary)
+    preserved_fields: list[str] = []
+    for key in ("disk", "gpu", "gpu_leases", "backups"):
+        old = existing.get(key)
+        if isinstance(old, dict):
+            merged[key] = copy.deepcopy(old)
+            preserved_fields.append(key)
+    old_jobs = existing.get("jobs")
+    new_jobs = merged.get("jobs")
+    if isinstance(old_jobs, dict) and isinstance(new_jobs, dict):
+        for key in (
+            "backlog",
+            "backlog_snapshot_at",
+            "backlog_snapshot_is_current_day",
+        ):
+            if key in old_jobs:
+                new_jobs[key] = copy.deepcopy(old_jobs[key])
+        preserved_fields.append("jobs.backlog")
+    old_qa = existing.get("qa")
+    new_qa = merged.get("qa")
+    if isinstance(old_qa, dict) and isinstance(new_qa, dict):
+        for key in (
+            "pending_current",
+            "pending_current_snapshot_at",
+            "pending_current_snapshot_is_current_day",
+        ):
+            if key in old_qa:
+                new_qa[key] = copy.deepcopy(old_qa[key])
+        preserved_fields.append("qa.pending_current")
+    old_snapshot = existing.get("snapshot")
+    if isinstance(old_snapshot, dict):
+        merged["snapshot"] = copy.deepcopy(old_snapshot)
+    else:
+        merged["snapshot"] = {
+            "captured_at": existing.get("generated_at") or merged.get("generated_at"),
+            "is_current_day": False,
+            "note": "snapshot metadata was not recorded in the earlier report",
+        }
+    merged["snapshot"]["preserved"] = True
+    merged["snapshot"]["preserved_from_generated_at"] = existing.get("generated_at")
+    merged["snapshot"]["preserved_fields"] = preserved_fields
+    return merged
 
 
 def _report_summary_json(summary: dict[str, Any]) -> str:
@@ -651,11 +758,40 @@ def get_daily_report(
 
 
 def build_daily_report_payload(report: dict[str, Any]) -> dict[str, Any]:
-    wire = {
+    wire = copy.deepcopy({
         key: value
         for key, value in report.items()
         if key not in ("cached", "stored", "webhook")
-    }
+    })
+    failures = wire.get("failures")
+    if isinstance(failures, dict) and isinstance(failures.get("items"), list):
+        redacted_items = []
+        for item in failures["items"]:
+            if not isinstance(item, dict):
+                redacted_items.append(item)
+                continue
+            cleaned = dict(item)
+            for key in ("error", "target", "reviewer", "subject_id"):
+                if key in cleaned:
+                    cleaned[key] = _redact_wire_text(cleaned[key])
+            redacted_items.append(cleaned)
+        failures["items"] = redacted_items
+        failures["details_redacted"] = True
+    disk = wire.get("disk")
+    if isinstance(disk, dict):
+        if "path" in disk:
+            disk["path"] = _basename(disk.get("path"))
+        disk.pop("drive", None)
+    backups = wire.get("backups")
+    if isinstance(backups, dict):
+        latest = backups.get("latest")
+        if isinstance(latest, dict) and "path" in latest:
+            latest["path"] = _basename(latest.get("path"))
+        if isinstance(backups.get("recent"), list):
+            backups["recent"] = [
+                _basename(item) if isinstance(item, str) else item
+                for item in backups["recent"]
+            ]
     return {
         "schema": PAYLOAD_SCHEMA,
         "event": REPORT_EVENT,
@@ -663,6 +799,11 @@ def build_daily_report_payload(report: dict[str, Any]) -> dict[str, Any]:
         "webhook_event_id": new_event_id(),
         "timestamp": now_iso(),
         "day": report.get("day"),
+        "redaction": {
+            "applied": True,
+            "failure_errors": "redacted_and_truncated",
+            "paths": "basename_or_removed",
+        },
         "report": wire,
     }
 
@@ -729,6 +870,10 @@ def generate_daily_report(
     resolver=None,
 ) -> dict[str, Any]:
     selected_day = validate_day(day)
+    existing = None
+    if selected_day != today_utc():
+        with database.connect() as db:
+            existing = get_stored_report(db, selected_day)
     with database.connect() as db:
         summary = build_daily_summary(
             db,
@@ -738,6 +883,8 @@ def generate_daily_report(
             trigger=trigger,
             generated_by=generated_by,
         )
+    if existing is not None:
+        summary = _preserve_past_snapshot(summary, existing)
     with database.write() as db:
         revision = upsert_daily_report(
             db, summary, trigger=trigger, generated_by=generated_by

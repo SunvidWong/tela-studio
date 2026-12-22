@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -54,7 +54,14 @@ def _verify_signature(secret: str, request: httpx.Request) -> bool:
     return hmac.compare_digest(parts.get("v1", ""), expected)
 
 
-def _seed_day(lib, day: str | None = None):
+def _seed_day(
+    lib,
+    day: str | None = None,
+    *,
+    job_error: str = "gpu timeout",
+    render_error: str = "engine exploded",
+    review_reason: str = "color drift",
+):
     stamp = _sql_ts()
     ensure_delivery_schema(lib.app.state.db)
     ensure_reviews_schema(lib.app.state.db)
@@ -69,8 +76,8 @@ def _seed_day(lib, day: str | None = None):
         db.execute(
             """INSERT INTO gen_render(id,shot_id,series_id,type,version,status,error,
                    created_at,updated_at,finished_at)
-               VALUES('r_fail','ep1-02','s1','video',1,'failed','engine exploded',?,?,?)""",
-            (stamp, stamp, stamp),
+               VALUES('r_fail','ep1-02','s1','video',1,'failed',?,?,?,?)""",
+            (render_error, stamp, stamp, stamp),
         )
         db.execute(
             """INSERT INTO job(id,series_id,type,target,priority,status,error,
@@ -81,8 +88,8 @@ def _seed_day(lib, day: str | None = None):
         db.execute(
             """INSERT INTO job(id,series_id,type,target,priority,status,error,
                    created_at,finished_at)
-               VALUES('j_fail','s1','render','EP01',0,'failed','gpu timeout',?,?)""",
-            (stamp, stamp),
+               VALUES('j_fail','s1','render','EP01',0,'failed',?,?,?)""",
+            (job_error, stamp, stamp),
         )
         db.execute(
             """INSERT INTO job(id,series_id,type,target,priority,status,error,
@@ -94,9 +101,9 @@ def _seed_day(lib, day: str | None = None):
             """INSERT INTO review(id,subject_type,subject_id,expected_version,
                    gate,verdict,reason,tags,evidence_json,reviewer,confidence,
                    created_at,status,mode,updated_at)
-               VALUES('rv_fail','render','r_ok',1,'Q2','fail','color drift','[]','{}',
+               VALUES('rv_fail','render','r_ok',1,'Q2','fail',?,'[]','{}',
                    'alice',0.9,?,'decided','manual',?)""",
-            (stamp, stamp),
+            (review_reason, stamp, stamp),
         )
         db.execute(
             """INSERT INTO review(id,subject_type,subject_id,expected_version,
@@ -395,3 +402,151 @@ def test_daily_report_cli_generates_and_persists(tmp_path, capsys, monkeypatch):
     assert second["webhook"]["delivered"] is False
     assert second["webhook"]["legacy"]["status"] == "not_configured"
     assert second["webhook"]["managed"]["attempted"] == 0
+
+
+def test_daily_report_push_payload_redacts_failures_and_paths(lib, monkeypatch):
+    job_error = (
+        "boom at C:\\Users\\acct\\private\\run.exe api_key=supersecret123 "
+        "token=abcdef123456"
+    )
+    render_error = (
+        "failed /tmp/private/render/out.mp4 Authorization: Bearer abcdefghijkl"
+    )
+    review_reason = "drift at /home/acct/review.json"
+    _seed_day(
+        lib,
+        job_error=job_error,
+        render_error=render_error,
+        review_reason=review_reason,
+    )
+    day = _today()
+    created = lib.client.post(
+        BASE + "/webhooks",
+        json={
+            "name": "report-redact",
+            "url": "http://127.0.0.1:9999/report",
+            "events": ["report.daily"],
+        },
+        headers=auth(lib, "admin"),
+    )
+    assert created.status_code == 201, created.text
+    received: list[httpx.Request] = []
+
+    def handler(request: httpx.Request):
+        received.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    lib.app.state.webhook_transport = httpx.MockTransport(handler)
+    pushed = lib.client.post(
+        BASE + "/system/reports:daily",
+        json={"day": day, "push": True},
+        headers=auth(lib, "admin"),
+    )
+    assert pushed.status_code == 200, pushed.text
+    assert len(received) == 1
+    payload = json.loads(received[0].content)
+    assert payload["redaction"]["applied"] is True
+    report = payload["report"]
+    text = received[0].content.decode("utf8")
+    for secret in (
+        r"C:\Users\acct",
+        "/tmp/private/render",
+        "/home/acct/review.json",
+        "supersecret123",
+        "abcdef123456",
+        "abcdefghijkl",
+        str(lib.root),
+    ):
+        assert secret not in text, secret
+    errors = {item["id"]: item["error"] for item in report["failures"]["items"]}
+    assert errors["j_fail"] == "boom at <path> api_key=[REDACTED] token=[REDACTED]"
+    assert "<path>" in errors["r_fail"] and "Bearer [REDACTED]" in errors["r_fail"]
+    assert errors["rv_fail"] == "drift at <path>"
+    assert report["failures"]["details_redacted"] is True
+    assert report["backups"]["latest"]["path"] == "backup-20261222-000000.json"
+    assert report["disk"]["path"] == lib.root.name
+    assert "drive" not in report["disk"]
+
+    # The locally stored report (admin-only) keeps the diagnostic details.
+    stored = lib.client.get(
+        BASE + "/system/reports/daily", params={"day": day}, headers=auth(lib, "reader")
+    ).json()
+    stored_errors = {
+        item["id"]: item["error"] for item in stored["failures"]["items"]
+    }
+    assert stored_errors["j_fail"] == job_error
+    assert stored_errors["r_fail"] == render_error
+    assert stored_errors["rv_fail"] == review_reason
+
+
+def test_past_day_report_marks_snapshot_and_preserves_existing_snapshot(lib):
+    _seed_day(lib)
+    past_day = (datetime.now(UTC) - timedelta(days=2)).strftime("%Y-%m-%d")
+    first = lib.client.post(
+        BASE + "/system/reports:daily",
+        json={"day": past_day, "push": False},
+        headers=auth(lib, "admin"),
+    )
+    assert first.status_code == 200, first.text
+    doc = first.json()
+    assert doc["snapshot"]["is_current_day"] is False
+    assert doc["snapshot"]["captured_at"]
+    for key in ("disk", "gpu", "gpu_leases", "backups"):
+        assert doc[key]["snapshot_at"] == doc["snapshot"]["captured_at"]
+        assert doc[key]["snapshot_is_current_day"] is False
+    assert doc["jobs"]["backlog_snapshot_at"] == doc["snapshot"]["captured_at"]
+    assert doc["jobs"]["backlog_snapshot_is_current_day"] is False
+    assert doc["qa"]["pending_current_snapshot_at"] == doc["snapshot"]["captured_at"]
+    assert doc["qa"]["pending_current_snapshot_is_current_day"] is False
+    assert "preserved" not in doc["snapshot"]
+
+    sentinel = "2026-01-01T01:02:03Z"
+    with lib.app.state.db.write() as db:
+        row = db.execute(
+            "SELECT summary_json FROM ops_daily_report WHERE day=?", (past_day,)
+        ).fetchone()
+        stored = json.loads(row["summary_json"])
+        stored["disk"]["free_bytes"] = 123456
+        stored["disk"]["snapshot_at"] = sentinel
+        stored["backups"]["count"] = 77
+        stored["backups"]["snapshot_at"] = sentinel
+        stored["jobs"]["backlog"] = 9
+        stored["jobs"]["backlog_snapshot_at"] = sentinel
+        stored["qa"]["pending_current"] = 8
+        stored["qa"]["pending_current_snapshot_at"] = sentinel
+        stored["snapshot"]["captured_at"] = sentinel
+        db.execute(
+            "UPDATE ops_daily_report SET summary_json=? WHERE day=?",
+            (json.dumps(stored, ensure_ascii=False), past_day),
+        )
+
+    second = lib.client.post(
+        BASE + "/system/reports:daily",
+        json={"day": past_day, "push": False},
+        headers=auth(lib, "admin"),
+    )
+    assert second.status_code == 200, second.text
+    rebuilt = second.json()
+    assert rebuilt["revision"] == 2
+    assert rebuilt["disk"]["free_bytes"] == 123456
+    assert rebuilt["disk"]["snapshot_at"] == sentinel
+    assert rebuilt["backups"]["count"] == 77
+    assert rebuilt["jobs"]["backlog"] == 9
+    assert rebuilt["qa"]["pending_current"] == 8
+    assert rebuilt["snapshot"]["captured_at"] == sentinel
+    assert rebuilt["snapshot"]["preserved"] is True
+    assert rebuilt["snapshot"]["preserved_from_generated_at"] == doc["generated_at"]
+    assert {"disk", "gpu", "gpu_leases", "backups"} <= set(
+        rebuilt["snapshot"]["preserved_fields"]
+    )
+
+    today = lib.client.post(
+        BASE + "/system/reports:daily",
+        json={"day": _today(), "push": False},
+        headers=auth(lib, "admin"),
+    )
+    assert today.status_code == 200, today.text
+    today_doc = today.json()
+    assert today_doc["snapshot"]["is_current_day"] is True
+    assert today_doc["disk"]["snapshot_is_current_day"] is True
+    assert not today_doc["snapshot"].get("preserved")

@@ -10,7 +10,15 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = "0002_library_daily_report"
+SCHEMA_VERSION = "0003_gpu_lease_origin"
+
+# Additional metadata added to the core ``gpu_lease`` table so HTTP-created
+# leases can be distinguished from render/training leases and released only by
+# their owner (or an admin).
+GPU_LEASE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("origin", "TEXT"),
+    ("owner", "TEXT"),
+)
 
 NEW_TABLES: tuple[str, ...] = (
     """
@@ -172,6 +180,20 @@ INDEXES: tuple[str, ...] = (
 )
 
 
+def ensure_gpu_lease_columns(db) -> None:
+    """Add ``origin``/``owner`` columns to core ``gpu_lease`` (idempotent)."""
+
+    exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gpu_lease'"
+    ).fetchone()
+    if exists is None:
+        return
+    columns = {row[1] for row in db.execute("PRAGMA table_info(gpu_lease)").fetchall()}
+    for name, ddl in GPU_LEASE_COLUMNS:
+        if name not in columns:
+            db.execute(f"ALTER TABLE gpu_lease ADD COLUMN {name} {ddl}")
+
+
 def apply(db) -> None:
     """Create library tables/columns/indexes; call inside a write transaction."""
 
@@ -179,6 +201,7 @@ def apply(db) -> None:
         db.execute(statement)
     for statement in INDEXES:
         db.execute(statement)
+    ensure_gpu_lease_columns(db)
     db.execute(
         "INSERT OR IGNORE INTO library_schema(name) VALUES(?)", (SCHEMA_VERSION,)
     )

@@ -797,6 +797,19 @@ def gpu_lease_acquire(
 ):
     """Acquire a GPU lease through the shared core GpuLeaseManager."""
 
+    wants_exclusive = body.mode == "exclusive" or body.job_type.strip().lower() in (
+        "train",
+        "training",
+    )
+    if wants_exclusive and not (
+        user.has_scope("train") or user.has_scope("admin")
+    ):
+        raise Error(
+            "forbidden",
+            403,
+            required_scopes=["train", "admin"],
+            reason="exclusive or training GPU leases require train or admin scope",
+        )
     with request.app.state.db.write() as db:
         return ops.acquire_gpu_lease(
             request.app.state,
@@ -825,4 +838,5 @@ def gpu_lease_release(
             db,
             lease_id,
             actor=getattr(user, "agent", None),
+            is_admin=user.has_scope("admin"),
         )

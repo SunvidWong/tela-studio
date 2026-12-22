@@ -8,6 +8,7 @@ presence flag).
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -437,13 +438,27 @@ def _gpu_lease_entry(row, now: float | None = None) -> dict[str, Any]:
         expired = row_state == "active" and expires is not None and float(expires) <= now
     except (TypeError, ValueError):
         expired = False
+    row_id = data.get("id")
+    token = data.get("lease_token")
+    # Legacy rows written by the old generation bridge used the secret
+    # lease_token as ``id``.  Never echo that token back: derive a stable
+    # public handle for serialization instead.
+    if token and row_id == token:
+        public_id = "gl_" + hashlib.sha256(str(token).encode()).hexdigest()[:16]
+    else:
+        public_id = row_id
+    origin = data.get("origin")
+    if not origin:
+        origin = "legacy" if (token and row_id == token) else "internal"
     return {
-        "id": data.get("id"),
+        "id": public_id,
         "job_type": data.get("job_type"),
         "target": data.get("target"),
         "vram_mb": data.get("vram_mb"),
         "mode": data.get("mode"),
         "preemptible": bool(data.get("preemptible")),
+        "origin": origin,
+        "owner": data.get("owner"),
         "state": row_state or None,
         "expired": expired,
         "lease_expires_at": expires,
@@ -499,7 +514,6 @@ def acquire_gpu_lease(
 
     manager = _gpu_lease_manager(state)
     ttl = min(MAX_GPU_LEASE_TTL, max(MIN_GPU_LEASE_TTL, int(ttl_sec)))
-    manager.ttl = ttl
     request = GpuLeaseRequest(
         job_type=job_type,
         target=target,
@@ -508,7 +522,7 @@ def acquire_gpu_lease(
         preemptible=bool(preemptible),
     )
     try:
-        grant = manager.acquire(request)
+        grant = manager.acquire(request, ttl=ttl)
     except Error as exc:
         raise Error(
             exc.code or "gpu_busy",
@@ -520,11 +534,17 @@ def acquire_gpu_lease(
     stamp = now_iso()
     try:
         if repository.table_exists(db, "gpu_lease"):
+            columns = repository.table_columns(db, "gpu_lease")
+            if not {"origin", "owner"} <= columns:
+                from . import migrations as library_migrations
+
+                library_migrations.ensure_gpu_lease_columns(db)
             db.execute(
                 """INSERT INTO gpu_lease(
                        id,job_type,target,vram_mb,mode,preemptible,state,
-                       lease_token,lease_expires_at,heartbeat_at,created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                       lease_token,lease_expires_at,heartbeat_at,created_at,
+                       origin,owner)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     lease_id,
                     request.job_type,
@@ -537,6 +557,8 @@ def acquire_gpu_lease(
                     grant.expires_at,
                     now,
                     stamp,
+                    "http",
+                    actor,
                 ),
             )
         _append_gpu_lease_event(
@@ -551,6 +573,8 @@ def acquire_gpu_lease(
                 "mode": request.mode,
                 "preemptible": request.preemptible,
                 "ttl_sec": ttl,
+                "origin": "http",
+                "owner": actor,
                 "lease_expires_at": grant.expires_at,
                 "actor": actor,
             },
@@ -567,6 +591,8 @@ def acquire_gpu_lease(
         "vram_mb": request.vram_mb,
         "mode": request.mode,
         "preemptible": request.preemptible,
+        "origin": "http",
+        "owner": actor,
         "state": "active",
         "expired": False,
         "lease_expires_at": grant.expires_at,
@@ -584,8 +610,14 @@ def release_gpu_lease(
     lease_id: str,
     *,
     actor: str | None = None,
+    is_admin: bool = False,
 ) -> dict[str, Any]:
-    """Release an HTTP-requested GPU lease (idempotent for released rows)."""
+    """Release an HTTP-requested GPU lease (owner or admin only).
+
+    Bridge/training/legacy rows are deliberately not releasable through this
+    endpoint; their own lifecycle owns the lease.  Releasing an already
+    released HTTP lease is idempotent.
+    """
 
     if not isinstance(lease_id, str) or not GPU_LEASE_ID_RE.fullmatch(lease_id):
         raise Error("gpu_lease_not_found", 404, lease_id=lease_id)
@@ -595,6 +627,22 @@ def release_gpu_lease(
     if row is None:
         raise Error("gpu_lease_not_found", 404, lease_id=lease_id)
     data = dict(row)
+    origin = data.get("origin")
+    if not lease_id.startswith("gl_") or origin != "http":
+        raise Error(
+            "gpu_lease_not_releasable",
+            403,
+            lease_id=lease_id,
+            reason="only HTTP-created leases can be released via this endpoint",
+        )
+    owner = data.get("owner")
+    if not is_admin and owner != actor:
+        raise Error(
+            "gpu_lease_forbidden",
+            403,
+            lease_id=lease_id,
+            reason="only the lease owner or an admin can release this lease",
+        )
     already_released = str(data.get("state") or "").strip().lower() == "released"
     token = data.get("lease_token")
     was_active = False
@@ -621,6 +669,8 @@ def release_gpu_lease(
                 "lease_id": lease_id,
                 "job_type": data.get("job_type"),
                 "target": data.get("target"),
+                "origin": origin,
+                "owner": owner,
                 "was_active": was_active,
                 "actor": actor,
             },
