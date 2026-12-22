@@ -1,7 +1,8 @@
 ﻿<#
 .SYNOPSIS
-    輪替 Ollama launcher 的日誌（<tela-root>\logs\ollama\*.log）；加 -IncludeDeployLogs 亦輪替一次性部署／
-    runner 日誌（logs\*.log、logs\w*\*.log、logs\deploy-*\*.log），與後端 log rotation 用同一組 TELA_LOG_* 門檻。
+    輪替 Ollama launcher 的日誌（<tela-root>\logs\ollama\*.log）；加 -IncludeDeployLogs 亦輪替
+    logs\deploy-*\**\*.log 的 runner 日誌（過期原檔先歸檔不刪除），與後端 log rotation 用同一組
+    TELA_LOG_* 大小／份數門檻（保留天數可用 -DeployRetentionDays 分開設定）。
 
 .DESCRIPTION
     Ollama 由 TelaOllama 工作排程的 start-tela-ollama.cmd 啟動，日誌以 cmd `>>` 重導到
@@ -10,24 +11,33 @@
     ollama 之前」執行（apply-owner-m0-decisions.ps1 產生的 launcher 已加入呼叫）。
 
     行為（與 backend/app/core/logging_config.py 相同語義）：
-      - 大小模式：*.log >= MaxBytes（預設 10 MiB，TELA_LOG_MAX_BYTES）時，保留目前檔並輪替為
+      - 主範圍（<LogDir>，預設 <Root>\logs\ollama）：只處理該目錄直接子檔 *.log。
+        >= MaxBytes（預設 10 MiB，TELA_LOG_MAX_BYTES）時保留目前檔並輪替為
         <name>.log.1 … <name>.log.N（N = Keep，預設 5，TELA_LOG_BACKUP_COUNT）；超過 N 的舊輪替檔刪除。
-      - 保留天數：輪替檔（<name>.log.<數字>）mtime 早於 RetentionDays（預設 14，TELA_LOG_RETENTION_DAYS）即刪除。
-      - -IncludeDeployLogs（一次性部署／runner 日誌）：
-          範圍＝<Root>\logs\*.log（根層部署日誌，例 w2-pytest.log）、<Root>\logs\w*\**\*.log
-          （w4final／w5final 等部署驗證日誌）、<Root>\logs\deploy-*\**\*.log（runner 日誌，例
-          deploy-1010\*-runner-*.log）。只處理 *.log 與其 *.log.N 輪替檔；.json／.txt／.out／
-          .err／.pid 等證據或狀態檔不動；不跨 reparse point。一次性日誌 >= MaxBytes 時同樣輪替，
-          未達門檻但 mtime 早於 RetentionDays 的原檔直接刪除（expired；一次性日誌不會再被輪替），
-          輪替檔超過 Keep 或早於 RetentionDays 亦刪除。不處理 logs\ollama（由主範圍負責）、
-          logs\backend、logs\engine、logs\backups、logs\daily-report、logs\m0-*、logs\mopup、
-          logs\ops-smoke、logs\real-smoke、logs\tela-probe。
-      - 只處理目錄下直接子檔；不跨 reparse point；目錄不存在時 exit 0。
-      - 單檔輪替失敗（例如 Ollama 正在執行、handle 被佔用）不會中斷其他檔案；輸出 warning 並回 exit 1。
-      - -WhatIf 只列出將輪替／刪除的檔案，不改檔。
+        輪替檔（<name>.log.<數字>）mtime 早於 RetentionDays（預設 14，TELA_LOG_RETENTION_DAYS）即刪除。
+        主範圍原檔永不因過期而刪除（PruneExpiredOriginals 不適用於主範圍）。
+      - -IncludeDeployLogs（一次性部署／runner 日誌，僅 logs\deploy-*）：
+          範圍＝<Root>\logs 下名稱符合 ^deploy-[A-Za-z0-9._-]+$ 的頂層目錄，逐一遞迴掃描其子目錄
+          （深度上限 -MaxScanDepth，預設 3；最多掃 -MaxScanDirs 個目錄，預設 200；不跨 reparse point；
+          跳過 node_modules／.venv／venv／site-packages／__pycache__／.git）。每個被掃到的目錄只處理
+          該目錄直接子檔中的 *.log 與 *.log.<數字>：
+            * 原檔 mtime 早於 DeployRetentionDays（預設 14，-DeployRetentionDays 或
+              TELA_DEPLOY_LOG_RETENTION_DAYS；與主範圍的 TELA_LOG_RETENTION_DAYS 分開）→ **先歸檔**
+              搬到 <Root>\logs\archive\deploy-logs\<相對 logs 的路徑>（同名衝突加 .1／.2…），不永久刪除。
+            * 其餘 *.log >= MaxBytes → 輪替為 <name>.log.1..N（同主範圍）；輪替檔 index > Keep 或
+              mtime 早於 DeployRetentionDays → 刪除。
+            * 不動 .json／.txt／.out／.err（除非檔名以 .log 結尾）／.pid 等證據或狀態檔。
+          明確不在此範圍：<Root>\logs\*.log（根層部署日誌，例 w2-*.log）、<Root>\logs\w*\
+          （w4final／w5final 等被 docs 引用的驗證證據）、以及其他 logs 子目錄（backend／engine／ollama／
+          backups／daily-report／m0-*／mopup／ops-smoke／real-smoke／tela-probe／archive）。
+      - 目錄不存在時跳過；--IncludeDeployLogs 找不到 logs 或 deploy-* 時 exit 0。
+      - 單檔失敗（例如 runner 仍持有 handle）只 warning 不中斷其他檔案；最後 exit 1。
+      - -WhatIf 只列出將輪替／歸檔／刪除的檔案，不改檔。
+      - 無硬性逾時：launcher 會忽略 rotate 的 exit code，rotate 失敗或變慢只會延遲 ollama 啟動、
+        不會阻擋啟動；深度／目錄數上限用來限制最壞情況的掃描量。
 
 .PARAMETER Root
-    P: 專案根目錄，預設 <tela-root>（Ollama 日誌目錄 <Root>\logs\ollama；-IncludeDeployLogs 掃 <Root>\logs）。
+    P: 專案根目錄，預設 <tela-root>（Ollama 日誌目錄 <Root>\logs\ollama；-IncludeDeployLogs 掃 <Root>\logs\deploy-*）。
 
 .PARAMETER LogDir
     覆寫 Ollama launcher 日誌目錄（測試／隔離冒煙用）。-IncludeDeployLogs 仍以 <Root>\logs 為準。
@@ -36,19 +46,29 @@
     輪替門檻 bytes；<=0 時讀 TELA_LOG_MAX_BYTES，否則預設 10485760（10 MiB）。
 
 .PARAMETER Keep
-    保留輪替檔份數；<=0 時讀 TELA_LOG_BACKUP_COUNT，否則預設 5（clamp >=1）。
+    保留輪替檔份數；<=0 時讀 TELA_LOG_BACKUP_COUNT，否則預設 5（clamp 1..100）。
 
 .PARAMETER RetentionDays
-    輪替檔保留天數；<=0 時讀 TELA_LOG_RETENTION_DAYS，否則預設 14（clamp >=1）。
+    主範圍（ollama）輪替檔保留天數；<=0 時讀 TELA_LOG_RETENTION_DAYS，否則預設 14（clamp >=1）。
+
+.PARAMETER DeployRetentionDays
+    -IncludeDeployLogs 範圍的保留天數（原檔歸檔門檻與輪替檔清理）；<=0 時讀
+    TELA_DEPLOY_LOG_RETENTION_DAYS（不讀 TELA_LOG_RETENTION_DAYS），否則預設 14（clamp >=1）。
+
+.PARAMETER MaxScanDepth
+    -IncludeDeployLogs 由每個 deploy-* 頂層目錄起算的最大遞迴深度（預設 3；0 只掃頂層目錄）。
+
+.PARAMETER MaxScanDirs
+    -IncludeDeployLogs 最多掃描的目錄數（預設 200；超過的目錄計入 skipped_dirs）。
 
 .PARAMETER IncludeDeployLogs
-    一併輪替一次性部署／runner 日誌（見 DESCRIPTION）。launcher（start-tela-ollama.cmd 模板）啟動時會帶此參數。
+    一併輪替 logs\deploy-*\**\*.log（見 DESCRIPTION）。launcher（start-tela-ollama.cmd 模板）啟動時會帶此參數。
 
 .PARAMETER Quiet
     不輸出摘要（仍會輸出 warning）。
 
 .PARAMETER WhatIf
-    只列出將輪替／刪除的檔案，不改檔。
+    只列出將輪替／歸檔／刪除的檔案，不改檔。
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File <tela-root>\scripts\windows\rotate-logs.ps1 -Root '<tela-root>' -WhatIf
@@ -61,6 +81,9 @@ param(
     [long]$MaxBytes = 0,
     [int]$Keep = 0,
     [int]$RetentionDays = 0,
+    [int]$DeployRetentionDays = 0,
+    [int]$MaxScanDepth = 3,
+    [int]$MaxScanDirs = 200,
     [switch]$IncludeDeployLogs,
     [switch]$Quiet,
     [switch]$WhatIf
@@ -95,15 +118,42 @@ if ($RetentionDays -le 0) {
     if ($envDays -gt 0) { $RetentionDays = $envDays } else { $RetentionDays = 14 }
 }
 if ($RetentionDays -lt 1) { $RetentionDays = 1 }
+if ($DeployRetentionDays -le 0) {
+    $envDeployDays = 0
+    if (-not [string]::IsNullOrWhiteSpace($env:TELA_DEPLOY_LOG_RETENTION_DAYS)) {
+        [void][int]::TryParse($env:TELA_DEPLOY_LOG_RETENTION_DAYS.Trim(), [ref]$envDeployDays)
+    }
+    if ($envDeployDays -gt 0) { $DeployRetentionDays = $envDeployDays } else { $DeployRetentionDays = 14 }
+}
+if ($DeployRetentionDays -lt 1) { $DeployRetentionDays = 1 }
+if ($MaxScanDepth -lt 0) { $MaxScanDepth = 0 }
+if ($MaxScanDirs -lt 1) { $MaxScanDirs = 1 }
 
 $warnings = New-Object System.Collections.Generic.List[string]
+$script:HeavyDirNames = @('node_modules', '.venv', 'venv', 'site-packages', '__pycache__', '.git')
+
+function Resolve-ArchiveDestination {
+    param([string]$LogsRoot, [string]$ArchiveRoot, [string]$SourcePath)
+    if (-not $SourcePath.StartsWith($LogsRoot, [System.StringComparison]::OrdinalIgnoreCase)) { return $null }
+    $rel = $SourcePath.Substring($LogsRoot.Length).TrimStart('\')
+    $dest = Join-Path $ArchiveRoot $rel
+    if (Test-Path -LiteralPath $dest) {
+        $i = 1
+        while (Test-Path -LiteralPath ($dest + '.' + $i)) { $i++ }
+        $dest = $dest + '.' + $i
+    }
+    return $dest
+}
 
 function Invoke-LogDirRotation {
     param(
         [string]$Dir,
-        [bool]$PruneExpiredOriginals = $false
+        [int]$ScopeRetentionDays,
+        [bool]$ArchiveExpiredOriginals = $false,
+        [string]$LogsRoot = '',
+        [string]$ArchiveRoot = ''
     )
-    $stats = @{ missing = $false; listError = $false; rotated = 0; pruned = 0; removedExtra = 0; expired = 0; failures = 0; lines = (New-Object System.Collections.Generic.List[string]) }
+    $stats = @{ missing = $false; listError = $false; rotated = 0; archived = 0; pruned = 0; removedExtra = 0; failures = 0; lines = (New-Object System.Collections.Generic.List[string]) }
     if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { $stats.missing = $true; return $stats }
     try {
         $entries = @(Get-ChildItem -LiteralPath $Dir -File -ErrorAction Stop)
@@ -112,6 +162,43 @@ function Invoke-LogDirRotation {
         $stats.listError = $true
         $stats.failures++
         return $stats
+    }
+    $cutoff = (Get-Date).AddDays(-1 * $ScopeRetentionDays)
+
+    # 0) Deploy scope: archive expired originals BEFORE any rotation so nothing is
+    #    permanently deleted just because its mtime is old.
+    if ($ArchiveExpiredOriginals) {
+        foreach ($item in @($entries | Where-Object { $_.Name -match '\.log$' })) {
+            if ($item.LastWriteTime -ge $cutoff) { continue }
+            $dest = Resolve-ArchiveDestination -LogsRoot $LogsRoot -ArchiveRoot $ArchiveRoot -SourcePath $item.FullName
+            if (-not $dest) {
+                $stats.failures++
+                $warnings.Add(("{0}: outside logs root, cannot archive" -f $item.FullName))
+                continue
+            }
+            if ($WhatIf) {
+                $stats.lines.Add(("[rotate-logs] would archive {0} -> {1} (older than {2} days)" -f $item.FullName, $dest, $ScopeRetentionDays))
+                continue
+            }
+            try {
+                $parent = Split-Path -Path $dest -Parent
+                if ($parent -and -not (Test-Path -LiteralPath $parent)) { [void][System.IO.Directory]::CreateDirectory($parent) }
+                Move-Item -LiteralPath $item.FullName -Destination $dest -Force
+                $stats.archived++
+            } catch {
+                $stats.failures++
+                $warnings.Add(("{0}: {1}" -f $item.FullName, $_.Exception.Message))
+            }
+        }
+        # Re-list after archives so the rotation step works from current files.
+        try {
+            $entries = @(Get-ChildItem -LiteralPath $Dir -File -ErrorAction Stop)
+        } catch {
+            $stats.lines.Add(("[rotate-logs] cannot re-list {0}: {1}" -f $Dir, $_.Exception.Message))
+            $stats.listError = $true
+            $stats.failures++
+            return $stats
+        }
     }
 
     # 1) Size-based rotation for the active *.log files (not already rotated .log.N).
@@ -148,7 +235,6 @@ function Invoke-LogDirRotation {
         $stats.failures++
         return $stats
     }
-    $cutoff = (Get-Date).AddDays(-1 * $RetentionDays)
     foreach ($item in @($entriesNow | Where-Object { $_.Name -match '\.log\.\d+$' })) {
         $index = -1
         if ($item.Name -match '\.log\.(\d+)$') { $index = [int]$Matches[1] }
@@ -167,78 +253,68 @@ function Invoke-LogDirRotation {
             $warnings.Add(("{0}: {1}" -f $item.FullName, $_.Exception.Message))
         }
     }
-
-    # 3) One-off deploy/runner logs never get rotated again once below MaxBytes, so
-    #    prune originals older than RetentionDays (only when explicitly requested).
-    if ($PruneExpiredOriginals) {
-        foreach ($item in @($entriesNow | Where-Object { $_.Name -match '\.log$' })) {
-            if ($item.LastWriteTime -ge $cutoff) { continue }
-            if ($WhatIf) {
-                $stats.lines.Add(("[rotate-logs] would remove {0} ({1})" -f $item.FullName, 'expired one-off log'))
-                continue
-            }
-            try {
-                Remove-Item -LiteralPath $item.FullName -Force
-                $stats.expired++
-            } catch {
-                $stats.failures++
-                $warnings.Add(("{0}: {1}" -f $item.FullName, $_.Exception.Message))
-            }
-        }
-    }
     return $stats
 }
 
 function Get-DeployLogDirectories {
-    param([string]$LogsRoot)
-    $dirs = New-Object System.Collections.Generic.List[string]
-    if (-not (Test-Path -LiteralPath $LogsRoot -PathType Container)) { return $dirs }
-    # Root-level logs\*.log (one-off deployment logs) -> scan the root dir itself only.
-    $dirs.Add($LogsRoot)
-    $tops = @()
-    try { $tops = @(Get-ChildItem -LiteralPath $LogsRoot -Directory -ErrorAction Stop) } catch { return $dirs }
-    foreach ($top in $tops) {
-        if ($top.Name -notmatch '^(w.*|deploy-.*)$') { continue }
-        if ($top.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
-        $stack = New-Object System.Collections.Generic.Stack[string]
-        $stack.Push($top.FullName)
+    param([string]$LogsRoot, [int]$MaxDepth, [int]$MaxDirs)
+    $result = @{ dirs = (New-Object System.Collections.Generic.List[string]); skipped = 0 }
+    if (-not (Test-Path -LiteralPath $LogsRoot -PathType Container)) { return $result }
+    try {
+        $tops = @(Get-ChildItem -LiteralPath $LogsRoot -Directory -ErrorAction Stop)
+    } catch {
+        $warnings.Add(("{0}: {1}" -f $LogsRoot, $_.Exception.Message))
+        return $result
+    }
+    foreach ($top in @($tops | Where-Object { $_.Name -match '^deploy-[A-Za-z0-9._-]+$' })) {
+        if ($top.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { $result.skipped++; continue }
+        $stack = New-Object 'System.Collections.Generic.Stack[object]'
+        $stack.Push(@{ Path = $top.FullName; Depth = 0 })
         while ($stack.Count -gt 0) {
             $cur = $stack.Pop()
-            $dirs.Add($cur)
+            if ($result.dirs.Count -ge $MaxDirs) { $result.skipped++; continue }
+            $result.dirs.Add($cur.Path)
             try {
-                foreach ($child in @(Get-ChildItem -LiteralPath $cur -Directory -ErrorAction Stop)) {
-                    if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
-                    $stack.Push($child.FullName)
-                }
+                $children = @(Get-ChildItem -LiteralPath $cur.Path -Directory -ErrorAction Stop)
             } catch {
-                $warnings.Add(("{0}: {1}" -f $cur, $_.Exception.Message))
+                $warnings.Add(("{0}: {1}" -f $cur.Path, $_.Exception.Message))
+                continue
+            }
+            foreach ($child in $children) {
+                if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { $result.skipped++; continue }
+                if ($script:HeavyDirNames -contains $child.Name.ToLowerInvariant()) { $result.skipped++; continue }
+                if ($cur.Depth -ge $MaxDepth) { $result.skipped++; continue }
+                $stack.Push(@{ Path = $child.FullName; Depth = ($cur.Depth + 1) })
             }
         }
     }
-    return $dirs
+    return $result
 }
 
 # --- 1) Ollama launcher logs (always) ---
-$mainStats = Invoke-LogDirRotation -Dir $LogDir -PruneExpiredOriginals $false
+$mainStats = Invoke-LogDirRotation -Dir $LogDir -ScopeRetentionDays $RetentionDays -ArchiveExpiredOriginals $false
 foreach ($ln in @($mainStats.lines)) { Write-Output $ln }
 if ($mainStats.missing) {
     if (-not $Quiet) { Write-Output ("[rotate-logs] dir missing, skipped: {0}" -f $LogDir) }
 }
 if ($mainStats.listError) { exit 1 }
 
-# --- 2) One-off deploy/runner logs (opt-in: -IncludeDeployLogs) ---
+# --- 2) One-off deploy/runner logs (opt-in: -IncludeDeployLogs; logs\deploy-* only) ---
 $logsRoot = Join-Path $Root 'logs'
-$deployStats = @{ scopes = 0; rotated = 0; pruned = 0; removedExtra = 0; expired = 0; failures = 0 }
+$archiveRoot = Join-Path $logsRoot 'archive\deploy-logs'
+$deployStats = @{ scopes = 0; skippedDirs = 0; rotated = 0; archived = 0; pruned = 0; removedExtra = 0; failures = 0 }
 if ($IncludeDeployLogs) {
-    foreach ($dir in @(Get-DeployLogDirectories -LogsRoot $logsRoot)) {
-        $st = Invoke-LogDirRotation -Dir $dir -PruneExpiredOriginals $true
+    $walk = Get-DeployLogDirectories -LogsRoot $logsRoot -MaxDepth $MaxScanDepth -MaxDirs $MaxScanDirs
+    $deployStats.skippedDirs = $walk.skipped
+    foreach ($dir in @($walk.dirs)) {
+        $st = Invoke-LogDirRotation -Dir $dir -ScopeRetentionDays $DeployRetentionDays -ArchiveExpiredOriginals $true -LogsRoot $logsRoot -ArchiveRoot $archiveRoot
         foreach ($ln in @($st.lines)) { Write-Output $ln }
         if ($st.missing) { continue }
         $deployStats.scopes++
         $deployStats.rotated += $st.rotated
+        $deployStats.archived += $st.archived
         $deployStats.pruned += $st.pruned
         $deployStats.removedExtra += $st.removedExtra
-        $deployStats.expired += $st.expired
         $deployStats.failures += $st.failures
     }
 }
@@ -247,7 +323,7 @@ $totalFailures = $mainStats.failures + $deployStats.failures
 if (-not $Quiet) {
     Write-Output ("[rotate-logs] dir={0} max_bytes={1} keep={2} retention_days={3} rotated={4} pruned={5} removed_extra={6} warnings={7}" -f $LogDir, $MaxBytes, $Keep, $RetentionDays, $mainStats.rotated, $mainStats.pruned, $mainStats.removedExtra, $mainStats.failures)
     if ($IncludeDeployLogs) {
-        Write-Output ("[rotate-logs] deploy dir={0} scopes={1} max_bytes={2} keep={3} retention_days={4} rotated={5} expired={6} pruned={7} removed_extra={8} warnings={9}" -f $logsRoot, $deployStats.scopes, $MaxBytes, $Keep, $RetentionDays, $deployStats.rotated, $deployStats.expired, $deployStats.pruned, $deployStats.removedExtra, $deployStats.failures)
+        Write-Output ("[rotate-logs] deploy dir={0} archive_dir={1} scopes={2} skipped_dirs={3} max_bytes={4} keep={5} retention_days={6} rotated={7} archived={8} pruned={9} removed_extra={10} warnings={11}" -f $logsRoot, $archiveRoot, $deployStats.scopes, $deployStats.skippedDirs, $MaxBytes, $Keep, $DeployRetentionDays, $deployStats.rotated, $deployStats.archived, $deployStats.pruned, $deployStats.removedExtra, $deployStats.failures)
     }
 }
 foreach ($w in $warnings) { Write-Output ("[rotate-logs] warn: " + $w) }
