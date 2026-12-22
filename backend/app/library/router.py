@@ -209,14 +209,14 @@ def delete_character(request: Request, character_id: str, user: Producer, key: O
 def character_similarity(
     request: Request,
     character_id: str,
-    user: Reader,
+    user: Producer,
     body: schemas.CharacterSimilarityRequest | None = None,
 ):
     """Score this character against other cards (optional external embedding)."""
 
     payload = body or schemas.CharacterSimilarityRequest()
     with request.app.state.db.connect() as db:
-        return similarity.compute_character_similarity(
+        prepared = similarity.prepare_similarity(
             db,
             _data_root(request),
             user,
@@ -226,6 +226,7 @@ def character_similarity(
             mode=payload.mode,
             include_details=payload.include_details,
         )
+    return similarity.finish_similarity(prepared)
 
 
 # -- scenes --------------------------------------------------------------

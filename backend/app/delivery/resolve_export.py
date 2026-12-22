@@ -192,16 +192,23 @@ def _transition_mapping_entry(fmt: str, transition_type: str) -> dict[str, Any]:
             "note": spec["note"],
         }
     if transition_type in EDL_DISSOLVE_TRANSITION_TYPES:
+        approximate_colour = transition_type in ("fadeblack", "fadewhite")
+        note = (
+            "CMX 3600 two-line dissolve event (zero-length C from line + D NNN "
+            "to line) with EFFECT NAME comment"
+        )
+        if approximate_colour:
+            note += "; dip-to-colour is only approximated by a standard dissolve"
+        note += "; not yet verified in DaVinci Resolve / Final Cut Pro"
         return {
             "type": transition_type,
             "effect_name": EDL_EFFECT_NAMES[transition_type],
             "effect_uid": None,
-            "mapping": "cmx3600_dissolve",
-            "verified_in_nle": False,
-            "note": (
-                "CMX 3600 DISSOLVE (D NNN) event with EFFECT NAME comment; "
-                "not yet verified in DaVinci Resolve / Final Cut Pro"
+            "mapping": (
+                "approximate_dissolve" if approximate_colour else "cmx3600_dissolve"
             ),
+            "verified_in_nle": False,
+            "note": note,
         }
     return {
         "type": transition_type,
@@ -396,6 +403,7 @@ def build_export_context(
         entry_offset = cursor
         entry = {
             "kind": "clip",
+            "clip_index": index,
             "name": clip.render_id,
             "render_id": clip.render_id,
             "path": clip.path,
@@ -637,8 +645,8 @@ def render_fcpxml(ctx: dict[str, Any], ep_row, cut_row) -> str:
                 "uid": effect_uid,
             },
         )
-    transitions_by_after: dict[str, dict[str, Any]] = {
-        item["after_clip"]: item for item in transitions
+    transitions_by_boundary: dict[int, dict[str, Any]] = {
+        int(item["boundary_index"]): item for item in transitions
     }
     library = ET.SubElement(root, "library")
     event = ET.SubElement(library, "event", {"name": safe_segment(ep_row["id"])})
@@ -676,7 +684,12 @@ def render_fcpxml(ctx: dict[str, Any], ep_row, cut_row) -> str:
         )
         if first_clip is None:
             first_clip = element
-        transition = transitions_by_after.get(entry["name"])
+        clip_index = entry.get("clip_index")
+        transition = (
+            transitions_by_boundary.get(int(clip_index))
+            if clip_index is not None
+            else None
+        )
         transition_effect_ref = (
             effect_refs.get(
                 (
@@ -945,9 +958,12 @@ def render_edl(ctx: dict[str, Any], ep_row, cut_row) -> str:
         "",
     ]
     lines = list(header)
-    transitions_by_before = {
-        item["before_clip"]: item for item in (ctx.get("transitions") or [])
+    transitions_by_boundary = {
+        int(item["boundary_index"]): item
+        for item in (ctx.get("transitions") or [])
     }
+    entries = list(ctx["entries"])
+    previous_entry = None
     for index, entry in enumerate(ctx["entries"], start=1):
         src_in = _edl_tc(entry["start_frames"], fps)
         src_out = _edl_tc(
@@ -955,26 +971,49 @@ def render_edl(ctx: dict[str, Any], ep_row, cut_row) -> str:
         )
         rec_in = _edl_tc(entry["offset_frames"], fps)
         rec_out = _edl_tc(entry["offset_frames"] + entry["effective_frames"], fps)
-        transition = transitions_by_before.get(entry["name"])
+        clip_index = entry.get("clip_index")
+        transition = (
+            transitions_by_boundary.get(int(clip_index) - 1)
+            if clip_index is not None and int(clip_index) > 0
+            else None
+        )
         if transition is not None:
             duration = int(transition["duration_frames"])
+            outgoing = previous_entry or entries[index - 2]
+            outgoing_src_out = _edl_tc(
+                outgoing["start_frames"] + outgoing["effective_frames"], fps
+            )
+            cut_tc = rec_in
+            # Standard CMX 3600 two-line dissolve: a zero-length cut event for
+            # the outgoing clip (same event number), then the incoming D NNN
+            # event. Record-in of both lines is the dissolve start (= cut).
+            lines.append(
+                f"{index:03d}  AX       V     C        "
+                f"{outgoing_src_out} {outgoing_src_out} {cut_tc} {cut_tc}"
+            )
             lines.append(
                 f"{index:03d}  AX       V     D    {duration:03d} "
                 f"{src_in} {src_out} {rec_in} {rec_out}"
             )
-        else:
-            lines.append(
-                f"{index:03d}  AX       V     C        {src_in} {src_out} {rec_in} {rec_out}"
-            )
-        lines.append(f"* FROM CLIP NAME: {entry['name']}")
-        if transition is not None:
+            lines.append(f"* FROM CLIP NAME: {outgoing['name']}")
+            lines.append(f"* TO CLIP NAME: {entry['name']}")
             effect_name = (
                 transition.get("edl_effect_name")
                 or transition.get("effect_name")
                 or "CROSS DISSOLVE"
             )
+            lines.append(f"* SOURCE FILE: {outgoing['path']}")
+            lines.append(f"* SOURCE FILE: {entry['path']}")
             lines.append(f"* EFFECT NAME: {effect_name}")
-        lines.append(f"* SOURCE FILE: {entry['path']}")
+            previous_entry = entry
+            continue
+        else:
+            lines.append(
+                f"{index:03d}  AX       V     C        {src_in} {src_out} {rec_in} {rec_out}"
+            )
+            lines.append(f"* FROM CLIP NAME: {entry['name']}")
+            lines.append(f"* SOURCE FILE: {entry['path']}")
+        previous_entry = entry
     for track in ctx["resolved_tracks"]:
         lines.append(
             f"* AUDIO TRACK: {track['track_type']} asset={track['asset_id']} "
@@ -995,49 +1034,132 @@ def validate_edl(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
         "fcm_non_drop_frame",
         any(line.strip() == "FCM: NON-DROP FRAME" for line in lines),
     )
-    events = []
-    names = []
-    effect_names: list[str] = []
+    event_groups: list[dict[str, Any]] = []
+    current_group: dict[str, Any] | None = None
     for line in lines:
         match = _EDL_EVENT_RE.match(line.strip())
         if match:
-            events.append(match.groups())
-        elif line.startswith("* FROM CLIP NAME:"):
-            names.append(line.split(":", 1)[1].strip())
-        elif line.startswith("* EFFECT NAME:"):
-            effect_names.append(line.split(":", 1)[1].strip())
+            groups = match.groups()
+            number = groups[0]
+            if current_group is None or current_group["number"] != number:
+                current_group = {
+                    "number": number,
+                    "lines": [],
+                    "from_names": [],
+                    "to_names": [],
+                    "effect_names": [],
+                    "source_files": [],
+                }
+                event_groups.append(current_group)
+            current_group["lines"].append(groups)
+        elif current_group is not None and line.startswith("* FROM CLIP NAME:"):
+            current_group["from_names"].append(line.split(":", 1)[1].strip())
+        elif current_group is not None and line.startswith("* TO CLIP NAME:"):
+            current_group["to_names"].append(line.split(":", 1)[1].strip())
+        elif current_group is not None and line.startswith("* EFFECT NAME:"):
+            current_group["effect_names"].append(line.split(":", 1)[1].strip())
+        elif current_group is not None and line.startswith("* SOURCE FILE:"):
+            current_group["source_files"].append(line.split(":", 1)[1].strip())
+    expected_entries = list(ctx["entries"])
+    expected_names = [entry["name"] for entry in expected_entries]
+    expected_transitions = list(ctx.get("transitions") or [])
+    expected_transition_by_boundary = {
+        int(item["boundary_index"]): item for item in expected_transitions
+    }
+    total_event_lines = sum(len(group["lines"]) for group in event_groups)
+    expected_event_lines = len(expected_entries) + len(expected_transitions)
     add(
         "event_count_matches",
-        len(events) == len(ctx["entries"]),
-        {"expected": len(ctx["entries"]), "actual": len(events)},
+        len(event_groups) == len(expected_entries),
+        {"expected": len(expected_entries), "actual": len(event_groups)},
     )
-    expected_names = [entry["name"] for entry in ctx["entries"]]
+    add(
+        "event_line_count_matches",
+        total_event_lines == expected_event_lines,
+        {"expected": expected_event_lines, "actual": total_event_lines},
+    )
+    expected_name_shape: list[dict[str, Any]] = []
+    names_ok = True
+    for position, entry in enumerate(expected_entries):
+        clip_index = entry.get("clip_index")
+        has_incoming = (
+            clip_index is not None
+            and int(clip_index) > 0
+            and (int(clip_index) - 1) in expected_transition_by_boundary
+        )
+        if position >= len(event_groups):
+            names_ok = False
+            continue
+        group = event_groups[position]
+        if has_incoming:
+            previous_name = expected_entries[position - 1]["name"]
+            expected_shape = {
+                "from": previous_name,
+                "to": entry["name"],
+            }
+            if group["from_names"] != [previous_name] or group["to_names"] != [
+                entry["name"]
+            ]:
+                names_ok = False
+        else:
+            expected_shape = {"from": entry["name"], "to": None}
+            if group["from_names"] != [entry["name"]] or group["to_names"]:
+                names_ok = False
+        expected_name_shape.append(expected_shape)
     add(
         "clip_names_match",
-        names == expected_names,
-        {"expected": expected_names, "actual": names},
+        names_ok,
+        {
+            "expected": expected_name_shape,
+            "actual": [
+                {"from": group["from_names"], "to": group["to_names"]}
+                for group in event_groups
+            ],
+        },
     )
     fps = ctx["fps"]
     time_ok = True
     continuity = True
     duration_fields_ok = True
+    structure_ok = True
     previous_out = "00:00:00:00"
-    for event in events:
-        code = event[3]
-        duration_field = event[4]
-        src_in, src_out, rec_in, rec_out = event[5], event[6], event[7], event[8]
-        if code == "C" and duration_field is not None:
-            duration_fields_ok = False
-        if code == "D" and not (duration_field and duration_field.isdigit()):
-            duration_fields_ok = False
-        if not all(_EDL_TC_RE.match(tc) for tc in (src_in, src_out, rec_in, rec_out)):
-            time_ok = False
-        if rec_in != previous_out:
-            continuity = False
-        previous_out = rec_out
+    for group in event_groups:
+        group_lines = group["lines"]
+        codes = [item[3] for item in group_lines]
+        if codes not in (["C"], ["C", "D"]):
+            structure_ok = False
+            continue
+        for line_index, event in enumerate(group_lines):
+            code = event[3]
+            duration_field = event[4]
+            src_in, src_out, rec_in, rec_out = (
+                event[5],
+                event[6],
+                event[7],
+                event[8],
+            )
+            if code == "C" and duration_field is not None:
+                duration_fields_ok = False
+            if code == "D" and not (
+                duration_field and duration_field.isdigit()
+            ):
+                duration_fields_ok = False
+            if not all(
+                _EDL_TC_RE.match(tc)
+                for tc in (src_in, src_out, rec_in, rec_out)
+            ):
+                time_ok = False
+            if rec_in != previous_out:
+                continuity = False
+            if code == "C" and line_index == 0 and codes == ["C", "D"]:
+                # Zero-length from line for a two-line CMX 3600 dissolve.
+                if rec_out != rec_in or src_out != src_in:
+                    structure_ok = False
+            previous_out = rec_out
     add("timecodes_parse", time_ok)
     add("record_timecodes_continuous", continuity)
     add("transition_duration_fields_valid", duration_fields_ok)
+    add("event_structure_valid", structure_ok)
     expected_end = _edl_tc(ctx["total_frames"], fps)
     add(
         "total_duration_matches",
@@ -1053,23 +1175,34 @@ def validate_edl(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
             "actual": audio_comment_count,
         },
     )
-    expected_transitions = list(ctx.get("transitions") or [])
     if expected_transitions:
-        event_by_name = (
-            {
-                expected_names[index]: events[index]
-                for index in range(min(len(expected_names), len(events)))
-            }
-            if len(names) == len(expected_names) == len(events)
-            else {}
-        )
         dissolves_match = True
-        detected_dissolves = [event for event in events if event[3] == "D"]
-        if len(detected_dissolves) != len(expected_transitions):
+        detected_dissolve_groups = [
+            group
+            for group in event_groups
+            if any(item[3] == "D" for item in group["lines"])
+        ]
+        if len(detected_dissolve_groups) != len(expected_transitions):
             dissolves_match = False
         expected_effect_names = []
         for expected in expected_transitions:
-            event = event_by_name.get(expected["before_clip"])
+            before_clip = expected["before_clip"]
+            group = None
+            incoming_entry = None
+            for position, entry in enumerate(expected_entries):
+                clip_index = entry.get("clip_index")
+                if (
+                    clip_index is not None
+                    and int(clip_index) == int(expected["boundary_index"]) + 1
+                    and position < len(event_groups)
+                ):
+                    incoming_entry = entry
+                    group = event_groups[position]
+                    break
+            if group is None and before_clip in expected_names:
+                position = expected_names.index(before_clip)
+                group = event_groups[position] if position < len(event_groups) else None
+                incoming_entry = expected_entries[position]
             expected_duration = f"{int(expected['duration_frames']):03d}"
             expected_effect_name = (
                 expected.get("edl_effect_name")
@@ -1077,25 +1210,48 @@ def validate_edl(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
                 or "CROSS DISSOLVE"
             )
             expected_effect_names.append(expected_effect_name)
-            if event is None:
+            if group is None or incoming_entry is None:
                 dissolves_match = False
                 continue
-            code = event[3]
-            duration_field = event[4]
+            if len(group["lines"]) != 2 or [item[3] for item in group["lines"]] != [
+                "C",
+                "D",
+            ]:
+                dissolves_match = False
+                continue
+            from_line, dissolve_line = group["lines"]
+            duration_field = dissolve_line[4]
             src_in, src_out, rec_in, rec_out = (
-                event[5],
-                event[6],
-                event[7],
-                event[8],
+                dissolve_line[5],
+                dissolve_line[6],
+                dissolve_line[7],
+                dissolve_line[8],
             )
+            cut_tc = _edl_tc(expected["offset_frames"], fps)
             if (
-                code != "D"
-                or duration_field != expected_duration
-                or rec_in != _edl_tc(expected["offset_frames"], fps)
+                duration_field != expected_duration
+                or rec_in != cut_tc
+                or from_line[7] != cut_tc
+                or from_line[8] != cut_tc
+                or dissolve_line[5] != _edl_tc(incoming_entry["start_frames"], fps)
+                or dissolve_line[6]
+                != _edl_tc(
+                    incoming_entry["start_frames"]
+                    + incoming_entry["effective_frames"],
+                    fps,
+                )
+                or dissolve_line[8]
+                != _edl_tc(
+                    incoming_entry["offset_frames"]
+                    + incoming_entry["effective_frames"],
+                    fps,
+                )
                 or not _EDL_TC_RE.match(src_in)
                 or not _EDL_TC_RE.match(src_out)
                 or not _EDL_TC_RE.match(rec_out)
             ):
+                dissolves_match = False
+            if group["to_names"] != [incoming_entry["name"]]:
                 dissolves_match = False
         add(
             "dissolve_events_match",
@@ -1109,15 +1265,20 @@ def validate_edl(text: str, ctx: dict[str, Any]) -> dict[str, Any]:
                     }
                     for item in expected_transitions
                 ],
-                "actual_dissolve_count": len(detected_dissolves),
+                "actual_dissolve_count": len(detected_dissolve_groups),
             },
         )
+        actual_effect_names = [
+            name
+            for group in detected_dissolve_groups
+            for name in group["effect_names"]
+        ]
         add(
             "dissolve_effect_names_match",
-            effect_names == expected_effect_names,
-            {"expected": expected_effect_names, "actual": effect_names},
+            actual_effect_names == expected_effect_names,
+            {"expected": expected_effect_names, "actual": actual_effect_names},
         )
-    elif any(event[3] == "D" for event in events):
+    elif any(item[3] == "D" for group in event_groups for item in group["lines"]):
         add("dissolve_events_match", False, {"reason": "unexpected_dissolve_event"})
     passed = all(check["passed"] for check in checks)
     return {"passed": passed, "checks": checks, "format": "edl"}

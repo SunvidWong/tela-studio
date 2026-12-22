@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 
-from ..core.auth import Principal
+from ..core.auth import Principal, require
 from ..core.errors import Error
 from . import blind_reviews, datasets, jobs, skills
 from .common import OptionalKey, ensure_ready, require_any, run_write
@@ -38,7 +38,7 @@ router = APIRouter(prefix="/api/v1", dependencies=[Depends(ensure_ready)])
 Reader = Annotated[Principal, Depends(require_any("read", "train", "admin"))]
 Trainer = Annotated[Principal, Depends(require_any("train", "admin"))]
 EvalUser = Annotated[Principal, Depends(require_any("train", "review", "admin"))]
-BlindReviewer = Annotated[Principal, Depends(require_any("review", "train", "admin"))]
+BlindReviewer = Annotated[Principal, Depends(require("review"))]
 
 
 def _content(request: Request, body) -> list:
@@ -224,7 +224,7 @@ def blind_review_item_image(
     user: BlindReviewer,
 ):
     with request.app.state.db.connect() as db:
-        path, media_type = blind_reviews.item_image_path(
+        content, media_type = blind_reviews.item_image_content(
             db,
             user,
             session_id,
@@ -232,8 +232,8 @@ def blind_review_item_image(
             side,
             Path(request.app.state.settings.data_root),
         )
-    return FileResponse(
-        str(path),
+    return Response(
+        content=content,
         media_type=media_type,
         headers={
             "Cache-Control": "no-store",
@@ -281,9 +281,19 @@ def close_blind_review(
 
 
 @router.get("/training/blind-reviews/{session_id}/aggregate")
-def aggregate_blind_review(request: Request, session_id: str, user: Trainer):
+def aggregate_blind_review(
+    request: Request,
+    session_id: str,
+    user: Trainer,
+    include_unblinded: bool = Query(default=False),
+):
     with request.app.state.db.connect() as db:
-        return blind_reviews.aggregate_session(db, user, session_id)
+        return blind_reviews.aggregate_session(
+            db,
+            user,
+            session_id,
+            include_unblinded=include_unblinded,
+        )
 
 
 @router.post("/training/jobs/{job_id}/cancel")

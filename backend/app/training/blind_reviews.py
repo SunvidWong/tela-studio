@@ -23,6 +23,7 @@ matching the paired VLM evaluator's anti-duplication rule.
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from ..core.auth import Principal
 from ..core.errors import Error
 from ..library import paths as library_paths
 from .common import check_series, now_iso
+from .image_sanitize import sanitize_image_bytes
 
 VOTE_CHOICES = ("a", "b", "tie", "both_bad", "skip")
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
@@ -116,6 +118,34 @@ def _authorize_series(user: Principal, session_row) -> None:
     series_id = session_row["series_id"]
     if series_id is not None:
         check_series(user, series_id)
+
+
+def _ensure_blind_voter(user: Principal, session_row) -> None:
+    """Reject organizers / mapping-capable principals from blind voting.
+
+    ``train`` and ``admin`` tokens can read the organizer view (with the A/B
+    mapping); allowing them to vote would break the blind review. Reviewers
+    must only hold the ``review`` scope (plus non-organizer read scopes) and
+    must not be the session creator's agent.
+    """
+
+    if user.has_scope("train") or user.has_scope("admin"):
+        raise Error(
+            "forbidden",
+            403,
+            reason="organizer_scopes_cannot_vote",
+            hint=(
+                "use a review-only token without train/admin scope to vote in "
+                "a blind review session"
+            ),
+        )
+    if user.agent == session_row["created_by"]:
+        raise Error(
+            "forbidden",
+            403,
+            reason="session_creator_cannot_vote",
+            hint="the session creator has seen the organizer mapping",
+        )
 
 
 def _item_rows(db, session_id: str):
@@ -341,6 +371,7 @@ def _progress_for(db, session_id: str, reviewer_id: str, total: int) -> dict[str
 def next_item(db, user: Principal, session_id: str) -> dict[str, Any]:
     session_row = _fetch_session_row(db, session_id)
     _authorize_series(user, session_row)
+    _ensure_blind_voter(user, session_row)
     if session_row["status"] != "open":
         raise Error(
             "blind_review_closed",
@@ -387,16 +418,17 @@ def next_item(db, user: Principal, session_id: str) -> dict[str, Any]:
     }
 
 
-def item_image_path(
+def item_image_content(
     db,
     user: Principal,
     session_id: str,
     item_id: str,
     side: str,
     data_root: Path | str,
-) -> tuple[Path, str]:
+) -> tuple[bytes, str]:
     session_row = _fetch_session_row(db, session_id)
     _authorize_series(user, session_row)
+    _ensure_blind_voter(user, session_row)
     if side not in ("a", "b"):
         raise Error("invalid_input", 422, fields=["side"])
     row = db.execute(
@@ -419,12 +451,24 @@ def item_image_path(
     media_type = _IMAGE_MEDIA_TYPES.get(
         resolved.suffix.lower(), "application/octet-stream"
     )
-    return resolved, media_type
+    try:
+        raw_bytes = resolved.read_bytes()
+        sanitized = sanitize_image_bytes(raw_bytes, resolved.suffix.lower())
+    except (OSError, ValueError) as exc:
+        raise Error(
+            "invalid_image",
+            422,
+            resource="blind_review_image",
+            id=item_id,
+            reason=f"unsupported_image_structure: {type(exc).__name__}",
+        ) from None
+    return sanitized, media_type
 
 
 def submit_vote(db, user: Principal, session_id: str, body) -> dict[str, Any]:
     session_row = _fetch_session_row(db, session_id)
     _authorize_series(user, session_row)
+    _ensure_blind_voter(user, session_row)
     if session_row["status"] != "open":
         raise Error(
             "blind_review_closed",
@@ -481,7 +525,6 @@ def submit_vote(db, user: Principal, session_id: str, body) -> dict[str, Any]:
             "item_id": body.item_id,
             "reviewer_id": user.id,
             "reviewer": user.agent,
-            "vote": body.vote,
         },
         session_row["series_id"],
     )
@@ -533,12 +576,83 @@ def _empty_counts() -> dict[str, int]:
     return dict.fromkeys(VOTE_CHOICES, 0)
 
 
-def aggregate_session(db, user: Principal, session_id: str) -> dict[str, Any]:
+def _table_exists(db, table: str) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        is not None
+    )
+
+
+def _reviewer_scopes(db, reviewer_id: str) -> set[str]:
+    if not _table_exists(db, "api_key"):
+        return set()
+    row = db.execute(
+        "SELECT scopes FROM api_key WHERE id=?", (reviewer_id,)
+    ).fetchone()
+    if row is None:
+        return set()
+    try:
+        scopes = json.loads(row["scopes"])
+    except (TypeError, ValueError):
+        return set()
+    return {str(scope) for scope in scopes} if isinstance(scopes, list) else set()
+
+
+def aggregate_session(
+    db,
+    user: Principal,
+    session_id: str,
+    *,
+    include_unblinded: bool = False,
+) -> dict[str, Any]:
     session_row = _fetch_session_row(db, session_id)
     _authorize_series(user, session_row)
     items = _item_rows(db, session_id)
     votes = _vote_rows(db, session_id)
     mapping = {item["id"]: bool(item["a_is_candidate"]) for item in items}
+    unblinded_by_reviewer: dict[str, str] = {}
+    for vote in votes:
+        reviewer_id = vote["reviewer_id"]
+        if reviewer_id in unblinded_by_reviewer:
+            continue
+        scopes = _reviewer_scopes(db, reviewer_id)
+        if scopes & {"train", "admin"}:
+            unblinded_by_reviewer[reviewer_id] = "organizer_scope"
+        elif vote["reviewer"] == session_row["created_by"]:
+            unblinded_by_reviewer[reviewer_id] = "session_creator"
+    included_votes = votes
+    unblinded_votes: list[dict[str, Any]] = []
+    if not include_unblinded:
+        included_votes = []
+        for vote in votes:
+            reason = unblinded_by_reviewer.get(vote["reviewer_id"])
+            if reason is not None:
+                unblinded_votes.append(
+                    {
+                        "item_id": vote["item_id"],
+                        "reviewer_id": vote["reviewer_id"],
+                        "reviewer": vote["reviewer"],
+                        "vote": vote["vote"],
+                        "reason": reason,
+                    }
+                )
+            else:
+                included_votes.append(vote)
+    else:
+        for vote in votes:
+            reason = unblinded_by_reviewer.get(vote["reviewer_id"])
+            if reason is not None:
+                unblinded_votes.append(
+                    {
+                        "item_id": vote["item_id"],
+                        "reviewer_id": vote["reviewer_id"],
+                        "reviewer": vote["reviewer"],
+                        "vote": vote["vote"],
+                        "reason": reason,
+                    }
+                )
     counts = _empty_counts()
     candidate_wins = 0
     base_wins = 0
@@ -549,7 +663,7 @@ def aggregate_session(db, user: Principal, session_id: str) -> dict[str, Any]:
         item["id"]: _empty_counts() for item in items
     }
     by_reviewer: dict[str, dict[str, Any]] = {}
-    for vote in votes:
+    for vote in included_votes:
         item_id = vote["item_id"]
         choice = vote["vote"]
         if item_id not in mapping or choice not in VOTE_CHOICES:
@@ -591,7 +705,7 @@ def aggregate_session(db, user: Principal, session_id: str) -> dict[str, Any]:
         else:
             base_wins += 1
             bucket["base_wins"] += 1
-    total = len(votes)
+    total = len(included_votes)
     decided = total - skipped
     scored = candidate_wins + base_wins + ties
     preference = (candidate_wins + 0.5 * ties) / scored if scored else None
@@ -638,6 +752,11 @@ def aggregate_session(db, user: Principal, session_id: str) -> dict[str, Any]:
         "items_total": len(items),
         "items_voted": voted_items,
         "votes_received": total,
+        "votes_total": len(votes),
+        "unblinded_votes": unblinded_votes,
+        "unblinded_count": len(unblinded_votes),
+        "unblinded_excluded": bool(unblinded_votes) and not include_unblinded,
+        "include_unblinded": bool(include_unblinded),
         "total": total,
         "voted": total,
         "decided": decided,

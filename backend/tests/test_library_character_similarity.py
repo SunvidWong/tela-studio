@@ -82,7 +82,7 @@ def test_character_similarity_local_fallback_scores_and_suggestions(lib, monkeyp
     response = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert response.status_code == 200, response.text
     body = response.json()
@@ -91,6 +91,8 @@ def test_character_similarity_local_fallback_scores_and_suggestions(lib, monkeyp
     assert body["provider"] == "tela"
     assert body["model"] == "local_feature_hash"
     assert body["semantic"] is False
+    assert body["reliability"] == "low"
+    assert body["advisory"] is True
     assert body["mode"] == "auto"
     assert body["thresholds"] == {"duplicate": 0.8, "related": 0.65}
     assert body["compared_count"] == 2
@@ -99,7 +101,8 @@ def test_character_similarity_local_fallback_scores_and_suggestions(lib, monkeyp
     # Same reference image bytes -> image component 1.0; identical text -> 1.0.
     dup = comparisons[duplicate["id"]]
     assert dup["score"] >= 0.95
-    assert dup["suggestion"] == "same_character_suspected"
+    assert dup["suggestion"] == "advisory_same_character_suspected"
+    assert dup["advisory"] is True
     assert dup["within_threshold"] is True
     assert dup["components"]["text"] >= 0.9
     assert dup["components"]["image"] == pytest.approx(1.0)
@@ -112,6 +115,13 @@ def test_character_similarity_local_fallback_scores_and_suggestions(lib, monkeyp
     assert [item["character_id"] for item in body["suggestions"]] == [duplicate["id"]]
     assert body["reference_images_considered"] == 2
     assert body["notes"] and "local deterministic" in body["notes"][0]
+    # Read-only tokens cannot trigger the compute endpoint (external/ffmpeg I/O).
+    reader_denied = lib.client.post(
+        BASE + f"/library/characters/{target['id']}/similarity",
+        json={},
+        headers=auth(lib, "reader"),
+    )
+    assert reader_denied.status_code == 403
 
     # Candidate filter + threshold override + include_details=false.
     filtered = lib.client.post(
@@ -121,7 +131,7 @@ def test_character_similarity_local_fallback_scores_and_suggestions(lib, monkeyp
             "threshold": 0.95,
             "include_details": False,
         },
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert filtered.status_code == 200, filtered.text
     filtered_body = filtered.json()
@@ -136,7 +146,7 @@ def test_character_similarity_local_fallback_scores_and_suggestions(lib, monkeyp
     text_only = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={"candidate_ids": [distinct["id"]], "mode": "text"},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert text_only.status_code == 200, text_only.text
     text_comp = text_only.json()["comparisons"][0]
@@ -146,33 +156,33 @@ def test_character_similarity_local_fallback_scores_and_suggestions(lib, monkeyp
     self_candidate = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={"candidate_ids": [target["id"]]},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert self_candidate.status_code == 422
     assert self_candidate.json()["code"] == "invalid_input"
     missing = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={"candidate_ids": ["char_missing"]},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert missing.status_code == 404
     bad_mode = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={"mode": "bogus"},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert bad_mode.status_code == 422
     unknown = lib.client.post(
         BASE + "/library/characters/char_missing/similarity",
         json={},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert unknown.status_code == 404
     no_candidates = _create_character(lib, "Lonely")
     solo = lib.client.post(
         BASE + f"/library/characters/{no_candidates['id']}/similarity",
         json={},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     # Only other existing characters are candidates; best_match may exist.
     assert solo.status_code == 200
@@ -196,7 +206,7 @@ def test_character_similarity_local_fallback_scores_and_suggestions(lib, monkeyp
     broken_resp = lib.client.post(
         BASE + f"/library/characters/{broken['id']}/similarity",
         json={"candidate_ids": [target["id"]]},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert broken_resp.status_code == 200, broken_resp.text
     assert broken_resp.json()["missing_reference_images"] == [
@@ -277,7 +287,7 @@ def test_character_similarity_command_backend_and_errors(lib, monkeypatch, tmp_p
     response = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={"threshold": 0.9},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert response.status_code == 200, response.text
     body = response.json()
@@ -286,11 +296,14 @@ def test_character_similarity_command_backend_and_errors(lib, monkeypatch, tmp_p
     assert body["model"] == "clip-vit-b32"
     assert body["model_version"] == "test"
     assert body["semantic"] is True
+    assert body["reliability"] == "high"
+    assert body["advisory"] is False
     assert body["compared_count"] == 1
     comparison = body["comparisons"][0]
     assert comparison["candidate"]["id"] == other["id"]
     assert comparison["score"] == pytest.approx(0.91)
     assert comparison["suggestion"] == "same_character_suspected"
+    assert comparison["advisory"] is False
     assert comparison["details"] == {"why": "fake"}
     assert body["thresholds"] == {"duplicate": 0.9, "related": 0.75}
     seen = json.loads(seen_path.read_text(encoding="utf8"))
@@ -322,7 +335,7 @@ def test_character_similarity_command_backend_and_errors(lib, monkeypatch, tmp_p
         bad = lib.client.post(
             BASE + f"/library/characters/{target['id']}/similarity",
             json={},
-            headers=auth(lib, "reader"),
+            headers=auth(lib, "producer"),
         )
         assert bad.status_code == 502, (mode, bad.text)
         assert bad.json()["code"] == "similarity_invalid_output"
@@ -345,11 +358,12 @@ def test_character_similarity_command_backend_and_errors(lib, monkeypatch, tmp_p
     failed = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert failed.status_code == 502
     assert failed.json()["code"] == "similarity_failed"
     assert failed.json()["details"]["returncode"] == 3
+    assert "stderr_tail" not in failed.json()["details"]
 
     # Timeout -> 504 similarity_timeout.
     monkeypatch.setenv("TELA_CHARACTER_SIMILARITY_TIMEOUT", "0.2")
@@ -369,7 +383,7 @@ def test_character_similarity_command_backend_and_errors(lib, monkeypatch, tmp_p
     timed_out = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert timed_out.status_code == 504
     assert timed_out.json()["code"] == "similarity_timeout"
@@ -379,7 +393,7 @@ def test_character_similarity_command_backend_and_errors(lib, monkeypatch, tmp_p
     not_configured = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert not_configured.status_code == 503
     assert not_configured.json()["code"] == "similarity_not_configured"
@@ -411,7 +425,7 @@ def test_character_similarity_http_backend_contract_and_egress_guard(
     response = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert response.status_code == 200, response.text
     body = response.json()
@@ -431,7 +445,7 @@ def test_character_similarity_http_backend_contract_and_egress_guard(
     blocked = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert blocked.status_code == 403
     assert blocked.json()["code"] == "similarity_egress_blocked"
@@ -440,7 +454,7 @@ def test_character_similarity_http_backend_contract_and_egress_guard(
     blocked_https = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert blocked_https.status_code == 403
     assert blocked_https.json()["code"] == "similarity_egress_blocked"
@@ -448,7 +462,7 @@ def test_character_similarity_http_backend_contract_and_egress_guard(
     allowed = lib.client.post(
         BASE + f"/library/characters/{target['id']}/similarity",
         json={},
-        headers=auth(lib, "reader"),
+        headers=auth(lib, "producer"),
     )
     assert allowed.status_code == 200, allowed.text
     assert allowed.json()["backend"] == "http"

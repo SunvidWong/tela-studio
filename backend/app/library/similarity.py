@@ -27,6 +27,7 @@ import base64
 import hashlib
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -42,6 +43,8 @@ from ..core.auth import Principal
 from ..core.errors import Error
 from . import paths, repository
 from .models import MEDIA_TYPES, load_json, now_iso
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_REQUEST = "tela.character_similarity.request/1"
 
@@ -152,11 +155,17 @@ def _max_image_bytes() -> int:
     )
 
 
-def _suggestion_for(score: float, thresholds: dict[str, float]) -> str:
+def _suggestion_for(
+    score: float, thresholds: dict[str, float], *, advisory: bool = False
+) -> str:
     if score >= thresholds["duplicate"]:
-        return "same_character_suspected"
+        return (
+            "advisory_same_character_suspected"
+            if advisory
+            else "same_character_suspected"
+        )
     if score >= thresholds["related"]:
-        return "related_or_variant"
+        return "advisory_related_or_variant" if advisory else "related_or_variant"
     return "distinct"
 
 
@@ -640,12 +649,17 @@ def _run_command_backend(
                     reason=f"command_start_failed: {type(exc).__name__}",
                 ) from exc
             if proc.returncode != 0:
+                stderr_tail = proc.stderr.decode("utf8", "replace")[-500:]
+                logger.warning(
+                    "character similarity command failed rc=%s stderr=%s",
+                    proc.returncode,
+                    stderr_tail,
+                )
                 raise Error(
                     "similarity_failed",
                     502,
                     reason="command_failed",
                     returncode=proc.returncode,
-                    stderr_tail=proc.stderr.decode("utf8", "replace")[-500:],
                 )
             payload: Any = None
             if out_path.is_file():
@@ -809,7 +823,7 @@ def _select_candidates(db, user: Principal, target_id: str, candidate_ids):
     return eligible[:limit], len(eligible) > limit
 
 
-def compute_character_similarity(
+def prepare_similarity(
     db,
     data_root: Path | str,
     user: Principal,
@@ -820,6 +834,8 @@ def compute_character_similarity(
     mode: str = "auto",
     include_details: bool = True,
 ) -> dict[str, Any]:
+    """Load characters/docs while the DB connection is open (no external I/O)."""
+
     data_root_path = Path(data_root).resolve()
     target_row = repository.fetch_row(db, "library_character", character_id)
     if target_row is None:
@@ -847,6 +863,35 @@ def compute_character_similarity(
         )
         for row in rows
     ]
+    return {
+        "target_id": target_row["id"],
+        "target_name": target_row["name"],
+        "target_doc": target_doc,
+        "candidate_docs": candidate_docs,
+        "thresholds": thresholds,
+        "truncated": truncated,
+        "mode": mode,
+        "include_details": include_details,
+        "command_raw": command_raw,
+        "url_raw": url_raw,
+        "data_root_path": data_root_path,
+    }
+
+
+def finish_similarity(prepared: dict[str, Any]) -> dict[str, Any]:
+    """Run the (possibly slow external/ffmpeg) scoring without any DB handle."""
+
+    target_id = prepared["target_id"]
+    target_name = prepared["target_name"]
+    target_doc = prepared["target_doc"]
+    candidate_docs = prepared["candidate_docs"]
+    thresholds = prepared["thresholds"]
+    truncated = prepared["truncated"]
+    mode = prepared["mode"]
+    include_details = prepared["include_details"]
+    command_raw = prepared["command_raw"]
+    url_raw = prepared["url_raw"]
+    data_root_path = prepared["data_root_path"]
     backend = "local"
     provider = "tela"
     model = "local_feature_hash"
@@ -860,13 +905,13 @@ def compute_character_similarity(
     elif command_raw or url_raw:
         request_doc = {
             "schema": SCHEMA_REQUEST,
-            "target_id": target_row["id"],
+            "target_id": target_id,
             "target": target_doc,
             "candidates": candidate_docs,
             "pairs": [
                 {
-                    "id": f"{target_row['id']}->{doc['id']}",
-                    "target_id": target_row["id"],
+                    "id": f"{target_id}->{doc['id']}",
+                    "target_id": target_id,
                     "candidate_id": doc["id"],
                 }
                 for doc in candidate_docs
@@ -902,11 +947,13 @@ def compute_character_similarity(
                 entry["components"] = components
             score_entries.append(entry)
     by_id = {doc["id"]: doc for doc in candidate_docs}
+    advisory = backend == "local" or not semantic
+    reliability = "low" if advisory else "high"
     comparisons: list[dict[str, Any]] = []
     for entry in score_entries:
         candidate_doc = by_id[entry["candidate_id"]]
         score = float(entry["score"])
-        suggestion = _suggestion_for(score, thresholds)
+        suggestion = _suggestion_for(score, thresholds, advisory=advisory)
         comparison: dict[str, Any] = {
             "candidate": {
                 "id": candidate_doc["id"],
@@ -919,6 +966,7 @@ def compute_character_similarity(
             "score": round(score, 4),
             "suggestion": suggestion,
             "within_threshold": score >= thresholds["duplicate"],
+            "advisory": advisory,
         }
         if include_details:
             if "components" in entry:
@@ -938,14 +986,16 @@ def compute_character_similarity(
         if item["suggestion"] != "distinct"
     ]
     result: dict[str, Any] = {
-        "character_id": target_row["id"],
-        "name": target_row["name"],
+        "character_id": target_id,
+        "name": target_name,
         "mode": mode,
         "backend": backend,
         "provider": provider,
         "model": model,
         "model_version": model_version,
         "semantic": semantic,
+        "reliability": reliability,
+        "advisory": advisory,
         "thresholds": thresholds,
         "duplicate_threshold": thresholds["duplicate"],
         "related_threshold": thresholds["related"],
@@ -963,3 +1013,27 @@ def compute_character_similarity(
     if notes:
         result["notes"] = notes
     return result
+
+
+def compute_character_similarity(
+    db,
+    data_root: Path | str,
+    user: Principal,
+    character_id: str,
+    *,
+    candidate_ids: list[str] | None = None,
+    threshold: float | None = None,
+    mode: str = "auto",
+    include_details: bool = True,
+) -> dict[str, Any]:
+    prepared = prepare_similarity(
+        db,
+        data_root,
+        user,
+        character_id,
+        candidate_ids=candidate_ids,
+        threshold=threshold,
+        mode=mode,
+        include_details=include_details,
+    )
+    return finish_similarity(prepared)

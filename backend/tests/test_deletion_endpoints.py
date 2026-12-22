@@ -521,3 +521,343 @@ def test_render_in_use_by_cut_review_dataset_job_guards(env):
     assert cascade.status_code == 200, cascade.text
     assert cascade.json()["forced"] is True
     assert not other.exists()
+
+
+def test_artifact_delete_active_jobs_block_even_admin_force(env):
+    from app.production.migrations import apply as apply_production
+
+    with env.app.state.db.write() as db:
+        apply_production(db)
+    artifact_file = _file(env, "projects/s1/EP01/deliver/master.mp4", "master")
+    _insert_artifact(env, "art_master", kind="assembled_video", path=artifact_file)
+    with env.app.state.db.write() as db:
+        db.execute(
+            """INSERT INTO production_job(
+                   id,episode_id,series_id,script_version,status,current_stage,
+                   priority,until,review,dry_run,requested_by,request_json,
+                   result_json,error,created_at,started_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "prod_running",
+                "EP01",
+                "s1",
+                1,
+                "queued",
+                "assemble",
+                0,
+                None,
+                None,
+                0,
+                "producer",
+                "{}",
+                None,
+                None,
+                "2026-01-01T00:00:00",
+                "2026-01-01T00:00:00",
+                "2026-01-01T00:00:00",
+            ),
+        )
+        db.execute(
+            """INSERT INTO production_stage(
+                   production_id,name,position,status,details_json,updated_at)
+               VALUES(?,?,?,?,?,?)""",
+            (
+                "prod_running",
+                "assemble",
+                4,
+                "pending",
+                json.dumps({"artifact_id": "art_master"}),
+                "2026-01-01T00:00:00",
+            ),
+        )
+    blocked = env.client.delete(
+        BASE + "/artifacts/art_master", headers=h(env, "producer")
+    )
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["code"] == "artifact_in_use"
+    assert blocked.json()["details"]["reason"] == "active_job"
+    assert {
+        item["type"] for item in blocked.json()["details"]["active_jobs"]
+    } >= {"production_job", "production_stage"}
+    # force (admin) cannot bypass an in-flight production job.
+    forced_blocked = env.client.delete(
+        BASE + "/artifacts/art_master?force=true", headers=h(env, "admin")
+    )
+    assert forced_blocked.status_code == 409
+    assert forced_blocked.json()["details"]["reason"] == "active_job"
+    assert artifact_file.is_file()
+    # Terminal production job / stage release the guard.
+    with env.app.state.db.write() as db:
+        db.execute(
+            "UPDATE production_job SET status='awaiting_human_review' WHERE id='prod_running'"
+        )
+        db.execute(
+            "UPDATE production_stage SET status='succeeded' WHERE production_id='prod_running'"
+        )
+        db.execute(
+            "INSERT INTO production_job(id,episode_id,series_id,script_version,status,"
+            "priority,dry_run,request_json,created_at,updated_at) "
+            "VALUES('prod_done','EP01','s1',1,'failed',0,0,'{}',"
+            "'2026-01-01T00:00:00','2026-01-01T00:00:00')"
+        )
+        db.execute(
+            "INSERT INTO production_stage(production_id,name,position,status,details_json,updated_at) "
+            "VALUES('prod_done','assemble',4,'running',?, '2026-01-01T00:00:00')",
+            (json.dumps({"artifact_id": "art_master"}),),
+        )
+    stage_blocked = env.client.delete(
+        BASE + "/artifacts/art_master?force=true", headers=h(env, "admin")
+    )
+    assert stage_blocked.status_code == 409
+    assert stage_blocked.json()["details"]["reason"] == "active_job"
+    with env.app.state.db.write() as db:
+        db.execute(
+            "UPDATE production_stage SET status='failed' WHERE production_id='prod_done'"
+        )
+        # Core delivery/export job targeting the artifact also blocks.
+        db.execute(
+            "INSERT INTO job(id,series_id,type,target,priority,status) VALUES(?,?,?,?,?,?)",
+            ("job_export", "s1", "export", "art_master", 0, "running"),
+        )
+    job_blocked = env.client.delete(
+        BASE + "/artifacts/art_master?force=true", headers=h(env, "admin")
+    )
+    assert job_blocked.status_code == 409
+    assert job_blocked.json()["details"]["reason"] == "active_job"
+    assert any(
+        item["type"] == "job" for item in job_blocked.json()["details"]["active_jobs"]
+    )
+    with env.app.state.db.write() as db:
+        db.execute("UPDATE job SET status='succeeded' WHERE id='job_export'")
+    ok = env.client.delete(
+        BASE + "/artifacts/art_master?force=true", headers=h(env, "admin")
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["forced"] is True
+    assert ok.json()["file_deleted"] is True
+    assert not artifact_file.exists()
+
+
+def test_delete_relative_absolute_shared_paths_and_nested_episode_mismatch(env):
+    shared_artifact = _file(env, "projects/s1/EP01/shared-rel.bin", "shared-art")
+    _insert_artifact(env, "art_abs", kind="text", path=str(shared_artifact))
+    _insert_artifact(env, "art_rel", kind="text", path="projects/s1/EP01/shared-rel.bin")
+    first = env.client.delete(
+        BASE + "/artifacts/art_abs", headers=h(env, "producer")
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["file_deleted"] is False
+    assert first.json()["file_deleted_reason"] == "shared_with_active_artifact"
+    assert shared_artifact.is_file()
+    second = env.client.delete(
+        BASE + "/artifacts/art_rel", headers=h(env, "producer")
+    )
+    assert second.status_code == 200
+    assert second.json()["file_deleted"] is True
+    assert not shared_artifact.exists()
+
+    shared_render = _file(env, "projects/s1/EP01/clips/shared-rel.mp4", "shared-render")
+    _insert_render(env, "r_abs", output_path=str(shared_render), core=False)
+    _insert_render(
+        env,
+        "r_rel",
+        output_path="projects/s1/EP01/clips/shared-rel.mp4",
+        core=False,
+    )
+    r_first = env.client.delete(BASE + "/renders/r_abs", headers=h(env, "producer"))
+    assert r_first.status_code == 200, r_first.text
+    assert r_first.json()["file_deleted"] is False
+    assert any(
+        item["reason"] == "shared_with_other_render_or_artifact"
+        for item in r_first.json()["files_deleted"]
+    )
+    assert shared_render.is_file()
+    r_second = env.client.delete(BASE + "/renders/r_rel", headers=h(env, "producer"))
+    assert r_second.status_code == 200
+    assert r_second.json()["file_deleted"] is True
+    assert not shared_render.exists()
+
+    # Nested delete must verify artifact belongs to the episode in the URL.
+    with env.app.state.db.write() as db:
+        db.execute("INSERT INTO episode(id,series_id) VALUES('EP02','s1')")
+    other_file = _file(env, "projects/s1/EP01/other.srt", "other")
+    _insert_artifact(env, "art_ep01", kind="srt", path=other_file, episode_id="EP01")
+    mismatch = env.client.delete(
+        BASE + "/episodes/EP02/artifacts/art_ep01", headers=h(env, "producer")
+    )
+    assert mismatch.status_code == 404
+    assert other_file.is_file()
+
+
+def test_delete_symlink_escape_keeps_outside_file_and_rollback_keeps_file(env):
+    outside = env.tmp_path / "outside-secret.txt"
+    outside.write_text("outside-secret", encoding="utf8")
+    link = env.root / "link-outside.bin"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlink not supported")
+    _insert_artifact(env, "art_link", kind="text", path=link)
+    resp = env.client.delete(BASE + "/artifacts/art_link", headers=h(env, "producer"))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["file_deleted"] is False
+    assert resp.json()["file_deleted_reason"] == "outside_data_root"
+    assert outside.is_file() and outside.read_text(encoding="utf8") == "outside-secret"
+    assert link.is_symlink()
+    _insert_render(env, "r_link", output_path=link, core=False)
+    r_resp = env.client.delete(BASE + "/renders/r_link", headers=h(env, "producer"))
+    assert r_resp.status_code == 200
+    assert r_resp.json()["file_deleted"] is False
+    assert any(
+        item["reason"] == "outside_data_root"
+        for item in r_resp.json()["files_deleted"]
+    )
+    assert outside.is_file()
+
+    # If the soft-delete transaction fails, files are not unlinked (unlink runs
+    # only after the DB commit).
+    rolled = _file(env, "projects/s1/EP01/rollback.txt", "rollback")
+    _insert_artifact(env, "art_rollback", kind="text", path=rolled)
+    with env.app.state.db.write() as db:
+        db.execute(
+            """CREATE TRIGGER block_artifact_delete BEFORE UPDATE ON delivery_artifact
+               WHEN NEW.id = 'art_rollback'
+               BEGIN SELECT RAISE(ABORT, 'blocked'); END"""
+        )
+    try:
+        with pytest.raises(Exception):
+            env.client.delete(
+                BASE + "/artifacts/art_rollback", headers=h(env, "producer")
+            )
+    finally:
+        with env.app.state.db.write() as db:
+            db.execute("DROP TRIGGER IF EXISTS block_artifact_delete")
+    assert rolled.is_file()
+    with env.app.state.db.connect() as db:
+        row = db.execute(
+            "SELECT deleted_at FROM delivery_artifact WHERE id='art_rollback'"
+        ).fetchone()
+        assert row["deleted_at"] is None
+
+
+def test_orphan_series_none_is_forbidden_for_series_scoped_token(env):
+    from app.core.auth import provision
+
+    with env.app.state.db.write() as db:
+        provision(
+            db,
+            "s1_producer",
+            ["produce", "read"],
+            lambda token: env.tokens.__setitem__("s1_producer", token),
+            series=["s1"],
+            rate_limit=100_000,
+            daily_write_limit=100_000,
+        )
+    orphan_file = _file(env, "projects/orphan/out.bin", "orphan")
+    with env.app.state.db.write() as db:
+        db.execute(
+            """INSERT INTO delivery_artifact(
+                   id,episode_id,series_id,kind,version,path,sha256,size_bytes,
+                   metadata_json,created_by)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "art_orphan",
+                "EP_MISSING",
+                None,
+                "text",
+                1,
+                str(orphan_file),
+                "0" * 64,
+                len("orphan"),
+                "{}",
+                "producer",
+            ),
+        )
+    denied = env.client.delete(
+        BASE + "/artifacts/art_orphan", headers=h(env, "s1_producer")
+    )
+    assert denied.status_code == 403
+    assert (
+        denied.json()["details"]["reason"]
+        == "series_scoped_token_cannot_access_unscoped_resource"
+    )
+    assert orphan_file.is_file()
+    _insert_render(env, "r_orphan", output_path=orphan_file, core=False)
+    with env.app.state.db.write() as db:
+        db.execute(
+            "UPDATE gen_render SET series_id=NULL, shot_id=NULL WHERE id='r_orphan'"
+        )
+    denied_render = env.client.delete(
+        BASE + "/renders/r_orphan", headers=h(env, "s1_producer")
+    )
+    assert denied_render.status_code == 403
+    assert (
+        denied_render.json()["details"]["reason"]
+        == "series_scoped_token_cannot_access_unscoped_resource"
+    )
+    assert orphan_file.is_file()
+
+
+def test_retake_base_excludes_deleted_render(env):
+    from app.core.errors import Error
+    from app.generation.schemas import RetakeRequest
+
+    live_file = _file(env, "projects/s1/EP01/clips/live.mp4", "live")
+    dead_file = _file(env, "projects/s1/EP01/clips/dead.mp4", "dead")
+    _insert_render(env, "r_live", output_path=live_file, core=False)
+    _insert_render(env, "r_dead", output_path=dead_file, core=False)
+    deleted = env.client.delete(BASE + "/renders/r_dead", headers=h(env, "producer"))
+    assert deleted.status_code == 200, deleted.text
+    service = env.app.state.generation.service
+    with env.app.state.db.connect() as db:
+        base = service._retake_base(db, "SH01", RetakeRequest())
+        assert base["id"] == "r_live"
+        with pytest.raises(Error) as exc_info:
+            service._retake_base(
+                db, "SH01", RetakeRequest(base_render_id="r_dead")
+            )
+        assert exc_info.value.status == 404
+
+
+def test_render_delete_production_job_guard_and_cascade_alias(env):
+    from app.production.migrations import apply as apply_production
+
+    with env.app.state.db.write() as db:
+        apply_production(db)
+    output = _file(env, "projects/s1/EP01/clips/prod-used.mp4", "prod-used")
+    _insert_render(env, "r_prod", output_path=output, core=False)
+    with env.app.state.db.write() as db:
+        db.execute(
+            """INSERT INTO production_job(
+                   id,episode_id,series_id,script_version,status,current_stage,
+                   priority,dry_run,request_json,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "prod_render",
+                "EP01",
+                "s1",
+                1,
+                "running",
+                "renders",
+                0,
+                0,
+                "{}",
+                "2026-01-01T00:00:00",
+                "2026-01-01T00:00:00",
+            ),
+        )
+    blocked = env.client.delete(
+        BASE + "/renders/r_prod?force=true", headers=h(env, "admin")
+    )
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["details"]["reason"] == "active_job"
+    assert output.is_file()
+    with env.app.state.db.write() as db:
+        db.execute("UPDATE production_job SET status='failed' WHERE id='prod_render'")
+    alias = env.client.delete(
+        BASE + "/renders/r_prod?cascade=true", headers=h(env, "admin")
+    )
+    assert alias.status_code == 200, alias.text
+    assert alias.json()["forced"] is True
+    assert alias.json()["override_alias"] == "cascade_is_alias_of_force"
+    assert not output.exists()

@@ -24,7 +24,7 @@ from .cuts import (
     patch_cut,
     patch_tracks,
 )
-from .deletion import delete_artifact
+from .deletion import delete_artifact_request
 from .deliver import deliver_episode
 from .dialogue import run_dialogue_check
 from .ffmpeg_runner import resolve_runner
@@ -1099,15 +1099,14 @@ def delete_artifact_route(
     force: bool = Query(False),
 ):
     database = _db(request)
-    with database.write() as db:
-        return delete_artifact(
-            db,
-            _settings(request),
-            user,
-            id,
-            cascade=cascade,
-            force=force,
-        )
+    return delete_artifact_request(
+        database,
+        _settings(request),
+        user,
+        id,
+        cascade=cascade,
+        force=force,
+    )
 
 
 @router.delete("/episodes/{ep}/artifacts/{artifact_id}")
@@ -1120,16 +1119,17 @@ def delete_episode_artifact_route(
     force: bool = Query(False),
 ):
     database = _db(request)
-    with database.write() as db:
+    with database.connect() as db:
         episode_row(db, ep, user)
-        return delete_artifact(
-            db,
-            _settings(request),
-            user,
-            artifact_id,
-            cascade=cascade,
-            force=force,
-        )
+    return delete_artifact_request(
+        database,
+        _settings(request),
+        user,
+        artifact_id,
+        cascade=cascade,
+        force=force,
+        expected_episode_id=ep,
+    )
 
 
 @router.get("/episodes/{ep}/artifacts/{artifact_id}/embedded-metadata")

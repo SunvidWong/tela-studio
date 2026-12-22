@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import struct
+import zlib
 from pathlib import Path
 
 from test_training_support import (  # noqa: F401
@@ -12,22 +15,95 @@ from test_training_support import (  # noqa: F401
     headers,
 )
 
+from app.core.auth import provision
+from app.training.image_sanitize import (
+    sanitize_image_bytes,
+    sanitize_jpeg,
+    sanitize_png,
+    sanitize_webp,
+)
+
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
-def _png(root: Path, relative: str, tag: str) -> str:
+def _chunk(kind: bytes, payload: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(payload))
+        + kind
+        + payload
+        + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+    )
+
+
+def _png_bytes(tag: str, *, text: dict[str, str] | None = None) -> bytes:
+    rgb = hashlib.sha256(tag.encode("utf8")).digest()[:3]
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00" + rgb)
+    pieces = [PNG_MAGIC, _chunk(b"IHDR", ihdr)]
+    for key, value in (text or {}).items():
+        pieces.append(_chunk(b"tEXt", key.encode() + b"\x00" + value.encode()))
+    pieces.extend([_chunk(b"IDAT", idat), _chunk(b"IEND", b"")])
+    return b"".join(pieces)
+
+
+def _png(
+    root: Path,
+    relative: str,
+    tag: str,
+    *,
+    text: dict[str, str] | None = None,
+) -> str:
     target = root / relative
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(PNG_MAGIC + tag.encode("utf8"))
+    target.write_bytes(_png_bytes(tag, text=text))
     return relative
 
 
-def _pairs(ctx, count: int = 3):
+def _jpeg_with_exif(secret: str) -> bytes:
+    app1_payload = b"Exif\x00\x00" + secret.encode()
+    app1 = b"\xff\xe1" + struct.pack(">H", len(app1_payload) + 2) + app1_payload
+    dqt = b"\xff\xdb" + struct.pack(">H", 5) + b"\x00\x01\x02"
+    sos = b"\xff\xda" + struct.pack(">H", 4) + b"\x01\x02"
+    return b"\xff\xd8" + app1 + dqt + sos + b"scanbytes" + b"\xff\xd9"
+
+
+def _webp_with_exif(secret: str) -> bytes:
+    vp8x = bytes([0x2C]) + b"\x00\x00\x00" + b"\x00\x00\x00" + b"\x00\x00\x00"
+    vp8 = b"\x00" * 10
+    exif = secret.encode()
+    chunks = [(b"VP8X", vp8x), (b"EXIF", exif), (b"VP8 ", vp8)]
+    body = bytearray(b"WEBP")
+    for fourcc, payload in chunks:
+        body.extend(fourcc)
+        body.extend(struct.pack("<I", len(payload)))
+        body.extend(payload)
+        if len(payload) & 1:
+            body.append(0)
+    return b"RIFF" + struct.pack("<I", len(body)) + bytes(body)
+
+
+def _add_token(ctx, name: str, scopes, *, series=None, agent: str | None = None):
+    with ctx.app.state.db.write() as db:
+        provision(
+            db,
+            agent or name,
+            scopes,
+            lambda token: ctx.tokens.__setitem__(name, token),
+            series=series,
+            rate_limit=100_000,
+            daily_write_limit=100_000,
+        )
+
+
+def _pairs(ctx, count: int = 3, *, text: dict[str, str] | None = None):
     pairs = []
     for index in range(count):
-        base = _png(ctx.tmp_path, f"blind/base_{index}.png", f"base-{index}")
+        base = _png(ctx.tmp_path, f"blind/base_{index}.png", f"base-{index}", text=text)
         candidate = _png(
-            ctx.tmp_path, f"blind/candidate_{index}.png", f"cand-{index}"
+            ctx.tmp_path,
+            f"blind/candidate_{index}.png",
+            f"cand-{index}",
+            text=text,
         )
         pairs.append(
             {
@@ -68,7 +144,6 @@ def test_blind_review_create_next_image_vote_and_aggregate(ctx):
     assert session["salt_present"] is True
     assert "mapping" in session["warning"]
     assert len(session["items"]) == 3
-    # Organizer sees the hidden mapping but the secret salt is never returned.
     item_by_pair = {item["pair_id"]: item for item in session["items"]}
     assert set(item_by_pair) == {"sample_0", "sample_1", "sample_2"}
     assert all(isinstance(item["a_is_candidate"], bool) for item in session["items"])
@@ -101,8 +176,12 @@ def test_blind_review_create_next_image_vote_and_aggregate(ctx):
     organizer_item = next(
         entry for entry in session["items"] if entry["id"] == item["id"]
     )
-    a_resp = ctx.client.get(BASE + item["a_url"].removeprefix("/api/v1"), headers=reviewer)
-    b_resp = ctx.client.get(BASE + item["b_url"].removeprefix("/api/v1"), headers=reviewer)
+    a_resp = ctx.client.get(
+        BASE + item["a_url"].removeprefix("/api/v1"), headers=reviewer
+    )
+    b_resp = ctx.client.get(
+        BASE + item["b_url"].removeprefix("/api/v1"), headers=reviewer
+    )
     assert a_resp.status_code == 200, a_resp.text
     assert b_resp.status_code == 200, b_resp.text
     assert a_resp.headers["content-type"].startswith("image/png")
@@ -116,7 +195,6 @@ def test_blind_review_create_next_image_vote_and_aggregate(ctx):
     else:
         assert a_resp.content == base_bytes
         assert b_resp.content == cand_bytes
-    assert b"base_" not in a_resp.headers.get("content-disposition", "").encode()
 
     # Before voting, next returns the same item again.
     still_first = ctx.client.post(
@@ -149,10 +227,9 @@ def test_blind_review_create_next_image_vote_and_aggregate(ctx):
             "answered": index + 1,
             "remaining": 2 - index,
         }
-        # Vote responses never reveal the mapping.
         assert "a_is_candidate" not in json.dumps(submitted_body)
         assert "candidate" not in json.dumps(submitted_body).lower()
-    # Updating an existing vote is idempotent-ish and marks updated=true.
+    # Updating an existing vote marks updated=true.
     update = ctx.client.post(
         BASE + f"/training/blind-reviews/{session_id}/votes",
         json={"item_id": item_ids[0], "vote": "a"},
@@ -169,11 +246,23 @@ def test_blind_review_create_next_image_vote_and_aggregate(ctx):
     assert done["item"] is None
     assert done["progress"] == {"total": 3, "answered": 3, "remaining": 0}
 
-    # A second reviewer (admin token also carries train) can vote the same set.
+    # Event stream records votes without the raw A/B choice.
+    with ctx.app.state.db.connect() as db:
+        vote_events = db.execute(
+            "SELECT payload_json FROM event WHERE type='training.blind_review.vote'"
+        ).fetchall()
+    assert vote_events
+    for row in vote_events:
+        payload = json.loads(row["payload_json"])
+        assert "vote" not in payload
+        assert payload["session_id"] == session_id
+
+    # A second pure-review token can vote the same set.
+    _add_token(ctx, "reviewer2", ["review", "read"])
     second_vote = ctx.client.post(
         BASE + f"/training/blind-reviews/{session_id}/votes",
         json={"item_id": item_ids[0], "vote": "b"},
-        headers=auth(ctx, "admin"),
+        headers=auth(ctx, "reviewer2"),
     )
     assert second_vote.status_code == 200, second_vote.text
     assert second_vote.json()["progress"]["answered"] == 1
@@ -188,21 +277,22 @@ def test_blind_review_create_next_image_vote_and_aggregate(ctx):
     assert summary["items_total"] == 3
     assert summary["items_voted"] == 3
     assert summary["votes_received"] == 4
+    assert summary["votes_total"] == 4
+    assert summary["unblinded_count"] == 0
     assert summary["reviewer_count"] == 2
     assert summary["completed"] is True
     assert summary["counts"] == {"a": 1, "b": 2, "tie": 1, "both_bad": 0, "skip": 0}
     assert summary["both_bad"] == 0 and summary["skipped"] == 0
     assert summary["decided"] == 4
     assert summary["scored"] == 4
-    # Compute expected wins from the organizer mapping and the submitted votes.
     mapping = {entry["id"]: entry["a_is_candidate"] for entry in session["items"]}
     expected_candidate = 0
     expected_base = 0
-    for item_id, vote, _reviewer_id in (
-        (item_ids[0], "a", "reviewer"),
-        (item_ids[1], "b", "reviewer"),
-        (item_ids[2], "tie", "reviewer"),
-        (item_ids[0], "b", "admin"),
+    for item_id, vote in (
+        (item_ids[0], "a"),
+        (item_ids[1], "b"),
+        (item_ids[2], "tie"),
+        (item_ids[0], "b"),
     ):
         if vote == "tie":
             continue
@@ -217,9 +307,7 @@ def test_blind_review_create_next_image_vote_and_aggregate(ctx):
     assert summary["candidate_win_rate"] == round(expected_candidate / 4, 4)
     assert summary["base_win_rate"] == round(expected_base / 4, 4)
     assert summary["tie_rate"] == 0.25
-    assert summary["preference_score"] == round(
-        (expected_candidate + 0.5) / 4, 4
-    )
+    assert summary["preference_score"] == round((expected_candidate + 0.5) / 4, 4)
     expected_conclusion = (
         "candidate"
         if summary["preference_score"] > 0.5
@@ -230,11 +318,13 @@ def test_blind_review_create_next_image_vote_and_aggregate(ctx):
     assert summary["conclusion"] == expected_conclusion
     assert len(summary["per_item"]) == 3
     assert len(summary["by_reviewer"]) == 2
-    assert {item["reviewer"] for item in summary["reviewers"]} == {"admin", "reviewer"}
+    assert {item["reviewer"] for item in summary["reviewers"]} == {
+        "reviewer",
+        "reviewer2",
+    }
     reviewer_votes = {item["reviewer"]: item["votes"] for item in summary["reviewers"]}
-    assert reviewer_votes == {"admin": 1, "reviewer": 3}
+    assert reviewer_votes == {"reviewer": 3, "reviewer2": 1}
 
-    # Organizer view includes mapping and votes; reviewer-facing endpoints do not.
     organizer = ctx.client.get(
         BASE + f"/training/blind-reviews/{session_id}", headers=auth(ctx, "trainer")
     )
@@ -270,7 +360,7 @@ def test_blind_review_create_next_image_vote_and_aggregate(ctx):
     assert vote_after_close.json()["code"] == "blind_review_closed"
 
 
-def test_blind_review_permissions_and_scoping(ctx):
+def test_blind_review_permissions_and_blind_role_separation(ctx):
     pairs = _pairs(ctx, 2)
     created = _create_session(ctx, pairs)
     assert created.status_code == 201, created.text
@@ -306,7 +396,9 @@ def test_blind_review_permissions_and_scoping(ctx):
         headers=auth(ctx, "reader"),
     )
     assert reader_next.status_code == 403
-    reader_image = ctx.client.get(BASE + item["a_url"].removeprefix("/api/v1"), headers=auth(ctx, "reader"))
+    reader_image = ctx.client.get(
+        BASE + item["a_url"].removeprefix("/api/v1"), headers=auth(ctx, "reader")
+    )
     assert reader_image.status_code == 403
     reader_vote = ctx.client.post(
         BASE + f"/training/blind-reviews/{session_id}/votes",
@@ -315,23 +407,62 @@ def test_blind_review_permissions_and_scoping(ctx):
     )
     assert reader_vote.status_code == 403
 
+    # Organizer/mapping-capable tokens cannot act as blind reviewers.
+    _add_token(ctx, "combo_trainer_reviewer", ["train", "review", "read"])
+    combo_next = ctx.client.post(
+        BASE + f"/training/blind-reviews/{session_id}/next",
+        headers=auth(ctx, "combo_trainer_reviewer"),
+    )
+    assert combo_next.status_code == 403
+    assert combo_next.json()["details"]["reason"] == "organizer_scopes_cannot_vote"
+    combo_vote = ctx.client.post(
+        BASE + f"/training/blind-reviews/{session_id}/votes",
+        json={"item_id": item["id"], "vote": "a"},
+        headers=auth(ctx, "combo_trainer_reviewer"),
+    )
+    assert combo_vote.status_code == 403
+    assert combo_vote.json()["details"]["reason"] == "organizer_scopes_cannot_vote"
+    admin_vote = ctx.client.post(
+        BASE + f"/training/blind-reviews/{session_id}/votes",
+        json={"item_id": item["id"], "vote": "a"},
+        headers=auth(ctx, "admin"),
+    )
+    assert admin_vote.status_code == 403
+    admin_image = ctx.client.get(
+        BASE + item["a_url"].removeprefix("/api/v1"), headers=auth(ctx, "admin")
+    )
+    assert admin_image.status_code == 403
+    # Even a review-only token cannot vote if it belongs to the session creator.
+    _add_token(ctx, "creator_reviewer", ["review", "read"], agent="trainer")
+    creator_vote = ctx.client.post(
+        BASE + f"/training/blind-reviews/{session_id}/votes",
+        json={"item_id": item["id"], "vote": "a"},
+        headers=auth(ctx, "creator_reviewer"),
+    )
+    assert creator_vote.status_code == 403
+    assert creator_vote.json()["details"]["reason"] == "session_creator_cannot_vote"
+
     # Series-scoped tokens: session on s1 is invisible to s2.
     scoped = ctx.client.post(
         BASE + f"/training/blind-reviews/{session_id}/next",
         headers=auth(ctx, "outsider"),
     )
     assert scoped.status_code == 403
+    _add_token(ctx, "outsider_reviewer", ["review", "read"], series=["s2"])
+    scoped_reviewer = ctx.client.post(
+        BASE + f"/training/blind-reviews/{session_id}/next",
+        headers=auth(ctx, "outsider_reviewer"),
+    )
+    assert scoped_reviewer.status_code == 403
     scoped_vote = ctx.client.post(
         BASE + f"/training/blind-reviews/{session_id}/votes",
         json={"item_id": item["id"], "vote": "a"},
-        headers=auth(ctx, "outsider"),
+        headers=auth(ctx, "outsider_reviewer"),
     )
     assert scoped_vote.status_code == 403
     # trainer_s1 (train scope, series s1) can create and manage on s1.
     s1_created = _create_session(ctx, pairs[:1], token="trainer_s1")
     assert s1_created.status_code == 201, s1_created.text
-    # s2 session cannot be created by trainer_s1 through series_id, and job/skill
-    # lookups are checked.
     wrong_series = _create_session(
         ctx, pairs[:1], token="trainer_s1", series_id="s2"
     )
@@ -363,7 +494,7 @@ def test_blind_review_permissions_and_scoping(ctx):
         BASE + item["a_url"].removeprefix("/api/v1").rsplit("/", 1)[0] + "/c",
         headers=auth(ctx, "reviewer"),
     )
-    assert bad_image_side.status_code == 422 or bad_image_side.status_code == 404
+    assert bad_image_side.status_code in (404, 422)
 
 
 def test_blind_review_rejects_duplicate_or_invalid_images(ctx):
@@ -393,14 +524,13 @@ def test_blind_review_rejects_duplicate_or_invalid_images(ctx):
     resp = _create_session(ctx, [missing])
     assert resp.status_code == 422
     assert resp.json()["details"]["reason"] == "image_not_found"
-    _png(ctx.tmp_path, "blind/fake.png", "fake")
     (ctx.tmp_path / "blind/not-really.png").write_bytes(b"not a png")
     bad_magic = dict(good, base_image="blind/not-really.png")
     resp = _create_session(ctx, [bad_magic])
     assert resp.status_code == 422
     assert resp.json()["details"]["reason"] == "image_magic_mismatch"
     outside = dict(good, base_image=str(ctx.tmp_path.parent / "outside.png"))
-    (ctx.tmp_path.parent / "outside.png").write_bytes(PNG_MAGIC + b"outside")
+    (ctx.tmp_path.parent / "outside.png").write_bytes(_png_bytes("outside"))
     resp = _create_session(ctx, [outside])
     assert resp.status_code == 422
     assert resp.json()["details"]["reason"] == "invalid_path"
@@ -410,7 +540,6 @@ def test_blind_review_rejects_duplicate_or_invalid_images(ctx):
     assert dup_ids.status_code == 422
     empty = _create_session(ctx, [])
     assert empty.status_code == 422
-    # Unknown extra fields forbidden.
     bad_field = _create_session(ctx, [good], extra_field=1)
     assert bad_field.status_code == 422
 
@@ -426,9 +555,158 @@ def test_blind_review_aggregate_empty_session(ctx):
     assert summary.status_code == 200
     body = summary.json()
     assert body["votes_received"] == 0
+    assert body["votes_total"] == 0
+    assert body["unblinded_count"] == 0
     assert body["scored"] == 0
     assert body["candidate_win_rate"] is None
     assert body["preference_score"] is None
     assert body["conclusion"] == "undecided"
     assert body["completed"] is False
     assert body["counts"] == {"a": 0, "b": 0, "tie": 0, "both_bad": 0, "skip": 0}
+
+
+def test_blind_review_strips_image_metadata_before_serving(ctx):
+    secret = "candidate-LoRA-7f3a-secret-prompt"
+    pairs = _pairs(
+        ctx,
+        1,
+        text={
+            "parameters": f"3dsrx lora:{secret} steps:30 prompt:ollie",
+            "workflow": f"candidate workflow {secret}",
+        },
+    )
+    created = _create_session(ctx, pairs)
+    assert created.status_code == 201, created.text
+    session = created.json()
+    session_id = session["id"]
+    item = ctx.client.post(
+        BASE + f"/training/blind-reviews/{session_id}/next",
+        headers=auth(ctx, "reviewer"),
+    ).json()["item"]
+    organizer_item = session["items"][0]
+    a_resp = ctx.client.get(
+        BASE + item["a_url"].removeprefix("/api/v1"), headers=auth(ctx, "reviewer")
+    )
+    b_resp = ctx.client.get(
+        BASE + item["b_url"].removeprefix("/api/v1"), headers=auth(ctx, "reviewer")
+    )
+    assert a_resp.status_code == 200 and b_resp.status_code == 200
+    for response in (a_resp, b_resp):
+        assert b"tEXt" not in response.content
+        assert secret.encode() not in response.content
+        assert response.content.startswith(PNG_MAGIC)
+        assert b"IHDR" in response.content and b"IDAT" in response.content
+    expected_base = sanitize_png(
+        (ctx.tmp_path / organizer_item["base_image"]).read_bytes()
+    )
+    expected_candidate = sanitize_png(
+        (ctx.tmp_path / organizer_item["candidate_image"]).read_bytes()
+    )
+    if organizer_item["a_is_candidate"]:
+        assert a_resp.content == expected_candidate
+        assert b_resp.content == expected_base
+    else:
+        assert a_resp.content == expected_base
+        assert b_resp.content == expected_candidate
+    original_a = (
+        ctx.tmp_path
+        / (
+            organizer_item["candidate_image"]
+            if organizer_item["a_is_candidate"]
+            else organizer_item["base_image"]
+        )
+    ).read_bytes()
+    assert len(a_resp.content) < len(original_a)
+
+    # JPEG EXIF / APPn and COM segments are stripped; scan data is preserved.
+    jpeg = _jpeg_with_exif(secret)
+    clean_jpeg = sanitize_jpeg(jpeg)
+    assert clean_jpeg.startswith(b"\xff\xd8")
+    assert b"\xff\xe1" not in clean_jpeg
+    assert secret.encode() not in clean_jpeg
+    assert b"scanbytes" in clean_jpeg
+    assert clean_jpeg.endswith(b"\xff\xd9")
+
+    # WebP EXIF/XMP/ICC chunks are removed and VP8X feature bits cleared.
+    webp = _webp_with_exif(secret)
+    assert b"EXIF" in webp and secret.encode() in webp
+    clean_webp = sanitize_webp(webp)
+    assert b"EXIF" not in clean_webp
+    assert b"VP8X" in clean_webp
+    assert secret.encode() not in clean_webp
+    assert clean_webp[:4] == b"RIFF" and clean_webp[8:12] == b"WEBP"
+    assert sanitize_image_bytes(webp, ".webp") == clean_webp
+    assert clean_webp[20] & 0x2C == 0
+
+
+def test_blind_review_aggregate_excludes_unblinded_votes_by_default(ctx):
+    created = _create_session(ctx, _pairs(ctx, 2))
+    assert created.status_code == 201, created.text
+    session = created.json()
+    session_id = session["id"]
+    reviewer = auth(ctx, "reviewer")
+    item_ids = []
+    for index, vote in enumerate(["a", "tie"]):
+        item = ctx.client.post(
+            BASE + f"/training/blind-reviews/{session_id}/next", headers=reviewer
+        ).json()["item"]
+        item_ids.append(item["id"])
+        assert (
+            ctx.client.post(
+                BASE + f"/training/blind-reviews/{session_id}/votes",
+                json={"item_id": item["id"], "vote": vote},
+                headers=headers(ctx, "reviewer", f"legacy-vote-{index}"),
+            ).status_code
+            == 200
+        )
+    # Simulate a legacy vote from an organizer-scope principal inserted directly.
+    with ctx.app.state.db.connect() as db:
+        admin_id = db.execute(
+            "SELECT id FROM api_key WHERE agent_name='admin'"
+        ).fetchone()["id"]
+    with ctx.app.state.db.write() as db:
+        db.execute(
+            """INSERT INTO blind_review_vote(
+                   id,session_id,item_id,reviewer_id,reviewer,vote,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (
+                "brv_legacy_admin",
+                session_id,
+                item_ids[0],
+                admin_id,
+                "admin",
+                "a",
+                "2026-01-01T00:00:00",
+                "2026-01-01T00:00:00",
+            ),
+        )
+    default_summary = ctx.client.get(
+        BASE + f"/training/blind-reviews/{session_id}/aggregate",
+        headers=auth(ctx, "trainer"),
+    ).json()
+    assert default_summary["votes_received"] == 2
+    assert default_summary["votes_total"] == 3
+    assert default_summary["unblinded_count"] == 1
+    assert default_summary["unblinded_excluded"] is True
+    assert default_summary["unblinded_votes"][0]["reviewer"] == "admin"
+    assert default_summary["unblinded_votes"][0]["reason"] == "organizer_scope"
+    assert default_summary["reviewer_count"] == 1
+    assert default_summary["counts"] == {
+        "a": 1,
+        "b": 0,
+        "tie": 1,
+        "both_bad": 0,
+        "skip": 0,
+    }
+    included = ctx.client.get(
+        BASE + f"/training/blind-reviews/{session_id}/aggregate",
+        params={"include_unblinded": "true"},
+        headers=auth(ctx, "trainer"),
+    ).json()
+    assert included["votes_received"] == 3
+    assert included["votes_total"] == 3
+    assert included["unblinded_count"] == 1
+    assert included["unblinded_excluded"] is False
+    assert included["include_unblinded"] is True
+    assert included["counts"]["a"] == 2
+    assert included["reviewer_count"] == 2

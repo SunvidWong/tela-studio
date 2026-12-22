@@ -552,10 +552,42 @@ def test_fcpxml_export_native_cross_dissolve_transitions(dclient):
         "cmx3600_dissolve"
     }
     events = re.findall(r"^\d{3}.*$", edl_body["content"], re.MULTILINE)
-    assert len(events) == 3
-    assert " V     C        " in events[0]
-    assert " V     D    012 " in events[1]
-    assert " V     D    006 " in events[2]
+    # Standard CMX 3600 two-line dissolves: zero-length C from line + D NNN to line.
+    assert len(events) == 5
+    assert events[0].split()[:4] == ["001", "AX", "V", "C"]
+    assert events[1].split()[:8] == [
+        "002",
+        "AX",
+        "V",
+        "C",
+        "00:00:01:12",
+        "00:00:01:12",
+        "00:00:01:12",
+        "00:00:01:12",
+    ]
+    assert events[2].split()[:6] == [
+        "002",
+        "AX",
+        "V",
+        "D",
+        "012",
+        "00:00:00:00",
+    ]
+    assert events[3].split()[:8] == [
+        "003",
+        "AX",
+        "V",
+        "C",
+        "00:00:01:18",
+        "00:00:01:18",
+        "00:00:03:06",
+        "00:00:03:06",
+    ]
+    assert events[4].split()[:5] == ["003", "AX", "V", "D", "006"]
+    assert edl_body["content"].count("* FROM CLIP NAME:") == 3
+    assert edl_body["content"].count("* TO CLIP NAME:") == 2
+    assert "* TO CLIP NAME: r2" in edl_body["content"]
+    assert "* TO CLIP NAME: r3" in edl_body["content"]
     assert edl_body["content"].count("* EFFECT NAME:") == 2
     edl_checks = {
         check["name"]: check["passed"] for check in edl_body["validation"]["checks"]
@@ -563,6 +595,8 @@ def test_fcpxml_export_native_cross_dissolve_transitions(dclient):
     assert edl_checks["dissolve_events_match"] is True
     assert edl_checks["dissolve_effect_names_match"] is True
     assert edl_checks["record_timecodes_continuous"] is True
+    assert edl_checks["event_line_count_matches"] is True
+    assert edl_checks["event_structure_valid"] is True
     edl_cached = dclient.get(
         f"{BASE}/episodes/{EP}/resolve-export", params={"format": "edl"}
     ).json()
@@ -766,23 +800,63 @@ def test_edl_dissolve_export_and_wipe_fallback(dclient):
         "CROSS DISSOLVE",
         "DIP TO BLACK",
     ]
+    mappings = {item["type"]: item for item in transition_export["mappings"]}
+    assert mappings["fade"]["mapping"] == "cmx3600_dissolve"
+    assert mappings["fadeblack"]["mapping"] == "approximate_dissolve"
+    assert mappings["fadeblack"]["verified_in_nle"] is False
     lines = body["content"].splitlines()
     event_lines = [line for line in lines if re.match(r"^\d{3}\s+", line)]
+    assert len(event_lines) == 5
     assert event_lines[0].split()[:4] == ["001", "AX", "V", "C"]
-    assert event_lines[1].split()[:6] == ["002", "AX", "V", "D", "012", "00:00:00:00"]
-    assert event_lines[2].split()[:5] == ["003", "AX", "V", "D", "006"]
-    # CMX 3600: record-in of the dissolve event is the transition offset; the
-    # record timecodes are continuous and end at the shortened total.
+    # Event 002: zero-length C for outgoing r1 at 36 frames, then D 012 for r2.
+    assert event_lines[1].split()[:8] == [
+        "002",
+        "AX",
+        "V",
+        "C",
+        "00:00:01:12",
+        "00:00:01:12",
+        "00:00:01:12",
+        "00:00:01:12",
+    ]
+    assert event_lines[2].split()[:6] == [
+        "002",
+        "AX",
+        "V",
+        "D",
+        "012",
+        "00:00:00:00",
+    ]
+    assert event_lines[2].split()[6:] == [
+        "00:00:01:18",
+        "00:00:01:12",
+        "00:00:03:06",
+    ]
+    # Event 003: zero-length C for outgoing r2 at 78 frames, then D 006 for r3.
+    assert event_lines[3].split()[:8] == [
+        "003",
+        "AX",
+        "V",
+        "C",
+        "00:00:01:18",
+        "00:00:01:18",
+        "00:00:03:06",
+        "00:00:03:06",
+    ]
+    assert event_lines[4].split()[:5] == ["003", "AX", "V", "D", "006"]
     assert "01:00" not in body["content"]
-    assert "00:00:01:12" in event_lines[1]  # 36 frames @24fps = rec-in
-    assert "00:00:03:06" in event_lines[1]  # 78 frames @24fps = rec-out
     assert "* EFFECT NAME: CROSS DISSOLVE" in lines
     assert "* EFFECT NAME: DIP TO BLACK" in lines
+    assert "* FROM CLIP NAME: r1" in lines
+    assert "* TO CLIP NAME: r2" in lines
+    assert "* TO CLIP NAME: r3" in lines
     checks = {check["name"]: check["passed"] for check in body["validation"]["checks"]}
     assert body["validation"]["passed"] is True
     assert checks["dissolve_events_match"] is True
     assert checks["dissolve_effect_names_match"] is True
     assert checks["transition_duration_fields_valid"] is True
+    assert checks["event_line_count_matches"] is True
+    assert checks["event_structure_valid"] is True
     cached = dclient.get(
         f"{BASE}/episodes/{EP}/resolve-export", params={"format": "edl"}
     ).json()
