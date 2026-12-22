@@ -23,6 +23,12 @@ class Settings(BaseModel):
     # used when ``POST /episodes/{ep}/deliver`` omits ``template``.  ``None``
     # keeps the source/series resolution unchanged.
     delivery_template: str | None = None
+    # When true, a successful ``POST /episodes/{ep}/deliver`` schedules an
+    # asynchronous Resolve Bridge push (FCPXML -> DaVinci Resolve) after the
+    # delivery completes.  Failures never block delivery and are recorded as
+    # retryable ``resolve_bridge_auto_run`` rows.  Can be overridden per request
+    # with ``DeliverRequest.auto_resolve_bridge``.
+    resolve_bridge_auto_on_deliver: bool = False
     # Optional adapter switches (env ``TELA_AUDIO_ADAPTER_MODE`` /
     # ``TELA_TRAINING_ADAPTER`` etc. still work when these stay ``None``).
     audio_adapter_mode: str | None = None

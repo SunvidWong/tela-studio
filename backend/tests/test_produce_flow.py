@@ -223,7 +223,8 @@ def test_produce_mock_renders_and_pending_reviews(tmp_path):
         assert dialogue["reasons"][0]["code"] == "transcriber_unavailable"
         assert "deliver" in doc["result"]["not_implemented"]
         assert "cut_approve_freeze" in doc["result"]["not_implemented"]
-        assert "resolve_bridge" in doc["result"]["not_implemented"]
+        assert "resolve_bridge" not in doc["result"]["not_implemented"]
+        assert "resolve_bridge_auto" in doc["result"]["handoff"]["links"]
         assert "prompt_writing" not in doc["result"]["not_implemented"]
 
         with env.app.state.db.connect() as db:

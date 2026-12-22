@@ -266,7 +266,8 @@ def test_produce_auto_prompt_full_flow_stops_at_human_review(tmp_path):
         assert {"srt", "ass"} <= artifact_kinds
         assert "deliver" in doc["result"]["not_implemented"]
         assert "cut_approve_freeze" in doc["result"]["not_implemented"]
-        assert "resolve_bridge" in doc["result"]["not_implemented"]
+        assert "resolve_bridge" not in doc["result"]["not_implemented"]
+        assert "resolve_bridge_auto" in doc["result"]["handoff"]["links"]
         assert "q3_final_review" in doc["result"]["not_implemented"]
         for removed in (
             "prompt_writing",

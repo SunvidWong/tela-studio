@@ -5,10 +5,18 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    field_validator,
+    model_validator,
+)
 
 TrackTypeName = Literal["native", "dialogue", "music", "sfx"]
 _RESOLVE_NAME_RE = re.compile(r"^[\w .\-()]+$")
+_RENDER_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._\-+()/]{0,63}$")
 
 
 def _strip(value: Any) -> Any:
@@ -303,6 +311,11 @@ class DeliverRequest(BaseModel):
     # Optional fit override (``auto`` aspect-aware / ``pad`` letterbox /
     # ``crop`` fill / ``stretch``).
     fit: Literal["auto", "pad", "crop", "stretch"] | None = None
+    # Deliver-time Resolve Bridge auto-trigger override: ``None`` follows
+    # ``Settings.resolve_bridge_auto_on_deliver`` /
+    # ``TELA_RESOLVE_BRIDGE_AUTO_ON_DELIVER``; ``true``/``false`` forces it for
+    # this delivery.  Failures never block or fail the delivery response.
+    auto_resolve_bridge: bool | None = None
 
 
 class ResolveBridgeRequest(BaseModel):
@@ -317,8 +330,18 @@ class ResolveBridgeRequest(BaseModel):
     srt_path: str | None = Field(default=None, max_length=1024)
     include_subtitle_track: bool = False
     launch_nogui: bool = False
+    launch_gui: bool = False
     stop_resolve: bool = False
     delete_project: bool = False
+    render: bool = False
+    render_output: str | None = Field(default=None, max_length=1024)
+    render_format: str | None = Field(default=None, max_length=32)
+    render_codec: str | None = Field(default=None, max_length=64)
+    render_mode: Literal["single", "individual"] = "single"
+    render_subtitle_format: Literal[
+        "BurnIn", "EmbeddedCaptions", "SeparateFile"
+    ] | None = None
+    render_timeout: float | None = Field(default=None, ge=1, le=1800)
 
     @field_validator("project_name", "timeline_name")
     @classmethod
@@ -333,3 +356,44 @@ class ResolveBridgeRequest(BaseModel):
                 "name must be <=120 chars using letters/digits/underscore/space/.-()/CJK, not starting with '-'"
             )
         return text
+
+    @field_validator("render_output")
+    @classmethod
+    def _clean_render_output(cls, value):
+        if value is None:
+            return None
+        raw = str(value)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            raise ValueError("render_output must not contain control characters")
+        text = raw.strip()
+        if not text:
+            return None
+        return text
+
+    @field_validator("render_format", "render_codec")
+    @classmethod
+    def _clean_render_token(cls, value):
+        if value is None:
+            return None
+        raw = str(value)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            raise ValueError(
+                "render_format/render_codec must not contain control characters"
+            )
+        text = raw.strip()
+        if not text:
+            return None
+        if text.startswith("-") or not _RENDER_TOKEN_RE.fullmatch(text):
+            raise ValueError(
+                "render_format/render_codec must start with a letter or digit "
+                "and only contain letters/digits/space/._-+()/ (no leading '-')"
+            )
+        return text
+
+    @model_validator(mode="after")
+    def _launch_mode_exclusive(self):
+        if self.launch_nogui and self.launch_gui:
+            raise ValueError(
+                "launch_nogui and launch_gui are mutually exclusive; pick one launch mode"
+            )
+        return self

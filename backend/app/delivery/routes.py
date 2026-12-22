@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 from typing import Annotated
@@ -44,36 +43,35 @@ from .models import (
     TracksPatchRequest,
 )
 from .repo import (
-    append_event,
     artifact_row_to_dict,
     artifact_url,
     cut_to_dict,
     episode_row,
     fetch_cut_row,
     get_artifact_row,
-    insert_artifact,
     latest_cut_row,
     list_artifact_rows,
     list_cut_rows,
-    new_id,
-    next_artifact_version,
 )
 from .resolve_bridge import (
-    RECEIPT_ARTIFACT_KIND,
-    bridge_failure_error,
-    default_project_name,
-    execute_bridge,
-    public_receipt,
-    resolve_bridge_block,
     try_acquire_bridge_lock,
 )
+from .resolve_bridge_service import (
+    auto_bridge_effective_enabled,
+    auto_bridge_request_options,
+    list_auto_run_rows,
+    push_to_resolve,
+    recover_interrupted_auto_runs,
+    retry_auto_bridge_run,
+    schedule_deliver_auto_bridge,
+    serialize_auto_run,
+)
 from .resolve_export import resolve_export
-from .storage import file_info, now_iso, output_root, safe_segment
+from .storage import now_iso
 from .subtitles import generate_subtitles
 from .templates import list_templates
 from .webhook import (
     build_delivery_payload,
-    build_resolve_bridge_payload,
     dispatch_webhook,
     get_webhook_outbox,
     list_webhook_outbox,
@@ -388,6 +386,37 @@ def dialogue_check_route(
     return _write(request, user, key, body, action)
 
 
+def _deliver_auto_fallback(
+    settings,
+    body,
+    episode_id: str | None,
+    *,
+    reason: str,
+    code: str,
+    message: str,
+) -> dict:
+    enabled, source = auto_bridge_effective_enabled(settings, body)
+    block: dict = {
+        "enabled": enabled,
+        "source": source,
+        "triggered": False,
+        "run_id": None,
+        "status": None,
+        "ok": False,
+        "verified": False,
+        "error": None,
+        "retry_endpoint": None,
+        "list_endpoint": (
+            f"/api/v1/episodes/{episode_id}/resolve-bridge/auto"
+        ),
+        "options": auto_bridge_request_options(settings),
+    }
+    if enabled:
+        block["reason"] = reason
+        block["error"] = {"code": code, "message": message, "details": {}}
+    return block
+
+
 @router.post("/episodes/{ep}/deliver")
 def deliver_route(
     request: Request,
@@ -436,6 +465,25 @@ def deliver_route(
             data["webhook"] = replay_webhook_receipt(settings, "episode.delivered")
             if has_managed_subscriptions(database, "episode.delivered"):
                 data["webhooks"] = skipped_managed_summary("episode.delivered")
+            enabled, source = auto_bridge_effective_enabled(settings, body)
+            replay_auto = {
+                "enabled": enabled,
+                "source": source,
+                "triggered": False,
+                "run_id": None,
+                "status": None,
+                "ok": False,
+                "verified": False,
+                "error": None,
+                "retry_endpoint": None,
+                "list_endpoint": (
+                    f"/api/v1/episodes/{data.get('episode_id')}/resolve-bridge/auto"
+                ),
+                "options": auto_bridge_request_options(settings),
+            }
+            if enabled:
+                replay_auto["reason"] = "idempotent_replay"
+            data["resolve_bridge_auto"] = replay_auto
         else:
             payload = build_delivery_payload(data)
             receipt = dispatch_webhook(
@@ -477,6 +525,49 @@ def deliver_route(
                     "subscriptions": [],
                     "error": "dispatch_failed",
                 }
+            try:
+                cut_info = data.get("cut") or {}
+                cut_id = cut_info.get("id")
+                with database.connect() as db:
+                    ep_row = episode_row(db, ep, user)
+                    cut_row = (
+                        db.execute(
+                            "SELECT * FROM episode_cut WHERE id=?", (cut_id,)
+                        ).fetchone()
+                        if cut_id
+                        else None
+                    )
+                if ep_row is not None and cut_row is not None:
+                    data["resolve_bridge_auto"] = schedule_deliver_auto_bridge(
+                        request.app.state,
+                        database,
+                        settings,
+                        ep_row,
+                        cut_row,
+                        delivery_id=data.get("delivery_id"),
+                        user=user,
+                        body=body,
+                        trigger="deliver",
+                    )
+                else:
+                    data["resolve_bridge_auto"] = _deliver_auto_fallback(
+                        settings,
+                        body,
+                        data.get("episode_id"),
+                        reason="cut_or_episode_not_found",
+                        code="auto_bridge_context_missing",
+                        message="delivery cut/episode could not be loaded for auto bridge",
+                    )
+            except Exception:  # pragma: no cover - auto bridge never blocks deliver
+                logger.exception("resolve bridge auto-trigger scheduling failed")
+                data["resolve_bridge_auto"] = _deliver_auto_fallback(
+                    settings,
+                    body,
+                    data.get("episode_id"),
+                    reason="scheduling_failed",
+                    code="resolve_bridge_auto_scheduling_failed",
+                    message="auto bridge scheduling raised; delivery succeeded",
+                )
     return JSONResponse(data, status)
 
 
@@ -509,39 +600,6 @@ def resolve_export_route(
             force=force,
             user=user,
         )
-
-
-def _srt_for_cut(db, episode_id: str, cut_id: str, cut_version: int) -> str | None:
-    rows = list_artifact_rows(db, episode_id, kinds=("srt",))
-    for row in rows:
-        item = artifact_row_to_dict(row)
-        metadata = item.get("metadata") or {}
-        if metadata.get("cut_id") != cut_id:
-            continue
-        if int(metadata.get("cut_version") or 0) != int(cut_version):
-            continue
-        path = item.get("path")
-        if path and Path(path).is_file():
-            return str(path)
-    return None
-
-
-def _resolve_bridge_srt_path(db, settings, ep_row, cut_row, body) -> str | None:
-    if body.srt_path:
-        root = Path(settings.data_root).resolve()
-        episode_root = output_root(
-            settings.data_root, ep_row["series_id"], ep_row["id"]
-        ).resolve()
-        raw = Path(body.srt_path)
-        target = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
-        if not target.is_relative_to(episode_root):
-            raise Error("invalid_path", 422, path=body.srt_path)
-        if not target.is_file():
-            raise Error("not_found", 404, path=body.srt_path)
-        return str(target)
-    if not body.include_subtitles:
-        return None
-    return _srt_for_cut(db, ep_row["id"], cut_row["id"], int(cut_row["version"] or 1))
 
 
 @router.post("/episodes/{ep}/resolve-bridge")
@@ -590,222 +648,79 @@ def resolve_bridge_route(
             cut_row = resolve_episode_cut(
                 db, ep_row, body.cut_id, require_frozen=True, user=user
             )
-            export = resolve_export(
-                db,
-                settings,
-                ep_row,
-                cut_row,
-                body.format,
-                force=body.force,
-                user=user,
-            )
-            subtitle_path = _resolve_bridge_srt_path(
-                db, settings, ep_row, cut_row, body
-            )
-            episode_id = ep_row["id"]
-            series_id = ep_row["series_id"]
-            cut_id = cut_row["id"]
-            cut_version = int(cut_row["version"] or 1)
-
-        export_path = Path(export["path"])
-        project_name = (
-            body.project_name
-            if body.project_name
-            else default_project_name(episode_id, cut_id, cut_version, body.format)
-        )
-        timeline_name = body.timeline_name or export_path.stem
-        bridge_dir = (
-            output_root(settings.data_root, series_id, episode_id)
-            / "resolve"
-            / "bridge"
-        ).resolve()
-        bridge_dir.mkdir(parents=True, exist_ok=True)
-        receipt_path = bridge_dir / (
-            f"{safe_segment(export_path.stem, 'export')}_receipt_{new_id('rcpt')}.json"
-        )
         runner = getattr(request.app.state, "resolve_bridge_runner", None)
-        outcome = execute_bridge(
-            settings,
-            export_path=export_path,
-            fmt=body.format,
-            project_name=project_name,
-            timeline_name=timeline_name,
-            receipt_path=receipt_path,
-            subtitle_path=Path(subtitle_path) if subtitle_path else None,
-            include_subtitle_track=bool(body.include_subtitle_track),
-            expected_frames=int(export["timeline"]["total_frames"]),
-            launch_nogui=bool(body.launch_nogui),
-            stop_resolve=bool(body.stop_resolve),
-            delete_project=bool(body.delete_project),
-            runner=runner,
-        )
-        if not outcome["ok"]:
-            raise bridge_failure_error(outcome)
-        receipt = outcome["receipt"]
-        if not receipt_path.is_file():
-            receipt_path.parent.mkdir(parents=True, exist_ok=True)
-            receipt_path.write_text(
-                json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True),
-                encoding="utf8",
-            )
-        receipt_info = file_info(receipt_path)
-        receipt_ok = bool(receipt.get("ok"))
-        receipt_verification = (
-            receipt.get("verification")
-            if isinstance(receipt.get("verification"), dict)
-            else {}
-        )
-        if "verified" in receipt_verification:
-            receipt_verified = bool(receipt_verification.get("verified"))
-        else:
-            receipt_verified = bool(receipt.get("verified"))
-        with database.write() as db:
-            receipt_version = next_artifact_version(
-                db, episode_id, (RECEIPT_ARTIFACT_KIND,)
-            )
-            artifact = insert_artifact(
-                db,
-                episode_id=episode_id,
-                series_id=series_id,
-                kind=RECEIPT_ARTIFACT_KIND,
-                version=receipt_version,
-                cut_id=cut_id,
-                cut_version=cut_version,
-                path=str(receipt_path),
-                sha256=receipt_info["sha256"],
-                size_bytes=receipt_info["size_bytes"],
-                metadata={
-                    "format": body.format,
-                    "cut_id": cut_id,
-                    "cut_version": cut_version,
-                    "export_version": export["version"],
-                    "export_path": str(export_path),
-                    "export_sha256": export["sha256"],
-                    "bridge_status": receipt.get("status"),
-                    "ok": receipt_ok,
-                    "verified": receipt_verified,
-                    "project": receipt.get("project"),
-                    "timeline": receipt.get("timeline"),
-                    "generated_at": receipt.get("generated_at") or now_iso(),
-                    "receipt": receipt,
-                },
-                created_by=getattr(user, "agent", None),
-                artifact_id=new_id("art"),
-            )
-            event_cursor = append_event(
-                db,
-                "resolve_bridge.completed",
-                episode_id,
-                {
-                    "episode_id": episode_id,
-                    "cut_id": cut_id,
-                    "cut_version": cut_version,
-                    "format": body.format,
-                    "export_version": export["version"],
-                    "export_sha256": export["sha256"],
-                    "project": (receipt.get("project") or {}).get("name"),
-                    "timeline": (receipt.get("timeline") or {}).get("name"),
-                    "receipt_artifact_id": artifact["id"],
-                    "bridge_status": receipt.get("status"),
-                    "ok": receipt_ok,
-                    "verified": receipt_verified,
-                    "by": getattr(user, "agent", None),
-                },
-                series_id,
-            )
-            bridge_block = resolve_bridge_block(
-                settings,
-                db,
-                episode_id,
-                cut_id=cut_id,
-                cut_version=cut_version,
-                fmt=body.format,
-                export_sha256=export["sha256"],
-            )
-        public = public_receipt(receipt) or {}
-        bridge_response = {
-            **bridge_block,
-            "ok": receipt_ok,
-            "verified": receipt_verified,
-            "project_name": project_name,
-            "timeline_name": (receipt.get("timeline") or {}).get("name")
-            or timeline_name,
-            "receipt_artifact_id": artifact["id"],
-            "receipt_url": artifact_url(episode_id, artifact["id"]),
-            "receipt_sha256": receipt_info["sha256"],
-            "receipt_size_bytes": receipt_info["size_bytes"],
-            "project": public.get("project"),
-            "timeline": public.get("timeline"),
-            "subtitles": public.get("subtitles"),
-            "resolve": public.get("resolve"),
-            "verification": public.get("verification"),
-            "warnings": public.get("warnings") or [],
-        }
-        response = {
-            "episode_id": episode_id,
-            "series_id": series_id,
-            "cut_id": cut_id,
-            "cut_version": cut_version,
-            "format": body.format,
-            "version": export["version"],
-            "export_url": export["url"],
-            "sha256": export["sha256"],
-            "project_name": project_name,
-            "timeline_name": bridge_response["timeline_name"],
-            "resolve_bridge": bridge_response,
-            "receipt": public,
-            "events": [{"type": "resolve_bridge.completed", "cursor": event_cursor}],
-        }
-        payload = build_resolve_bridge_payload(response)
         transport = getattr(request.app.state, "webhook_transport", None)
-        webhook_receipt = dispatch_webhook(
+        response = push_to_resolve(
+            database,
             settings,
-            "resolve_bridge.completed",
-            payload,
+            ep_row,
+            cut_row,
+            body,
+            user,
+            runner=runner,
             transport=transport,
+            trigger="resolve_bridge",
         )
-        if webhook_receipt.get("status") in ("failed", "blocked"):
-            try:
-                with database.write() as db:
-                    outbox_id = store_webhook_outbox(
-                        db,
-                        episode_id=episode_id,
-                        event="resolve_bridge.completed",
-                        payload=payload,
-                        receipt=webhook_receipt,
-                    )
-                webhook_receipt["outbox_id"] = outbox_id
-            except Exception:  # pragma: no cover - defensive
-                logger.exception("failed to persist bridge webhook outbox row")
-        response["webhook"] = webhook_receipt
-        try:
-            managed = dispatch_managed_event(
-                settings,
-                database,
-                "resolve_bridge.completed",
-                payload,
-                transport=transport,
-                trigger="resolve_bridge",
-            )
-            if managed.get("attempted"):
-                response["webhooks"] = managed
-        except Exception:  # pragma: no cover - defensive
-            logger.exception("managed bridge webhook dispatch failed")
-            response["webhooks"] = {
-                "event": "resolve_bridge.completed",
-                "attempted": 0,
-                "delivered": 0,
-                "failed": 0,
-                "blocked": 0,
-                "subscriptions": [],
-                "error": "dispatch_failed",
-            }
         if key is not None:
             with database.write() as db:
                 idempotency.remember(db, user.id, key, content, response, 200)
         return JSONResponse(response, 200)
     finally:
         lock.release()
+
+
+@router.get("/episodes/{ep}/resolve-bridge/auto")
+def resolve_bridge_auto_list_route(
+    request: Request,
+    ep: str,
+    user: Reader,
+    limit: int = Query(20, ge=1, le=100),
+):
+    """List deliver-triggered Resolve Bridge auto runs for an episode."""
+
+    database = _db(request)
+    settings = _settings(request)
+    with database.connect() as db:
+        ep_row = episode_row(db, ep, user)
+    try:
+        stale_recovered = recover_interrupted_auto_runs(
+            database, settings, force=False
+        )
+    except Exception:  # pragma: no cover - bookkeeping must not break reads
+        logger.exception("stale Resolve bridge auto run recovery failed")
+        stale_recovered = 0
+    with database.connect() as db:
+        rows = list_auto_run_rows(db, ep_row["id"], limit=limit)
+    enabled, source = auto_bridge_effective_enabled(settings)
+    return {
+        "episode_id": ep_row["id"],
+        "auto_enabled": enabled,
+        "auto_enabled_source": source,
+        "reaped_interrupted": stale_recovered,
+        "options": auto_bridge_request_options(settings),
+        "runs": [serialize_auto_run(row) for row in rows],
+    }
+
+
+@router.post("/episodes/{ep}/resolve-bridge/auto/{run_id}/retry", status_code=202)
+def resolve_bridge_auto_retry_route(
+    request: Request,
+    ep: str,
+    run_id: str,
+    user: Producer,
+):
+    """Re-queue a failed deliver-triggered Resolve Bridge auto run."""
+
+    database = _db(request)
+    settings = _settings(request)
+    with database.connect() as db:
+        ep_row = episode_row(db, ep, user)
+    run = retry_auto_bridge_run(
+        request.app.state, database, settings, ep_row, run_id
+    )
+    return JSONResponse(
+        {"episode_id": ep_row["id"], "resolve_bridge_auto": run}, 202
+    )
 
 
 @router.get("/webhooks/outbox")
