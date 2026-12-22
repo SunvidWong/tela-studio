@@ -23,8 +23,11 @@ Configuration (all optional; when none is set the startup probe is a no-op):
   ``_VISION_MODELS`` / ``_TIMEOUT``) shorthand.
 * Strata — local Strata LLM (gpu-host): ``TELA_STRATA_BASE_URL`` (aliases
   ``TELA_STRATA_PROVIDER_URL`` / ``TELA_PROVIDER_STRATA_BASE_URL`` /
-  ``TELA_STRATA_URL``; default engine port ``127.0.0.1:8083`` or the newest
-  ``native-instances/*.json`` port), credential from
+  ``TELA_STRATA_URL``; default host-server local share
+  ``http://127.0.0.1:8080/v1``, or the newest
+  ``native-instances/*.json`` port when an instance dir/file is configured),
+  model ids discovered from ``/v1/models`` unless ``TELA_STRATA_MODELS`` is
+  set; credential from
   ``TELA_STRATA_API_KEY`` / ``TELA_STRATA_API_KEY_FILE`` /
   ``TELA_STRATA_STATE_FILE`` (``serving.apiKey``) /
   ``TELA_STRATA_INSTANCE_DIR`` (newest instance ``api_key``), model allowlist

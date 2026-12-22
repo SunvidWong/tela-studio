@@ -248,6 +248,45 @@ def test_read_strata_env_base_url_instance_port_and_validation(tmp_path, monkeyp
         read_strata_env()
 
 
+def test_read_strata_env_defaults_to_lan_share_8080(monkeypatch):
+    monkeypatch.setenv("TELA_STRATA_API_KEY", "default-url-key")
+    cfg = read_strata_env()
+    assert cfg["base_url"] == "http://127.0.0.1:8080/v1"
+
+    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8080/v1")
+    assert read_strata_env()["base_url"] == "http://127.0.0.1:8080/v1"
+
+
+def test_auto_register_strata_default_lan_share_discovers_models(env, monkeypatch):
+    monkeypatch.setenv("TELA_STRATA_API_KEY", "lan-share-secret")
+    seen = []
+
+    def handle(req):
+        seen.append((req.url.host, req.url.port, req.url.path, req.headers.get("authorization")))
+        assert req.headers["authorization"] == "Bearer lan-share-secret"
+        return httpx.Response(200, json=STRATA_MODELS_PAYLOAD)
+
+    status = env.runtime.providers.auto_register(transport=httpx.MockTransport(handle))
+    entry = status["entries"][0]
+    assert entry["id"] == "strata"
+    assert entry["source"] == "env:TELA_STRATA_API_KEY"
+    assert entry["registered"] is True and entry["ok"] is True
+    assert entry["models"] == [MODEL, "text-only-model"]
+    assert entry["vision_models"] == [MODEL]
+    assert entry["discovered_models"] == [MODEL, "text-only-model"]
+    assert entry["api_key_source"] == "env:TELA_STRATA_API_KEY"
+    assert "lan-share-secret" not in json.dumps(status)
+    assert seen == [("127.0.0.1", 8080, "/v1/models", "Bearer lan-share-secret")]
+    provider = env.runtime.providers.provider("strata")
+    assert provider.local is True
+    assert provider.url.host == "127.0.0.1" and provider.url.port == 8080
+    listing = env.get("reader", "/providers")
+    assert "lan-share-secret" not in listing.text
+    providers = {p["id"]: p for p in listing.json()["providers"]}
+    assert providers["strata"]["local"] is True
+    assert providers["strata"]["models"] == [MODEL, "text-only-model"]
+
+
 def test_probe_strata_models_errors_do_not_leak_secret(tmp_path, monkeypatch):
     monkeypatch.setenv("TELA_STRATA_TEST_KEY", "probe-secret-value")
     ref = SecretRef("TELA_STRATA_TEST_KEY", tmp_path)

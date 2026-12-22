@@ -3,8 +3,10 @@
 Strata on gpu-host exposes an OpenAI-compatible inference API on several
 local listeners:
 
-* the Strata host server (``127.0.0.1:8081`` main API / ``:8080`` local
-  share when enabled) authenticated with ``serving.apiKey`` from
+* the Strata host server local-share API (``0.0.0.0:8080``, reachable as
+  ``http://127.0.0.1:8080/v1`` from LAN clients and
+  ``http://127.0.0.1:8080/v1`` on gpu-host; the loopback-only main API is
+  ``127.0.0.1:8081``) authenticated with ``serving.apiKey`` from
   ``~/.strata/data/state.json``;
 * the loaded engine directly (``127.0.0.1:8083`` in the current install)
   authenticated with ``api_key`` from the newest
@@ -51,7 +53,7 @@ from .base import ProviderError, ProviderNotConfigured
 from .openai_compatible import OpenAICompatibleProvider
 from .secrets import SecretRef
 
-DEFAULT_STRATA_BASE_URL = "http://127.0.0.1:8083"
+DEFAULT_STRATA_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_STRATA_API_KEY_ENV = "TELA_STRATA_API_KEY"
 DEFAULT_PROVIDER_ID = "strata"
 
