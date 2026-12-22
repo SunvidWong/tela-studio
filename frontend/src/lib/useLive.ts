@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DependencyList } from 'react';
-import { subscribeToken, tokenSummary, type TokenSummary } from './api';
+import { ApiError, api, subscribeToken, tokenSummary, type TokenSummary } from './api';
+import type { SystemPrincipalOut } from './backendTypes';
 
 export interface LiveResource<T> {
   data: T | null;
@@ -104,4 +105,38 @@ export function useAutoRefresh(callback: () => void, intervalMs: number, enabled
     const id = setInterval(() => ref.current(), intervalMs);
     return () => clearInterval(id);
   }, [enabled, intervalMs]);
+}
+
+export interface PrincipalState {
+  resource: LiveResource<SystemPrincipalOut>;
+  principal: SystemPrincipalOut | null;
+  loading: boolean;
+  error: Error | null;
+  isAdmin: boolean;
+  /** GET /system/principal 回 403（例如最小權限的 review／train／produce token 沒有 read scope）時為 true。 */
+  permissionUnknown: boolean;
+  hasScope: (scope: string) => boolean;
+}
+
+/** Live 頁面共用：GET /system/principal 取目前 token 的 scope／admin（供隱藏受限操作；後端仍會把關）。 */
+export function usePrincipal(enabled = true): PrincipalState {
+  const resource = useLiveResource(() => api.systemPrincipal(), [], enabled);
+  const principal = resource.data;
+  const scopes = useMemo(() => new Set(principal?.scopes ?? []), [principal]);
+  const isAdmin = Boolean(principal?.admin);
+  const permissionUnknown = Boolean(
+    !principal &&
+      !resource.loading &&
+      resource.error instanceof ApiError &&
+      resource.error.status === 403,
+  );
+  return {
+    resource,
+    principal,
+    loading: resource.loading,
+    error: resource.error,
+    isAdmin,
+    permissionUnknown,
+    hasScope: (scope: string) => permissionUnknown || isAdmin || scopes.has(scope),
+  };
 }

@@ -161,6 +161,27 @@
     { "method": "POST", "path": "/api/v1/system/c-scan:run" },
     { "method": "POST", "path": "/api/v1/system/backups:run" },
     { "method": "GET", "path": "/api/v1/system/ops/runs" },
-    { "method": "GET", "path": "/api/v1/system/ops/runs/{run_id}" }
+    { "method": "GET", "path": "/api/v1/system/ops/runs/{run_id}" },
+    { "method": "GET", "path": "/api/v1/webhooks" },
+    { "method": "POST", "path": "/api/v1/webhooks" },
+    { "method": "GET", "path": "/api/v1/webhooks/{webhook_id}" },
+    { "method": "PATCH", "path": "/api/v1/webhooks/{webhook_id}" },
+    { "method": "DELETE", "path": "/api/v1/webhooks/{webhook_id}" },
+    { "method": "POST", "path": "/api/v1/webhooks/{webhook_id}/test" },
+    { "method": "GET", "path": "/api/v1/webhooks/{webhook_id}/deliveries" },
+    { "method": "GET", "path": "/api/v1/system/reports/daily" },
+    { "method": "POST", "path": "/api/v1/system/reports:daily" },
+    { "method": "POST", "path": "/api/v1/gpu/leases" },
+    { "method": "DELETE", "path": "/api/v1/gpu/leases/{lease_id}" },
+    { "method": "POST", "path": "/api/v1/training/blind-reviews" },
+    { "method": "GET", "path": "/api/v1/training/blind-reviews/{session_id}" },
+    { "method": "POST", "path": "/api/v1/training/blind-reviews/{session_id}/next" },
+    { "method": "GET", "path": "/api/v1/training/blind-reviews/{session_id}/items/{item_id}/image/{side}" },
+    { "method": "POST", "path": "/api/v1/training/blind-reviews/{session_id}/votes" },
+    { "method": "POST", "path": "/api/v1/training/blind-reviews/{session_id}/close" },
+    { "method": "GET", "path": "/api/v1/training/blind-reviews/{session_id}/aggregate" },
+    { "method": "POST", "path": "/api/v1/library/characters/{character_id}/similarity" },
+    { "method": "DELETE", "path": "/api/v1/artifacts/{id}" },
+    { "method": "DELETE", "path": "/api/v1/renders/{id}" }
   ]
 }

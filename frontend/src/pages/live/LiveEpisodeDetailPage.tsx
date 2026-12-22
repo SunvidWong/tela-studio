@@ -24,7 +24,7 @@ import type {
 import { formatTimestamp, prettyJson, truncateText } from '../../lib/format';
 import type { PageProps } from '../../lib/nav';
 import { getSelectedEpisodeId, setSelectedEpisodeId } from '../../lib/selection';
-import { useAction, useLiveResource } from '../../lib/useLive';
+import { useAction, useLiveResource, usePrincipal } from '../../lib/useLive';
 import { NoticeBar, useNotice } from '../../lib/useNotice';
 
 function renderState(status: string, stale: boolean): string {
@@ -82,6 +82,11 @@ export function LiveEpisodeDetailPage({ onNavigate }: PageProps) {
   const renderAction = useAction();
   const retakeAction = useAction();
   const vlmAction = useAction();
+  const renderDeleteAction = useAction();
+  const principalState = usePrincipal();
+  const isAdmin = principalState.isAdmin;
+  const canDeleteRender = principalState.hasScope('produce');
+  const [confirmDeleteRenderId, setConfirmDeleteRenderId] = useState<string | null>(null);
 
   const shots: ShotOut[] = episodeRes.data?.shots ?? [];
 
@@ -172,6 +177,22 @@ export function LiveEpisodeDetailPage({ onNavigate }: PageProps) {
     }
   };
 
+  const deleteRender = async (
+    renderId: string,
+    options: { cascade?: boolean; force?: boolean } = {},
+  ) => {
+    const result = await renderDeleteAction.run(() => api.deleteRender(renderId, options));
+    if (result) {
+      pushNotice(
+        `已刪除 render ${result.id}（reclaimed ${result.reclaimed_bytes} B；file_deleted=${String(result.file_deleted)}；already_deleted=${String(result.already_deleted)}${result.forced ? '；forced' : ''}；references ${result.references.length} 筆）`,
+      );
+      setConfirmDeleteRenderId(null);
+      if (selectedRenderId === result.id) setSelectedRenderId(null);
+      rendersRes.reload();
+      episodeRes.reload();
+    }
+  };
+
   const selectedShot = shots.find((shot) => shot.id === selectedShotId) ?? null;
   const selectedRenderDetail = renderDetailRes.data;
   const beats = selectedShot?.storyboard?.beats ?? [];
@@ -249,6 +270,57 @@ export function LiveEpisodeDetailPage({ onNavigate }: PageProps) {
           >
             VLM 預審
           </button>
+          {canDeleteRender &&
+            (confirmDeleteRenderId === r.id ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  disabled={renderDeleteAction.pending}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void deleteRender(r.id);
+                  }}
+                >
+                  確認刪除
+                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={renderDeleteAction.pending}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void deleteRender(r.id, { force: true });
+                    }}
+                  >
+                    force 刪除（admin）
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setConfirmDeleteRenderId(null);
+                  }}
+                >
+                  取消
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={renderDeleteAction.pending}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setConfirmDeleteRenderId(r.id);
+                }}
+              >
+                刪除
+              </button>
+            ))}
         </div>
       ),
     },
@@ -563,6 +635,25 @@ export function LiveEpisodeDetailPage({ onNavigate }: PageProps) {
                 <ErrorBlock error={rendersRes.error} onRetry={rendersRes.reload} title="讀取 renders 失敗" />
               </div>
             )}
+            {renderDeleteAction.error && (
+              <div className="panel-body">
+                <ErrorBlock error={renderDeleteAction.error} title="刪除 render 失敗" />
+              </div>
+            )}
+            {principalState.permissionUnknown && (
+              <div className="panel-body">
+                <InfoNote tone="warn">
+                  無法讀取 GET /system/principal（HTTP 403）：權限未知；刪除按鈕依「可能具備 produce／admin」顯示，實際由後端 scope 強制（force／cascade 仍僅 admin）。
+                </InfoNote>
+              </div>
+            )}
+            {!canDeleteRender && principalState.principal && (
+              <div className="panel-body">
+                <InfoNote tone="info">
+                  刪除 render（DELETE /renders/&#123;id&#125;）需要 produce 或 admin scope；force／cascade 僅 admin；目前 token 未具備，按鈕隱藏（後端仍會 403 兜底）。被 cut／review／dataset_item／delivery_artifact／進行中工作參照時會回 409 render_in_use（顯示 references／active_jobs），active job 一律阻擋（即使 admin force）。
+                </InfoNote>
+              </div>
+            )}
             {rendersRes.loading && !rendersRes.data && (
               <div className="panel-body">
                 <LoadingBlock label="讀取 renders 中…" />
@@ -632,6 +723,41 @@ export function LiveEpisodeDetailPage({ onNavigate }: PageProps) {
                     <button type="button" className="btn btn-sm" onClick={() => runVlmReview(selectedRenderDetail.id)} disabled={vlmAction.pending}>
                       {vlmAction.pending ? 'VLM 預審中…' : 'POST /renders/{id}/vlm-review'}
                     </button>
+                    {canDeleteRender &&
+                      (confirmDeleteRenderId === selectedRenderDetail.id ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            disabled={renderDeleteAction.pending}
+                            onClick={() => void deleteRender(selectedRenderDetail.id)}
+                          >
+                            確認刪除
+                          </button>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={renderDeleteAction.pending}
+                              onClick={() => void deleteRender(selectedRenderDetail.id, { force: true })}
+                            >
+                              force 刪除（admin）
+                            </button>
+                          )}
+                          <button type="button" className="btn btn-sm" onClick={() => setConfirmDeleteRenderId(null)}>
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={renderDeleteAction.pending}
+                          onClick={() => setConfirmDeleteRenderId(selectedRenderDetail.id)}
+                        >
+                          刪除此 render
+                        </button>
+                      ))}
                   </ActionRow>
                   <pre className="code-block">{prettyJson(selectedRenderDetail)}</pre>
                 </>

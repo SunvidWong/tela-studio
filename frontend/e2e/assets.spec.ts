@@ -503,4 +503,124 @@ test.describe('資產庫（Live）', () => {
     await charactersError.getByRole('button', { name: '重新整理' }).click();
     await expect(page.locator('tr', { hasText: 'char_e2e_ollie' })).toBeVisible();
   });
+
+  test('character similarity shows advisory/reliability and sends mode/include_details', async ({ page, api }) => {
+    await gotoRoute(page, 'assets');
+    await page.getByRole('tab', { name: /角色卡（\/library\/characters）/ }).click();
+    const panel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: '角色卡（GET/POST/PATCH/DELETE /library/characters）' }),
+    });
+    const row = panel.locator('tr', { hasText: 'char_e2e_ollie' });
+    await expect(row.getByRole('button', { name: '找相似' })).toBeVisible();
+    await row.getByRole('button', { name: '找相似' }).click();
+
+    await expect(
+      page.getByText(/角色相似度 Ollie：backend local，reliability low，advisory=true/),
+    ).toBeVisible();
+    const simBox = panel.locator('.result-box', {
+      hasText: '角色相似度（POST /library/characters/char_e2e_ollie/similarity）',
+    });
+    await expect(simBox).toContainText('reliability：low');
+    await expect(simBox).toContainText('advisory=true');
+    await expect(simBox).toContainText('semantic=false');
+    await expect(simBox).toContainText('local_feature_hash / v1');
+    await expect(simBox).toContainText('duplicate 0.8 · related 0.65');
+    await expect(simBox).toContainText('advisory／reliability=low');
+    await expect(simBox).toContainText('advisory_same_character_suspected');
+    await expect(simBox).toContainText('Pinch');
+    await expect(simBox).toContainText('0.91');
+    const first = api.requests.find(
+      (r) =>
+        r.method === 'POST' &&
+        r.path === '/library/characters/char_e2e_ollie/similarity',
+    );
+    expect(first).toBeTruthy();
+    expect(first!.body).toEqual({ mode: 'auto', include_details: true });
+    expect(first!.headers.authorization).toBe('Bearer tela_e2e_admin_token');
+
+    await panel.getByLabel('相似度 mode').selectOption('text');
+    await row.getByRole('button', { name: '找相似' }).click();
+    await expect
+      .poll(
+        () =>
+          api.requests.filter(
+            (r) =>
+              r.method === 'POST' &&
+              r.path === '/library/characters/char_e2e_ollie/similarity',
+          ).length,
+      )
+      .toBeGreaterThan(1);
+    const all = api.requests.filter(
+      (r) =>
+        r.method === 'POST' &&
+        r.path === '/library/characters/char_e2e_ollie/similarity',
+    );
+    expect(all[all.length - 1].body).toEqual({ mode: 'text', include_details: true });
+    await simBox.getByRole('button', { name: '關閉' }).click();
+    await expect(simBox).toHaveCount(0);
+  });
+
+  test('non-producer hides character similarity button and explains scope', async ({ page, api }) => {
+    api.principal = {
+      agent: 'reader',
+      scopes: ['read'],
+      admin: false,
+      series_restricted: false,
+    };
+    await gotoRoute(page, 'assets');
+    await page.getByRole('tab', { name: /角色卡（\/library\/characters）/ }).click();
+    const panel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: '角色卡（GET/POST/PATCH/DELETE /library/characters）' }),
+    });
+    await expect(panel.locator('tr', { hasText: 'char_e2e_ollie' })).toBeVisible();
+    await expect(panel.getByRole('button', { name: '找相似' })).toHaveCount(0);
+    await expect(panel).toContainText('需要 produce 或 admin scope');
+    expect(
+      api.requests.some((r) => r.path.includes('/similarity')),
+    ).toBe(false);
+  });
+
+  test('admin deletes artifacts with confirmation and shows artifact_in_use guard details', async ({ page, api }) => {
+    await gotoRoute(page, 'assets');
+    await page.getByRole('tab', { name: /剪輯產物 artifacts/ }).click();
+    const panel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: '剪輯產物（GET /episodes/EP07/artifacts）' }),
+    });
+    const row = panel.locator('tr', { hasText: 'art_ep07_srt' });
+    await expect(row.getByRole('button', { name: '刪除' })).toBeVisible();
+
+    api.failNext('DELETE', '/artifacts/art_ep07_srt', 409, {
+      code: 'artifact_in_use',
+      message: 'artifact_in_use',
+      details: {
+        artifact_id: 'art_ep07_srt',
+        references: [
+          { type: 'delivery_receipt', id: 'del_e2e_1', episode_id: 'EP07', cut_id: 'cut_ep07_v1' },
+        ],
+        hint: 'referenced by delivery receipt; pass cascade=true or admin force=true',
+      },
+    });
+    await row.getByRole('button', { name: '刪除' }).click();
+    await row.getByRole('button', { name: '確認刪除' }).click();
+    const errorBlock = page.locator('.live-error', { hasText: '刪除 artifact 失敗' });
+    await expect(errorBlock).toBeVisible();
+    await expect(errorBlock).toContainText('HTTP 409');
+    await expect(errorBlock).toContainText('artifact_in_use');
+    await expect(errorBlock).toContainText('delivery_receipt del_e2e_1');
+    await expect(errorBlock).toContainText('提示：referenced by delivery receipt');
+    await expect(row).toBeVisible();
+
+    await row.getByRole('button', { name: 'force 刪除（admin）' }).click();
+    await expect(
+      page.getByText(/已刪除 artifact art_ep07_srt（reclaimed 512 B/),
+    ).toBeVisible();
+    const deletes = api.requests.filter(
+      (r) => r.method === 'DELETE' && r.path === '/artifacts/art_ep07_srt',
+    );
+    expect(deletes).toHaveLength(2);
+    expect(deletes[0].query).toEqual({});
+    expect(deletes[1].query.force).toBe('true');
+    await expect(panel.locator('tr', { hasText: 'art_ep07_srt' })).toHaveCount(0);
+    await expect(panel).toContainText('此集數尚無 artifacts');
+  });
 });

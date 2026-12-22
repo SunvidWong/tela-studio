@@ -10,10 +10,11 @@ import {
   type Column,
 } from '../../components/ui';
 import { ErrorBlock, LoadingBlock } from '../../components/LiveStates';
-import { JsonBlock, Kv } from '../../components/LiveHelpers';
+import { Details, JsonBlock, Kv } from '../../components/LiveHelpers';
 import { LibraryAssetPreview, LicenseBadge } from '../../components/LibraryAssetPreview';
 import { api } from '../../lib/api';
 import type {
+  CharacterSimilarityOut,
   LibraryAssetOut,
   LibraryCharacterOut,
   LibraryLicenseUpdateResult,
@@ -24,7 +25,7 @@ import type {
   LibrarySceneOut,
 } from '../../lib/backendTypes';
 import { formatBytes, formatTimestamp, parseCommaList } from '../../lib/format';
-import { useAction, useLiveResource } from '../../lib/useLive';
+import { useAction, useLiveResource, usePrincipal } from '../../lib/useLive';
 import { NoticeBar, useNotice } from '../../lib/useNotice';
 
 export const UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
@@ -74,11 +75,21 @@ function RefImagesNote() {
   );
 }
 
+function similarityTone(suggestion: string): 'ok' | 'warn' | 'danger' | 'neutral' {
+  if (suggestion.includes('same_character')) return 'danger';
+  if (suggestion.includes('related')) return 'warn';
+  if (suggestion === 'distinct') return 'ok';
+  return 'neutral';
+}
+
 /* ── 角色卡 ───────────────────────────────────────────────── */
 
 export function CharactersPanel() {
   const [notice, pushNotice] = useNotice();
   const action = useAction();
+  const simAction = useAction();
+  const principalState = usePrincipal();
+  const canSimilarity = principalState.isAdmin || principalState.hasScope('produce');
   const [statusFilter, setStatusFilter] = useState('');
   const [tagDraft, setTagDraft] = useState('');
   const [tagFilter, setTagFilter] = useState('');
@@ -110,6 +121,9 @@ export function CharactersPanel() {
 
   const [detail, setDetail] = useState<LibraryCharacterOut | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [simMode, setSimMode] = useState<'auto' | 'text' | 'image'>('auto');
+  const [simResult, setSimResult] = useState<CharacterSimilarityOut | null>(null);
+  const [simTargetId, setSimTargetId] = useState<string | null>(null);
 
   const resetForm = () => {
     setEditingId(null);
@@ -207,7 +221,24 @@ export function CharactersPanel() {
       pushNotice(`已刪除角色卡 ${row.name}（${result.already_deleted ? '已刪除過' : '軟刪除'}；${result.deleted_at ?? '—'}）`);
       setConfirmDeleteId(null);
       if (detail?.id === row.id) setDetail(null);
+      if (simTargetId === row.id) {
+        setSimResult(null);
+        setSimTargetId(null);
+      }
       res.reload();
+    }
+  };
+
+  const findSimilar = async (row: LibraryCharacterOut) => {
+    setSimTargetId(row.id);
+    const result = await simAction.run(() =>
+      api.characterSimilarity(row.id, { mode: simMode, include_details: true }),
+    );
+    if (result) {
+      setSimResult(result);
+      pushNotice(
+        `角色相似度 ${result.name}：backend ${result.backend}，reliability ${result.reliability}，advisory=${String(result.advisory)}，best_match ${result.best_match?.candidate.name ?? '—'}（${result.best_match?.score ?? '—'}）`,
+      );
     }
   };
 
@@ -258,6 +289,16 @@ export function CharactersPanel() {
           <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void openDetail(row)}>
             詳情
           </button>
+          {canSimilarity && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={simAction.pending}
+              onClick={() => void findSimilar(row)}
+            >
+              找相似
+            </button>
+          )}
           <button type="button" className="btn btn-sm" disabled={busy} onClick={() => beginEdit(row)}>
             編輯
           </button>
@@ -288,7 +329,7 @@ export function CharactersPanel() {
       <NoticeBar notice={notice} />
       <Panel
         title="角色卡（GET/POST/PATCH/DELETE /library/characters）"
-        subtitle="GET 列表（status／tag 篩選）、POST 建立、GET/PATCH/DELETE /library/characters/{id}；PATCH 帶 expected_version（409 stale_version／name_conflict），422 驗證錯誤顯示；需要 produce 或 admin scope 寫入、read 讀取。"
+        subtitle="GET 列表（status／tag 篩選）、POST 建立、GET/PATCH/DELETE /library/characters/{id}；PATCH 帶 expected_version（409 stale_version／name_conflict），422 驗證錯誤顯示；「找相似」呼叫 POST /library/characters/{id}/similarity（produce／admin；顯示 advisory／reliability）；需要 produce 或 admin scope 寫入、read 讀取。"
         padded={false}
         actions={
           <>
@@ -327,6 +368,18 @@ export function CharactersPanel() {
             <button type="button" className="btn btn-sm btn-primary" onClick={beginCreate}>
               ＋ 新增角色卡
             </button>
+            <label className="live-form-field">
+              <span>相似度 mode</span>
+              <select
+                className="input live-inline-input"
+                value={simMode}
+                onChange={(event) => setSimMode(event.target.value as 'auto' | 'text' | 'image')}
+              >
+                <option value="auto">auto</option>
+                <option value="text">text</option>
+                <option value="image">image</option>
+              </select>
+            </label>
           </>
         }
       >
@@ -403,7 +456,16 @@ export function CharactersPanel() {
         )}
 
         {action.error && <ErrorBlock error={action.error} title="角色卡操作失敗" />}
+        {simAction.error && <ErrorBlock error={simAction.error} title="角色相似度分析失敗" />}
+        {!canSimilarity && principalState.principal && (
+          <div className="panel-body">
+            <InfoNote tone="info">
+              「找相似」（POST /library/characters/&#123;id&#125;/similarity）需要 produce 或 admin scope；目前 token 隱藏按鈕（後端仍會 403 兜底）。
+            </InfoNote>
+          </div>
+        )}
         {busy && <LoadingBlock label="後端處理中…" />}
+        {simAction.pending && <LoadingBlock label="角色相似度分析中…" />}
         {res.loading && !res.data && (
           <div className="panel-body">
             <LoadingBlock label="讀取角色卡中…" />
@@ -420,6 +482,118 @@ export function CharactersPanel() {
         {rows.length > 0 && <Table columns={columns} rows={rows} rowKey={(row) => row.id} dense />}
         <div className="panel-body">
           <RefImagesNote />
+          {simResult && (
+            <div className="result-box">
+              <div className="inline-tags">
+                <Badge tone="info">
+                  角色相似度（POST /library/characters/{simResult.character_id}/similarity）
+                </Badge>
+                <Badge tone={simResult.reliability === 'high' ? 'ok' : 'warn'}>
+                  reliability：{simResult.reliability}
+                </Badge>
+                <Badge tone={simResult.advisory ? 'warn' : 'ok'}>advisory={String(simResult.advisory)}</Badge>
+                <Badge tone={simResult.semantic ? 'ok' : 'muted'}>semantic={String(simResult.semantic)}</Badge>
+                <button type="button" className="btn btn-sm" onClick={() => setSimResult(null)}>
+                  關閉
+                </button>
+              </div>
+              {simResult.advisory && (
+                <InfoNote tone="warn">
+                  advisory／reliability=low：此結果來自 {simResult.backend} 後端（{simResult.provider}/{simResult.model} {simResult.model_version}），
+                  不是學習型語意判定，suggestion 以 advisory_ 前綴標示，僅供人工參考。
+                </InfoNote>
+              )}
+              <div className="kv-grid">
+                <Kv k="角色" v={`${simResult.name}（${simResult.character_id}）`} mono />
+                <Kv k="backend / provider" v={`${simResult.backend} / ${simResult.provider}`} mono />
+                <Kv k="model / version" v={`${simResult.model} / ${simResult.model_version}`} mono />
+                <Kv k="mode" v={simResult.mode} mono />
+                <Kv k="thresholds" v={`duplicate ${simResult.thresholds.duplicate} · related ${simResult.thresholds.related}`} mono />
+                <Kv k="compared_count / truncated" v={`${simResult.compared_count} / ${String(simResult.truncated)}`} mono />
+                <Kv k="reference_images_considered" v={String(simResult.reference_images_considered)} mono />
+                <Kv k="missing_reference_images" v={simResult.missing_reference_images.join('、') || '—'} mono />
+                <Kv k="computed_at" v={formatTimestamp(simResult.computed_at)} mono />
+              </div>
+              {simResult.best_match && (
+                <div className="cell-sub">
+                  best_match：{simResult.best_match.candidate.name}（{simResult.best_match.candidate.id}）score {simResult.best_match.score} →{' '}
+                  <Badge tone={similarityTone(simResult.best_match.suggestion)}>{simResult.best_match.suggestion}</Badge>
+                </div>
+              )}
+              {simResult.suggestions.length > 0 && (
+                <>
+                  <div className="cell-strong" style={{ marginTop: 8 }}>suggestions</div>
+                  <ul className="plain-list">
+                    {simResult.suggestions.map((item) => (
+                      <li key={item.character_id}>
+                        <span className="mono">{item.character_id}</span> {item.name} · score {item.score} ·{' '}
+                        <Badge tone={similarityTone(item.suggestion)}>{item.suggestion}</Badge>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              {simResult.comparisons.length > 0 && (
+                <Table
+                  columns={[
+                    {
+                      key: 'candidate',
+                      header: 'candidate',
+                      render: (item) => (
+                        <div>
+                          <div className="cell-strong">{item.candidate.name}</div>
+                          <div className="cell-sub mono small">
+                            {item.candidate.id} · {item.candidate.role ?? '—'} · refs {item.candidate.reference_image_count}
+                          </div>
+                        </div>
+                      ),
+                    },
+                    {
+                      key: 'score',
+                      header: 'score',
+                      render: (item) => <span className="mono">{item.score}</span>,
+                    },
+                    {
+                      key: 'suggestion',
+                      header: 'suggestion',
+                      render: (item) => (
+                        <div className="inline-tags">
+                          <Badge tone={similarityTone(item.suggestion)}>{item.suggestion}</Badge>
+                          {item.within_threshold && <Badge tone="danger">within_threshold</Badge>}
+                          {item.advisory && <Badge tone="warn">advisory</Badge>}
+                        </div>
+                      ),
+                    },
+                    {
+                      key: 'details',
+                      header: 'components / details',
+                      render: (item) =>
+                        item.components || item.details ? (
+                          <Details summary="details">
+                            <JsonBlock value={{ components: item.components, details: item.details }} maxHeight={160} />
+                          </Details>
+                        ) : (
+                          <span className="muted">—</span>
+                        ),
+                    },
+                  ]}
+                  rows={simResult.comparisons}
+                  rowKey={(item) => item.candidate.id}
+                  dense
+                />
+              )}
+              {simResult.notes && simResult.notes.length > 0 && (
+                <ul className="plain-list">
+                  {simResult.notes.map((note) => (
+                    <li key={note} className="cell-sub">{note}</li>
+                  ))}
+                </ul>
+              )}
+              <Details summary="相似度 JSON">
+                <JsonBlock value={simResult} maxHeight={240} />
+              </Details>
+            </div>
+          )}
           {detail && (
             <div className="result-box">
               <div className="inline-tags">

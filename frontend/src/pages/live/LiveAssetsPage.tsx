@@ -22,7 +22,7 @@ import { formatTimestamp, truncateText } from '../../lib/format';
 import type { PageProps } from '../../lib/nav';
 import { getSelectedEpisodeId, setSelectedEpisodeId } from '../../lib/selection';
 import { pickEpisodeId, useEpisodeOptions } from '../../lib/useEpisodes';
-import { useAction, useLiveResource } from '../../lib/useLive';
+import { useAction, useLiveResource, usePrincipal } from '../../lib/useLive';
 import { NoticeBar, useNotice } from '../../lib/useNotice';
 import { CharactersPanel, LibraryAssetsPanel, ModelsRegistryPanel, ScenesPanel } from './LibraryPanels';
 
@@ -33,6 +33,10 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
   const [episodeId, setEpisodeId] = useState<string | null>(() => getSelectedEpisodeId());
   const [notice, pushNotice] = useNotice();
   const action = useAction();
+  const artifactDeleteAction = useAction();
+  const principalState = usePrincipal();
+  const isAdmin = principalState.isAdmin;
+  const canDeleteArtifact = principalState.hasScope('produce');
   const [lastOp, setLastOp] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>('assets');
 
@@ -80,6 +84,7 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
 
   const [artifactPreview, setArtifactPreview] = useState<{ id: string; text: string } | null>(null);
   const [artifactMeta, setArtifactMeta] = useState<ArtifactOut | null>(null);
+  const [confirmDeleteArtifactId, setConfirmDeleteArtifactId] = useState<string | null>(null);
 
   const previewArtifact = async (artifact: ArtifactOut) => {
     if (!episodeId) return;
@@ -101,6 +106,22 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
     if (result) {
       setArtifactMeta(result);
       setLastOp(`GET /episodes/${episodeId}/artifacts/${artifact.id}`);
+    }
+  };
+
+  const deleteArtifact = async (
+    artifact: ArtifactOut,
+    options: { cascade?: boolean; force?: boolean } = {},
+  ) => {
+    const result = await artifactDeleteAction.run(() => api.deleteArtifact(artifact.id, options));
+    if (result) {
+      pushNotice(
+        `已刪除 artifact ${result.id}（reclaimed ${result.reclaimed_bytes} B；file_deleted=${String(result.file_deleted)}；already_deleted=${String(result.already_deleted)}；cascade ${result.cascaded.length} 筆${result.forced ? '；forced' : ''}）`,
+      );
+      setConfirmDeleteArtifactId(null);
+      if (artifactPreview?.id === result.id) setArtifactPreview(null);
+      if (artifactMeta?.id === result.id) setArtifactMeta(null);
+      artifactsRes.reload();
     }
   };
 
@@ -235,6 +256,49 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
           >
             URL
           </button>
+          {canDeleteArtifact &&
+            (confirmDeleteArtifactId === artifact.id ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  disabled={artifactDeleteAction.pending}
+                  onClick={() => void deleteArtifact(artifact)}
+                >
+                  確認刪除
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={artifactDeleteAction.pending}
+                  onClick={() => void deleteArtifact(artifact, { cascade: true })}
+                >
+                  cascade 刪除
+                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={artifactDeleteAction.pending}
+                    onClick={() => void deleteArtifact(artifact, { force: true })}
+                  >
+                    force 刪除（admin）
+                  </button>
+                )}
+                <button type="button" className="btn btn-sm" onClick={() => setConfirmDeleteArtifactId(null)}>
+                  取消
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={artifactDeleteAction.pending}
+                onClick={() => setConfirmDeleteArtifactId(artifact.id)}
+              >
+                刪除
+              </button>
+            ))}
         </div>
       ),
     },
@@ -619,6 +683,25 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
               <LoadingBlock label="讀取 artifacts 中…" />
             </div>
           )}
+          {artifactDeleteAction.error && (
+            <div className="panel-body">
+              <ErrorBlock error={artifactDeleteAction.error} title="刪除 artifact 失敗" />
+            </div>
+          )}
+          {principalState.permissionUnknown && (
+            <div className="panel-body">
+              <InfoNote tone="warn">
+                無法讀取 GET /system/principal（HTTP 403）：權限未知；刪除按鈕依「可能具備 produce／admin」顯示，實際由後端 scope 強制（force 仍僅 admin）。
+              </InfoNote>
+            </div>
+          )}
+          {!canDeleteArtifact && principalState.principal && (
+            <div className="panel-body">
+              <InfoNote tone="info">
+                刪除（DELETE /artifacts/&#123;id&#125;）需要 produce 或 admin scope（cascade 同；force 僅 admin）；目前 token 未具備，按鈕隱藏（後端仍會 403 兜底）。
+              </InfoNote>
+            </div>
+          )}
           {artifactsRes.error && (
             <div className="panel-body">
               <ErrorBlock error={artifactsRes.error} onRetry={artifactsRes.reload} title="讀取 artifacts 失敗" />
@@ -665,7 +748,7 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
               </div>
             )}
             <InfoNote tone="info">
-              後端目前沒有「上傳資產」或「刪除 artifact」端點；artifacts 由後期流程建立，刪除列 admin／P1。
+              artifacts 由後期流程建立；刪除（DELETE /artifacts/&#123;id&#125;）需 produce／admin（cascade 同；force 僅 admin）並需二次確認，被 receipt／webhook outbox／review evidence／其他 active artifact／進行中工作參照時回 409 artifact_in_use（顯示 references／active_jobs），admin 可用 cascade／force（active job 一律阻擋）。上傳請用「Library 上傳與資產庫」分頁（POST /library/uploads）。
             </InfoNote>
           </div>
         </Panel>

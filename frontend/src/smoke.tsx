@@ -1305,6 +1305,131 @@ export async function runSmoke(): Promise<{
     'W4 library/voice/skill/ops HttpTelaApi fake fetch OK (characters/assets pagination/library blob Authorization/upload base64/purge query/license/voice PATCH+consent/skill PATCH/disk+c-scan+backups+gpu leases+gpu metrics; 0 real HTTP)',
   );
 
+  // tela-ui2：新增 MockTelaApi 端點（不發 HTTP）
+  const realFetchForTelaUi2 = globalThis.fetch;
+  let telaUi2FetchCalled = false;
+  globalThis.fetch = ((..._args: Parameters<typeof fetch>) => {
+    void _args;
+    telaUi2FetchCalled = true;
+    return Promise.reject(new Error('unexpected fetch during tela-ui2 mock smoke'));
+  }) as typeof fetch;
+  try {
+    const webhooks = await api.listWebhooks();
+    check(webhooks.count >= 1 && Array.isArray(webhooks.items), 'mock webhooks list');
+    const createdWebhook = await api.createWebhook({
+      name: 'smoke webhook',
+      url: 'http://127.0.0.1:9911/hook',
+      events: ['episode.delivered', 'report.daily'],
+    });
+    check(
+      createdWebhook.id.startsWith('wh_') &&
+        Boolean(createdWebhook.secret?.startsWith('whsec_')) &&
+        createdWebhook.secret_returned_once === true,
+      'mock webhook create returns one-time secret',
+    );
+    const testedWebhook = await api.testWebhook(createdWebhook.id);
+    check(testedWebhook.webhook.delivered !== false && Boolean(testedWebhook.delivery_id), 'mock webhook test');
+    const deliveries = await api.listWebhookDeliveries(createdWebhook.id);
+    check(deliveries.count >= 1 && deliveries.items.length === deliveries.count, 'mock webhook deliveries');
+    const rotated = await api.updateWebhook(createdWebhook.id, { enabled: false, rotate_secret: true });
+    check(Boolean(rotated.secret) && rotated.enabled === false, 'mock webhook rotate/update');
+    const deletedWebhook = await api.deleteWebhook(createdWebhook.id);
+    check(deletedWebhook.deleted === true, 'mock webhook delete');
+
+    const report = await api.getDailyReport({ day: '2026-12-19' });
+    check(report.day === '2026-12-19' && report.snapshot.is_current_day === true, 'mock daily report GET');
+    const generatedReport = await api.generateDailyReport({ day: '2026-12-19', push: true });
+    check(
+      generatedReport.stored === true && generatedReport.revision >= 1 && generatedReport.webhook !== null,
+      'mock daily report generate+push',
+    );
+
+    const acquired = await api.acquireGpuLease({
+      job_type: 'render',
+      target: 'EP07-01',
+      vram_mb: 8192,
+      mode: 'shared',
+      preemptible: true,
+      ttl_sec: 60,
+    });
+    check(Boolean(acquired.id?.startsWith('gl_')) && acquired.owner === 'mock-admin', 'mock gpu lease acquire');
+    const released = await api.releaseGpuLease(acquired.id as string);
+    check(released.released === true && released.state === 'released', 'mock gpu lease release');
+
+    const blindSession = await api.createBlindReview({
+      title: 'smoke blind review',
+      pairs: [
+        { prompt: 'pair 1', base_image: 'blind/base_1.png', candidate_image: 'blind/cand_1.png' },
+        { prompt: 'pair 2', base_image: 'blind/base_2.png', candidate_image: 'blind/cand_2.png' },
+      ],
+    });
+    check(blindSession.item_count === 2 && blindSession.items.length === 2, 'mock blind review create');
+    const nextItem = await api.nextBlindReviewItem(blindSession.id);
+    check(nextItem.done === false && Boolean(nextItem.item?.a_url), 'mock blind review next');
+    const blindImage = await api.fetchBlindReviewImage(nextItem.item!.a_url);
+    check(blindImage.blob.size > 0 && blindImage.contentType === 'image/svg+xml', 'mock blind review image blob');
+    const vote = await api.submitBlindReviewVote(blindSession.id, {
+      item_id: nextItem.item!.id,
+      vote: 'a',
+    });
+    check(vote.recorded === true && vote.progress.answered === 1, 'mock blind review vote');
+    const aggregate = await api.aggregateBlindReview(blindSession.id);
+    check(aggregate.items_total === 2 && aggregate.conclusion !== undefined, 'mock blind review aggregate');
+    const closed = await api.closeBlindReview(blindSession.id);
+    check(closed.closed === true && closed.status === 'closed', 'mock blind review close');
+
+    const similarity = await api.characterSimilarity('char_mock_ollie', { mode: 'auto', include_details: true });
+    check(
+      similarity.advisory === true && similarity.reliability === 'low' && similarity.comparisons.length >= 1,
+      'mock character similarity advisory/reliability',
+    );
+    const deletedArtifact = await api.deleteArtifact('art_mock_smoke', { force: true });
+    check(deletedArtifact.deleted === true && deletedArtifact.forced === true, 'mock artifact delete');
+    const deletedRender = await api.deleteRender('r_mock_smoke', { force: true });
+    check(deletedRender.deleted === true && deletedRender.forced === true, 'mock render delete');
+  } finally {
+    globalThis.fetch = realFetchForTelaUi2;
+  }
+  check(!telaUi2FetchCalled, 'tela-ui2 mock checks must not call fetch');
+  checks.push(
+    'tela-ui2 MockTelaApi OK (webhooks CRUD/test/deliveries/rotate/secret-once, daily report GET/generate+push, gpu lease acquire/release, blind review create/next/image/vote/aggregate/close, character similarity, artifact/render delete; 0 real HTTP)',
+  );
+  {
+    const realFetchForBlindPath = globalThis.fetch;
+    let blindPathFetchCalled = false;
+    globalThis.fetch = ((..._args: Parameters<typeof fetch>) => {
+      void _args;
+      blindPathFetchCalled = true;
+      return Promise.reject(new Error('unexpected fetch for rejected blind image path'));
+    }) as typeof fetch;
+    try {
+      let rejected = false;
+      try {
+        await new HttpTelaApi('http://127.0.0.1:8000/api/v1', 500).fetchBlindReviewImage(
+          'https://evil.example/api/v1/training/blind-reviews/s/items/i/image/a',
+        );
+      } catch (err) {
+        rejected =
+          err instanceof ApiError && err.status === 422 && err.code === 'invalid_image_path';
+      }
+      check(rejected, 'HttpTelaApi fetchBlindReviewImage rejects absolute URLs');
+      let rejectedOther = false;
+      try {
+        await new HttpTelaApi('http://127.0.0.1:8000/api/v1', 500).fetchBlindReviewImage(
+          '/api/v1/renders/r_1/content',
+        );
+      } catch (err) {
+        rejectedOther =
+          err instanceof ApiError && err.status === 422 && err.code === 'invalid_image_path';
+      }
+      check(rejectedOther, 'HttpTelaApi fetchBlindReviewImage rejects non-blind-review paths');
+      check(!blindPathFetchCalled, 'rejected blind image paths must not call fetch');
+    } finally {
+      globalThis.fetch = realFetchForBlindPath;
+    }
+    checks.push('HttpTelaApi fetchBlindReviewImage accepts only relative blind-review image paths');
+  }
+
   const validPrompt = [
     'integrated_multimodal_description: 3dsrx, timeline 0.00s to 12.25s.',
     'overall_soundscape: clear dialogue.',
@@ -1373,6 +1498,24 @@ export async function runSmoke(): Promise<{
     invalidPathInfo.validation && invalidPathInfo.problems.some((line) => line.includes('path')),
     'describeApiError 422 invalid_path field/reason',
   );
+  const artifactInUseInfo = describeApiError(
+    new ApiError(409, 'artifact_in_use', 'artifact_in_use', {
+      details: {
+        references: [{ type: 'delivery_receipt', id: 'del_1', episode_id: 'EP07' }],
+        active_jobs: [{ type: 'production_job', id: 'prod_1', status: 'running' }],
+        hint: 'wait for job or pass force=true',
+      },
+    }),
+  );
+  check(
+    artifactInUseInfo.stale &&
+      artifactInUseInfo.hint.includes('cascade') &&
+      artifactInUseInfo.problems.some((line) => line.includes('delivery_receipt del_1')) &&
+      artifactInUseInfo.problems.some((line) => line.includes('進行中工作')),
+    'describeApiError 409 artifact_in_use references/active_jobs/hint',
+  );
+  const blindClosedInfo = describeApiError(new ApiError(409, 'blind_review_closed'));
+  check(blindClosedInfo.hint.includes('盲審'), 'describeApiError 409 blind_review_closed hint');
 
   const sseBlocks = parseSseText(
     'retry: 2000\n\nid: 5\ndata: {"cursor":5,"type":"job.queued","target":"job_1","payload":{}}\n\n',

@@ -177,4 +177,89 @@ test.describe('集數詳情（Live）', () => {
     await expect(statTile(page, '集數').locator('.stat-value')).toHaveText('EP07');
     await expect(page.locator('.live-error')).toHaveCount(0);
   });
+
+  test('admin deletes a render with confirmation, shows render_in_use guard and can force', async ({ page, api }) => {
+    await gotoRoute(page, 'episode');
+    const rendersPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: 'Renders（GET /shots/EP07-01/renders）' }),
+    });
+    const row = rendersPanel.locator('tr', { hasText: 'r_ep07_01' });
+    await expect(row.getByRole('button', { name: '刪除' })).toBeVisible();
+
+    api.failNext('DELETE', '/renders/r_ep07_01', 409, {
+      code: 'render_in_use',
+      message: 'render_in_use',
+      details: {
+        render_id: 'r_ep07_01',
+        references: [
+          { type: 'cut', id: 'cut_ep07_v1', episode_id: 'EP07', status: 'frozen', version: 1 },
+        ],
+        hint: 'render is referenced by cuts; an admin token can pass force=true',
+      },
+    });
+    await row.getByRole('button', { name: '刪除' }).click();
+    await expect(row.getByRole('button', { name: 'force 刪除（admin）' })).toBeVisible();
+    await row.getByRole('button', { name: '確認刪除' }).click();
+    const errorBlock = page.locator('.live-error', { hasText: '刪除 render 失敗' });
+    await expect(errorBlock).toBeVisible();
+    await expect(errorBlock).toContainText('HTTP 409');
+    await expect(errorBlock).toContainText('render_in_use');
+    await expect(errorBlock).toContainText('cut cut_ep07_v1');
+    await expect(errorBlock).toContainText('提示：render is referenced by cuts');
+    await expect(row).toBeVisible();
+
+    await row.getByRole('button', { name: 'force 刪除（admin）' }).click();
+    await expect(page.getByText(/已刪除 render r_ep07_01（reclaimed 1024 B/)).toBeVisible();
+    const deletes = api.requests.filter(
+      (r) => r.method === 'DELETE' && r.path === '/renders/r_ep07_01',
+    );
+    expect(deletes).toHaveLength(2);
+    expect(deletes[0].query).toEqual({});
+    expect(deletes[1].query.force).toBe('true');
+    await expect(rendersPanel.locator('tr', { hasText: 'r_ep07_01' })).toHaveCount(0);
+  });
+
+  test('read-only token hides render delete buttons and shows scope/guard note', async ({ page, api }) => {
+    api.principal = {
+      agent: 'reader',
+      scopes: ['read'],
+      admin: false,
+      series_restricted: false,
+    };
+    await gotoRoute(page, 'episode');
+    const rendersPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: 'Renders（GET /shots/EP07-01/renders）' }),
+    });
+    await expect(rendersPanel.locator('tr', { hasText: 'r_ep07_01' })).toBeVisible();
+    await expect(rendersPanel.getByRole('button', { name: '刪除' })).toHaveCount(0);
+    await expect(rendersPanel).toContainText('刪除 render（DELETE /renders/{id}）需要 produce 或 admin scope');
+    expect(
+      api.requests.some((r) => r.method === 'DELETE' && r.path.startsWith('/renders/')),
+    ).toBe(false);
+  });
+
+  test('producer deletes a render without force; force stays admin-only', async ({ page, api }) => {
+    api.principal = {
+      agent: 'producer',
+      scopes: ['read', 'produce'],
+      admin: false,
+      series_restricted: false,
+    };
+    await gotoRoute(page, 'episode');
+    const rendersPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: 'Renders（GET /shots/EP07-01/renders）' }),
+    });
+    const row = rendersPanel.locator('tr', { hasText: 'r_ep07_01' });
+    await row.getByRole('button', { name: '刪除' }).click();
+    await expect(row.getByRole('button', { name: '確認刪除' })).toBeVisible();
+    await expect(row.getByRole('button', { name: 'force 刪除（admin）' })).toHaveCount(0);
+    await row.getByRole('button', { name: '確認刪除' }).click();
+    await expect(page.getByText(/已刪除 render r_ep07_01（reclaimed 1024 B/)).toBeVisible();
+    const del = api.requests.find(
+      (r) => r.method === 'DELETE' && r.path === '/renders/r_ep07_01',
+    );
+    expect(del).toBeTruthy();
+    expect(del!.query).toEqual({});
+    await expect(rendersPanel.locator('tr', { hasText: 'r_ep07_01' })).toHaveCount(0);
+  });
 });

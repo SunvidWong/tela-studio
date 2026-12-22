@@ -241,4 +241,65 @@ test.describe('剪輯時間線（Live）', () => {
     await expect(player).toContainText('載入失敗');
     await expect(player.locator('[data-clip-player-error]')).toContainText('missing render file');
   });
+
+  test('admin deletes an episode artifact with confirmation', async ({ page, api }) => {
+    await gotoRoute(page, 'timeline');
+    const artifactsPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: 'Artifacts（GET /episodes/EP07/artifacts）' }),
+    });
+    const row = artifactsPanel.locator('tr', { hasText: 'art_ep07_srt' });
+    await expect(row.getByRole('button', { name: '刪除' })).toBeVisible();
+    await row.getByRole('button', { name: '刪除' }).click();
+    await row.getByRole('button', { name: '確認刪除' }).click();
+    await expect(page.getByText(/已刪除 artifact art_ep07_srt（reclaimed 512 B/)).toBeVisible();
+    const del = api.requests.find(
+      (r) => r.method === 'DELETE' && r.path === '/artifacts/art_ep07_srt',
+    );
+    expect(del).toBeTruthy();
+    expect(del!.query).toEqual({});
+    await expect(artifactsPanel.locator('tr', { hasText: 'art_ep07_srt' })).toHaveCount(0);
+    await expect(artifactsPanel).toContainText('尚無 artifacts');
+  });
+
+  test('non-admin hides artifact delete buttons', async ({ page, api }) => {
+    api.principal = {
+      agent: 'reader',
+      scopes: ['read'],
+      admin: false,
+      series_restricted: false,
+    };
+    await gotoRoute(page, 'timeline');
+    const artifactsPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: 'Artifacts（GET /episodes/EP07/artifacts）' }),
+    });
+    await expect(artifactsPanel.locator('tr', { hasText: 'art_ep07_srt' })).toBeVisible();
+    await expect(artifactsPanel.getByRole('button', { name: '刪除' })).toHaveCount(0);
+    await expect(artifactsPanel).toContainText('刪除（DELETE /artifacts/{id}）需要 produce 或 admin scope');
+  });
+
+  test('producer deletes an artifact but force stays admin-only', async ({ page, api }) => {
+    api.principal = {
+      agent: 'producer',
+      scopes: ['read', 'produce'],
+      admin: false,
+      series_restricted: false,
+    };
+    await gotoRoute(page, 'timeline');
+    const artifactsPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: 'Artifacts（GET /episodes/EP07/artifacts）' }),
+    });
+    const row = artifactsPanel.locator('tr', { hasText: 'art_ep07_srt' });
+    await row.getByRole('button', { name: '刪除' }).click();
+    await expect(row.getByRole('button', { name: '確認刪除' })).toBeVisible();
+    await expect(row.getByRole('button', { name: 'cascade 刪除' })).toBeVisible();
+    await expect(row.getByRole('button', { name: 'force 刪除（admin）' })).toHaveCount(0);
+    await row.getByRole('button', { name: '確認刪除' }).click();
+    await expect(page.getByText(/已刪除 artifact art_ep07_srt（reclaimed 512 B/)).toBeVisible();
+    const del = api.requests.find(
+      (r) => r.method === 'DELETE' && r.path === '/artifacts/art_ep07_srt',
+    );
+    expect(del).toBeTruthy();
+    expect(del!.query).toEqual({});
+    await expect(artifactsPanel.locator('tr', { hasText: 'art_ep07_srt' })).toHaveCount(0);
+  });
 });
