@@ -173,6 +173,72 @@ STATIC_RESOURCES: tuple[StaticResource, ...] = (
         description="LoRA/baked skill versions (GET /training/skills).",
         tool="list_skills",
     ),
+    StaticResource(
+        uri="tela://system/status",
+        name="system_status",
+        title="System/ops snapshot",
+        description=(
+            "Aggregate read-only snapshot (GET /system/status): service status, disk, GPU "
+            "metrics with per-process memory, C: scan history/alerts, backups and jobs with "
+            "recent renders/failures. May append one throttled GPU history sample."
+        ),
+        tool="get_system_status",
+    ),
+    StaticResource(
+        uri="tela://system/disk",
+        name="system_disk",
+        title="Disk usage",
+        description="Disk usage and low-space flag (GET /system/disk).",
+        tool="get_system_disk",
+    ),
+    StaticResource(
+        uri="tela://system/gpu",
+        name="system_gpu",
+        title="Live GPU metrics",
+        description=(
+            "Live nvidia-smi GPU utilization/memory/temperature plus per-process compute "
+            "app memory (GET /system/gpu). May append one throttled history sample (>=10s)."
+        ),
+        tool="get_system_gpu",
+    ),
+    StaticResource(
+        uri="tela://system/gpu/history",
+        name="system_gpu_history",
+        title="GPU metrics history",
+        description="Stored GPU metrics time series with per-GPU/per-process summary (GET /system/gpu/history).",
+        tool="get_gpu_history",
+    ),
+    StaticResource(
+        uri="tela://system/c-scan",
+        name="system_c_scan",
+        title="C: scan baseline summary",
+        description="Read-only C: zero-write scan baseline/allowlist summary (GET /system/c-scan).",
+        tool="get_c_scan_status",
+    ),
+    StaticResource(
+        uri="tela://system/c-scan/history",
+        name="system_c_scan_history",
+        title="C: scan history and alerts",
+        description=(
+            "Stored C: scan history entries with findings diff and alerts "
+            "(GET /system/c-scan/history); finding paths omitted by default."
+        ),
+        tool="list_c_scan_history",
+    ),
+    StaticResource(
+        uri="tela://system/backups",
+        name="system_backups",
+        title="Backup receipts",
+        description="Backup receipt summary under <data_root>/logs (GET /system/backups).",
+        tool="get_system_backups",
+    ),
+    StaticResource(
+        uri="tela://openapi/summary",
+        name="openapi_summary",
+        title="OpenAPI summary",
+        description="Path/operation counts, groups, tags and schema digest of the backend OpenAPI document (GET /system/openapi-summary).",
+        tool="get_openapi_summary",
+    ),
 )
 
 RESOURCE_TEMPLATES: tuple[ResourceTemplate, ...] = (

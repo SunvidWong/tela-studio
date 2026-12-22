@@ -43,6 +43,13 @@ def test_system_gpu_parses_nvidia_smi_csv(lib, monkeypatch):
 
     def fake_run(argv, **kwargs):
         calls.append((argv, kwargs))
+        if any("--query-compute-apps" in part for part in argv):
+            return FakeCompleted(
+                stdout=(
+                    "1234, python.exe, 2048\n"
+                    "4321, tela.exe, [N/A]\n"
+                )
+            )
         return FakeCompleted(
             stdout=(
                 "0, NVIDIA RTX 6000D, 12, 1234, 85651, 34\n"
@@ -79,8 +86,14 @@ def test_system_gpu_parses_nvidia_smi_csv(lib, monkeypatch):
     assert second["memory_total_mb"] == 6144.0
     assert second["memory_used_percent"] == 66.21
     assert second["temperature_c"] == 51.0
+    assert body["process_count"] == 2
+    assert body["processes_reason"] is None
+    assert body["processes"] == [
+        {"pid": 1234, "process_name": "python.exe", "used_memory_mb": 2048.0},
+        {"pid": 4321, "process_name": "tela.exe", "used_memory_mb": None},
+    ]
 
-    assert len(calls) == 1
+    assert len(calls) == 2
     argv, kwargs = calls[0]
     assert argv == [
         "/usr/bin/nvidia-smi",
@@ -91,6 +104,13 @@ def test_system_gpu_parses_nvidia_smi_csv(lib, monkeypatch):
     assert kwargs["capture_output"] is True
     assert kwargs["timeout"] == ops.DEFAULT_GPU_METRICS_TIMEOUT
     assert kwargs["check"] is False
+    process_argv, process_kwargs = calls[1]
+    assert process_argv == [
+        "/usr/bin/nvidia-smi",
+        "--query-compute-apps=pid,process_name,used_memory",
+        "--format=csv,noheader,nounits",
+    ]
+    assert process_kwargs["shell"] is False
 
 
 def test_system_gpu_env_override_and_timeout_override(lib, monkeypatch):
@@ -98,6 +118,8 @@ def test_system_gpu_env_override_and_timeout_override(lib, monkeypatch):
 
     def fake_run(argv, **kwargs):
         calls.append((argv, kwargs))
+        if any("--query-compute-apps" in part for part in argv):
+            return FakeCompleted(stdout="")
         return FakeCompleted(stdout="0, GPU, 5, 100, 1000, 40\n")
 
     monkeypatch.setenv("TELA_NVIDIA_SMI", r"D:\tools\nvidia-smi.exe")
@@ -116,7 +138,7 @@ def test_system_gpu_env_override_and_timeout_override(lib, monkeypatch):
         lib.client.get(BASE + "/system/gpu", headers=auth(lib, "reader"))
     finally:
         del lib.app.state.gpu_metrics_timeout
-    assert calls[1][1]["timeout"] == 2.5
+    assert calls[2][1]["timeout"] == 2.5
 
 
 def test_system_gpu_missing_binary_is_unknown_not_fabricated(lib, monkeypatch):
@@ -207,6 +229,8 @@ def test_system_gpu_ttl_cache_and_singleflight(lib, monkeypatch):
     def slow_run(argv, **kwargs):
         calls.append(argv)
         time.sleep(0.1)
+        if any("--query-compute-apps" in part for part in argv):
+            return FakeCompleted(stdout="")
         return FakeCompleted(stdout="0, GPU A, 1, 2, 4, 40\n")
 
     monkeypatch.setattr(ops.shutil, "which", _fake_which())
@@ -229,18 +253,21 @@ def test_system_gpu_ttl_cache_and_singleflight(lib, monkeypatch):
         thread.join()
     elapsed = time.monotonic() - started
     assert not errors
-    assert len(calls) == 1
+    gpu_calls = [argv for argv in calls if any("--query-gpu" in part for part in argv)]
+    assert len(gpu_calls) == 1
+    assert len(calls) == 2
     assert len(results) == 4
     assert all(item["status"] == "available" for item in results)
     assert results[0] is not results[1]
     assert elapsed < 1.0
     sequential = ops.gpu_metrics()
     assert sequential["gpus"][0]["name"] == "GPU A"
-    assert len(calls) == 1
+    assert len(calls) == 2
 
     monkeypatch.setenv("TELA_GPU_METRICS_TTL", "0")
     ops.gpu_metrics()
-    assert len(calls) == 2
+    gpu_calls = [argv for argv in calls if any("--query-gpu" in part for part in argv)]
+    assert len(gpu_calls) == 2
 
 
 def test_system_gpu_scopes(lib):

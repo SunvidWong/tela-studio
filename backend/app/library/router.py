@@ -679,6 +679,24 @@ def system_c_scan(request: Request, user: OpsReader):
     return ops.c_scan_status(_data_root(request))
 
 
+@router.get("/system/c-scan/history")
+def system_c_scan_history(
+    request: Request,
+    user: OpsReader,
+    limit: int = Query(default=20, ge=1, le=100),
+    include_findings: bool = Query(default=False),
+    alerts_only: bool = Query(default=False),
+):
+    """Stored C: scan history entries with latest diff and alerts."""
+
+    return ops.c_scan_history(
+        _data_root(request),
+        limit=limit,
+        include_findings=include_findings,
+        alerts_only=alerts_only,
+    )
+
+
 @router.get("/system/backups")
 def system_backups(request: Request, user: OpsReader):
     return ops.backups_status(_data_root(request))
@@ -686,7 +704,49 @@ def system_backups(request: Request, user: OpsReader):
 
 @router.get("/system/gpu")
 def system_gpu(request: Request, user: OpsReader):
-    return ops.gpu_metrics(state=request.app.state)
+    return ops.gpu_metrics(state=request.app.state, data_root=_data_root(request))
+
+
+@router.get("/system/gpu/history")
+def system_gpu_history(
+    request: Request,
+    user: OpsReader,
+    hours: float | None = Query(default=None, ge=0.05, le=720),
+    limit: int = Query(default=200, ge=1, le=5000),
+    gpu_index: int | None = Query(default=None, ge=0, le=64),
+):
+    """Stored GPU metric time series (bounded retention window)."""
+
+    return ops.gpu_history(
+        _data_root(request), hours=hours, limit=limit, gpu_index=gpu_index
+    )
+
+
+@router.get("/system/openapi-summary")
+def system_openapi_summary(request: Request, user: OpsReader):
+    """Read-only summary of the backend OpenAPI document."""
+
+    return ops.openapi_summary(request.app.openapi())
+
+
+@router.get("/system/status")
+def system_status(
+    request: Request,
+    user: OpsReader,
+    recent_limit: int = Query(default=5, ge=0, le=50),
+):
+    """Aggregate read-only system/ops snapshot (disk, GPU, scans, backups, jobs)."""
+
+    # Collect disk/GPU/scan/backup sections before opening SQLite: GPU probing
+    # may spawn nvidia-smi (up to two timeouts) and must not hold a DB handle.
+    snapshot = ops.system_status(_data_root(request), state=request.app.state)
+    with request.app.state.db.connect() as db:
+        snapshot["jobs"] = ops.system_jobs_summary(
+            db,
+            series_scope=user.series,
+            recent_limit=recent_limit,
+        )
+    return snapshot
 
 
 @router.get("/system/principal")

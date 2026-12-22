@@ -1549,3 +1549,93 @@ add(
     ],
     idempotency="required",
 )
+
+# ============================================================================
+# System status / observability (read-only, scope read|admin)
+# ============================================================================
+
+add(
+    "get_system_status",
+    "GET",
+    "/system/status",
+    "Aggregate read-only system snapshot: service status, disk, live GPU metrics with "
+    "per-process memory and history summary, C: scan baseline/history/alerts, backups, and "
+    "the job queue with recent renders and recent failures. A successful GPU probe may also "
+    "append one throttled sample to the local GPU metrics history file.",
+    [
+        Q(
+            "recent_limit",
+            "How many recent renders/failures to include (0-50, default 5).",
+            kind="integer",
+            minimum=0,
+            maximum=50,
+        ),
+    ],
+)
+
+add(
+    "get_system_disk",
+    "GET",
+    "/system/disk",
+    "Read-only disk usage for the data root with the low-space threshold flag.",
+)
+
+add(
+    "get_system_gpu",
+    "GET",
+    "/system/gpu",
+    "Read-only live GPU utilization/memory/temperature (nvidia-smi) with per-process "
+    "compute-app memory; returns status=unknown instead of fabricating readings. A successful "
+    "probe may append one throttled sample (default >=10s apart) to the local GPU metrics "
+    "history file.",
+)
+
+add(
+    "get_gpu_history",
+    "GET",
+    "/system/gpu/history",
+    "Read the stored GPU metrics time series (bounded retention window) with per-GPU and "
+    "per-process summaries.",
+    [
+        Q("hours", "Window in hours (0.05-720, default retention window).", kind="number", minimum=0.05, maximum=720),
+        Q("limit", "Most recent N samples to return (1-5000, default 200).", kind="integer", minimum=1, maximum=5000),
+        Q("gpu_index", "Only include samples for this GPU index (0-64).", kind="integer", minimum=0, maximum=64),
+    ],
+)
+
+add(
+    "get_c_scan_status",
+    "GET",
+    "/system/c-scan",
+    "Read-only C: zero-write scan baseline/allowlist summary (never executes a scan).",
+)
+
+add(
+    "list_c_scan_history",
+    "GET",
+    "/system/c-scan/history",
+    "Stored C: scan history entries (newest first) with findings diff vs the previous scan "
+    "and alert evaluation (threshold / new findings / scan failure / missing finding count). "
+    "By default (include_findings=false) finding paths are omitted from findings, diff lists "
+    "and alert samples; counts and diffs are still returned.",
+    [
+        Q("limit", "Entries to return (1-100, default 20).", kind="integer", minimum=1, maximum=100),
+        Q("include_findings", "Include the stored findings list in each entry.", kind="boolean"),
+        Q("alerts_only", "Only return entries that triggered an alert.", kind="boolean"),
+    ],
+)
+
+add(
+    "get_system_backups",
+    "GET",
+    "/system/backups",
+    "Read-only summary of backup receipts found under <data_root>/logs.",
+)
+
+add(
+    "get_openapi_summary",
+    "GET",
+    "/system/openapi-summary",
+    "Summary of the backend OpenAPI document: path/operation counts, groups, tags, schema "
+    "count, security schemes and a stable schema digest.",
+)

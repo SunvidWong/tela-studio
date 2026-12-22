@@ -233,12 +233,12 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 | 審核中心部分區塊 | contact sheet 圖片檔（只顯示 `contact_sheet_url` 文字連結）、Q0／Q1／Q1a／Q2 checklist 模板無後端欄位（顯示 evidence 與 VLM checks）、無鍵盤快捷鍵（mock 頁保留） |
 | 提示詞工坊部分區塊 | 手動 release lease 端點、prompt.rewrite 自動改寫、prompt_task 版本歷程（後端僅保留目前列與 request_id），lease 依 expires_at 自動釋放 |
 | 生成任務部分區塊 | 任務 retry／parked 解除／孤兒檔對帳／排程暫停恢復端點（目前只支援 cancel 與 priority PATCH；失敗或 cancelled 可重新提交 render／retake） |
-| Agent 與 API 部分區塊 | MCP server 狀態查詢端點與 OpenAPI 摘要 API（目前 MCP 以獨立程序啟動，非 FastAPI 路由）；MCP 工具清單與設定片段為靜態說明；`GET/POST/revoke/DELETE /api-keys`、`GET /agents/connections`、`GET /audit/events`、`GET /approvals`＋approve／reject、SSE、API token 面板已 live |
+| Agent 與 API 部分區塊 | MCP 系統狀態查詢工具與 OpenAPI 摘要 API 已由後端 `tela-misc-api` 提供（MCP：`get_system_status` 等 8 個唯讀工具＋`tela://system/*` resources；REST：`GET /system/status`、`GET /system/openapi-summary`、`GET /system/gpu/history`、`GET /system/c-scan/history`；MCP 仍以獨立程序啟動，非 FastAPI 路由）；本頁 MCP 工具清單與設定片段仍為靜態說明、未加新端點面板；`GET/POST/revoke/DELETE /api-keys`、`GET /agents/connections`、`GET /audit/events`、`GET /approvals`＋approve／reject、SSE、API token 面板已 live |
 | 模型與路由部分區塊 | `POST /providers` 新增供應商、金鑰遮罩管理、外送白名單矩陣、預算上限調整／預扣對帳端點（live 只讀 `GET /usage` 與路由 PATCH／POST） |
 
 ### W4 仍為 mock／缺後端清單（live 模式明確標示，不偽造）
 
-- **仍 mock／缺後端**：MCP server 狀態查詢端點與 OpenAPI 摘要 API（MCP 為獨立程序，非 FastAPI 路由）、多語言翻譯配音與時間重排、Resolve Bridge UI（後端 `POST /episodes/{ep}/resolve-bridge` 已實作）、真實 trainer／evaluator／baker 與真實 TTS／音樂 adapters（**預設 fake；W5 可配置 http／command 但模型未安裝未真跑**）、線上音樂／TTS 供應商、同意文件上傳與內容端點（僅 metadata）、參考圖內容端點、C: 掃描告警歷史、`POST /providers`／金鑰管理／預算調整、多卡 GPU 等。**tela-ui2 已補上**：Webhook 訂閱管理、每日報表、GPU 租約申請／釋放、A/B 盲審（organizer／reviewer／aggregate）、角色相似度（advisory／reliability）、artifact／render 刪除（produce／admin 二次確認＋guard；force 僅 admin）；`GET /system/gpu`、C: 掃描／備份觸發按鈕與 ops 回執面板亦已 live（admin-only 顯示）。
+- **仍 mock／缺後端（前端）**：MCP server 狀態查詢／OpenAPI 摘要／GPU 歷史／C: 掃描告警歷史的**前端面板**（後端已於 `tela-misc-api` 提供 `GET /system/status`、`GET /system/openapi-summary`、`GET /system/gpu/history`、`GET /system/c-scan/history`、MCP 8 個系統狀態工具與 8 個 `tela://system/*` resources；MCP 為獨立程序，非 FastAPI 路由）、多語言翻譯配音與時間重排、Resolve Bridge UI（後端 `POST /episodes/{ep}/resolve-bridge` 已實作）、真實 trainer／evaluator／baker 與真實 TTS／音樂 adapters（**預設 fake；W5 可配置 http／command 但模型未安裝未真跑**）、線上音樂／TTS 供應商、同意文件上傳與內容端點（僅 metadata）、參考圖內容端點、`POST /providers`／金鑰管理／預算調整、多卡 GPU 等。**tela-ui2 已補上**：Webhook 訂閱管理、每日報表、GPU 租約申請／釋放、A/B 盲審（organizer／reviewer／aggregate）、角色相似度（advisory／reliability）、artifact／render 刪除（produce／admin 二次確認＋guard；force 僅 admin）；`GET /system/gpu`、C: 掃描／備份觸發按鈕與 ops 回執面板亦已 live（admin-only 顯示）。
 - **已移除的 mock**：總覽與設定頁的假磁碟數字、假 C: 掃描結果、假 GPU 使用率／租約、假備份狀態；資產庫的 mock 角色卡／場景卡／檢查點展示（live 模式改由 `/library/*` 真實端點載入，無資料即空狀態）；`Still mock` 區塊只剩純規劃文字（路徑規劃表、C: 守衛開關、音訊政策、審核規則、授權資訊）。
 
 ## 後端 admin_api 對照與限制（原 W4 UI 記錄；一致性項目已於後端 W4 Consistency 修正）
@@ -251,7 +251,7 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 - **`DELETE /api-keys/{id}` 是 soft revoke**：與 `POST /api-keys/{id}/revoke` 一樣只改 `status=revoked`／`revoked_at`／`revoked_by`，列與 audit 紀錄保留；UI 以「刪除（soft revoke）」標示並要求二次確認。
 - **Audit 查詢限制**：`GET /audit/events` 只有 `after` 往前游標（無 before），`type` 以 `type = ? OR type LIKE ?` 前綴比對（`_`／`%` 仍具 LIKE 語意），`actor` 由 payload 多個鍵推導；`payload` 已由後端 scrub（secret-looking key、`Bearer ...`、`tela_...` 等 redacted）。
 - **`GET /assets` 範圍與安全**：只聚合 `audio_asset`／`delivery_artifact`／`gen_render`／`render`／`voice_profile`，不含角色卡／場景卡／檢查點／training skill；`kind` 篩選是對 `kind`／`type`／`artifact_kind` 做 lower-case 精確比對；`thumb` 對非圖片資產回 200 SVG placeholder；`content` 無安全檔時回 404；metadata 去敏且路徑限制在 `data_root`；沒有上傳／刪除端點。
-- **MCP server**：`backend/app/mcp_server/` 是獨立程序（stdio／Streamable HTTP），FastAPI `main.py` 未掛 `/mcp` 狀態路由；本頁 MCP 狀態／7 工具清單為靜態說明。
+- **MCP server**：`backend/app/mcp_server/` 是獨立程序（stdio／Streamable HTTP），FastAPI `main.py` 未掛 `/mcp` 狀態路由；本頁 MCP 工具清單與設定片段為靜態說明（後端 `tela-misc-api` 已加 98 個工具，含 8 個系統狀態／可觀測性唯讀工具；前端未另加面板）。
 - **仍未接的端點（tela-ui2 更新）**：MCP 狀態、C: 掃描告警歷史等；Webhook 訂閱管理（`/webhooks*`）、每日報表（`/system/reports/daily*`）、GPU 租約申請／釋放（`POST/DELETE /gpu/leases*`）、A/B 盲審（`/training/blind-reviews*`）、角色相似度（`POST /library/characters/{id}/similarity`）、artifact／render 刪除（`DELETE /artifacts/{id}`／`DELETE /renders/{id}`）**均已接上 UI 並有 E2E**；已接上的 Skill PATCH、聲音卡 PATCH／consent、license 驗證、角色／場景卡 CRUD、模型註冊、Library 上傳與資產、磁碟／C: 掃描 baseline／備份／gpu_lease／GPU 即時指標（`GET /system/gpu`）／`GET /system/principal`／admin C: 掃描與備份觸發按鈕／ops 回執面板見上節。
 
 ## W4 後端 library／voice／skill／ops 對照與發現的限制（未改 backend）
