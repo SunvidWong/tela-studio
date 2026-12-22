@@ -8,7 +8,7 @@
 - **認證與 backend 一致**：token 只放在 `Authorization: Bearer <token>` header，與 MCP client 相同；預設 base URL 為 `http://127.0.0.1:8000/api/v1`（`Settings.port` 預設 8000）。Bare origin（`http://127.0.0.1:8000`）會自動補上 `/api/v1`；明確路徑（`…/api/v1`）保留並去掉尾斜線。
 - **不跟隨 redirect、不走環境 proxy**：內建 `UrllibTransport` 關閉 redirect 與 `HTTP(S)_PROXY`（`ProxyHandler({})`），避免 bearer token 被帶到其他 origin；`repr(client)`／錯誤訊息／錯誤 details 均會遮蔽 token（含 `Bearer …` 樣式）。
 - **統一錯誤**：所有失敗都是 `TelaStudioError` 子類，帶 `code`、`message`、`details`、`status_code`、`request_id` 與 `method`／`path`；API 回應的 `code`／`details`／`request_id`（body 或 `X-Request-ID` header）會原樣保留。
-- **安全重試**：只有 `GET`／`HEAD`，或帶 `Idempotency-Key` 的寫入會被重試；沒有 key 的 `POST`／`PUT` 不會被自動重送。重試狀態預設 `429`／`502`／`503`／`504` 與連線／逾時錯誤，指數退避（預設 0.5s 起、上限 8s），支援 `Retry-After`（秒數或 HTTP date，單次最多等 30s）。
+- **安全重試**：只有 `GET`／`HEAD`，或帶 `Idempotency-Key` 的寫入會被重試；沒有 key 的 `POST`／`PUT` 不會被自動重送。重試狀態預設 `408`／`429`／`502`／`503`／`504` 與連線／逾時錯誤，指數退避（預設 0.5s 起、上限 8s），支援 `Retry-After`（秒數或 HTTP date，單次最多等 30s）。
 - **可注入 transport／sleep／clock**：測試以 fake transport 覆蓋成功／錯誤／重試／逾時；integration 測試用 FastAPI `TestClient` 轉接器打真 app；CLI 另有以 uvicorn 隨機埠啟動真 app 的 HTTP 冒煙。
 
 ## 2. 安裝與設定
@@ -85,17 +85,17 @@ except ApiError as exc:
 | `get_render(render_id)` | `GET /renders/{render_id}` | render 紀錄 |
 | `get_job(job_id)` | `GET /jobs/{job_id}` | job＋render＋events |
 | `cancel_job(job_id, expected_version=...)` | `POST /jobs/{job_id}/cancel` | 可選樂觀鎖版本 |
-| `wait_for_job(job_id, timeout=300, poll_interval=1.0)` | 輪詢 `GET /jobs/{job_id}` | 終止狀態 `succeeded`／`failed`／`cancelled` 回傳最終 job；逾時丟 `WaitTimeoutError` |
+| `wait_for_job(job_id, timeout=300, poll_interval=1.0)` | 輪詢 `GET /jobs/{job_id}` | 終止／停止狀態 `succeeded`／`failed`／`cancelled`／`parked` 回傳最終 job；逾時丟 `WaitTimeoutError` |
 | `review_queue(subject_type=, gate=, status=)` | `GET /reviews/queue` | 待審佇列（QA） |
 | `get_audit_report(episode_id)` | `GET /episodes/{episode_id}/audit-report` | 單集審計／gate 報告（QA） |
 | `deliver(episode_id, ...)` | `POST /episodes/{episode_id}/deliver` | `cut_id`／`mode`／`template`／`fps`／`fit`／`burn_in`／`include_stems`／`force_reassemble`／`note`；支援 `idempotency_key` |
 | `resolve_export(episode_id, format="fcpxml", force=False, cut_id=None)` | `GET /episodes/{episode_id}/resolve-export` | 回傳含 `content`（FCPXML／EDL 文字）與 validation／relink／checksums |
 | `list_webhook_outbox(status=, episode_id=, limit=)` | `GET /webhooks/outbox` | 失敗／blocked／sending 的交付 webhook outbox |
 | `resend_webhook(outbox_id)` | `POST /webhooks/outbox/{outbox_id}/resend` | 重送 outbox webhook |
-| `list_assets(limit=, offset=, ...)` | `GET /assets` | 回傳 `Page`（讀 `X-Total-Count`／`X-Limit`／`X-Offset`／`X-Next-Offset`） |
+| `list_assets(limit=, offset=, ...)` | `GET /assets` | 可選 `kind`／`episode_id`／`license_status`／`status`／`source`（後端實際過濾）；回傳 `Page`（讀 `X-Total-Count`／`X-Limit`／`X-Offset`／`X-Next-Offset`） |
 | `iter_assets(...)`（輔助） | 多頁 `GET /assets` | 依 `X-Next-Offset` 迭代全部資產（防止原地迴圈） |
 
-另有公開低階入口 `client.request(method, path, params=…, json_body=…, idempotency_key=…, timeout=…) -> ApiResponse`（`status_code`／`headers`／`data`／`text`）供未包裝端點使用；`ApiResponse.ok`／`header(name)` 可讀 header。`Client` 參數：`timeout`（預設 10s）、`retries`（預設 2）、`retry_backoff`（0.5s）、`retry_backoff_max`（8s）、`retry_statuses`（429/502/503/504）、`transport`、`sleep`、`clock`、`user_agent`。
+另有公開低階入口 `client.request(method, path, params=…, json_body=…, idempotency_key=…, timeout=…) -> ApiResponse`（`status_code`／`headers`／`data`／`text`）供未包裝端點使用；`ApiResponse.ok`／`header(name)` 可讀 header。`Client` 參數：`timeout`（預設 10s）、`retries`（預設 2）、`retry_backoff`（0.5s）、`retry_backoff_max`（8s）、`retry_statuses`（408/429/502/503/504）、`transport`、`sleep`、`clock`、`user_agent`。
 
 ### 3.3 錯誤型別
 
@@ -106,8 +106,9 @@ TelaStudioError(Exception)
 └── WaitTimeoutError     # wait_for_job 逾時（details.job_id / last_status / timeout_seconds）
 ```
 
-- `ApiError`：`code` 取後端 `ApiError` body 的 `code`（如 `delivery_gate_failed`、`stale_version`、`idempotency_conflict`、`job_not_cancellable`、`forbidden`、`unauthorized`、`invalid_input`）；`details` 保留結構化內容（`gates`／`reasons`／`fields`／`current_version` 等）；`request_id` 取 body 或 `X-Request-ID`；非 JSON 回應 fallback `code="http_<status>"`、message `Tela Studio API returned HTTP <status>`。`ApiError.retryable` 僅對 408／429／502／503／504 為 true（重試耗盡後仍會拋出最後一個錯誤）。
-- 客戶端本地驗證錯誤（空 id、非法 `Idempotency-Key`、非 `/` 開頭 path、非法 `timeout`／`poll_interval`）為 `TelaStudioError(code="invalid_input")`，不會送出請求。
+- `ApiError`：`code` 取後端 `ApiError` body 的 `code`（如 `delivery_gate_failed`、`stale_version`、`idempotency_conflict`、`job_not_cancellable`、`forbidden`、`unauthorized`、`invalid_input`）；`details` 保留結構化內容（`gates`／`reasons`／`fields`／`current_version` 等）；`request_id` 取 body 或 `X-Request-ID`；非 JSON 的錯誤回應 fallback `code="http_<status>"`、message `Tela Studio API returned HTTP <status>`，若是 5xx 且 body 非 JSON，`details.body` 會附上 scrub 後的前 500 字元方便排障。`ApiError.retryable` 對 408／429／502／503／504 為 true，與預設 `retry_statuses` 一致（重試耗盡後仍會拋出最後一個錯誤）。
+- **2xx 回應驗證**：2xx body 必須是 JSON（`Content-Type` 為 `application/json` 或 `*+json`，且可解析）；否則拋 `ApiError(code="invalid_response", status_code=<2xx>)`，不再靜默回傳 `{}`。空 body 只允許 `204`／`205`（及 `HEAD`）；`204` 經 `_json` 包裝的方法回 `{}`，其他空 body 2xx 也會拋 `invalid_response`。JSON 解析失敗時 `details.body` 附 scrub 後的前 500 字元。
+- 客戶端本地驗證錯誤（空 id、非法 `Idempotency-Key`、非 `/` 開頭 path、非法 `timeout`／`poll_interval`）為 `TelaStudioError(code="invalid_input")`，不會送出請求。CLI 的本機設定錯誤（非法 `--base-url`／`--timeout`／`--retries` 或非法 env base URL）會包成同樣的 `invalid_input` 錯誤並輸出正常錯誤格式（即使 `--json` 也不會有 raw traceback）；`resolve-export --out` 寫檔失敗為 `TelaStudioError(code="io_error", details.path=…)`。
 - `to_dict()` 產生穩定的 `{code, message, details, status_code?, request_id?, method?, path?}`，CLI 的 `--json` 錯誤即使用此形狀。
 
 ### 3.4 重試與逾時策略
@@ -116,10 +117,10 @@ TelaStudioError(Exception)
 | --- | --- |
 | 預設逾時 | `Client(timeout=10.0)`；每次呼叫可用 `request(..., timeout=…)` 覆寫，`wait_for_job` 的 `timeout` 是總等待上限（`GET /jobs` 每次仍用 client timeout）。 |
 | 可重試方法 | `GET`／`HEAD`，或任何帶 `Idempotency-Key` 的寫入（`POST /series`、`POST /renders`、`PUT /script`、`POST /deliver`…）。未帶 key 的 `POST`／`PUT` 不重試。 |
-| 可重試狀態 | `429`、`502`、`503`、`504`（可透過 `retry_statuses` 覆寫）；`400`／`401`／`403`／`404`／`409`／`422` 不重試。 |
+| 可重試狀態 | `408`、`429`、`502`、`503`、`504`（可透過 `retry_statuses` 覆寫）；`400`／`401`／`403`／`404`／`409`／`422` 不重試。 |
 | 重試間隔 | `retry_backoff * 2**attempt`，上限 `retry_backoff_max`；有 `Retry-After` 時改用其秒數／HTTP date（上限 30s）。 |
 | 傳輸錯誤 | 連線失敗與逾時視為可重試（同上方法限制），耗盡後 `TransportError`（`details.endpoint`、`details.attempts`）。 |
-| `wait_for_job` | 先立即輪詢一次；非終止狀態依 `poll_interval` 等待至 `timeout`；到 deadline 仍非終止狀態丟 `WaitTimeoutError`。`failed`／`cancelled` 會回傳 job 文件（不自動當例外），由呼叫端檢查 `status`／`last_error`。 |
+| `wait_for_job` | 先立即輪詢一次；非停止狀態依 `poll_interval` 等待至 `timeout`；到 deadline 仍非停止狀態丟 `WaitTimeoutError`。`succeeded`／`failed`／`cancelled`／`parked`（重試次數用盡、不會自動再跑，需人工重試）都會回傳 job 文件（不自動當例外），由呼叫端檢查 `status`／`last_error`；可用 `terminal_states=` 自訂。 |
 
 ### 3.5 分頁
 
@@ -132,6 +133,14 @@ page.items, page.total, page.limit, page.offset, page.next_offset, page.has_more
 for asset in client.iter_assets(limit=100, kind="render"):
     ...
 ```
+
+`GET /assets` 後端支援的過濾參數（SDK／CLI 同名轉送，過濾後再分頁，`X-Total-Count` 為過濾後總數）：
+- `kind`：比對 view 的 `kind`／`type`／`artifact_kind`（如 `render`、`music`、`delivery_artifact`、`srt`）。
+- `episode_id`：精確比對 `view.episode_id`；render 由 `shot_id → episode_id` 補齊並出現在 view 的 `episode_id`。
+- `license_status`：只對有授權欄位的 `audio_asset` 生效（render／artifact／voice 不算 `unverified`，不會被此過濾選中）。
+- `status`：比對各家族自己的 `status`（audio 的 `ready`、artifact 的 `ready`、render 的 `succeeded`／`rendered`、voice 的 `active` 等）。
+- `source`：聚合來源家族標籤，值為 `audio_asset`／`delivery_artifact`／`render`／`voice_profile`（view 同步回傳 `source`）。
+- 空字串、超過長度或含控制字元的過濾值回 422 `invalid_input`（`details.fields` 指欄位）。
 
 `list_assets` 若後端未給 `X-Next-Offset` 但 `X-Total-Count` > 目前已取數量，會自行推算下一頁 offset；`iter_assets` 遇空頁、無下一頁或 `next_offset <= offset` 即停。CLI `assets list` 同樣輸出 `items`／`total`／`limit`／`offset`／`next_offset`／`has_more`，加 `--all` 時走 `iter_assets` 取全部。
 
@@ -181,7 +190,7 @@ tela-studio assets list --limit 100 --kind render
 ### 4.2 輸出與 exit code
 
 - 預設輸出簡短人類可讀文字；加 `--json` 輸出 backend 回應的完整 JSON（pretty-print，保留原始欄位），`status` 為 `{"health":…, "host":…}`，`assets list` 為 `{"items":…, "total":…, "limit":…, "offset":…, "next_offset":…, "has_more":…}`（`--all` 為 `{"items":…, "count":…, "all": true}`）。
-- 成功 exit `0`；API／傳輸／等待逾時錯誤 exit `1`（錯誤寫到 stderr，`--json` 時 stderr 為 `{"error": {code, message, details, status_code, request_id, method, path}}`，stdout 保持乾淨）；參數錯誤由 argparse 以 exit `2` 結束。
+- 成功 exit `0`；API／傳輸／等待逾時／本機設定（非法 base URL／timeout／retries）／`--out` 寫檔等錯誤 exit `1`（錯誤寫到 stderr，`--json` 時 stderr 為 `{"error": {code, message, details, status_code, request_id, method, path}}`，stdout 保持乾淨，且不會有 Python traceback）；參數錯誤由 argparse 以 exit `2` 結束。
 - token 不會出現在 stdout／stderr／錯誤 JSON／`repr(client)`；`status` 只印 base URL，不印 token。
 
 ## 5. 測試與本機冒煙
@@ -190,9 +199,9 @@ tela-studio assets list --limit 100 --kind render
 
 | 測試檔 | 內容 |
 | --- | --- |
-| `test_sdk_client.py`（31 tests） | Fake transport 單元測試：base URL 正規化／env／`repr` 不洩漏 token、系列／集數／劇本讀寫、render 提交／查詢／取消、`wait_for_job`（成功／failed／cancelled／逾時）、QA 佇列／audit report、deliver／resolve-export、webhooks、GPU／leases／ops runs、`Page` 與 `iter_assets` 分頁、API 錯誤 code／details／request_id、`retry`（503／429＋Retry-After 上限）／不重試 4xx 與無 key POST、逾時／連線錯誤映射與重試上限、per-request timeout 覆寫。 |
-| `test_sdk_integration.py`（3 tests） | 以 `TestClient` 轉接器打真 `create_app()`（真 auth／scope、SQLite、mock 生成 worker、delivery pipeline、resolve-export、assets 分頁）：完整 series→episode→script→render→wait、idempotency replay／conflict、401／403／404／422、deliver gate 409 details、成功 deliver＋replay＋resolve-export FCPXML＋assets 分頁。 |
-| `test_sdk_cli.py`（10 tests） | Stub client 驗 CLI 參數映射／人類與 JSON 輸出／錯誤格式與 exit code／help／env／timeout；另起 **uvicorn 隨機埠**（`127.0.0.1:0`，不用 8765／17860）跑真 app，以真 `urllib` transport 執行 `status`、`series create`、`episodes create/list/show`、`render submit → run_once → wait`、`render submit → cancel`（重複取消 409）、`qa report/queue`、`gpu`／`gpu-leases`、`ops runs`、`assets list`（含 `--all`）、`webhooks list`、`deliver`／`resolve-export` 錯誤路徑，並以 `python -m tela_studio` 子行程驗 env 設定與 `--help`。 |
+| `test_sdk_client.py`（32 tests） | Fake transport 單元測試：base URL 正規化／env／`repr` 不洩漏 token、系列／集數／劇本讀寫、render 提交／查詢／取消、`wait_for_job`（成功／failed／cancelled／parked／逾時）、QA 佇列／audit report、deliver／resolve-export、webhooks、GPU／leases／ops runs、`Page` 與 `iter_assets` 分頁、API 錯誤 code／details／request_id（含 5xx 非 JSON `details.body` 與 scrub）、2xx 非 JSON／空 body 的 `invalid_response`（204／HEAD 例外）、`retry`（408／503／429＋Retry-After 上限）／不重試 4xx 與無 key POST、逾時／連線錯誤映射與重試上限、per-request timeout 覆寫。 |
+| `test_sdk_integration.py`（3 tests） | 以 `TestClient` 轉接器打真 `create_app()`（真 auth／scope、SQLite、mock 生成 worker、delivery pipeline、resolve-export、assets 分頁與過濾）：完整 series→episode→script→render→wait、idempotency replay／conflict、401／403／404／422、deliver gate 409 details、成功 deliver＋replay＋resolve-export FCPXML＋assets 分頁，以及 `episode_id`／`license_status`／`status`／`source` 過濾確實縮小結果（render 的 `episode_id` 由 shot 補齊）。 |
+| `test_sdk_cli.py`（11 tests） | Stub client 驗 CLI 參數映射／人類與 JSON 輸出／錯誤格式與 exit code／help／env／timeout／本機設定錯誤（無 traceback、`--json` 結構化）／`--out` 寫檔失敗 `io_error`；另起 **uvicorn 隨機埠**（`127.0.0.1:0`，不用 8765／17860）跑真 app，以真 `urllib` transport 執行 `status`、`series create`、`episodes create/list/show`、`render submit → run_once → wait`、`render submit → cancel`（重複取消 409）、`qa report/queue`、`gpu`／`gpu-leases`、`ops runs`、`assets list`（含 `--all` 與 `--source`／`--episode-id` 過濾）、`webhooks list`、`deliver`／`resolve-export` 錯誤路徑，並以 `python -m tela_studio` 子行程驗 env 設定與 `--help`。 |
 
 執行：
 
@@ -221,9 +230,11 @@ tela-studio assets list --json                                 -> 0  items=[rend
 tela-studio deliver e1 --json                                  -> 1  delivery_gate_failed, gates=[cut_frozen]（真 API 錯誤）
 ```
 
+PR #91 複核修正後另以 uvicorn 隨機埠（實測 port 55281）冒煙過濾與設定錯誤：`tela-studio assets list --source render --json` → 0、只回 `source=render` 的 render；`tela-studio assets list --episode-id missing --json` → 0、`items=[]`／`total=0`；`tela-studio --base-url notaurl status --json` → 1、JSON `invalid_input`（stdout 空、無 traceback）。
+
 （自動測試 `test_cli_real_app_smoke_over_http` 亦在每次 pytest 重跑此流程，且包含 `python -m tela_studio` 子行程。）
 
-本分支本機（macOS、Python 3.15.2）完整結果：`ruff check . ../sdk ../scripts/adapters ../scripts/resolve` 0 issues、`compileall` OK、完整 `pytest -q` **1797 passed, 6 skipped in 244.68s**（含本分支新增 44 tests＝31＋3＋10）；同步記於 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) §3.2。
+本分支本機（macOS、Python 3.15.2）完整結果：`ruff check . ../sdk ../scripts/adapters ../scripts/resolve` 0 issues、`compileall` OK、完整 `pytest -q` **1800 passed, 6 skipped in 264.43s**（含本分支新增 46 SDK/CLI tests＝32＋3＋11，以及 `test_admin_api_assets.py` 新增 1 個 `/assets` 過濾測試）；同步記於 [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) §3.2。
 
 ## 6. 限制與未覆蓋
 

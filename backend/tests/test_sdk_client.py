@@ -465,7 +465,7 @@ def test_wait_for_job_polls_until_terminal_state():
 
 
 def test_wait_for_job_returns_failed_and_cancelled_jobs_without_raising():
-    for status in ("failed", "cancelled"):
+    for status in ("failed", "cancelled", "parked"):
         client, _transport, _sleeps = make_client(
             [response({"id": "job_x", "status": status})]
         )
@@ -691,7 +691,22 @@ def test_api_error_shapes_and_http_fallbacks():
     assert excinfo.value.code == "http_500"
     assert excinfo.value.status_code == 500
     assert excinfo.value.message == "Tela Studio API returned HTTP 500"
-    assert excinfo.value.details == {}
+    assert excinfo.value.details == {"body": "not json at all"}
+
+    client, _transport, _sleeps = make_client(
+        [
+            response(
+                raw=f"proxy failure for {TOKEN} Bearer {TOKEN}".encode(),
+                status=500,
+                headers={"content-type": "text/html"},
+            )
+        ]
+    )
+    with pytest.raises(ApiError) as excinfo:
+        client.health()
+    assert "proxy failure" in excinfo.value.details["body"]
+    assert TOKEN not in json.dumps(excinfo.value.to_dict())
+    assert "[REDACTED]" in excinfo.value.details["body"]
 
     client, _transport, _sleeps = make_client(
         [
@@ -705,6 +720,66 @@ def test_api_error_shapes_and_http_fallbacks():
         client.create_series("")
     assert excinfo.value.code == "invalid_input"
     assert excinfo.value.details == {"fields": ["name"]}
+
+
+def test_non_json_empty_or_malformed_2xx_raises_invalid_response():
+    client, _transport, _sleeps = make_client(
+        [
+            response(
+                raw=b"<html><body>login</body></html>",
+                status=200,
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
+        ]
+    )
+    with pytest.raises(ApiError) as excinfo:
+        client.health()
+    assert excinfo.value.code == "invalid_response"
+    assert excinfo.value.status_code == 200
+    assert excinfo.value.details == {"content_type": "text/html; charset=utf-8"}
+    assert excinfo.value.method == "GET" and excinfo.value.path == "/health"
+
+    client, _transport, _sleeps = make_client(
+        [response(raw=b"{not valid json", status=200)]
+    )
+    with pytest.raises(ApiError) as excinfo:
+        client.health()
+    assert excinfo.value.code == "invalid_response"
+    assert excinfo.value.details["content_type"] == "application/json"
+    assert excinfo.value.details["body"] == "{not valid json"
+
+    client, _transport, _sleeps = make_client([response(raw=b"", status=200)])
+    with pytest.raises(ApiError) as excinfo:
+        client.health()
+    assert excinfo.value.code == "invalid_response"
+    assert excinfo.value.details == {"content_type": "application/json"}
+
+    client, _transport, _sleeps = make_client(
+        [response(raw=b"", status=200, headers={"content-type": "text/plain"})]
+    )
+    with pytest.raises(ApiError) as excinfo:
+        client.health()
+    assert excinfo.value.code == "invalid_response"
+    assert excinfo.value.details == {"content_type": "text/plain"}
+
+    # 204 No Content is the only empty-body success case.
+    client, _transport, _sleeps = make_client([response(raw=b"", status=204)])
+    raw = client.request("DELETE", "/x")
+    assert raw.status_code == 204 and raw.data is None and raw.text == ""
+
+    client, _transport, _sleeps = make_client([response(raw=b"", status=204)])
+    assert client.health() == {}
+
+    client, _transport, _sleeps = make_client(
+        [response(raw=b"", status=200, headers={"content-type": "text/plain"})]
+    )
+    raw = client.request("HEAD", "/x")
+    assert raw.status_code == 200 and raw.data is None
+
+    client, _transport, _sleeps = make_client(
+        [response({"ok": True}, headers={"content-type": "application/json; charset=utf-8"})]
+    )
+    assert client.health() == {"ok": True}
 
 
 def test_public_request_escape_hatch_and_path_validation():
@@ -727,14 +802,16 @@ def test_public_request_escape_hatch_and_path_validation():
 def test_get_retries_on_retryable_status_and_honors_retry_after():
     client, transport, sleeps = make_client(
         [
+            response({"code": "request_timeout"}, status=408),
             response({"code": "unavailable"}, status=503),
             response({"code": "rate_limited"}, status=429, headers={"Retry-After": "1.5"}),
             response({"id": "s1"}),
-        ]
+        ],
+        retries=3,
     )
     assert client.get_series("s1") == {"id": "s1"}
-    assert len(transport.calls) == 3
-    assert sleeps == [0.5, 1.5]
+    assert len(transport.calls) == 4
+    assert sleeps == [0.5, 1.0, 1.5]
 
 
 def test_retry_exhaustion_raises_last_api_error():

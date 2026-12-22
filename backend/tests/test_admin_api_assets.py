@@ -466,6 +466,117 @@ def test_assets_thumb_and_content_safe_files(asset_env):
     assert env.get("reader", "/assets/audio_global/content").status_code == 404
 
 
+def test_assets_list_filters_episode_license_status_status_source(asset_env):
+    env = asset_env["env"]
+
+    # episode_id matches direct episode owners and renders resolved via shot->episode
+    by_episode = env.get("reader", "/assets", params={"episode_id": "ep1"})
+    assert by_episode.status_code == 200, by_episode.text
+    episode_ids = {item["id"] for item in by_episode.json()}
+    assert episode_ids == {"audio_m1", "art_1", "r_test1", "r_frame", "r_core1"}
+    assert by_episode.headers["x-total-count"] == "5"
+    assert "x-next-offset" not in by_episode.headers
+    assert all(item.get("episode_id") == "ep1" for item in by_episode.json())
+    no_episode = env.get("reader", "/assets", params={"episode_id": "ep-missing"})
+    assert no_episode.status_code == 200
+    assert no_episode.json() == []
+    assert no_episode.headers["x-total-count"] == "0"
+
+    # license_status is only defined on audio_asset records (others do not match)
+    local_mit = env.get("reader", "/assets", params={"license_status": "local_mit"})
+    assert local_mit.status_code == 200
+    assert [item["id"] for item in local_mit.json()] == ["audio_global"]
+    unverified = env.get("reader", "/assets", params={"license_status": "unverified"})
+    assert unverified.status_code == 200
+    unverified_rows = unverified.json()
+    assert "audio_m1" in {item["id"] for item in unverified_rows}
+    assert all(
+        item["kind"] == "audio_asset" and item["license_status"] == "unverified"
+        for item in unverified_rows
+    )
+    assert {"art_1", "r_test1", "voice_1"}.isdisjoint(
+        {item["id"] for item in unverified_rows}
+    )
+    assert unverified.headers["x-total-count"] == str(len(unverified_rows))
+    verified = env.get("reader", "/assets", params={"license_status": "verified"})
+    assert verified.status_code == 200
+    assert verified.json() == [] and verified.headers["x-total-count"] == "0"
+
+    # status matches each record family's own status field
+    succeeded = env.get("reader", "/assets", params={"status": "succeeded"})
+    assert succeeded.status_code == 200
+    assert {item["id"] for item in succeeded.json()} == {
+        "r_test1",
+        "r_frame",
+        "r_core1",
+    }
+    assert succeeded.headers["x-total-count"] == "3"
+    ready = env.get("reader", "/assets", params={"status": "READY"})
+    assert ready.status_code == 200
+    ready_ids = {item["id"] for item in ready.json()}
+    assert {"audio_m1", "art_1"} <= ready_ids
+    assert {"r_test1", "r_frame", "r_core1", "voice_1"}.isdisjoint(ready_ids)
+    active = env.get("reader", "/assets", params={"status": "active"})
+    assert [item["id"] for item in active.json()] == ["voice_1"]
+
+    # source identifies the aggregate record family
+    source_artifacts = env.get("reader", "/assets", params={"source": "delivery_artifact"})
+    assert source_artifacts.status_code == 200
+    assert [item["id"] for item in source_artifacts.json()] == ["art_1"]
+    source_renders = env.get("reader", "/assets", params={"source": "render"})
+    assert {item["id"] for item in source_renders.json()} == {
+        "r_test1",
+        "r_frame",
+        "r_core1",
+    }
+    source_audio = env.get("reader", "/assets", params={"source": "audio_asset"})
+    assert all(item["kind"] == "audio_asset" for item in source_audio.json())
+    source_voice = env.get("reader", "/assets", params={"source": "voice_profile"})
+    assert [item["id"] for item in source_voice.json()] == ["voice_1"]
+
+    # combined filters + pagination headers reflect the filtered total
+    combined = env.get(
+        "reader",
+        "/assets",
+        params={
+            "kind": "render",
+            "episode_id": "ep1",
+            "status": "succeeded",
+            "source": "render",
+            "limit": 1,
+        },
+    )
+    assert combined.status_code == 200, combined.text
+    assert len(combined.json()) == 1
+    assert combined.headers["x-total-count"] == "3"
+    assert combined.headers["x-next-offset"] == "1"
+    rest = env.get(
+        "reader",
+        "/assets",
+        params={
+            "kind": "render",
+            "episode_id": "ep1",
+            "status": "succeeded",
+            "source": "render",
+            "limit": 1,
+            "offset": 1,
+        },
+    )
+    assert rest.status_code == 200 and len(rest.json()) == 1
+    collected = {combined.json()[0]["id"], rest.json()[0]["id"]}
+    assert collected <= {"r_test1", "r_frame", "r_core1"}
+
+    for field in ("kind", "episode_id", "license_status", "status", "source"):
+        invalid = env.get("reader", "/assets", params={field: ""})
+        assert invalid.status_code == 422, field
+        assert _code(invalid) == "invalid_input"
+        assert invalid.json()["details"]["fields"] == [field]
+    too_long = env.get("reader", "/assets", params={"status": "x" * 121})
+    assert too_long.status_code == 422 and _code(too_long) == "invalid_input"
+    control = env.get("reader", "/assets", params={"source": "bad\x01value"})
+    assert control.status_code == 422 and _code(control) == "invalid_input"
+
+
 def test_assets_reject_traversal_secrets_and_escaping_symlinks(asset_env):
     env = asset_env["env"]
     unsafe_ids = ["audio_outside", "audio_traversal", "audio_secret"]

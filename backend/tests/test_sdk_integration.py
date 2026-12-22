@@ -420,3 +420,47 @@ def test_sdk_deliver_and_resolve_export_against_real_app(tmp_path):
         all_assets = list(client.iter_assets(limit=2))
         assert len(all_assets) == page.total
         assert len({item.get("id") for item in all_assets}) == len(all_assets)
+
+        # Backend-supported /assets filters actually narrow results.
+        episode_page = client.list_assets(limit=100, episode_id="EP01")
+        assert episode_page.total is not None
+        assert 0 < episode_page.total < page.total
+        assert all(item.get("episode_id") == "EP01" for item in episode_page.items)
+        iter_episode = list(client.iter_assets(limit=1, episode_id="EP01"))
+        assert {item["id"] for item in iter_episode} == {
+            item["id"] for item in episode_page.items
+        }
+        missing_episode = client.list_assets(episode_id="EP-missing")
+        assert missing_episode.items == [] and missing_episode.total == 0
+
+        artifacts_page = client.list_assets(limit=100, source="delivery_artifact")
+        assert artifacts_page.items and artifacts_page.total == len(artifacts_page.items)
+        assert artifacts_page.total < page.total
+        assert all(
+            item["kind"] == "delivery_artifact"
+            and item.get("source") == "delivery_artifact"
+            for item in artifacts_page.items
+        )
+        render_page = client.list_assets(limit=100, source="render")
+        assert [item["id"] for item in render_page.items] == ["r1"]
+        assert render_page.items[0]["episode_id"] == "EP01"
+
+        licensed_page = client.list_assets(limit=100, license_status="verified")
+        assert licensed_page.items
+        assert {item["id"] for item in licensed_page.items} == {"m1", "d1"}
+        assert all(
+            item["kind"] == "audio_asset" and item["license_status"] == "verified"
+            for item in licensed_page.items
+        )
+        ready_page = client.list_assets(limit=100, status="ready")
+        assert ready_page.items
+        assert all(str(item.get("status")).lower() == "ready" for item in ready_page.items)
+        assert ready_page.total < page.total
+        unfiltered_match = client.list_assets(
+            limit=100,
+            kind="render",
+            episode_id="EP01",
+            status="rendered",
+            source="render",
+        )
+        assert [item["id"] for item in unfiltered_match.items] == ["r1"]

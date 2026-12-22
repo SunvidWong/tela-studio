@@ -50,9 +50,11 @@ DEFAULT_TIMEOUT = 10.0
 DEFAULT_RETRIES = 2
 DEFAULT_RETRY_BACKOFF = 0.5
 DEFAULT_RETRY_BACKOFF_MAX = 8.0
-DEFAULT_RETRY_STATUSES = (429, 502, 503, 504)
+DEFAULT_RETRY_STATUSES = (408, 429, 502, 503, 504)
 MAX_RETRY_AFTER_SECONDS = 30.0
-DEFAULT_TERMINAL_JOB_STATES = frozenset({"succeeded", "failed", "cancelled"})
+DEFAULT_TERMINAL_JOB_STATES = frozenset(
+    {"succeeded", "failed", "parked", "cancelled"}
+)
 DEFAULT_WAIT_TIMEOUT = 300.0
 DEFAULT_POLL_INTERVAL = 1.0
 USER_AGENT = "tela-studio-sdk/0.1.0"
@@ -134,6 +136,13 @@ def _parse_json(text: str) -> Any:
         return json.loads(text)
     except (TypeError, ValueError):
         return None
+
+
+def _is_json_content_type(value: str | None) -> bool:
+    if not value:
+        return False
+    media_type = value.split(";", 1)[0].strip().lower()
+    return media_type == "application/json" or media_type.endswith("+json")
 
 
 def _int_header(headers: Mapping[str, str], name: str) -> int | None:
@@ -409,6 +418,8 @@ class Client:
             if isinstance(body_request_id, str) and body_request_id:
                 request_id = body_request_id
         token = self._token
+        if data is None and text.strip() and response.status_code >= 500:
+            details.setdefault("body", _scrub_text(text, token)[:500])
         return ApiError(
             _scrub_text(code, token),
             _scrub_text(message, token),
@@ -503,9 +514,49 @@ class Client:
                     self._sleep(self._retry_delay(headers_norm, attempt))
                     continue
                 raise self._api_error(raw_response, method=method_upper, path=path)
-            text = raw_response.text
-            data = _parse_json(text)
             token = self._token
+            text = raw_response.text
+            if raw_response.status_code in (204, 205) or (
+                method_upper == "HEAD" and not text.strip()
+            ):
+                data: Any = None
+                text = ""
+            else:
+                content_type = headers_norm.get("content-type")
+                if not text.strip():
+                    raise ApiError(
+                        "invalid_response",
+                        "Tela Studio API returned an empty response body",
+                        status_code=raw_response.status_code,
+                        details={"content_type": content_type},
+                        method=method_upper,
+                        path=path,
+                    )
+                if not _is_json_content_type(content_type):
+                    raise ApiError(
+                        "invalid_response",
+                        "Tela Studio API returned a non-JSON response"
+                        + (f" ({content_type})" if content_type else ""),
+                        status_code=raw_response.status_code,
+                        details={"content_type": content_type},
+                        method=method_upper,
+                        path=path,
+                    )
+                try:
+                    data = json.loads(text)
+                except ValueError:
+                    excerpt = _scrub_text(text, token)[:500]
+                    raise ApiError(
+                        "invalid_response",
+                        "Tela Studio API returned invalid JSON",
+                        status_code=raw_response.status_code,
+                        details={
+                            "content_type": content_type,
+                            "body": excerpt,
+                        },
+                        method=method_upper,
+                        path=path,
+                    ) from None
             if token:
                 data = _scrub_value(data, token)
                 text = _scrub_text(text, token)

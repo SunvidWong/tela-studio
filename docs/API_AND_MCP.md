@@ -387,7 +387,7 @@
 | DELETE | `/api-keys/{key_id}` | admin | 同上（soft revoke；不硬刪）(k) |
 | GET | `/agents/connections` | read\|admin | Agent 連線摘要（不洩漏 key／key_hash） |
 | GET | `/audit/events` | read\|admin | 審計事件查詢（`limit` 1–500、`after` cursor、`type` 前綴比對、`actor`、`from`／`to`、`series`；payload 去敏） |
-| GET | `/assets` | read\|admin | 全部資產聚合（`audio_asset`／`delivery_artifact`／`gen_render`／`render`／`voice_profile`；`limit` 1–500、`offset`、`kind`；分頁 header；依 series scope 過濾） |
+| GET | `/assets` | read\|admin | 全部資產聚合（`audio_asset`／`delivery_artifact`／`gen_render`／`render`／`voice_profile`；query `limit` 1–500、`offset`、`kind`、`episode_id`、`license_status`、`status`、`source`；`kind` 比對 `kind`／`type`／`artifact_kind`；`episode_id` 精確比對 view（render 由 `shot_id`→`episode_id` 補齊）；`license_status` 只對有該欄位的 `audio_asset` 生效；`status` 比對各家族 status；`source` 為聚合來源家族標籤 `audio_asset`／`delivery_artifact`／`render`／`voice_profile`（view 同步回傳）；過濾後再分頁並回 `X-Total-Count`／`X-Limit`／`X-Offset`／`X-Next-Offset`；空／超長／控制字元 filter 回 422 `invalid_input` `details.fields=[欄位]`；依 series scope 過濾） |
 | GET | `/assets/{asset_id}` | read\|admin | 資產詳情（聚合視圖） |
 | GET | `/assets/{asset_id}/thumb` | read\|admin | 縮圖（無圖回 SVG placeholder） |
 | GET | `/assets/{asset_id}/content` | read\|admin | 內容串流（無安全檔回 404） |

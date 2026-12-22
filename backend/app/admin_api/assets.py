@@ -49,6 +49,23 @@ _METADATA_IMAGE_KEYS = (
 )
 
 
+def _query_filter(value: str | None, field: str, *, max_length: int = 120) -> str | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if (
+        not text
+        or len(text) > max_length
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+    ):
+        raise Error("invalid_input", 422, fields=[field])
+    return text
+
+
+def _matches_text(value: Any, wanted: str) -> bool:
+    return str(value or "").strip().lower() == wanted.lower()
+
+
 def _asset_urls(asset_id: str, primary_path: Any, data_root: Path) -> tuple[str | None, str, str | None]:
     encoded = quote(str(asset_id), safe="")
     content_url = None
@@ -105,6 +122,23 @@ def _series_from_shot(db, cache: dict[str, str | None], shot_id: Any) -> str | N
     return series_id
 
 
+def _episode_from_shot(db, cache: dict[str, str | None], shot_id: Any) -> str | None:
+    if not shot_id:
+        return None
+    key = str(shot_id)
+    if key in cache:
+        return cache[key]
+    episode_id = None
+    if table_exists(db, "shot"):
+        row = db.execute(
+            "SELECT episode_id FROM shot WHERE id=?", (key,)
+        ).fetchone()
+        if row is not None:
+            episode_id = row["episode_id"]
+    cache[key] = episode_id
+    return episode_id
+
+
 def _record_base(
     *,
     view: dict,
@@ -134,6 +168,7 @@ def _audio_record(db, data_root: Path, row, series_cache: dict) -> dict:
     view = {
         "id": asset_id,
         "kind": "audio_asset",
+        "source": "audio_asset",
         "type": data.get("type"),
         "asset_type": data.get("type"),
         "version": data.get("version"),
@@ -188,6 +223,7 @@ def _artifact_record(db, data_root: Path, row, series_cache: dict) -> dict:
     view = {
         "id": asset_id,
         "kind": "delivery_artifact",
+        "source": "delivery_artifact",
         "type": kind,
         "artifact_kind": kind,
         "version": data.get("version"),
@@ -215,9 +251,20 @@ def _artifact_record(db, data_root: Path, row, series_cache: dict) -> dict:
     )
 
 
-def _render_record(db, data_root: Path, row, series_cache: dict, *, from_gen: bool) -> dict:
+def _render_record(
+    db,
+    data_root: Path,
+    row,
+    series_cache: dict,
+    *,
+    from_gen: bool,
+    episode_cache: dict[str, str | None] | None = None,
+) -> dict:
     data = dict(row)
     asset_id = data.get("id")
+    episode_id = data.get("episode_id") or _episode_from_shot(
+        db, episode_cache if episode_cache is not None else {}, data.get("shot_id")
+    )
     if from_gen:
         series_id = data.get("series_id") or _series_from_shot(
             db, series_cache, data.get("shot_id")
@@ -260,6 +307,7 @@ def _render_record(db, data_root: Path, row, series_cache: dict, *, from_gen: bo
     view = {
         "id": asset_id,
         "kind": "render",
+        "source": "render",
         "type": render_type,
         "render_type": render_type,
         "version": version,
@@ -267,6 +315,7 @@ def _render_record(db, data_root: Path, row, series_cache: dict, *, from_gen: bo
         "stale": stale,
         "stale_reason": data.get("stale_reason"),
         "series_id": series_id,
+        "episode_id": episode_id,
         "shot_id": data.get("shot_id"),
         "path": safe_relative,
         "content_url": content_url,
@@ -299,6 +348,7 @@ def _voice_record(db, data_root: Path, row) -> dict:
     view = {
         "id": asset_id,
         "kind": "voice_profile",
+        "source": "voice_profile",
         "type": "voice",
         "name": data.get("name"),
         "role": data.get("role"),
@@ -337,6 +387,7 @@ def _collect_records(db, data_root: Path) -> list[dict]:
     records: list[dict] = []
     seen: set[str] = set()
     series_cache: dict[str, str | None] = {}
+    episode_cache: dict[str, str | None] = {}
 
     if table_exists(db, "audio_asset"):
         for row in db.execute("SELECT * FROM audio_asset ORDER BY id"):
@@ -358,7 +409,14 @@ def _collect_records(db, data_root: Path) -> list[dict]:
 
     if table_exists(db, "gen_render"):
         for row in db.execute("SELECT * FROM gen_render ORDER BY id"):
-            record = _render_record(db, data_root, row, series_cache, from_gen=True)
+            record = _render_record(
+                db,
+                data_root,
+                row,
+                series_cache,
+                from_gen=True,
+                episode_cache=episode_cache,
+            )
             asset_id = str(record["view"]["id"])
             if asset_id in seen:
                 continue
@@ -370,7 +428,14 @@ def _collect_records(db, data_root: Path) -> list[dict]:
             asset_id = str(dict(row).get("id"))
             if asset_id in seen:
                 continue
-            record = _render_record(db, data_root, row, series_cache, from_gen=False)
+            record = _render_record(
+                db,
+                data_root,
+                row,
+                series_cache,
+                from_gen=False,
+                episode_cache=episode_cache,
+            )
             seen.add(asset_id)
             records.append(record)
 
@@ -396,6 +461,7 @@ def _collect_records(db, data_root: Path) -> list[dict]:
 
 def _load_record(db, data_root: Path, asset_id: str) -> dict | None:
     series_cache: dict[str, str | None] = {}
+    episode_cache: dict[str, str | None] = {}
     if table_exists(db, "audio_asset"):
         row = db.execute("SELECT * FROM audio_asset WHERE id=?", (asset_id,)).fetchone()
         if row is not None:
@@ -409,11 +475,25 @@ def _load_record(db, data_root: Path, asset_id: str) -> dict | None:
     if table_exists(db, "gen_render"):
         row = db.execute("SELECT * FROM gen_render WHERE id=?", (asset_id,)).fetchone()
         if row is not None:
-            return _render_record(db, data_root, row, series_cache, from_gen=True)
+            return _render_record(
+                db,
+                data_root,
+                row,
+                series_cache,
+                from_gen=True,
+                episode_cache=episode_cache,
+            )
     if table_exists(db, "render"):
         row = db.execute("SELECT * FROM render WHERE id=?", (asset_id,)).fetchone()
         if row is not None:
-            return _render_record(db, data_root, row, series_cache, from_gen=False)
+            return _render_record(
+                db,
+                data_root,
+                row,
+                series_cache,
+                from_gen=False,
+                episode_cache=episode_cache,
+            )
     if table_exists(db, "voice_profile"):
         row = db.execute(
             "SELECT * FROM voice_profile WHERE id=?", (asset_id,)
@@ -440,7 +520,16 @@ def list_assets(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     kind: str | None = Query(default=None),
+    episode_id: str | None = Query(default=None),
+    license_status: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    source: str | None = Query(default=None),
 ):
+    kind = _query_filter(kind, "kind", max_length=100)
+    episode_id = _query_filter(episode_id, "episode_id")
+    license_status = _query_filter(license_status, "license_status")
+    status = _query_filter(status, "status")
+    source = _query_filter(source, "source")
     data_root = _data_root(request)
     with request.app.state.db.connect() as db:
         records = _collect_records(db, data_root)
@@ -450,9 +539,7 @@ def list_assets(
         if principal_allows(user, record["series_id"])
     ]
     if kind is not None:
-        wanted = kind.strip().lower()
-        if not wanted or len(wanted) > 100:
-            raise Error("invalid_input", 422, fields=["kind"])
+        wanted = kind.lower()
         visible = [
             record
             for record in visible
@@ -462,6 +549,30 @@ def list_assets(
                 str(record["view"].get("type") or "").lower(),
                 str(record["view"].get("artifact_kind") or "").lower(),
             }
+        ]
+    if episode_id is not None:
+        visible = [
+            record
+            for record in visible
+            if str(record["view"].get("episode_id") or "").strip() == episode_id
+        ]
+    if license_status is not None:
+        visible = [
+            record
+            for record in visible
+            if _matches_text(record["view"].get("license_status"), license_status)
+        ]
+    if status is not None:
+        visible = [
+            record
+            for record in visible
+            if _matches_text(record["view"].get("status"), status)
+        ]
+    if source is not None:
+        visible = [
+            record
+            for record in visible
+            if _matches_text(record["view"].get("source"), source)
         ]
     total = len(visible)
     page = visible[offset : offset + limit]

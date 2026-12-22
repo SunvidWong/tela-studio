@@ -615,6 +615,57 @@ def test_error_output_human_and_json_exit_codes():
     assert payload["error"]["details"] == {"current_version": 3}
 
 
+def test_cli_local_config_and_io_errors_are_structured_not_tracebacks(tmp_path):
+    cases = (
+        (["--base-url", "notaurl", "status"], "base_url"),
+        (["--base-url", "http://stub.test", "--timeout", "0", "status"], "timeout"),
+        (["--base-url", "http://stub.test", "--retries", "-1", "status"], "retries"),
+    )
+    for argv, fragment in cases:
+        code, out, err = run_cli(argv, client=None)
+        assert code == 1 and out == ""
+        assert "Traceback" not in err
+        assert "error [invalid_input]" in err
+        assert fragment in err
+    code, parsed, err = run_json(
+        ["--base-url", "notaurl", "status", "--json"], client=None
+    )
+    assert code == 1 and parsed is None
+    assert "Traceback" not in err
+    error = json.loads(err)["error"]
+    assert error["code"] == "invalid_input"
+    assert "base_url" in error["message"]
+
+    export = {
+        "format": "fcpxml",
+        "content": "<fcpxml/>",
+        "sha256": "abc",
+        "validation": {"passed": True},
+    }
+    stub = StubClient(resolve_export=export)
+    code, parsed, err = run_json(
+        [
+            "resolve-export",
+            "EP01",
+            "--out",
+            str(tmp_path),
+            "--json",
+        ],
+        client=stub,
+    )
+    assert code == 1 and parsed is None
+    assert "Traceback" not in err
+    error = json.loads(err)["error"]
+    assert error["code"] == "io_error"
+    assert error["details"]["path"] == str(tmp_path)
+
+    code, out, err = run_cli(
+        ["resolve-export", "EP01", "--out", str(tmp_path)],
+        client=stub,
+    )
+    assert code == 1 and out == "" and "error [io_error]" in err
+
+
 # ------------------------------------------------------- real app CLI smoke
 
 
@@ -846,6 +897,19 @@ def test_cli_real_app_smoke_over_http(tmp_path):
         )
         assert code == 0, err
         assert all_assets["count"] == len(all_assets["items"]) >= 1
+        code, render_assets, err = run_json(
+            [*common, "assets", "list", "--source", "render", "--json"]
+        )
+        assert code == 0, err
+        assert render_assets["items"]
+        assert all(
+            item.get("source") == "render" for item in render_assets["items"]
+        )
+        code, missing_assets, err = run_json(
+            [*common, "assets", "list", "--episode-id", "missing", "--json"]
+        )
+        assert code == 0, err
+        assert missing_assets["items"] == [] and missing_assets["total"] == 0
         code, outbox, err = run_json([*common, "webhooks", "list", "--json"])
         assert code == 0, err
         assert outbox == {"count": 0, "items": []}

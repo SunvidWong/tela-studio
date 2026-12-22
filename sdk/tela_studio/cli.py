@@ -591,9 +591,17 @@ def _cmd_resolve_export(
                 "resolve-export response did not include text content",
             )
         written_path = Path(args.out)
-        if written_path.parent and str(written_path.parent) not in ("", "."):
-            written_path.parent.mkdir(parents=True, exist_ok=True)
-        written_path.write_text(content, encoding="utf-8")
+        try:
+            if written_path.parent and str(written_path.parent) not in ("", "."):
+                written_path.parent.mkdir(parents=True, exist_ok=True)
+            written_path.write_text(content, encoding="utf-8")
+        except OSError as exc:
+            raise TelaStudioError(
+                "io_error",
+                f"failed to write export to {written_path}: "
+                f"{exc.strerror or exc}",
+                details={"path": str(written_path)},
+            ) from None
     if json_mode:
         _emit(out, data, json_mode=True)
     elif written_path is not None:
@@ -776,6 +784,14 @@ def main(
         return 2
     try:
         active_client = client or _build_client(args)
+    except ValueError as exc:
+        _emit_error(
+            TelaStudioError("invalid_input", str(exc)),
+            json_mode=json_mode,
+            err=err,
+        )
+        return 1
+    try:
         handler(args, active_client, out, json_mode)
     except TelaStudioError as exc:
         _emit_error(exc, json_mode=json_mode, err=err)
