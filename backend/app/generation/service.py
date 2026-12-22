@@ -21,7 +21,12 @@ from typing import TYPE_CHECKING, Any
 from app.core import events
 from app.core.auth import Principal
 from app.core.errors import Error
-from app.core.gpu_devices import MAX_GPU_INDEX, allowed_gpu_indices, gpu_key
+from app.core.gpu_devices import (
+    MAX_GPU_INDEX,
+    allowed_gpu_indices,
+    explicit_gpu_indices,
+    gpu_key,
+)
 from app.engine.base import AudioMode, CancelToken, RenderResult, RenderSpec
 from app.engine.refs import (
     RefError,
@@ -205,7 +210,8 @@ class GenerationService:
         bucket that could bypass the GPU gate.
         """
 
-        allowed = list(allowed_gpu_indices())
+        base_allowed = set(allowed_gpu_indices())
+        explicit_allowed = explicit_gpu_indices() is not None
         requested: int | None = None
         source = "default"
         if gpu is not None and gpu.gpu_index is not None:
@@ -224,23 +230,39 @@ class GenerationService:
                             "gpu_index_unavailable",
                             422,
                             gpu_index=candidate,
-                            allowed=allowed,
+                            allowed=sorted(base_allowed),
                             source="env:TELA_TELA_GPU_INDEX",
                             fields=["gpu"],
                         )
                     requested = candidate
                     source = "env:TELA_TELA_GPU_INDEX"
         serve_index: int | None = None
-        effective_allowed = list(allowed)
+        effective_allowed = set(base_allowed)
         if engine_type == "tela":
             serve_index = self._tela_serve_gpu_index()
-            effective_allowed = sorted(set(allowed) | {serve_index})
+            if explicit_allowed:
+                if serve_index not in base_allowed:
+                    raise Error(
+                        "gpu_index_unavailable",
+                        422,
+                        gpu_index=requested,
+                        allowed=sorted(base_allowed),
+                        serve_gpu_index=serve_index,
+                        source=source,
+                        reason=(
+                            "active tela serve GPU is not in TELA_GPU_INDICES; "
+                            "add it or restart serve on an allowed GPU"
+                        ),
+                        fields=["gpu"],
+                    )
+            else:
+                effective_allowed.add(serve_index)
         if requested is not None and requested not in effective_allowed:
             raise Error(
                 "gpu_index_unavailable",
                 422,
                 gpu_index=requested,
-                allowed=effective_allowed,
+                allowed=sorted(effective_allowed),
                 source=source,
                 reason="gpu_index is not in TELA_GPU_INDICES (real/available devices)",
                 fields=["gpu"],
@@ -252,7 +274,7 @@ class GenerationService:
                     "gpu_index_unavailable",
                     422,
                     gpu_index=requested,
-                    allowed=effective_allowed,
+                    allowed=sorted(effective_allowed),
                     serve_gpu_index=serve_index,
                     source=source,
                     reason=(

@@ -7,6 +7,7 @@ from test_generation_support import env  # noqa: F401 (pytest fixture)
 from test_library_support import auth, lib  # noqa: F401 (pytest fixture)
 
 from app.core.errors import Error
+from app.core.gpu_devices import allowed_gpu_indices
 from app.core.models import GpuLeaseRequest
 from app.engine.tela_serve import (
     TelaServeProfile,
@@ -26,10 +27,25 @@ def test_check_admission_is_per_gpu_index(monkeypatch):
     # Default allowlist is GPU 0 only: a non-existent/non-enabled index is
     # rejected instead of creating an isolated admission bucket.
     monkeypatch.delenv("TELA_GPU_INDICES", raising=False)
+    monkeypatch.delenv("TELA_SERVE_GPU_INDEX", raising=False)
+    monkeypatch.delenv("TELA_TELA_GPU_INDEX", raising=False)
     assert check_admission([], render1) == (False, "gpu_index_unavailable")
     assert check_admission(
         [render0], LeaseRequest("j7", 14336, tag="render", gpu_index=7)
     ) == (False, "gpu_index_unavailable")
+    # Without TELA_GPU_INDICES, the configured tela serve GPU is included in
+    # the default allowlist (TELA_SERVE_GPU_INDEX precedence, then
+    # TELA_TELA_GPU_INDEX fallback).
+    monkeypatch.setenv("TELA_SERVE_GPU_INDEX", "1")
+    assert allowed_gpu_indices() == (0, 1)
+    assert check_admission([], render1) == (True, "ok")
+    monkeypatch.delenv("TELA_SERVE_GPU_INDEX")
+    monkeypatch.setenv("TELA_TELA_GPU_INDEX", "2")
+    assert allowed_gpu_indices() == (0, 2)
+    assert check_admission(
+        [], LeaseRequest("j2", 14336, tag="render", gpu_index=2)
+    ) == (True, "ok")
+    monkeypatch.delenv("TELA_TELA_GPU_INDEX")
     monkeypatch.setenv("TELA_GPU_INDICES", "0,1")
     assert check_admission([], render0) == (True, "ok")
     # A render on GPU 0 does not block a render on GPU 1.
@@ -254,6 +270,53 @@ def test_gpu_selection_requires_match_with_single_tela_serve(env, monkeypatch):
     }
     with pytest.raises(Error):
         env.service._gpu_selection(GpuSpec(gpu_index=0), engine_type="tela")
+
+
+def test_serve_gpu_on_nonzero_is_leased_by_default_and_explicit_rejects(env, monkeypatch):
+    for name in (
+        "TELA_GPU_INDICES",
+        "TELA_SERVE_GPU_INDEX",
+        "TELA_TELA_GPU_INDEX",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    # Active serve profile bound to GPU 1 (runtime hook) -> allowed by default,
+    # render selection and lease admission agree (no silent queueing).
+    monkeypatch.setattr(env.service, "_tela_serve_gpu_index", lambda: 1)
+    monkeypatch.setattr(env.runtime.gpu, "serve_gpu_provider", lambda: 1)
+    assert env.service._gpu_selection(None, engine_type="tela") == {
+        "gpu_index": 1,
+        "source": "serve",
+    }
+    assert env.service._gpu_selection(GpuSpec(gpu_index=1), engine_type="tela") == {
+        "gpu_index": 1,
+        "source": "request",
+    }
+    lease_request = LeaseRequest("job-gpu1", 1024, tag="render", gpu_index=1)
+    assert env.runtime.gpu.can_admit(lease_request) == (True, "ok")
+    lease = env.runtime.gpu.acquire(lease_request, ttl=10)
+    assert lease is not None
+    assert lease.request.gpu_index == 1
+    env.runtime.gpu.release(lease.lease_id)
+
+    # Configured via env fallback (no active profile provider needed).
+    monkeypatch.setattr(env.runtime.gpu, "serve_gpu_provider", lambda: None)
+    monkeypatch.setattr(env.service, "_tela_serve_gpu_index", lambda: 1)
+    monkeypatch.setenv("TELA_TELA_GPU_INDEX", "1")
+    assert env.service._gpu_selection(None, engine_type="tela") == {
+        "gpu_index": 1,
+        "source": "env:TELA_TELA_GPU_INDEX",
+    }
+    assert env.runtime.gpu.can_admit(lease_request) == (True, "ok")
+
+    # An explicit TELA_GPU_INDICES that excludes the serve GPU rejects at
+    # submission instead of enqueueing a job that can never acquire a lease.
+    monkeypatch.setenv("TELA_GPU_INDICES", "0")
+    with pytest.raises(Error) as excinfo:
+        env.service._gpu_selection(None, engine_type="tela")
+    assert excinfo.value.code == "gpu_index_unavailable"
+    assert excinfo.value.status == 422
+    assert excinfo.value.details["serve_gpu_index"] == 1
+    assert "TELA_GPU_INDICES" in excinfo.value.details["reason"]
 
 
 def test_serve_profile_uses_tela_gpu_index_fallback_and_env_selection(monkeypatch):

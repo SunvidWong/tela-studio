@@ -37,10 +37,10 @@
 | --- | --- |
 | 請求 | `GpuSpec.gpu_index`（`POST /shots/{id}/render`、`POST /renders`、`POST /shots/{id}/retake` 的 `gpu.gpu_index`，0–31，`None` 依 env／預設）；非 `gpu` 其他欄位不變 |
 | 環境變數 | `TELA_TELA_GPU_INDEX`（0–31，非法／越界忽略）：render 未帶 `gpu_index` 時的預設；`serve_profile_from_env()` 在 `TELA_SERVE_GPU_INDEX` 未設時 fallback 此值 |
-| 環境變數（复核修正） | `TELA_GPU_INDICES`（逗號分隔 0–31，預設 `0`）：實際存在／允許調度的 GPU 白名單；`POST /gpu/leases`、`gpu.gpu_index`、`TELA_TELA_GPU_INDEX`、`GpuLeaseManager`／`check_admission` 都拒絕白名單外的 index（422／`gpu_index_unavailable`） |
+| 環境變數（复核＋二輪 N1） | `TELA_GPU_INDICES`（逗號分隔 0–31）：實際存在／允許調度的 GPU 白名單；**未設時預設為 `{0} ∪ {serve GPU}`**（`TELA_SERVE_GPU_INDEX` → `TELA_TELA_GPU_INDEX`，並由 runtime 把 active serve profile GPU 動態併入 `CoreGpuLeaseClient` 允許集合），因此 serve 綁非 0 GPU 未設白名單時 render/lease 一致、不再永久排隊；明示設定時即權威清單，白名單外 index 一律拒絕（422／`gpu_index_unavailable`），明示白名單不含 serve GPU 時 render 提交即 422（details 帶 `serve_gpu_index` 與加卡提示） |
 | 歸因／記錄 | generation 回應與 `GET /jobs/{id}` 的 `gpu`（只在 `gpu_index` 非 `None` 時新增 `gpu_index`／`selection` 以維持既有精確形狀相容）、`gen_job.payload`、render sidecar 的 `gpu_index`／`gpu_selection{gpu_index,source}`（`source`＝`request`／`env:TELA_TELA_GPU_INDEX`／`default`） |
 | 排程／租約 | scheduler `LeaseRequest.gpu_index` ← job payload；`CoreGpuLeaseClient._to_core/_from_core` 保留 `gpu_index`；`core.models.GpuLeaseRequest.gpu_index`（0–31）；內部租約持久化在 `gpu_lease.gpu_index`（欄位存在時） |
-| 租約 admission（复核修正） | `jobs.gpu.check_admission` 與 `core.gpu_lease.GpuLeaseManager` 先拒絕 `TELA_GPU_INDICES` 白名單外的 index（`gpu_index_unavailable`）；白名單內才按 `gpu_index`（`None`==0）分組：同 GPU 維持「一次一個 render」與容量限制；不同 GPU 的 exclusive 不互相阻擋（僅在 `TELA_GPU_INDICES` 明示多卡時可並存）；每卡 capacity 仍用同一 `capacity`（預設 RTX 6000D 85,651 MB）。generation tela render 還必須與 active serve GPU 相同（見上） |
+| 租約 admission（复核＋二輪 N1） | `jobs.gpu.check_admission` 與 `core.gpu_lease.GpuLeaseManager` 先拒絕允許集合（`TELA_GPU_INDICES` 明示清單或預設 `{0} ∪ {serve GPU}`／`CoreGpuLeaseClient` 動態 active serve GPU）外的 index（`gpu_index_unavailable`）；集合內才按 `gpu_index`（`None`==0）分組：同 GPU 維持「一次一個 render」與容量限制；不同 GPU 的 exclusive 不互相阻擋（僅在 `TELA_GPU_INDICES` 明示多卡時可並存）；每卡 capacity 仍用同一 `capacity`（預設 RTX 6000D 85,651 MB）。generation tela render 還必須與 active serve GPU 相同（見上） |
 | HTTP 租約 | `POST /gpu/leases` 新增可選 `gpu_index`（0–31）；`GET /gpu/leases` 每筆回 `gpu_index`；`gpu.lease.acquired` 事件含 `gpu_index`；`gpu_lease` migration 0004 加欄位；舊列 `gpu_index=null`（視為 GPU 0） |
 | tela serve | `TelaServeProfile` 未改；`TELA_SERVE_GPU_INDEX` → 未設時讀 `TELA_TELA_GPU_INDEX`；`ServeStartRequest.gpu_index` 本來就存在；`build_serve_env` 仍設 `CUDA_VISIBLE_DEVICES` |
 | 測試 | `backend/tests/test_gpu_index_selection.py`：per-GPU `check_admission`（含預設只允許 GPU0／`gpu_index=7` 拒絕）、`GpuLeaseManager` 並存／衝突（`TELA_GPU_INDICES=0,1`）、HTTP 租約標註與 `gpu_busy`／`gpu_index_unavailable`、request／env `gpu_index` 流到 job response＋sidecar、tela serve GPU mismatch 422、serve profile env fallback／優先序、`ServeStartRequest.gpu_index` |
@@ -55,7 +55,7 @@
 
 ## 5. 限制
 
-- `gpu_index` 是**裝置選擇與租約標註**；單一 `tela serve` 仍只綁一張卡。复核後：不存在的卡號（不在 `TELA_GPU_INDICES`）一律 422 `gpu_index_unavailable`，tela render 的 `gpu_index` 與 serve 綁定卡不符也 422，不會再出現「用 gpu_index=7 繞過 GPU0 閘門」；真多卡仍要等上述多 serve 路由。
+- `gpu_index` 是**裝置選擇與租約標註**；單一 `tela serve` 仍只綁一張卡。复核後：不在允許集合（明示 `TELA_GPU_INDICES` 或未設時預設 `{0} ∪ {serve GPU}`）的卡號一律 422 `gpu_index_unavailable`，tela render 的 `gpu_index` 與 serve 綁定卡不符也 422，不會再出現「用 gpu_index=7 繞過 GPU0 閘門」；serve 綁非 0 GPU 且未設白名單時 render/lease 一致（二輪 N1 修正），不再永久排隊；真多卡仍要等上述多 serve 路由。
 - `GpuLeaseManager.draining` 仍是單一 slot（記錄最後要求 exclusive 的 GPU），不同 GPU 同時 exclusive 的邊界競態未細分；一般混合 shared/exclusive 場景已按 GPU 分組。
 - `TelaServeProfile.__post_init__` 只驗 `gpu_index >= 0`（env fallback 也是），`ServeStartRequest`／請求 schema 上限 31；超過 31 的 env 值在 serve profile 不會被 clamp，只會被忽略於 render 請求。
 - 未在 gpu-host 部署新端點、未重啟任何服務；本輪只做唯讀 doctor／`nvidia-smi` 探測。

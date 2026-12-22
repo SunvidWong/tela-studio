@@ -9,6 +9,7 @@ from pathlib import Path
 
 from app.core.config import Settings
 from app.core.db import Database
+from app.core.gpu_devices import gpu_key
 from app.core.gpu_lease import GpuLeaseManager
 from app.engine.tela_serve import TelaServeManager
 from app.jobs.queue import JobQueue, QueuePolicy
@@ -176,6 +177,7 @@ class GenerationRuntime:
             on_base_url_change=self.engines.set_tela_base_url,
             data_root=settings.data_root,
         )
+        self.gpu.serve_gpu_provider = self._active_serve_gpu_index
         self.scheduler = Scheduler(
             self.queue,
             self.engines.adapters,
@@ -205,6 +207,13 @@ class GenerationRuntime:
         self.scheduler.before_complete = self.service.prepare_sidecar
         self._init_lock = threading.Lock()
         self._initialized = False
+
+    def _active_serve_gpu_index(self) -> int | None:
+        manager = getattr(self, "tela_serve", None)
+        active = getattr(manager, "active_profile", None) if manager is not None else None
+        if active is None:
+            return None
+        return gpu_key(active.gpu_index)
 
     @property
     def tela_serve_preset(self) -> str | None:

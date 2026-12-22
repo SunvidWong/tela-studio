@@ -14,6 +14,10 @@ from uuid import uuid4
 
 from app.core.db import Database
 from app.core.errors import Error
+from app.core.gpu_devices import (
+    allowed_gpu_indices,
+    explicit_gpu_indices,
+)
 from app.core.gpu_lease import GpuLeaseManager
 from app.core.models import GpuLeaseRequest
 from app.jobs.gpu import (
@@ -35,12 +39,28 @@ class CoreGpuLeaseClient:
         database: Database | None = None,
         *,
         clock: Callable[[], float] = time.time,
+        serve_gpu_provider: Callable[[], int | None] | None = None,
     ) -> None:
         self.manager = manager or GpuLeaseManager()
         self.db = database
         self._clock = clock
+        # Optional runtime hook: the GPU index the single tela serve instance
+        # is bound to (active profile).  Only used when TELA_GPU_INDICES was
+        # not set explicitly.
+        self.serve_gpu_provider = serve_gpu_provider
         self.denials: list[dict] = []
         self.last_denial: dict | None = None
+
+    def allowed_gpu_indices(self) -> tuple[int, ...]:
+        allowed = set(allowed_gpu_indices())
+        if explicit_gpu_indices() is None and self.serve_gpu_provider is not None:
+            try:
+                serve_index = self.serve_gpu_provider()
+            except Exception:  # pragma: no cover - defensive callback
+                serve_index = None
+            if serve_index is not None:
+                allowed.add(gpu_key(serve_index))
+        return tuple(sorted(allowed))
 
     # -- translation -----------------------------------------------------
     @staticmethod
@@ -99,13 +119,18 @@ class CoreGpuLeaseClient:
             request,
             total_mb=self.manager.capacity,
             light_limit_mb=self.manager.limit,
+            allowed_gpus=self.allowed_gpu_indices(),
         )
 
     # -- GpuLeaseClient protocol -----------------------------------------
     def acquire(self, request: LeaseRequest, *, ttl: float = 60.0) -> GpuLease | None:
         core_request = self._to_core(request)
         try:
-            grant = self.manager.acquire(core_request, ttl=ttl)
+            grant = self.manager.acquire(
+                core_request,
+                ttl=ttl,
+                allowed_gpus=self.allowed_gpu_indices(),
+            )
         except Error as exc:
             details = dict(exc.details or {})
             self._deny(request, exc.code, details)

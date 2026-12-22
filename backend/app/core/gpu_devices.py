@@ -39,9 +39,41 @@ def parse_gpu_indices(raw: str | None) -> tuple[int, ...] | None:
 def allowed_gpu_indices(env: Mapping[str, str] | None = None) -> tuple[int, ...]:
     source = os.environ if env is None else env
     parsed = parse_gpu_indices(source.get(GPU_INDICES_ENV))
-    if parsed is None:
-        return (DEFAULT_GPU_INDEX,)
-    return parsed
+    if parsed is not None:
+        return parsed
+    # When TELA_GPU_INDICES is not configured, always keep GPU 0 plus the
+    # configured tela serve GPU so a serve bound to e.g. GPU 1 can still lease
+    # its own device (default allowlist previously rejected it and the render
+    # queued forever).
+    result = {DEFAULT_GPU_INDEX}
+    serve_index = _env_serve_gpu_index(source)
+    if serve_index is not None:
+        result.add(serve_index)
+    return tuple(sorted(result))
+
+
+def explicit_gpu_indices(env: Mapping[str, str] | None = None) -> tuple[int, ...] | None:
+    """Return the parsed explicit ``TELA_GPU_INDICES`` allowlist, if set."""
+
+    source = os.environ if env is None else env
+    return parse_gpu_indices(source.get(GPU_INDICES_ENV))
+
+
+def _env_serve_gpu_index(source: Mapping[str, str]) -> int | None:
+    for name in ("TELA_SERVE_GPU_INDEX", "TELA_TELA_GPU_INDEX"):
+        raw = source.get(name)
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        try:
+            value = int(text)
+        except ValueError:
+            continue
+        if 0 <= value <= MAX_GPU_INDEX:
+            return value
+    return None
 
 
 def gpu_key(gpu_index: int | None) -> int:
@@ -55,6 +87,7 @@ __all__ = [
     "GPU_INDICES_ENV",
     "MAX_GPU_INDEX",
     "allowed_gpu_indices",
+    "explicit_gpu_indices",
     "gpu_key",
     "parse_gpu_indices",
 ]

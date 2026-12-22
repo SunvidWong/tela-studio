@@ -5,6 +5,7 @@ One manager tracks leases for all GPUs; admission is evaluated per
 """
 
 import time
+from collections.abc import Collection
 from threading import RLock
 
 from . import lease
@@ -35,7 +36,13 @@ class GpuLeaseManager:
             if self.draining and self.draining[1] <= now:
                 self.draining = None
 
-    def acquire(self, req: GpuLeaseRequest, ttl: float | None = None):
+    def acquire(
+        self,
+        req: GpuLeaseRequest,
+        ttl: float | None = None,
+        *,
+        allowed_gpus: Collection[int] | None = None,
+    ):
         with self.lock:
             self.reap()
             if req.vram_mb > self.capacity:
@@ -49,7 +56,11 @@ class GpuLeaseManager:
             if drain_ttl != drain_ttl or drain_ttl <= 0:
                 drain_ttl = 60.0
             gpu = gpu_key(req.gpu_index)
-            allowed = allowed_gpu_indices()
+            allowed = (
+                tuple(allowed_gpus)
+                if allowed_gpus is not None
+                else allowed_gpu_indices()
+            )
             if gpu not in allowed:
                 raise Error(
                     "gpu_index_unavailable",
