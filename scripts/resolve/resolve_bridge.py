@@ -59,6 +59,7 @@ SCHEMA = "tela.resolve_bridge.receipt.v1"
 DEFAULT_CONNECT_TIMEOUT = 120.0
 _NAME_RE = re.compile(r"^[\w .\-()]+$")
 _MAX_NAME_LEN = 120
+_NO_RESULT = object()
 
 
 class BridgeError(Exception):
@@ -274,7 +275,7 @@ def launch_resolve_nogui(
     *,
     popen=None,
 ) -> subprocess.Popen:
-    return _launch_resolve(install_dir, env, ["-nogui"], popen=popen)
+    return _launch_resolve(install_dir, env, ["-nogui"], popen=popen, gui=False)
 
 
 def launch_resolve_gui(
@@ -283,7 +284,7 @@ def launch_resolve_gui(
     *,
     popen=None,
 ) -> subprocess.Popen:
-    return _launch_resolve(install_dir, env, [], popen=popen)
+    return _launch_resolve(install_dir, env, [], popen=popen, gui=True)
 
 
 def _resolve_executable_candidates(install_dir: Path) -> list[Path]:
@@ -321,6 +322,7 @@ def _launch_resolve(
     args: list[str],
     *,
     popen=None,
+    gui: bool = False,
 ) -> subprocess.Popen:
     exe = find_resolve_executable(install_dir)
     if exe is None:
@@ -340,12 +342,15 @@ def _launch_resolve(
     }
     command = [str(exe), *args]
     cwd = str(install_dir)
-    if sys.platform == "darwin":
+    if gui and sys.platform == "darwin":
         # Spawning the bundle binary directly (e.g. from an SSH-like shell
-        # context) produces an instance that never mounts the project database
-        # and writes no logs; `open` routes the launch through the user's GUI
-        # session via LaunchServices.  Note: `open` returns immediately, so
-        # --stop-resolve cannot terminate a GUI instance it launched this way.
+        # context) produces a GUI instance that never mounts the project
+        # database and writes no logs; `open` routes a GUI launch through the
+        # user's GUI session via LaunchServices.  Headless `-nogui` launches
+        # keep spawning the executable directly so --stop-resolve can still
+        # terminate the process tree it started.  Note: `open` returns
+        # immediately, so --stop-resolve cannot terminate a GUI instance
+        # launched this way.
         bundle = _find_app_bundle(install_dir)
         if bundle is not None:
             command = ["open", str(bundle)]
@@ -1627,6 +1632,7 @@ def import_into_resolve(
         )
 
     deleted = False
+    delete_verification = None
     delete_skipped_reason = None
     if delete_project:
         if not created:
@@ -1642,23 +1648,46 @@ def import_into_resolve(
             )
             warnings.append(delete_skipped_reason)
         else:
-            # Resolve's ProjectManager.CloseProject() takes no arguments and
-            # closes the current project (GUI builds may refuse; best effort).
-            _safe_call(pm, "CloseProject")
+            # ProjectManager.CloseProject(project) takes the Project object;
+            # without closing it first, DeleteProject fails on the currently
+            # open project in GUI builds.
+            closed = bool(_safe_call(pm, "CloseProject", project, default=False))
+            if not closed:
+                warnings.append(f"CloseProject({project_name!r}) returned false")
             deleted = bool(_safe_call(pm, "DeleteProject", project_name, default=False))
+            if deleted:
+                delete_verification = "delete_api"
             if not deleted:
                 # Some GUI builds report false while still deleting the
-                # project (or refuse to delete the currently open project);
-                # trust the folder listing over the return value.
-                remaining = [
-                    str(name)
-                    for name in (
-                        _safe_call(pm, "GetProjectListInCurrentFolder", default=[])
-                        or []
-                    )
-                ]
-                if project_name not in remaining:
-                    deleted = True
+                # project (or refuse to delete the currently open project).
+                # Only trust a real folder listing, and only when the closed
+                # project is no longer the current project; a failed or
+                # unavailable listing must never be read as "deleted".
+                listing = _safe_call(pm, "GetProjectListInCurrentFolder", default=_NO_RESULT)
+                if isinstance(listing, (list, tuple)):
+                    remaining = [str(name) for name in listing]
+                    if project_name in remaining:
+                        delete_verification = "still_listed"
+                    else:
+                        current = _safe_call(pm, "GetCurrentProject", default=_NO_RESULT)
+                        if current is _NO_RESULT:
+                            delete_verification = "unavailable"
+                        elif current is None:
+                            deleted = True
+                            delete_verification = "folder_listing"
+                        else:
+                            current_name = _safe_call(
+                                current, "GetName", default=_NO_RESULT
+                            )
+                            if current_name is _NO_RESULT:
+                                delete_verification = "unavailable"
+                            elif str(current_name) == project_name:
+                                delete_verification = "still_current"
+                            else:
+                                deleted = True
+                                delete_verification = "folder_listing"
+                else:
+                    delete_verification = "unavailable"
             if not deleted:
                 warnings.append(
                     f"DeleteProject({project_name!r}) returned false; GUI "
@@ -1675,6 +1704,7 @@ def import_into_resolve(
             "exported": exported_project,
             "export_path": exported_project_path,
             "deleted": deleted,
+            "delete_verification": delete_verification,
             "delete_skipped_reason": delete_skipped_reason,
         },
         "timeline": timeline_info,

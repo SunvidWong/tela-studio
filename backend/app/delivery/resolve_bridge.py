@@ -1110,6 +1110,7 @@ def public_receipt(receipt: dict[str, Any] | None) -> dict[str, Any] | None:
                 "saved",
                 "exported",
                 "deleted",
+                "delete_verification",
                 "delete_skipped_reason",
             )
             if key in project

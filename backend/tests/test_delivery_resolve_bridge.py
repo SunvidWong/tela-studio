@@ -185,9 +185,11 @@ class FakeProjectManager:
     def __init__(self, projects=None):
         self.projects = dict(projects or {})
         self.created = []
+        self.created_projects = []
         self.loaded = []
         self.deleted = []
         self.closed = []
+        self.closed_projects = []
         self.save_calls = 0
         self.save_result = True
         self.exported = None
@@ -205,6 +207,7 @@ class FakeProjectManager:
         project = FakeProject(name)
         self.projects[name] = project
         self.created.append(name)
+        self.created_projects.append(project)
         return project
 
     def SaveProject(self):
@@ -216,12 +219,9 @@ class FakeProjectManager:
         self.exported = (project_name, file_path, withStillsAndLUTs)
         return True
 
-    def CloseProject(self):
-        # Real ProjectManager.CloseProject() takes no arguments and closes the
-        # current project.
-        current = self.GetCurrentProject()
-        if current is not None:
-            self.closed.append(current.name)
+    def CloseProject(self, project):
+        self.closed.append(project.name)
+        self.closed_projects.append(project)
         return True
 
     def DeleteProject(self, name):
@@ -607,8 +607,11 @@ def test_launch_resolve_macos_gui_uses_open(tmp_path, monkeypatch):
     assert "PYTHONPATH" not in captured["kwargs"]["env"]
 
 
-def test_launch_resolve_macos_nogui_passes_args_to_open(tmp_path, monkeypatch):
-    app, contents = _make_macos_install(tmp_path)
+def test_launch_resolve_macos_nogui_runs_executable_directly(tmp_path, monkeypatch):
+    """macOS headless launches exec Resolve directly so --stop-resolve can
+    terminate the process tree it started; `open` is only for GUI launches."""
+
+    _, contents = _make_macos_install(tmp_path)
     captured = {}
 
     class FakeProc:
@@ -619,12 +622,15 @@ def test_launch_resolve_macos_nogui_passes_args_to_open(tmp_path, monkeypatch):
 
     def fake_popen(argv, **kwargs):
         captured["argv"] = argv
+        captured["kwargs"] = kwargs
         return FakeProc()
 
     monkeypatch.setattr(sys, "platform", "darwin")
     proc = bridge.launch_resolve_nogui(contents, {"PATH": "/usr/bin"}, popen=fake_popen)
     assert proc.pid == 8765
-    assert captured["argv"] == ["open", str(app), "--args", "-nogui"]
+    assert captured["argv"] == [str(contents / "MacOS" / "Resolve"), "-nogui"]
+    assert captured["kwargs"]["cwd"] == str(contents)
+    assert "PYTHONPATH" not in captured["kwargs"]["env"]
 
 
 def test_bridge_delete_project_after_receipt(tmp_path):
@@ -639,8 +645,11 @@ def test_bridge_delete_project_after_receipt(tmp_path):
     )
     assert receipt["ok"] is True
     assert receipt["project"]["deleted"] is True
+    assert receipt["project"]["delete_verification"] == "delete_api"
     assert pm.deleted == ["ephemeral"]
     assert pm.closed == ["ephemeral"]
+    assert pm.closed_projects == pm.created_projects
+    assert pm.closed_projects[0] is pm.created_projects[0]
 
 
 def test_bridge_delete_trusts_folder_listing_over_false(tmp_path):
@@ -665,6 +674,7 @@ def test_bridge_delete_trusts_folder_listing_over_false(tmp_path):
     )
     assert receipt["ok"] is True
     assert receipt["project"]["deleted"] is True
+    assert receipt["project"]["delete_verification"] == "folder_listing"
     assert not any("DeleteProject" in warning for warning in receipt["warnings"])
     assert "gui_quiet_delete" not in pm.projects
 
@@ -690,12 +700,79 @@ def test_bridge_delete_current_project_warns_gui_semantics(tmp_path):
     )
     assert receipt["ok"] is True
     assert receipt["project"]["deleted"] is False
+    assert receipt["project"]["delete_verification"] == "still_listed"
     assert "gui_open_project" in pm.projects
     assert any(
         "DeleteProject('gui_open_project') returned false" in warning
         and "Project Manager" in warning
         for warning in receipt["warnings"]
     )
+
+
+@pytest.mark.parametrize("listing_behavior", ["raises", "none"])
+def test_bridge_delete_listing_unavailable_stays_false(tmp_path, listing_behavior):
+    """A failed or missing folder listing must not be read as deletion."""
+
+    export = _write_export(tmp_path)
+
+    class NoListingProjectManager(FakeProjectManager):
+        def DeleteProject(self, name):
+            self.deleted.append(name)
+            return False
+
+        def GetProjectListInCurrentFolder(self):
+            if listing_behavior == "raises":
+                raise RuntimeError("listing failed")
+            return None
+
+    pm = NoListingProjectManager()
+    receipt = bridge.run_bridge(
+        export_path=export,
+        project_name="listing_unavailable",
+        timeline_name="tl",
+        delete_project=True,
+        resolve=FakeResolve(pm),
+    )
+    assert receipt["ok"] is True
+    assert receipt["project"]["deleted"] is False
+    assert receipt["project"]["delete_verification"] == "unavailable"
+    assert "listing_unavailable" in pm.projects
+    assert pm.closed == ["listing_unavailable"]
+    assert any(
+        "DeleteProject('listing_unavailable') returned false" in warning
+        for warning in receipt["warnings"]
+    )
+
+
+def test_bridge_delete_does_not_trust_listing_while_project_is_current(tmp_path):
+    """Even a listing without the project cannot confirm deletion while the
+    project is still the current project."""
+
+    export = _write_export(tmp_path)
+
+    class StaleListingProjectManager(FakeProjectManager):
+        def DeleteProject(self, name):
+            self.deleted.append(name)
+            return False
+
+        def GetProjectListInCurrentFolder(self):
+            if self.deleted:
+                return []
+            return list(self.projects)
+
+    pm = StaleListingProjectManager()
+    receipt = bridge.run_bridge(
+        export_path=export,
+        project_name="still_current",
+        timeline_name="tl",
+        delete_project=True,
+        resolve=FakeResolve(pm),
+    )
+    assert receipt["ok"] is True
+    assert receipt["project"]["deleted"] is False
+    assert receipt["project"]["delete_verification"] == "still_current"
+    assert "still_current" in pm.projects
+    assert pm.closed == ["still_current"]
 
 
 def test_project_create_failed_reports_database_state(tmp_path):
