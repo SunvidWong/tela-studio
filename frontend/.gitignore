@@ -35,3 +35,5 @@ coverage/
 # Playwright
 playwright-report/
 test-results/
+
+dist-sw-e2e/

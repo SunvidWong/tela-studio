@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { ReviewRecordOut, ReviewVerdict, VerdictBody } from './backendTypes';
+import { currentToken } from './api';
+import {
+  OFFLINE_PENDING_EVENT,
+  cleanupLegacyOfflineStorage,
+  notifyOfflinePendingChanged,
+  pendingVerdictsStorageKey,
+  reviewQueueStorageKey,
+  tokenFingerprint,
+} from './offlineKeys';
 
-export const REVIEW_QUEUE_CACHE_STORAGE_KEY = 'tela-offline-review-queue-v1';
-export const PENDING_VERDICTS_STORAGE_KEY = 'tela-offline-pending-verdicts-v1';
-const PENDING_EVENT = 'tela-offline-pending-changed';
+export const REVIEW_QUEUE_CACHE_STORAGE_PREFIX = 'tela-offline-v2:';
+export const PENDING_VERDICTS_STORAGE_PREFIX = 'tela-offline-v2:';
 
 export interface ReviewQueueCacheEntry {
   savedAt: string;
@@ -26,12 +34,20 @@ export interface PendingVerdict {
   payload: VerdictBody;
   idempotency_key: string;
   created_at: string;
+  /** Token fingerprint captured when the verdict was queued (cross-token replay guard). */
+  token_fp: string;
   status: 'pending' | 'failed';
   error?: string | null;
 }
 
 function storageAvailable(): boolean {
   return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
+}
+
+if (typeof window !== 'undefined') cleanupLegacyOfflineStorage();
+
+export function currentTokenFingerprint(): string | null {
+  return tokenFingerprint(currentToken());
 }
 
 export function isBrowserOnline(): boolean {
@@ -57,10 +73,20 @@ export function reviewQueueCacheKey(filters: {
   });
 }
 
+function queueCacheStorageKey(): string | null {
+  return reviewQueueStorageKey(currentToken());
+}
+
+function pendingStorageKey(): string | null {
+  return pendingVerdictsStorageKey(currentToken());
+}
+
 function readQueueCache(): ReviewQueueCache {
   if (!storageAvailable()) return { entries: {}, latestKey: null };
+  const storageKey = queueCacheStorageKey();
+  if (!storageKey) return { entries: {}, latestKey: null };
   try {
-    const raw = window.localStorage.getItem(REVIEW_QUEUE_CACHE_STORAGE_KEY);
+    const raw = window.localStorage.getItem(storageKey);
     if (!raw) return { entries: {}, latestKey: null };
     const parsed = JSON.parse(raw) as Partial<ReviewQueueCache>;
     if (!parsed || typeof parsed !== 'object' || typeof parsed.entries !== 'object' || parsed.entries === null) {
@@ -77,20 +103,24 @@ function readQueueCache(): ReviewQueueCache {
 
 function writeQueueCache(cache: ReviewQueueCache): void {
   if (!storageAvailable()) return;
+  const storageKey = queueCacheStorageKey();
+  if (!storageKey) return;
   try {
-    window.localStorage.setItem(REVIEW_QUEUE_CACHE_STORAGE_KEY, JSON.stringify(cache));
+    window.localStorage.setItem(storageKey, JSON.stringify(cache));
   } catch {
     /* quota or private mode: offline cache is best effort */
   }
 }
 
-export function writeReviewQueueCache(key: string, records: ReviewRecordOut[]): ReviewQueueCacheEntry {
+export function writeReviewQueueCache(key: string, records: ReviewRecordOut[]): ReviewQueueCacheEntry | null {
+  const storageKey = queueCacheStorageKey();
+  if (!storageKey) return null;
   const entry: ReviewQueueCacheEntry = { savedAt: new Date().toISOString(), records };
   const cache = readQueueCache();
   cache.entries[key] = entry;
   cache.entries.__latest__ = entry;
   cache.latestKey = key;
-  // Keep the cache bounded to the most recent 12 filter combinations.
+  // Keep only the most recent filter combinations per token namespace.
   const keys = Object.keys(cache.entries).filter((item) => item !== '__latest__');
   if (keys.length > 12) {
     const sorted = keys
@@ -105,6 +135,7 @@ export function writeReviewQueueCache(key: string, records: ReviewRecordOut[]): 
 }
 
 export function readReviewQueueCache(key: string): ReviewQueueCacheHit | null {
+  if (!queueCacheStorageKey()) return null;
   const cache = readQueueCache();
   const exact = cache.entries[key];
   if (exact) return { ...exact, exact: true };
@@ -116,14 +147,21 @@ export function readReviewQueueCache(key: string): ReviewQueueCacheHit | null {
 
 export function readPendingVerdicts(): PendingVerdict[] {
   if (!storageAvailable()) return [];
+  const storageKey = pendingStorageKey();
+  const fp = currentTokenFingerprint();
+  if (!storageKey || !fp) return [];
   try {
-    const raw = window.localStorage.getItem(PENDING_VERDICTS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(storageKey);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(
       (item): item is PendingVerdict =>
-        Boolean(item) && typeof item === 'object' && typeof item.id === 'string' && typeof item.review_id === 'string',
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof item.id === 'string' &&
+        typeof item.review_id === 'string' &&
+        item.token_fp === fp,
     );
   } catch {
     return [];
@@ -132,15 +170,33 @@ export function readPendingVerdicts(): PendingVerdict[] {
 
 export function writePendingVerdicts(list: PendingVerdict[]): void {
   if (storageAvailable()) {
+    const storageKey = pendingStorageKey();
+    const fp = currentTokenFingerprint();
+    if (!storageKey || !fp) {
+      notifyOfflinePendingChanged();
+      return;
+    }
+    const scoped = list.filter((item) => item.token_fp === fp);
     try {
-      window.localStorage.setItem(PENDING_VERDICTS_STORAGE_KEY, JSON.stringify(list));
+      if (scoped.length === 0) window.localStorage.removeItem(storageKey);
+      else window.localStorage.setItem(storageKey, JSON.stringify(scoped));
     } catch {
       /* best effort */
     }
   }
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new Event(PENDING_EVENT));
-  }
+  notifyOfflinePendingChanged();
+}
+
+export function removePendingVerdict(id: string): PendingVerdict[] {
+  const next = readPendingVerdicts().filter((item) => item.id !== id);
+  writePendingVerdicts(next);
+  return next;
+}
+
+export function updatePendingVerdict(id: string, patch: Partial<PendingVerdict>): PendingVerdict[] {
+  const next = readPendingVerdicts().map((item) => (item.id === id ? { ...item, ...patch } : item));
+  writePendingVerdicts(next);
+  return next;
 }
 
 let pendingCounter = 0;
@@ -177,14 +233,20 @@ export function usePendingVerdictCount(): { count: number; refresh: () => void }
   useEffect(() => {
     const onChange = () => setCount(readPendingVerdicts().length);
     const onStorage = (event: StorageEvent) => {
-      if (!event.key || event.key === PENDING_VERDICTS_STORAGE_KEY) onChange();
+      if (
+        !event.key ||
+        event.key.startsWith('tela-offline-v2:') ||
+        event.key === 'tela-api-token'
+      ) {
+        onChange();
+      }
     };
-    window.addEventListener(PENDING_EVENT, onChange);
+    window.addEventListener(OFFLINE_PENDING_EVENT, onChange);
     window.addEventListener('storage', onStorage);
     window.addEventListener('online', onChange);
     window.addEventListener('offline', onChange);
     return () => {
-      window.removeEventListener(PENDING_EVENT, onChange);
+      window.removeEventListener(OFFLINE_PENDING_EVENT, onChange);
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('online', onChange);
       window.removeEventListener('offline', onChange);

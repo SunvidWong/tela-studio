@@ -12,6 +12,7 @@ import {
   findSeries,
 } from './mock';
 import type { Series } from './types';
+import { clearAllOfflineStorage, clearServiceWorkerApiCaches, tokenFingerprint } from './offlineKeys';
 import type {
   AgentConnectionOut,
   ApiErrorBody,
@@ -304,12 +305,17 @@ export function setApiToken(token: string): void {
     clearApiToken();
     return;
   }
+  const previousFingerprint = tokenFingerprint(currentToken());
   if (storageAvailable()) {
     try {
       window.localStorage.setItem(TOKEN_STORAGE_KEY, value);
     } catch {
       /* localStorage 不可用時忽略（仍有 env token 可用） */
     }
+  }
+  if (tokenFingerprint(currentToken()) !== previousFingerprint) {
+    clearAllOfflineStorage();
+    clearServiceWorkerApiCaches();
   }
   emitTokenChange();
 }
@@ -322,7 +328,20 @@ export function clearApiToken(): void {
       /* 忽略 */
     }
   }
+  // Never leave a previous user's cached review queue / pending verdicts or
+  // service-worker API buckets readable after logout or token clear.
+  clearAllOfflineStorage();
+  clearServiceWorkerApiCaches();
   emitTokenChange();
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key === TOKEN_STORAGE_KEY) {
+      clearAllOfflineStorage();
+      clearServiceWorkerApiCaches();
+    }
+  });
 }
 
 export function maskToken(token: string): string {
@@ -946,6 +965,7 @@ export interface TelaApiClient {
 
   /* 審核中心 */
   getReviewQueue(filters?: ReviewQueueFilters): Promise<ReviewRecordOut[]>;
+  getReviewQueueWithMeta(filters?: ReviewQueueFilters): Promise<{ records: ReviewRecordOut[]; fromCache: boolean }>;
   getReview(reviewId: string): Promise<ReviewRecordOut>;
   submitVerdict(reviewId: string, body: VerdictBody, idempotencyKey?: string): Promise<ReviewRecordOut>;
   vlmReview(renderId: string, body?: VlmReviewBody, idempotencyKey?: string): Promise<VlmReviewResultOut>;
@@ -1556,12 +1576,25 @@ export class HttpTelaApi implements TelaApiClient {
   /* 審核中心 */
 
   getReviewQueue(filters: ReviewQueueFilters = {}): Promise<ReviewRecordOut[]> {
+    return this.getReviewQueueWithMeta(filters).then((result) => result.records);
+  }
+
+  async getReviewQueueWithMeta(
+    filters: ReviewQueueFilters = {},
+  ): Promise<{ records: ReviewRecordOut[]; fromCache: boolean }> {
     const params = new URLSearchParams();
     if (filters.subject_type) params.set('subject_type', filters.subject_type);
     if (filters.gate) params.set('gate', filters.gate);
     if (filters.status) params.set('status', filters.status);
     const qs = params.toString();
-    return this.get<ReviewRecordOut[]>(`/reviews/queue${qs ? `?${qs}` : ''}`);
+    const response = await this.requestWithHeaders<ReviewRecordOut[]>(
+      `/reviews/queue${qs ? `?${qs}` : ''}`,
+      { method: 'GET' },
+    );
+    return {
+      records: response.data,
+      fromCache: response.headers.get('X-Tela-Offline-Cache') === '1',
+    };
   }
 
   getReview(reviewId: string): Promise<ReviewRecordOut> {
@@ -4880,6 +4913,12 @@ class MockTelaApi implements TelaApiClient {
       if (filters.status && r.status !== filters.status) return false;
       return true;
     });
+  }
+
+  async getReviewQueueWithMeta(
+    filters: ReviewQueueFilters = {},
+  ): Promise<{ records: ReviewRecordOut[]; fromCache: boolean }> {
+    return { records: await this.getReviewQueue(filters), fromCache: false };
   }
 
   async getReview(reviewId: string): Promise<ReviewRecordOut> {

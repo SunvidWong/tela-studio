@@ -115,4 +115,31 @@ test.describe('系統狀態／GPU 歷史／C: 掃描歷史／OpenAPI 摘要（Li
       ),
     ).toBe(true);
   });
+
+  test('403 on /system/status degrades the panel without breaking the rest of the page', async ({ page, api }) => {
+    api.failUntilCleared('GET', '/system/status', 403, {
+      code: 'forbidden',
+      message: 'read or admin scope required',
+      request_id: 'req_status_403',
+    });
+
+    await gotoRoute(page, 'overview');
+    await expect(statTile(page, '後端健康').locator('.stat-value')).toHaveText('ok');
+    const panel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: '系統狀態總覽（GET /system/status；唯讀彙總）' }),
+    });
+    const errorBlock = panel.locator('.live-error');
+    await expect(errorBlock).toBeVisible();
+    await expect(errorBlock).toContainText('讀取系統狀態失敗');
+    await expect(errorBlock).toContainText('HTTP 403');
+    await expect(errorBlock).toContainText('forbidden');
+    await expect(errorBlock).toContainText('X-Request-ID：req_status_403');
+    // Other overview sections still render normally.
+    await expect(page.locator('.queue-card, .content')).toContainText('render · EP07-01');
+
+    api.clearFailures();
+    await errorBlock.getByRole('button', { name: '重新整理' }).click();
+    await expect(panel.locator('.live-error')).toHaveCount(0);
+    await expect(panel).toContainText(/service\s*ok/);
+  });
 });

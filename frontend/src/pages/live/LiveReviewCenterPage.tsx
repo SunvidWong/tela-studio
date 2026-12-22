@@ -30,18 +30,22 @@ import { getSelectedEpisodeId } from '../../lib/selection';
 import { useAction, useLiveResource } from '../../lib/useLive';
 import { NoticeBar, useNotice } from '../../lib/useNotice';
 import {
+  currentTokenFingerprint,
   isBrowserOnline,
   isNetworkLikeError,
   newOfflineIdempotencyKey,
   newPendingVerdictId,
   readPendingVerdicts,
   readReviewQueueCache,
+  removePendingVerdict,
   reviewQueueCacheKey,
+  updatePendingVerdict,
   useOnlineStatus,
   writePendingVerdicts,
   writeReviewQueueCache,
   type PendingVerdict,
 } from '../../lib/offline';
+import { OFFLINE_PENDING_EVENT } from '../../lib/offlineKeys';
 
 const STATUSES: ReviewStatus[] = ['pending', 'decided', 'shadow', 'superseded'];
 const GATES: ReviewGate[] = ['Q0', 'Q1', 'Q1a', 'Q2', 'Q3'];
@@ -142,10 +146,21 @@ export function LiveReviewCenterPage({ onNavigate }: PageProps) {
   const queueRes = useLiveResource(
     async () => {
       try {
-        const records = await api.getReviewQueue(filters);
-        const entry = writeReviewQueueCache(queueKey, records);
-        setCacheMeta({ fromCache: false, savedAt: entry.savedAt, exact: true });
-        return records;
+        const result = await api.getReviewQueueWithMeta(filters);
+        if (result.fromCache) {
+          // Service worker served an offline cache entry while the browser
+          // still reports online: keep the original savedAt and mark read-only.
+          const cached = readReviewQueueCache(queueKey);
+          setCacheMeta({
+            fromCache: true,
+            savedAt: cached?.savedAt ?? null,
+            exact: cached?.exact ?? true,
+          });
+          return result.records;
+        }
+        const entry = writeReviewQueueCache(queueKey, result.records);
+        setCacheMeta({ fromCache: false, savedAt: entry?.savedAt ?? new Date().toISOString(), exact: true });
+        return result.records;
       } catch (err) {
         if (isBrowserOnline() && !isNetworkLikeError(err)) throw err;
         const cached = readReviewQueueCache(queueKey);
@@ -210,6 +225,25 @@ export function LiveReviewCenterPage({ onNavigate }: PageProps) {
     }
   }, [online]);
 
+  useEffect(() => {
+    const refreshPending = () => setPendingVerdicts(readPendingVerdicts());
+    const onStorage = (event: StorageEvent) => {
+      if (
+        !event.key ||
+        event.key.startsWith('tela-offline-v2:') ||
+        event.key === 'tela-offline-pending-verdicts-v1'
+      ) {
+        refreshPending();
+      }
+    };
+    window.addEventListener(OFFLINE_PENDING_EVENT, refreshPending);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(OFFLINE_PENDING_EVENT, refreshPending);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
   const queue = queueRes.data ?? [];
   const selected = detailRes.data ?? queue.find((record) => record.id === selectedId) ?? null;
   const vlm = vlmResult ?? (selected ? extractVlm(selected) : null);
@@ -232,6 +266,11 @@ export function LiveReviewCenterPage({ onNavigate }: PageProps) {
       agent_name: 'web-ui',
     };
     if (offlineReadOnly) {
+      const tokenFp = currentTokenFingerprint();
+      if (!tokenFp) {
+        pushNotice('未設定 API token：離線暫存需要 token 隔離，請先在設定頁輸入 token。');
+        return;
+      }
       const entry: PendingVerdict = {
         id: newPendingVerdictId(),
         review_id: selected.id,
@@ -239,10 +278,11 @@ export function LiveReviewCenterPage({ onNavigate }: PageProps) {
         payload,
         idempotency_key: newOfflineIdempotencyKey(selected.id),
         created_at: new Date().toISOString(),
+        token_fp: tokenFp,
         status: 'pending',
         error: null,
       };
-      const next = [...pendingVerdicts, entry];
+      const next = [...readPendingVerdicts(), entry];
       setPendingVerdicts(next);
       writePendingVerdicts(next);
       pushNotice(`離線唯讀：${selected.id} → ${chosen} 已暫存待同步（共 ${next.length} 筆，恢復連線後可同步）`);
@@ -258,36 +298,55 @@ export function LiveReviewCenterPage({ onNavigate }: PageProps) {
   };
 
   const syncPendingVerdicts = async () => {
-    if (pendingVerdicts.length === 0) return;
+    const currentEntries = readPendingVerdicts();
+    if (currentEntries.length === 0) {
+      setPendingVerdicts([]);
+      return;
+    }
     if (!online) {
       pushNotice('目前離線：待同步判定需恢復連線後才能同步。');
       return;
     }
+    const tokenFp = currentTokenFingerprint();
+    if (!tokenFp) {
+      pushNotice('未設定 API token：拒絕同步待同步判定（避免以錯誤身分重放）。');
+      return;
+    }
+    const mismatched = currentEntries.filter((entry) => entry.token_fp !== tokenFp);
+    if (mismatched.length > 0) {
+      pushNotice(`token 已變更（${mismatched.length} 筆待同步判定屬於其他 token）：已拒絕同步，請清除後重新操作。`);
+      setPendingVerdicts(readPendingVerdicts());
+      return;
+    }
     setSyncingPending(true);
-    let next = [...pendingVerdicts];
     let synced = 0;
     let failed = 0;
-    for (const entry of pendingVerdicts) {
+    // Iterate over the fresh snapshot but remove/update each entry from storage
+    // so entries added by another tab during sync are not overwritten.
+    for (const entry of currentEntries) {
       try {
         await api.submitVerdict(entry.review_id, entry.payload, entry.idempotency_key);
-        next = next.filter((item) => item.id !== entry.id);
+        removePendingVerdict(entry.id);
         synced += 1;
       } catch (err) {
         failed += 1;
         const message = err instanceof Error ? err.message : String(err);
-        next = next.map((item) =>
-          item.id === entry.id ? { ...item, status: 'failed', error: message } : item,
-        );
+        updatePendingVerdict(entry.id, { status: 'failed', error: message });
       }
+      setPendingVerdicts(readPendingVerdicts());
     }
-    setPendingVerdicts(next);
-    writePendingVerdicts(next);
     setSyncingPending(false);
     pushNotice(
-      `待同步判定：成功 ${synced} 筆${failed > 0 ? `，失敗 ${failed} 筆（保留待同步，可檢查 409 版本衝突）` : ''}`,
+      `待同步判定：成功 ${synced} 筆${failed > 0 ? `，失敗 ${failed} 筆（保留待同步，可檢查 409 版本衝突或丟棄）` : ''}`,
     );
     queueRes.reload();
     detailRes.reload();
+  };
+
+  const discardPendingVerdict = (entry: PendingVerdict) => {
+    removePendingVerdict(entry.id);
+    setPendingVerdicts(readPendingVerdicts());
+    pushNotice(`已丟棄待同步判定：${entry.review_id} → ${entry.verdict}`);
   };
 
   const runVlmReview = async () => {
@@ -382,7 +441,7 @@ export function LiveReviewCenterPage({ onNavigate }: PageProps) {
       {pendingVerdicts.length > 0 && (
         <Panel
           title={`離線待同步判定（${pendingVerdicts.length} 筆；localStorage）`}
-          subtitle="離線時送出的判定只存本機（含 Idempotency-Key；不寫後端）；恢復連線後按「同步待同步判定」逐筆重送，409 版本衝突會保留並顯示錯誤。"
+          subtitle="離線時送出的判定只存本機（含 Idempotency-Key；不寫後端）；恢復連線後按「同步待同步判定」逐筆重送，409 版本衝突會保留並顯示錯誤；可逐筆丟棄。待同步佇列依 token 指紋隔離（localStorage 與 SW 快取不跨 token）。"
           actions={
             <div className="inline-btns">
               <Badge tone={online ? 'warn' : 'danger'} dot>
@@ -407,13 +466,23 @@ export function LiveReviewCenterPage({ onNavigate }: PageProps) {
                     {entry.review_id} → {entry.verdict}
                   </div>
                   <div className="cell-sub mono small">
-                    {entry.created_at} · status {entry.status} · key {entry.idempotency_key}
+                    {entry.created_at} · status {entry.status} · key {entry.idempotency_key} · token_fp {entry.token_fp}
                   </div>
                   {entry.error && <div className="cell-sub text-danger">上次同步失敗：{entry.error}</div>}
                 </div>
-                <Badge tone={entry.status === 'failed' ? 'danger' : 'warn'}>
-                  {entry.status === 'failed' ? '同步失敗（保留）' : '待同步'}
-                </Badge>
+                <div className="inline-btns">
+                  <Badge tone={entry.status === 'failed' ? 'danger' : 'warn'}>
+                    {entry.status === 'failed' ? '同步失敗（保留）' : '待同步'}
+                  </Badge>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => discardPendingVerdict(entry)}
+                    disabled={syncingPending}
+                  >
+                    丟棄
+                  </button>
+                </div>
               </div>
             ))}
           </div>
