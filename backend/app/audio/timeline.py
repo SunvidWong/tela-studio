@@ -409,6 +409,11 @@ class Clip:
             self.video_effects, VideoEffects
         ):
             raise TimelineError("clip video_effects must be VideoEffects or None")
+        if self.video_effects is not None and self.video_effects.stabilize is not None:
+            raise TimelineError(
+                "per-clip video_effects.stabilize is not supported; "
+                "apply stabilize globally via timeline video_effects.stabilize"
+            )
         raw_overlays = self.overlays
         if raw_overlays is None:
             raw_overlays = ()

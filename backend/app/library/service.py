@@ -47,11 +47,19 @@ REFERENCE_MEDIA_TYPES = {
 # -- shared helpers ------------------------------------------------------
 
 
-def _prepare_reference_images(data_root: Path | str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _prepare_reference_images(
+    data_root: Path | str,
+    items: list[dict[str, Any]],
+    *,
+    series_id: str | None = None,
+) -> list[dict[str, Any]]:
     prepared: list[dict[str, Any]] = []
     for entry in items or []:
-        relative, _ = paths.resolve_inside(
-            data_root, entry.get("path"), field="reference_images"
+        relative, _ = paths.validate_reference_inside(
+            data_root,
+            entry.get("path"),
+            field="reference_images",
+            series_id=series_id,
         )
         normalized: dict[str, Any] = {"path": relative}
         for key in _REFERENCE_META_KEYS:
@@ -78,7 +86,7 @@ def _check_series_visibility(user: Principal, series_id: str | None) -> None:
 # -- characters ----------------------------------------------------------
 
 
-def _character_payload(data_root, body) -> dict[str, Any]:
+def _character_payload(data_root, body, *, series_id: str | None = None) -> dict[str, Any]:
     payload = body.model_dump(mode="json", exclude_unset=True)
     payload.pop("expected_version", None)
     if "prompt_tokens" in payload and payload["prompt_tokens"] is None:
@@ -86,8 +94,13 @@ def _character_payload(data_root, body) -> dict[str, Any]:
     if "tags" in payload and payload["tags"] is None:
         payload["tags"] = []
     if "reference_images" in payload:
+        effective_series = (
+            series_id if series_id is not None else payload.get("series_id")
+        )
         payload["reference_images"] = _prepare_reference_images(
-            data_root, payload["reference_images"] or []
+            data_root,
+            payload["reference_images"] or [],
+            series_id=effective_series,
         )
     return payload
 
@@ -161,7 +174,7 @@ def update_character(
         raise Error("not_found", 404, resource="character", id=character_id)
     check_series(user, row["series_id"])
     _require_version(row, body)
-    payload = _character_payload(data_root, body)
+    payload = _character_payload(data_root, body, series_id=row["series_id"])
     if "name" in payload:
         existing = repository.name_taken(
             db, "library_character", payload["name"], exclude_id=character_id
@@ -339,7 +352,7 @@ def reference_image_content(
             ref_index=ref_index,
         )
     try:
-        _, resolved = paths.resolve_inside(
+        relative, resolved = paths.resolve_inside(
             data_root, raw_path, field="reference_images"
         )
     except Error:
@@ -351,6 +364,17 @@ def reference_image_content(
             id=record_id,
             ref_index=ref_index,
         ) from None
+    violation = paths.reference_path_violation(relative, row["series_id"])
+    if violation:
+        raise Error(
+            "forbidden",
+            403,
+            resource="reference_image",
+            kind=kind,
+            id=record_id,
+            ref_index=ref_index,
+            reason=f"reference image path is not allowed ({violation})",
+        )
     if not resolved.is_file():
         raise Error(
             "not_found",
@@ -377,7 +401,7 @@ def reference_image_content(
 # -- scenes --------------------------------------------------------------
 
 
-def _scene_payload(data_root, body) -> dict[str, Any]:
+def _scene_payload(data_root, body, *, series_id: str | None = None) -> dict[str, Any]:
     payload = body.model_dump(mode="json", exclude_unset=True)
     payload.pop("expected_version", None)
     if "prompt_tokens" in payload and payload["prompt_tokens"] is None:
@@ -385,8 +409,13 @@ def _scene_payload(data_root, body) -> dict[str, Any]:
     if "tags" in payload and payload["tags"] is None:
         payload["tags"] = []
     if "reference_images" in payload:
+        effective_series = (
+            series_id if series_id is not None else payload.get("series_id")
+        )
         payload["reference_images"] = _prepare_reference_images(
-            data_root, payload["reference_images"] or []
+            data_root,
+            payload["reference_images"] or [],
+            series_id=effective_series,
         )
     return payload
 
@@ -458,7 +487,7 @@ def update_scene(
         raise Error("not_found", 404, resource="scene", id=scene_id)
     check_series(user, row["series_id"])
     _require_version(row, body)
-    payload = _scene_payload(data_root, body)
+    payload = _scene_payload(data_root, body, series_id=row["series_id"])
     if "name" in payload:
         existing = repository.name_taken(
             db, "library_scene", payload["name"], exclude_id=scene_id

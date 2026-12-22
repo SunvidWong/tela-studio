@@ -29,6 +29,18 @@ _MAX_PATH_LEN = 1024
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^\w.\-]", re.UNICODE)
 _HASH_CHUNK = 1024 * 1024
 
+# Reference images (character/scene cards) may only point at dedicated library
+# image locations or the owning series' project tree; arbitrary data_root files
+# (consent scans, other series' media, secrets) are rejected.
+REFERENCE_ALLOWED_PREFIXES = (
+    "library/uploads/",
+    "library/refs/",
+    "library/characters/",
+    "library/scenes/",
+    "library/assets/",
+)
+REFERENCE_DENIED_PREFIXES = ("library/voices/",)
+
 
 def _invalid(field: str, reason: str | None = None) -> Error:
     details: dict[str, Any] = {"field": field}
@@ -110,6 +122,49 @@ def safe_optional_relative(
         return None
     relative, _ = resolve_inside(data_root, raw, field=field)
     return relative
+
+
+def reference_path_violation(relative: str, series_id: str | None) -> str | None:
+    """Return a stable reason when a reference-image path is not allowed."""
+
+    path = str(relative or "").replace("\\", "/").lstrip("/")
+    if not path:
+        return "empty_path"
+    if any(
+        path == prefix.rstrip("/") or path.startswith(prefix)
+        for prefix in REFERENCE_DENIED_PREFIXES
+    ):
+        return "forbidden_location"
+    if any(path.startswith(prefix) for prefix in REFERENCE_ALLOWED_PREFIXES):
+        return None
+    if path.startswith("projects/"):
+        parts = path.split("/")
+        if len(parts) >= 3 and series_id and parts[1] == str(series_id):
+            return None
+        return "series_mismatch_or_unscoped"
+    return "path_not_allowed"
+
+
+def validate_reference_inside(
+    data_root: Path | str,
+    raw: Any,
+    *,
+    field: str = "reference_images",
+    series_id: str | None = None,
+) -> tuple[str, Path]:
+    """Resolve a reference path inside ``data_root`` and enforce the image policy."""
+
+    relative, resolved = resolve_inside(data_root, raw, field=field)
+    violation = reference_path_violation(relative, series_id)
+    if violation:
+        raise Error(
+            "invalid_path",
+            422,
+            field=field,
+            path=relative,
+            reason=f"reference image path is not allowed ({violation})",
+        )
+    return relative, resolved
 
 
 def existing_file(

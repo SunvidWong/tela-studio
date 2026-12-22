@@ -20,6 +20,7 @@ from test_audio_api_support import (
 from app.audio_api import AudioAdapters, FakeTTSProvider
 from app.audio_api.adapters import TTSRequest, TTSResult
 from app.audio_api.translation import TranslationRequest, TranslationResult
+from app.core.errors import Error
 from app.providers.base import Usage
 
 
@@ -204,24 +205,31 @@ def test_dubbing_line_rerun_updates_metrics_stems_sidecar_and_is_idempotent(ctx)
     assert line_stems[1]["duration_sec"] == 2.0
     assert line_stems[1]["voice_id"] == voice["id"]
 
-    # SRT and cues updated in place.
-    srt_after = srt_path.read_text(encoding="utf8")
+    # SRT and cues are versioned (new path); the old artifact stays untouched.
+    new_srt_path = Path(updated_job["subtitles"]["srt_path"])
+    assert new_srt_path != srt_path
+    assert srt_path.read_text(encoding="utf8") == srt_before
+    srt_after = new_srt_path.read_text(encoding="utf8")
     assert "Brand new line zero." in srt_after
     assert "Hello Ollie." not in srt_after
     assert "Time for bed." in srt_after
-    srt_sha = hashlib.sha256(srt_path.read_bytes()).hexdigest()
+    srt_sha = hashlib.sha256(new_srt_path.read_bytes()).hexdigest()
     assert updated_job["subtitles"]["srt_sha256"] == srt_sha
-    assert updated_job["subtitles"]["srt_path"] == str(srt_path)
+    assert updated_job["subtitles"]["srt_path"] == str(new_srt_path)
 
     # Sidecar JSON and output asset metadata/sha are refreshed.
-    sidecar = json.loads(sidecar_path.read_text(encoding="utf8"))
+    new_sidecar_path = Path(updated_job["output"]["path"])
+    assert new_sidecar_path != sidecar_path
+    assert sidecar_path.is_file()
+    sidecar = json.loads(new_sidecar_path.read_text(encoding="utf8"))
     assert sidecar["lines"][0]["text"] == "Brand new line zero."
     assert sidecar["lines"][0]["tts"]["seed"] == 777
     assert sidecar["last_line_rerun"]["line_index"] == 0
     assert sidecar["last_line_rerun"]["seed"] == 777
     assert sidecar["subtitles"]["srt_sha256"] == srt_sha
     assert sidecar["artifacts"]["subtitles"]["sha256"] == srt_sha
-    assert updated_job["output"]["sha256"] == hashlib.sha256(sidecar_path.read_bytes()).hexdigest()
+    assert sidecar["artifacts"]["subtitles"]["path"] == str(new_srt_path)
+    assert updated_job["output"]["sha256"] == hashlib.sha256(new_sidecar_path.read_bytes()).hexdigest()
     assert updated_job["output"]["sha256"] != asset_sha_before
     assert updated_job["output"]["voice_ids"] == sorted([other["id"], voice["id"]])
     assert updated_job["output"]["metadata"]["stems"][0]["voice_id"] == other["id"]
@@ -304,7 +312,7 @@ def test_dubbing_line_rerun_guards_translation_and_real_audio(ctx):
             "source_text": "Hello Ollie.",
             "seed": 42,
         },
-        headers=auth(ctx, "producer"),
+        headers=headers(ctx, "producer", "rerun-tr-1"),
     )
     assert rerun.status_code == 200, rerun.text
     body = rerun.json()
@@ -315,8 +323,11 @@ def test_dubbing_line_rerun_guards_translation_and_real_audio(ctx):
     assert result["tts"]["seed"] == 42
     assert body["job"]["translated"] is False  # job-level flag preserved; line is translated
     assert body["rerun"]["translation"]["provider"] == "test-translator"
-    # audio bytes & stem/sidecar sha updated
-    new_bytes = line0_path.read_bytes()
+    # audio bytes & stem/sidecar sha updated; the old stem is retained
+    new_line0_path = Path(result["audio"]["path"])
+    assert new_line0_path != line0_path
+    assert line0_path.read_bytes() == line0_bytes_before
+    new_bytes = new_line0_path.read_bytes()
     assert new_bytes != line0_bytes_before
     payload = json.loads(new_bytes[4:].decode("utf8"))
     assert payload["text"] == "你好 Ollie。"
@@ -332,6 +343,21 @@ def test_dubbing_line_rerun_guards_translation_and_real_audio(ctx):
         ]
     assert tasks[-2:] == ["dialogue.translate", "tts.synthesize"]
 
+    # Idempotent replay must not call the translator/TTS again.
+    translator_calls = translator.calls
+    replay = ctx.client.post(
+        BASE + f"/dubbing/jobs/{job_id}/lines/0/rerun",
+        json={
+            "translate": True,
+            "source_text": "Hello Ollie.",
+            "seed": 42,
+        },
+        headers=headers(ctx, "producer", "rerun-tr-1"),
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["job"]["version"] == body["job"]["version"]
+    assert translator.calls == translator_calls
+
     # New text override without translation.
     override = ctx.client.post(
         BASE + f"/dubbing/jobs/{job_id}/lines/1/rerun",
@@ -341,6 +367,28 @@ def test_dubbing_line_rerun_guards_translation_and_real_audio(ctx):
     assert override.status_code == 200, override.text
     assert override.json()["result"]["text"] == "Good night."
     assert override.json()["result"]["tts"]["seed"] == 0
+
+    # A placeholder TTS result cannot overwrite the real audio stem.
+    before_placeholder = ctx.client.get(
+        BASE + f"/dubbing/jobs/{job_id}", headers=auth(ctx, "reader")
+    ).json()
+    set_adapters(
+        ctx,
+        AudioAdapters(tts=FakeTTSProvider(), translator=translator),
+    )
+    placeholder_rejected = ctx.client.post(
+        BASE + f"/dubbing/jobs/{job_id}/lines/1/rerun",
+        json={"text": "Should not replace."},
+        headers=auth(ctx, "producer"),
+    )
+    assert placeholder_rejected.status_code == 409, placeholder_rejected.text
+    assert placeholder_rejected.json()["code"] == "rerun_placeholder_rejected"
+    after_placeholder = ctx.client.get(
+        BASE + f"/dubbing/jobs/{job_id}", headers=auth(ctx, "reader")
+    ).json()
+    assert after_placeholder["version"] == before_placeholder["version"]
+    assert after_placeholder["results"][1]["text"] == "Good night."
+    assert after_placeholder["results"][1]["audio"]["sha256"] == before_placeholder["results"][1]["audio"]["sha256"]
 
     # Guards: auth/scope, missing line, negative index, stale version, consent, state.
     assert (
@@ -407,3 +455,54 @@ def test_dubbing_line_rerun_guards_translation_and_real_audio(ctx):
     )
     assert cancelled.status_code == 409
     assert cancelled.json()["code"] == "invalid_state"
+
+
+def test_dubbing_line_rerun_disk_failure_keeps_db_and_old_files(ctx, monkeypatch):
+    from app.audio_api import routes_dubbing
+
+    voice = create_voice(ctx)
+    set_adapters(ctx, AudioAdapters(tts=_RecordingTTS(durations={"Hello Ollie.": 1.0})))
+    created = ctx.client.post(
+        BASE + "/dubbing/jobs",
+        json=_body(voice["id"]),
+        headers=auth(ctx, "producer"),
+    )
+    assert created.status_code == 201, created.text
+    job = created.json()
+    job_id = job["id"]
+    old_line = Path(job["results"][0]["audio"]["path"])
+    old_line_bytes = old_line.read_bytes()
+    old_srt = Path(job["subtitles"]["srt_path"])
+    old_srt_text = old_srt.read_text(encoding="utf8")
+    old_sidecar = Path(job["output"]["path"])
+    old_sidecar_text = old_sidecar.read_text(encoding="utf8")
+    old_sha = job["output"]["sha256"]
+
+    real_write = routes_dubbing.atomic_write_bytes
+
+    def failing_write(root, path, data):
+        if str(path).endswith(".json"):
+            raise Error("disk_full", 503, detail="simulated sidecar write failure")
+        return real_write(root, path, data)
+
+    monkeypatch.setattr(routes_dubbing, "atomic_write_bytes", failing_write)
+    failed = ctx.client.post(
+        BASE + f"/dubbing/jobs/{job_id}/lines/0/rerun",
+        json={"text": "Will fail.", "expected_version": 1},
+        headers=auth(ctx, "producer"),
+    )
+    assert failed.status_code == 503, failed.text
+    assert failed.json()["code"] == "disk_full"
+    # DB rolled back; old files and pointers remain untouched/consistent.
+    current = ctx.client.get(
+        BASE + f"/dubbing/jobs/{job_id}", headers=auth(ctx, "reader")
+    ).json()
+    assert current["version"] == 1
+    assert current["results"][0]["text"] == "Hello Ollie."
+    assert current["results"][0]["audio"]["path"] == str(old_line)
+    assert current["output"]["path"] == str(old_sidecar)
+    assert current["output"]["sha256"] == old_sha
+    assert current["subtitles"]["srt_path"] == str(old_srt)
+    assert old_line.read_bytes() == old_line_bytes
+    assert old_srt.read_text(encoding="utf8") == old_srt_text
+    assert old_sidecar.read_text(encoding="utf8") == old_sidecar_text

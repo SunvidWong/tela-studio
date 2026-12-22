@@ -46,6 +46,9 @@ router = APIRouter(dependencies=[Depends(ensure_ready)])
 
 DEFAULT_VOICE_CONSENT_MAX_BYTES = 10 * 1024 * 1024
 VOICE_CONSENT_LIMIT_ENV = "TELA_VOICE_CONSENT_MAX_BYTES"
+MAX_CONSENT_BASE64_CHARS = (
+    ((DEFAULT_VOICE_CONSENT_MAX_BYTES + 2) // 3) * 4 + 512
+)
 
 # Consent documents are signed PDFs, scans (PNG/JPEG/WebP) or plain text.
 CONSENT_DOCUMENT_TYPES = {
@@ -60,6 +63,7 @@ CONSENT_DOCUMENT_TYPES = {
 VoiceWriter = Annotated[Principal, Depends(require_any("voice", "train"))]
 Voicer = Annotated[Principal, Depends(require("voice"))]
 Reader = Annotated[Principal, Depends(require("read"))]
+ConsentReader = Annotated[Principal, Depends(require_any("voice", "admin"))]
 
 Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 Long = Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)]
@@ -277,7 +281,9 @@ class VoiceConsentDocumentUpload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     filename: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     content_type: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
-    data_base64: Annotated[str, StringConstraints(min_length=1)]
+    data_base64: Annotated[
+        str, StringConstraints(min_length=1, max_length=MAX_CONSENT_BASE64_CHARS)
+    ]
     signed_by: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] | None = None
     notes: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] | None = None
     expected_version: int | None = Field(default=None, ge=1)
@@ -331,11 +337,11 @@ class VoiceConsentUpdate(BaseModel):
 def _consent_document_max_bytes(request: Request) -> int:
     override = getattr(request.app.state, "voice_consent_max_bytes", None)
     if override is not None:
-        return max(1, int(override))
+        return max(1, min(int(override), DEFAULT_VOICE_CONSENT_MAX_BYTES))
     raw = os.getenv(VOICE_CONSENT_LIMIT_ENV)
     if raw:
         try:
-            return max(1, int(raw))
+            return max(1, min(int(raw), DEFAULT_VOICE_CONSENT_MAX_BYTES))
         except ValueError:
             pass
     return DEFAULT_VOICE_CONSENT_MAX_BYTES
@@ -999,17 +1005,18 @@ def upload_voice_consent_document(
 
 
 @router.get("/voices/{voice_id}/consent/content")
-def get_voice_consent_content(request: Request, voice_id: str, user: Reader):
+def get_voice_consent_content(request: Request, voice_id: str, user: ConsentReader):
     """Download the stored signed consent document for the latest consent."""
 
     from ..library import paths as library_paths
     from ..library.models import MEDIA_TYPES
 
     with request.app.state.db.connect() as db:
-        fetch_voice(db, voice_id)
+        voice = fetch_voice(db, voice_id)
         row = _latest_consent_row(db, voice_id, require_document=True)
         if row is None:
             raise Error("not_found", 404, resource="consent_document", voice_id=voice_id)
+        latest_row = _latest_consent_row(db, voice_id, require_document=False)
         attachment = load_json(row["attachment_json"], {})
         if not isinstance(attachment, dict):
             attachment = {}
@@ -1039,6 +1046,9 @@ def get_voice_consent_content(request: Request, voice_id: str, user: Reader):
             if isinstance(attachment.get("filename"), str) and attachment.get("filename")
             else resolved.name
         )
+        revoked = bool(row["revoked_at"] or voice.get("revoked_at"))
+        superseded = bool(latest_row is not None and latest_row["id"] != row["id"])
+        consent_id = str(row["id"])
     return FileResponse(
         str(resolved),
         media_type=media_type,
@@ -1047,6 +1057,9 @@ def get_voice_consent_content(request: Request, voice_id: str, user: Reader):
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "private, no-store",
             "Content-Security-Policy": "sandbox",
+            "X-Tela-Consent-Id": consent_id,
+            "X-Tela-Consent-Revoked": "true" if revoked else "false",
+            "X-Tela-Consent-Superseded": "true" if superseded else "false",
         },
     )
 

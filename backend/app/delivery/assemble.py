@@ -370,44 +370,76 @@ def _runner_supports_filter(runner, name: str) -> bool:
     return False
 
 
+def _preflight_lut(
+    runner,
+    lut,
+    *,
+    render_id: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    issues: list[dict[str, Any]] = []
+    extra: dict[str, Any] = {}
+    if render_id is not None:
+        extra = {"render_id": render_id, "scope": "clip"}
+    exists = Path(lut.path).is_file()
+    lut_probe: dict[str, Any] = {
+        "path": lut.path,
+        "exists": exists,
+        "interp": lut.interp,
+        "intensity": lut.intensity,
+        "filter_available": None,
+        **extra,
+    }
+    if runner is not None and exists:
+        lut_probe["filter_available"] = _runner_supports_filter(runner, "lut3d")
+        if not lut_probe["filter_available"]:
+            issues.append(
+                {
+                    "code": "lut_filter_unavailable",
+                    "path": lut.path,
+                    "missing_filters": ["lut3d"],
+                    "message": (
+                        "ffmpeg build lacks the lut3d filter required by "
+                        "video_effects.lut"
+                    ),
+                    "hint": (
+                        "install an ffmpeg built with lut3d support or remove "
+                        "video_effects.lut"
+                    ),
+                    **extra,
+                }
+            )
+    if not exists:
+        issues.append(
+            {
+                "code": "lut_missing",
+                "path": lut.path,
+                "message": "LUT file not found (must be a .cube file inside data_root)",
+                **extra,
+            }
+        )
+    return lut_probe, issues
+
+
 def _preflight_video_effects(runner, timeline) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Check LUT file / ffmpeg filter availability for stabilisation and LUTs."""
 
     issues: list[dict[str, Any]] = []
-    info: dict[str, Any] = {"stabilize": None, "lut": None}
+    info: dict[str, Any] = {"stabilize": None, "lut": None, "clip_luts": {}}
     effects = timeline.video_effects
+    if effects is not None and effects.lut is not None:
+        lut_probe, lut_issues = _preflight_lut(runner, effects.lut)
+        issues.extend(lut_issues)
+        info["lut"] = lut_probe
+    for clip in timeline.clips:
+        clip_effects = clip.video_effects
+        if clip_effects is not None and clip_effects.lut is not None:
+            clip_probe, clip_issues = _preflight_lut(
+                runner, clip_effects.lut, render_id=clip.render_id
+            )
+            issues.extend(clip_issues)
+            info["clip_luts"][clip.render_id] = clip_probe
     if effects is None:
         return issues, info
-    if effects.lut is not None:
-        lut = effects.lut
-        exists = Path(lut.path).is_file()
-        lut_probe: dict[str, Any] = {
-            "path": lut.path,
-            "exists": exists,
-            "interp": lut.interp,
-            "intensity": lut.intensity,
-            "filter_available": None,
-        }
-        if runner is not None and exists:
-            lut_probe["filter_available"] = _runner_supports_filter(runner, "lut3d")
-            if not lut_probe["filter_available"]:
-                issues.append(
-                    {
-                        "code": "lut_filter_unavailable",
-                        "path": lut.path,
-                        "missing_filters": ["lut3d"],
-                        "message": "ffmpeg build lacks the lut3d filter required by video_effects.lut",
-                    }
-                )
-        if not exists:
-            issues.append(
-                {
-                    "code": "lut_missing",
-                    "path": lut.path,
-                    "message": "LUT file not found (must be a .cube file inside data_root)",
-                }
-            )
-        info["lut"] = lut_probe
     if effects.stabilize is not None:
         stabilize = effects.stabilize
         stab_probe: dict[str, Any] = {

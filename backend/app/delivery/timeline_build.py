@@ -171,6 +171,17 @@ def _parse_clip_effects(
             raise Error(
                 "invalid_timeline", 422, render_id=render_id, detail=str(exc)
             ) from exc
+        if parsed.stabilize is not None:
+            raise Error(
+                "clip_stabilize_unsupported",
+                422,
+                render_id=render_id,
+                field="clips.video_effects.stabilize",
+                detail=(
+                    "per-clip video_effects.stabilize is not supported; "
+                    "apply stabilize globally via timeline video_effects.stabilize"
+                ),
+            )
         effects = None if parsed.is_noop else parsed
         _validate_effects_paths(effects, data_root_path, render_id=render_id)
     raw_overlays = edit.get("overlays")

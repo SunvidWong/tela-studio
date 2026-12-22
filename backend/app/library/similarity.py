@@ -218,6 +218,13 @@ def _reference_images(
         except Error:
             missing.append(str(raw))
             continue
+        try:
+            series_id = row["series_id"]
+        except (KeyError, IndexError, TypeError):
+            series_id = None
+        if paths.reference_path_violation(relative, series_id):
+            missing.append(relative)
+            continue
         if not resolved.is_file():
             missing.append(relative)
             continue

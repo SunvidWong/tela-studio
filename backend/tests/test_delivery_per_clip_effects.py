@@ -26,7 +26,9 @@ from app.audio.timeline import (
     Clip,
     LutEffect,
     Overlay,
+    StabilizeEffect,
     Timeline,
+    TimelineError,
     VideoEffects,
     build_concat_filter,
     build_ffmpeg_concat_command,
@@ -355,3 +357,101 @@ def test_assemble_real_ffmpeg_per_clip_effects(dclient):
     assert manifest["timeline"]["clips"][0]["overlays"][0]["start_sec"] == 0.2
     assert manifest["effects"]["effective_overlays"][0]["start_sec"] == 0.2
     assert manifest["effects"]["effective_overlays"][0]["end_sec"] == 0.8
+
+
+def test_clip_stabilize_is_rejected_explicitly(dclient):
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
+    with pytest.raises(TimelineError):
+        _clip(
+            "r1",
+            r"<tela-root>\clips\r1.mp4",
+            video_effects=VideoEffects(
+                sharpen=0.2, stabilize=StabilizeEffect(shakiness=5)
+            ),
+        )
+    cut = create_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[
+            {
+                "render_id": "r1",
+                "total_frames": 48,
+                "video_effects": {
+                    "sharpen": 0.2,
+                    "stabilize": {"shakiness": 5, "accuracy": 9},
+                },
+            }
+        ],
+    )
+    rejected = dclient.post(
+        f"{BASE}/cuts/{cut['id']}/approve",
+        json={"expected_version": cut["version"]},
+    )
+    assert rejected.status_code == 422, rejected.text
+    assert rejected.json()["code"] == "clip_stabilize_unsupported"
+    assert rejected.json()["details"]["render_id"] == "r1"
+
+
+def test_clip_lut_preflight_reports_missing_and_unavailable_filter(dclient):
+    seed_render(dclient, "r1", path=make_file(dclient, "clips/r1.mp4"))
+    missing = str(dclient.tmp_path / "luts" / "missing.cube")
+    cut = create_approved_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[
+            {
+                "render_id": "r1",
+                "total_frames": 48,
+                "video_effects": {"lut": {"path": missing}},
+            }
+        ],
+    )
+    dclient.app.state.ffmpeg_runner = FakeFfmpegRunner(frames=48, duration=2.0)
+    response = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut["id"], "execute": True},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["executed"] is False
+    reason = body["execution"]["reasons"][0]
+    assert reason["code"] == "lut_missing"
+    assert reason["render_id"] == "r1" and reason["scope"] == "clip"
+    clip_probe = body["execution"]["probes"]["video_effects"]["clip_luts"]["r1"]
+    assert clip_probe["exists"] is False
+    assert clip_probe["scope"] == "clip"
+
+    cube = make_file(dclient, "luts/look.cube", "LUT_3D_SIZE 2")
+    cut2 = create_approved_cut(
+        dclient,
+        ("r1",),
+        tracks=[],
+        clips=[
+            {
+                "render_id": "r1",
+                "total_frames": 48,
+                "video_effects": {"lut": {"path": cube, "intensity": 0.5}},
+            }
+        ],
+    )
+    dclient.app.state.ffmpeg_runner = FakeFfmpegRunner(
+        frames=48, duration=2.0, has_lut3d=False
+    )
+    unavailable = dclient.post(
+        f"{BASE}/episodes/{EP}/assemble",
+        json={"cut_id": cut2["id"], "execute": True},
+    )
+    assert unavailable.status_code == 200, unavailable.text
+    body2 = unavailable.json()
+    assert body2["executed"] is False
+    reason2 = body2["execution"]["reasons"][0]
+    assert reason2["code"] == "lut_filter_unavailable"
+    assert reason2["render_id"] == "r1"
+    assert (
+        body2["execution"]["probes"]["video_effects"]["clip_luts"]["r1"][
+            "filter_available"
+        ]
+        is False
+    )

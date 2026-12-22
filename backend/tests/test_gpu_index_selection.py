@@ -13,15 +13,24 @@ from app.engine.tela_serve import (
     build_serve_env,
     serve_profile_from_env,
 )
+from app.generation.schemas import GpuSpec
 from app.jobs.gpu import LeaseRequest, check_admission, gpu_key
 
 BASE = "/api/v1"
 
 
-def test_check_admission_is_per_gpu_index():
+def test_check_admission_is_per_gpu_index(monkeypatch):
     assert gpu_key(None) == 0 and gpu_key(0) == 0 and gpu_key(2) == 2
     render0 = LeaseRequest("j0", 14336, tag="render", gpu_index=0)
     render1 = LeaseRequest("j1", 14336, tag="render", gpu_index=1)
+    # Default allowlist is GPU 0 only: a non-existent/non-enabled index is
+    # rejected instead of creating an isolated admission bucket.
+    monkeypatch.delenv("TELA_GPU_INDICES", raising=False)
+    assert check_admission([], render1) == (False, "gpu_index_unavailable")
+    assert check_admission(
+        [render0], LeaseRequest("j7", 14336, tag="render", gpu_index=7)
+    ) == (False, "gpu_index_unavailable")
+    monkeypatch.setenv("TELA_GPU_INDICES", "0,1")
     assert check_admission([], render0) == (True, "ok")
     # A render on GPU 0 does not block a render on GPU 1.
     assert check_admission([render0], render1) == (True, "ok")
@@ -42,9 +51,13 @@ def test_check_admission_is_per_gpu_index():
     assert check_admission([render0], exclusive1) == (True, "ok")
     assert check_admission([exclusive1], render0) == (True, "ok")
     assert check_admission([exclusive1], render1) == (False, "exclusive lease held")
+    assert check_admission(
+        [render0], LeaseRequest("j7", 14336, tag="render", gpu_index=7)
+    ) == (False, "gpu_index_unavailable")
 
 
-def test_lease_manager_per_gpu_capacity_and_http_lease_annotation(lib):
+def test_lease_manager_per_gpu_capacity_and_http_lease_annotation(lib, monkeypatch):
+    monkeypatch.setenv("TELA_GPU_INDICES", "0,1")
     manager = lib.app.state.generation.gpu_manager
     request0 = GpuLeaseRequest(job_type="render", target="EP0", vram_mb=14336, gpu_index=0)
     request1 = GpuLeaseRequest(job_type="render", target="EP1", vram_mb=14336, gpu_index=1)
@@ -115,6 +128,18 @@ def test_lease_manager_per_gpu_capacity_and_http_lease_annotation(lib):
         headers=auth(lib, "producer"),
     )
     assert bad_index.status_code == 422
+    unavailable_index = lib.client.post(
+        BASE + "/gpu/leases",
+        json={
+            "job_type": "render",
+            "target": "EP14",
+            "vram_mb": 1024,
+            "gpu_index": 7,
+        },
+        headers=auth(lib, "producer"),
+    )
+    assert unavailable_index.status_code == 422, unavailable_index.text
+    assert unavailable_index.json()["code"] == "gpu_index_unavailable"
     with lib.app.state.db.connect() as db:
         rows = db.execute(
             "SELECT payload_json FROM event WHERE type='gpu.lease.acquired' ORDER BY cursor"
@@ -126,6 +151,7 @@ def test_lease_manager_per_gpu_capacity_and_http_lease_annotation(lib):
 
 def test_generation_request_and_env_gpu_index_flow_to_job_sidecar(env, monkeypatch):
     env.provision("root", ["produce", "read"], None)
+    monkeypatch.setenv("TELA_GPU_INDICES", "0,1,2")
     response = env.post(
         "root",
         "/renders",
@@ -187,6 +213,47 @@ def test_generation_request_and_env_gpu_index_flow_to_job_sidecar(env, monkeypat
         },
     )
     assert bad.status_code == 422
+    unavailable = env.post(
+        "root",
+        "/renders",
+        json={
+            "prompt": "missing gpu",
+            "engine": "mock",
+            "gpu": {"gpu_index": 7},
+        },
+    )
+    assert unavailable.status_code == 422, unavailable.text
+    assert unavailable.json()["code"] == "gpu_index_unavailable"
+
+
+def test_gpu_selection_requires_match_with_single_tela_serve(env, monkeypatch):
+    monkeypatch.setenv("TELA_GPU_INDICES", "0,1")
+    monkeypatch.setattr(env.service, "_tela_serve_gpu_index", lambda: 0)
+    assert env.service._gpu_selection(None, engine_type="tela") == {
+        "gpu_index": None,
+        "source": "default",
+    }
+    assert env.service._gpu_selection(GpuSpec(gpu_index=0), engine_type="tela") == {
+        "gpu_index": 0,
+        "source": "request",
+    }
+    with pytest.raises(Error) as excinfo:
+        env.service._gpu_selection(GpuSpec(gpu_index=1), engine_type="tela")
+    assert excinfo.value.code == "gpu_index_unavailable"
+    assert excinfo.value.status == 422
+    assert excinfo.value.details["serve_gpu_index"] == 0
+
+    monkeypatch.setattr(env.service, "_tela_serve_gpu_index", lambda: 1)
+    assert env.service._gpu_selection(None, engine_type="tela") == {
+        "gpu_index": 1,
+        "source": "serve",
+    }
+    assert env.service._gpu_selection(GpuSpec(gpu_index=1), engine_type="tela") == {
+        "gpu_index": 1,
+        "source": "request",
+    }
+    with pytest.raises(Error):
+        env.service._gpu_selection(GpuSpec(gpu_index=0), engine_type="tela")
 
 
 def test_serve_profile_uses_tela_gpu_index_fallback_and_env_selection(monkeypatch):

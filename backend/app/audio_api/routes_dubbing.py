@@ -1314,6 +1314,129 @@ def cancel_dubbing_job(
     return run_write(request, user, key, content, action)
 
 
+def _rerun_job_context(
+    db,
+    user: Principal,
+    job_id: str,
+    line_index: int,
+    body: DubbingLineRerunRequest,
+) -> dict[str, Any]:
+    row = db.execute("SELECT * FROM dubbing_job WHERE id=?", (job_id,)).fetchone()
+    if row is None:
+        raise Error("not_found", 404, resource="dubbing_job", id=job_id)
+    check_series(user, row["series_id"])
+    current_status = row["status"]
+    if current_status not in ("succeeded", "needs_human"):
+        raise Error(
+            "invalid_state",
+            409,
+            current_status=current_status,
+            id=job_id,
+            hint="only succeeded/needs_human dubbing jobs can rerun a line",
+        )
+    current_version = int(row["version"] or 1)
+    if body.expected_version is not None and body.expected_version != current_version:
+        raise Error("stale_version", 409, current_version=current_version)
+    raw_results = load_json(row["results_json"], [])
+    results = [dict(item) for item in raw_results] if isinstance(raw_results, list) else []
+    position = None
+    for index, item in enumerate(results):
+        try:
+            item_index = int(item.get("index"))
+        except (TypeError, ValueError):
+            continue
+        if item_index == line_index:
+            position = index
+            break
+    if position is None:
+        raise Error("line_not_found", 404, job_id=job_id, line_index=line_index)
+    current = results[position]
+    metrics = load_json(row["metrics_json"], {})
+    if not isinstance(metrics, dict):
+        metrics = {}
+    voice_id = body.voice_id or current.get("voice_id")
+    if not voice_id:
+        raise Error("unmapped_speaker", 422, line_index=line_index)
+    voice = fetch_voice(db, str(voice_id))
+    require_consent(voice, "dubbing")
+    return {
+        "row": row,
+        "status": current_status,
+        "version": current_version,
+        "results": results,
+        "position": position,
+        "current": current,
+        "metrics": metrics,
+        "voice_id": str(voice_id),
+    }
+
+
+def _rerun_translation_source(
+    metrics: dict[str, Any],
+    current: dict[str, Any],
+    body: DubbingLineRerunRequest,
+) -> tuple[str | None, str | None]:
+    existing_translation = (
+        metrics.get("translation")
+        if isinstance(metrics.get("translation"), dict)
+        else {}
+    )
+    source = (
+        body.source_text
+        or body.text
+        or current.get("source_text")
+        or current.get("text")
+    )
+    return (
+        str(source) if source else None,
+        existing_translation.get("source_language"),
+    )
+
+
+def _translate_rerun_outside_tx(
+    request: Request,
+    db,
+    user: Principal,
+    job_id: str,
+    line_index: int,
+    body: DubbingLineRerunRequest,
+) -> dict[str, Any]:
+    ctx = _rerun_job_context(db, user, job_id, line_index, body)
+    row = ctx["row"]
+    source, source_language = _rerun_translation_source(
+        ctx["metrics"], ctx["current"], body
+    )
+    if not source:
+        raise Error("line_text_required", 422, line_index=line_index)
+    adapters = request.app.state.audio_adapters
+    language = str(row["language"] or "")
+    try:
+        tr_result, tr_doc, tr_hash = _translate_texts(
+            request,
+            adapters,
+            episode_id=row["episode_id"],
+            series_id=row["series_id"],
+            texts=[source],
+            source_language=source_language,
+            target_language=language,
+            db=db,
+        )
+        _ensure_translation_matches_tts(adapters, tr_doc)
+    except AdapterError as exc:
+        raise Error(
+            exc.code,
+            exc.status,
+            provider=getattr(adapters.translator, "provider_id", "translator"),
+            detail=exc.detail[:300],
+        ) from exc
+    return {
+        "job_version": ctx["version"],
+        "translation_ctx": (tr_result, tr_doc, tr_hash),
+        "translated_source": source,
+        "working_text": str(tr_result.translations[0])[:2000],
+    }
+
+
 @router.post("/dubbing/jobs/{job_id}/lines/{line_index}/rerun")
 def rerun_dubbing_line(
     request: Request,
@@ -1339,55 +1462,65 @@ def rerun_dubbing_line(
         f"/api/v1/dubbing/jobs/{job_id}/lines/{line_index}/rerun",
         payload,
     ]
+    translate = bool(body.translate) if body.translate is not None else False
+    translation_ctx = None
+    translation_error: str | None = None
+    translated_source_pre: str | None = None
+    working_text_pre: str | None = None
+    translation_job_version: int | None = None
+    if translate:
+        if key:
+            with request.app.state.db.connect() as read_db:
+                replay = idempotency.lookup(read_db, user.id, key, content)
+            if replay is not None:
+                replay_payload, replay_status = replay
+                return JSONResponse(replay_payload, status_code=replay_status)
+        with request.app.state.db.connect() as read_db:
+            try:
+                prepared = _translate_rerun_outside_tx(
+                    request, read_db, user, job_id, line_index, body
+                )
+            except Error:
+                raise
+            except AdapterError as exc:
+                if exc.fatal:
+                    raise Error(
+                        exc.code,
+                        exc.status,
+                        detail=exc.detail[:300],
+                    ) from exc
+                translation_error = (
+                    f"translation_failed: {exc.code}: {exc.detail}"[:500]
+                )
+            except Exception as exc:
+                logger.exception("dubbing line rerun translation failed")
+                translation_error = f"translation_failed: {type(exc).__name__}"
+            else:
+                translation_job_version = prepared["job_version"]
+                translation_ctx = prepared["translation_ctx"]
+                translated_source_pre = prepared["translated_source"]
+                working_text_pre = prepared["working_text"]
 
     def action(db):
-        row = db.execute(
-            "SELECT * FROM dubbing_job WHERE id=?", (job_id,)
-        ).fetchone()
-        if row is None:
-            raise Error("not_found", 404, resource="dubbing_job", id=job_id)
-        check_series(user, row["series_id"])
-        current_status = row["status"]
-        if current_status not in ("succeeded", "needs_human"):
-            raise Error(
-                "invalid_state",
-                409,
-                current_status=current_status,
-                id=job_id,
-                hint="only succeeded/needs_human dubbing jobs can rerun a line",
-            )
-        current_version = int(row["version"] or 1)
+        ctx = _rerun_job_context(db, user, job_id, line_index, body)
+        row = ctx["row"]
+        current_status = ctx["status"]
+        current_version = ctx["version"]
+        results = ctx["results"]
+        position = ctx["position"]
+        current = ctx["current"]
+        metrics = ctx["metrics"]
+        voice_id = ctx["voice_id"]
         if (
-            body.expected_version is not None
-            and body.expected_version != current_version
+            translation_job_version is not None
+            and current_version != translation_job_version
         ):
-            raise Error("stale_version", 409, current_version=current_version)
-
-        results = load_json(row["results_json"], [])
-        results = [dict(item) for item in results] if isinstance(results, list) else []
-        position = None
-        for index, item in enumerate(results):
-            try:
-                item_index = int(item.get("index"))
-            except (TypeError, ValueError):
-                continue
-            if item_index == line_index:
-                position = index
-                break
-        if position is None:
             raise Error(
-                "line_not_found", 404, job_id=job_id, line_index=line_index
+                "stale_version",
+                409,
+                current_version=current_version,
+                reason="job changed while translation was in flight",
             )
-        current = results[position]
-        metrics = load_json(row["metrics_json"], {})
-        if not isinstance(metrics, dict):
-            metrics = {}
-
-        voice_id = body.voice_id or current.get("voice_id")
-        if not voice_id:
-            raise Error("unmapped_speaker", 422, line_index=line_index)
-        voice = fetch_voice(db, str(voice_id))
-        require_consent(voice, "dubbing")
 
         adapters = request.app.state.audio_adapters
         language = str(row["language"] or "")
@@ -1413,42 +1546,21 @@ def rerun_dubbing_line(
                 window_sec = max(1.0, frame_count / fps)
         speaker = current.get("speaker")
 
-        translate = bool(body.translate) if body.translate is not None else False
         translated_source: str | None = None
         translation_meta: dict[str, Any] | None = None
         if translate:
-            existing_translation = (
-                metrics.get("translation")
-                if isinstance(metrics.get("translation"), dict)
-                else {}
-            )
-            source = (
-                body.source_text
-                or body.text
-                or current.get("source_text")
-                or current.get("text")
-            )
-            if not source:
-                raise Error("line_text_required", 422, line_index=line_index)
-            try:
-                tr_result, tr_doc, tr_hash = _translate_texts(
-                    request,
-                    adapters,
-                    episode_id=episode_id,
-                    series_id=series_id,
-                    texts=[str(source)],
-                    source_language=existing_translation.get("source_language"),
-                    target_language=language,
-                    db=db,
-                )
-                _ensure_translation_matches_tts(adapters, tr_doc)
-            except AdapterError as exc:
+            if translation_error:
                 raise Error(
-                    exc.code,
-                    exc.status,
-                    provider=getattr(adapters.translator, "provider_id", "translator"),
-                    detail=exc.detail[:300],
-                ) from exc
+                    "translation_failed",
+                    502,
+                    detail=translation_error[:300],
+                )
+            if translation_ctx is None or working_text_pre is None:
+                raise Error(
+                    "translation_failed", 500, detail="translation result missing"
+                )
+            tr_result, tr_doc, tr_hash = translation_ctx
+            _ensure_translation_matches_tts(adapters, tr_doc)
             record_provider_call(
                 db,
                 task="dialogue.translate",
@@ -1463,8 +1575,8 @@ def rerun_dubbing_line(
                 usage=tr_result.usage,
                 cost_microcredits=tr_result.cost_microcredits,
             )
-            translated_source = str(source)
-            working_text = str(tr_result.translations[0])[:2000]
+            translated_source = translated_source_pre
+            working_text = working_text_pre
             translation_meta = {
                 "provider": tr_result.provider,
                 "model": tr_result.model,
@@ -1581,37 +1693,41 @@ def rerun_dubbing_line(
             else b""
         )
         line_is_placeholder = bool(tts_metadata.get("placeholder"))
+        previous_audio = (
+            current.get("audio") if isinstance(current.get("audio"), dict) else {}
+        )
+        if previous_audio.get("path") and (line_is_placeholder or not line_audio):
+            raise Error(
+                "rerun_placeholder_rejected",
+                409,
+                line_index=line_index,
+                detail=(
+                    "placeholder TTS result cannot replace an existing real "
+                    "line audio stem"
+                ),
+            )
+        new_version = current_version + 1
+        job_component = safe_component(job_id, "job_id")
         line_info: dict[str, Any] | None = None
         if line_audio and not line_is_placeholder:
             line_extension = extension_for_format(
                 str(tts_metadata.get("audio_format") or "bin")
             )
+            line_bytes = bytes(line_audio)
+            line_sha = hashlib.sha256(line_bytes).hexdigest()
             line_path = (
                 audio_dir
-                / f"{safe_component(job_id, 'job_id')}_line_{line_index:02d}{line_extension}"
+                / f"{job_component}_line_{line_index:02d}_{line_sha[:12]}{line_extension}"
             )
-            atomic_write_bytes(root, line_path, bytes(line_audio))
+            atomic_write_bytes(root, line_path, line_bytes)
             line_info = {
                 "path": str(line_path),
-                "sha256": hashlib.sha256(bytes(line_audio)).hexdigest(),
-                "size_bytes": len(line_audio),
+                "sha256": line_sha,
+                "size_bytes": len(line_bytes),
                 "format": tts_metadata.get("audio_format"),
                 "adapter_mode": tts_metadata.get("adapter_mode"),
                 "source_request_id": tts_result.request_id,
             }
-        previous_audio = (
-            current.get("audio") if isinstance(current.get("audio"), dict) else {}
-        )
-        previous_path = previous_audio.get("path")
-        if previous_path and (
-            line_info is None or line_info["path"] != previous_path
-        ):
-            try:
-                previous = Path(str(previous_path)).resolve()
-                if previous.is_relative_to(audio_dir.resolve()) and previous.is_file():
-                    previous.unlink()
-            except OSError:  # pragma: no cover - best effort cleanup
-                pass
 
         record_provider_call(
             db,
@@ -1741,7 +1857,7 @@ def rerun_dubbing_line(
             if isinstance(metrics.get("subtitles"), dict)
             else None
         )
-        srt_path = audio_dir / f"{safe_component(job_id, 'job_id')}.srt"
+        srt_path = audio_dir / f"{job_component}_v{new_version}.srt"
         if subtitles_doc is not None and body.retime_subtitles and results:
             try:
                 cue_list = [
@@ -1883,14 +1999,15 @@ def rerun_dubbing_line(
             if row["output_id"]
             else None
         )
-        sidecar_path = (
+        previous_sidecar_path = (
             Path(output_row["path"])
             if output_row is not None and output_row["path"]
-            else audio_dir / f"{safe_component(job_id, 'job_id')}.json"
+            else audio_dir / f"{job_component}.json"
         )
+        sidecar_path = audio_dir / f"{job_component}_v{new_version}.json"
         output_meta: dict[str, Any] = {}
         try:
-            loaded = load_json(sidecar_path.read_text(encoding="utf8"), {})
+            loaded = load_json(previous_sidecar_path.read_text(encoding="utf8"), {})
             if isinstance(loaded, dict):
                 output_meta = loaded
         except OSError:
@@ -1985,10 +2102,11 @@ def rerun_dubbing_line(
                 asset_meta["subtitles"] = subtitles_doc
             single_voice = voice_ids[0] if len(voice_ids) == 1 else None
             db.execute(
-                "UPDATE audio_asset SET voice_id=?, provider=?, model=?, model_snapshot=?, "
+                "UPDATE audio_asset SET path=?, voice_id=?, provider=?, model=?, model_snapshot=?, "
                 "source_request_id=?, duration_sec=?, sha256=?, metadata_json=?, updated_at=? "
                 "WHERE id=?",
                 (
+                    str(sidecar_path),
                     single_voice,
                     provider,
                     model,
@@ -2001,7 +2119,6 @@ def rerun_dubbing_line(
                     output_row["id"],
                 ),
             )
-        new_version = current_version + 1
         db.execute(
             "UPDATE dubbing_job SET status=?, results_json=?, stems_json=?, metrics_json=?, "
             "provider=?, model=?, provider_request_id=?, version=?, finished_at=?, updated_at=? "

@@ -6,6 +6,8 @@ import base64
 import hashlib
 import json
 
+import pytest
+from pydantic import ValidationError
 from test_audio_api_support import (
     BASE,
     add_token,
@@ -15,6 +17,11 @@ from test_audio_api_support import (
     event_types,
     events_of,
     headers,
+)
+
+from app.audio_api.routes_voices import (
+    MAX_CONSENT_BASE64_CHARS,
+    VoiceConsentDocumentUpload,
 )
 
 PDF_BYTES = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
@@ -43,7 +50,7 @@ def test_voice_consent_document_upload_and_content(ctx):
     vid = voice["id"]
     assert voice["version"] == 1
     before = ctx.client.get(
-        BASE + f"/voices/{vid}/consent/content", headers=auth(ctx, "reader")
+        BASE + f"/voices/{vid}/consent/content", headers=auth(ctx, "voicer")
     )
     assert before.status_code == 404
 
@@ -82,14 +89,29 @@ def test_voice_consent_document_upload_and_content(ctx):
     assert "voice.consent_document_uploaded" in event_types(ctx)
 
     content = ctx.client.get(
-        BASE + f"/voices/{vid}/consent/content", headers=auth(ctx, "reader")
+        BASE + f"/voices/{vid}/consent/content", headers=auth(ctx, "voicer")
     )
     assert content.status_code == 200, content.text
     assert content.content == PDF_BYTES
     assert content.headers["content-type"].startswith("application/pdf")
     assert content.headers["x-content-type-options"] == "nosniff"
     assert content.headers["cache-control"] == "private, no-store"
+    assert content.headers["content-security-policy"] == "sandbox"
+    assert content.headers["x-tela-consent-revoked"] == "false"
+    assert content.headers["x-tela-consent-superseded"] == "false"
+    assert content.headers["x-tela-consent-id"].startswith("vc_")
     assert "consent.pdf" in content.headers.get("content-disposition", "")
+    # Any read-only token is not allowed to download signed consent documents.
+    read_token = ctx.client.get(
+        BASE + f"/voices/{vid}/consent/content", headers=auth(ctx, "reader")
+    )
+    assert read_token.status_code == 403
+    assert read_token.json()["code"] == "forbidden"
+    voice_only = ctx.client.get(
+        BASE + f"/voices/{vid}/consent/content", headers=auth(ctx, "voice_only")
+    )
+    assert voice_only.status_code == 200
+    assert voice_only.content == PDF_BYTES
 
     # Idempotent replay does not bump version or add another event.
     replay = _upload(ctx, vid, key="consent-doc-1")
@@ -112,7 +134,7 @@ def test_voice_consent_document_upload_and_content(ctx):
     assert replaced.json()["document"]["content_type"] == "image/png"
     assert replaced.json()["voice"]["version"] == 3
     latest = ctx.client.get(
-        BASE + f"/voices/{vid}/consent/content", headers=auth(ctx, "reader")
+        BASE + f"/voices/{vid}/consent/content", headers=auth(ctx, "voicer")
     )
     assert latest.content == PNG_BYTES
     assert latest.headers["content-type"].startswith("image/png")
@@ -149,7 +171,7 @@ def test_voice_consent_document_upload_and_content(ctx):
     assert rows[0]["document_path"].endswith("scan.png")
     assert rows[1]["document_path"].endswith("consent.txt")
     latest = ctx.client.get(
-        BASE + f"/voices/{vid}/consent/content", headers=auth(ctx, "reader")
+        BASE + f"/voices/{vid}/consent/content", headers=auth(ctx, "voicer")
     )
     assert latest.content == txt
 
@@ -176,16 +198,21 @@ def test_voice_consent_document_validation_and_guards(ctx):
         == 401
     )
     add_token(ctx, "voice_only_reader", ["voice"])
+    voice_scoped = ctx.client.get(
+        BASE + f"/voices/{vid}/consent/content",
+        headers=auth(ctx, "voice_only_reader"),
+    )
+    assert voice_scoped.status_code == 404
     assert (
         ctx.client.get(
             BASE + f"/voices/{vid}/consent/content",
-            headers=auth(ctx, "voice_only_reader"),
+            headers=auth(ctx, "reader"),
         ).status_code
         == 403
     )
     assert (
         ctx.client.get(
-            BASE + "/voices/missing/consent/content", headers=auth(ctx, "reader")
+            BASE + "/voices/missing/consent/content", headers=auth(ctx, "voicer")
         ).status_code
         == 404
     )
@@ -247,3 +274,11 @@ def test_voice_consent_document_validation_and_guards(ctx):
     after_revoke = _upload(ctx, vid)
     assert after_revoke.status_code == 409
     assert after_revoke.json()["code"] == "voice_consent_revoked"
+
+
+def test_consent_upload_payload_has_schema_hard_cap():
+    with pytest.raises(ValidationError):
+        VoiceConsentDocumentUpload(
+            filename="consent.pdf",
+            data_base64="A" * (MAX_CONSENT_BASE64_CHARS + 1),
+        )

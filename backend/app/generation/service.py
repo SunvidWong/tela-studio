@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 from app.core import events
 from app.core.auth import Principal
 from app.core.errors import Error
+from app.core.gpu_devices import MAX_GPU_INDEX, allowed_gpu_indices, gpu_key
 from app.engine.base import AudioMode, CancelToken, RenderResult, RenderSpec
 from app.engine.refs import (
     RefError,
@@ -30,7 +31,7 @@ from app.engine.refs import (
     resolve_sampling,
 )
 from app.engine.tela_messages import error_detail
-from app.engine.tela_serve import TelaServeProfile
+from app.engine.tela_serve import TelaServeProfile, serve_profile_from_env
 from app.jobs.gpu import RENDER_TAG, LeaseRequest
 from app.jobs.models import (
     TERMINAL,
@@ -181,21 +182,91 @@ class GenerationService:
             return default_vram, "shared", False
         return gpu.vram_mb or default_vram, gpu.mode, bool(gpu.preemptible)
 
-    @staticmethod
-    def _gpu_selection(gpu: GpuSpec | None) -> dict[str, Any]:
-        """Resolve the requested physical GPU index (request > env > default)."""
-
-        if gpu is not None and gpu.gpu_index is not None:
-            return {"gpu_index": int(gpu.gpu_index), "source": "request"}
-        raw = (os.getenv("TELA_TELA_GPU_INDEX") or "").strip()
-        if raw:
+    def _tela_serve_gpu_index(self) -> int:
+        manager = getattr(self.rt, "tela_serve", None)
+        profile = getattr(manager, "active_profile", None) if manager is not None else None
+        if profile is None:
             try:
-                index = int(raw)
-            except ValueError:
-                index = -1
-            if 0 <= index <= 31:
-                return {"gpu_index": index, "source": "env:TELA_TELA_GPU_INDEX"}
-        return {"gpu_index": None, "source": "default"}
+                profile = serve_profile_from_env()
+            except Exception:  # pragma: no cover - defensive
+                profile = None
+        index = getattr(profile, "gpu_index", None) if profile is not None else None
+        return gpu_key(index)
+
+    def _gpu_selection(
+        self, gpu: GpuSpec | None, *, engine_type: str | None = None
+    ) -> dict[str, Any]:
+        """Resolve and validate the physical GPU index (request > env > serve/default).
+
+        ``TELA_GPU_INDICES`` (default ``0``) is the allowlist of real devices.
+        For the single ``tela serve`` instance, a render must also target the
+        exact GPU that serve is bound to; anything else is rejected with 422
+        ``gpu_index_unavailable`` instead of creating a parallel admission
+        bucket that could bypass the GPU gate.
+        """
+
+        allowed = list(allowed_gpu_indices())
+        requested: int | None = None
+        source = "default"
+        if gpu is not None and gpu.gpu_index is not None:
+            requested = int(gpu.gpu_index)
+            source = "request"
+        else:
+            raw = (os.getenv("TELA_TELA_GPU_INDEX") or "").strip()
+            if raw:
+                try:
+                    candidate = int(raw)
+                except ValueError:
+                    candidate = None
+                if candidate is not None:
+                    if not 0 <= candidate <= MAX_GPU_INDEX:
+                        raise Error(
+                            "gpu_index_unavailable",
+                            422,
+                            gpu_index=candidate,
+                            allowed=allowed,
+                            source="env:TELA_TELA_GPU_INDEX",
+                            fields=["gpu"],
+                        )
+                    requested = candidate
+                    source = "env:TELA_TELA_GPU_INDEX"
+        serve_index: int | None = None
+        effective_allowed = list(allowed)
+        if engine_type == "tela":
+            serve_index = self._tela_serve_gpu_index()
+            effective_allowed = sorted(set(allowed) | {serve_index})
+        if requested is not None and requested not in effective_allowed:
+            raise Error(
+                "gpu_index_unavailable",
+                422,
+                gpu_index=requested,
+                allowed=effective_allowed,
+                source=source,
+                reason="gpu_index is not in TELA_GPU_INDICES (real/available devices)",
+                fields=["gpu"],
+            )
+        if engine_type == "tela":
+            assert serve_index is not None
+            if requested is not None and requested != serve_index:
+                raise Error(
+                    "gpu_index_unavailable",
+                    422,
+                    gpu_index=requested,
+                    allowed=effective_allowed,
+                    serve_gpu_index=serve_index,
+                    source=source,
+                    reason=(
+                        "requested gpu_index does not match the active tela serve "
+                        "GPU; multi-GPU rendering needs multiple serve instances"
+                    ),
+                    fields=["gpu"],
+                )
+            if requested is None:
+                if serve_index != 0:
+                    return {"gpu_index": serve_index, "source": "serve"}
+                return {"gpu_index": None, "source": "default"}
+            return {"gpu_index": requested, "source": source}
+        return {"gpu_index": requested, "source": source if requested is not None else "default"}
 
     def _audio_for(
         self,
@@ -1425,7 +1496,7 @@ class GenerationService:
         if seed is None:
             seed = int(hashlib.sha256(render_id.encode()).hexdigest()[:8], 16)
         vram_mb, gpu_mode, preemptible = self._gpu_fields(render_type, gpu)
-        gpu_selection = self._gpu_selection(gpu)
+        gpu_selection = self._gpu_selection(gpu, engine_type=entry.type)
         lease_request = LeaseRequest(
             owner=job_id,
             vram_mb=vram_mb,
