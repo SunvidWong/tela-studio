@@ -97,7 +97,7 @@
 
 ### A.5 已知限制
 
-* 真機演練只覆蓋 **FCPXML 匯入**（EDL 走 fake 測試與既有 EDL validation，未在 Resolve 真機 import）。
+* 真機演練只覆蓋 **FCPXML 匯入**；另外 2026-12-22 的逐類轉場驗證已在 Resolve 21.2.0.5 headless 真機 **EDL 匯入**（`ImportTimelineFromFile` 接受 `.edl`）：兩行 CMX 3600 dissolve 匯入成 `交叉叠化`／Cross Dissolve，transition 位置／時長／總幀數吻合，但 Resolve 會置中 dissolve（clip 剪接點移動半個 dissolve）、clip 離線、timeline 預設 1920×1080、audio track 空；`DIP TO BLACK/WHITE` 註解被忽略。詳見 [`NLE_IMPORT_VERIFICATION.md`](NLE_IMPORT_VERIFICATION.md)。
 * 只驗證 timeline 結構（frame 數、軌數、clip 名稱、設定），沒有在 Resolve 內渲染輸出或做影像比對。
 * Resolve scripting 的 SRT 字幕置入限制如 §A.2；目前只保證空字幕軌，SRT 仍需 UI 手動匯入。
 * 需要 Resolve Studio 的 External scripting 設定（Local）才能連接既有 GUI 實例；headless `-nogui` 已實測。
