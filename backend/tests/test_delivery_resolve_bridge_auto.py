@@ -737,8 +737,13 @@ def test_resolve_bridge_endpoint_passes_render_args_and_public_render_block(
     assert "--render" in argv
     assert "--render-output" in argv
     render_output_arg = argv[argv.index("--render-output") + 1]
-    assert render_output_arg.endswith("resolve/render/custom.mp4")
-    assert str(dclient.tmp_path) in render_output_arg
+    # The bridge receives a host-native absolute path (backslashes on Windows),
+    # so compare with POSIX separators and the exact file suffix.
+    render_output_path = Path(render_output_arg)
+    assert render_output_path.as_posix().endswith("/resolve/render/custom.mp4")
+    assert render_output_path.resolve().is_relative_to(
+        Path(dclient.tmp_path).resolve()
+    )
     assert argv[argv.index("--render-format") + 1] == "MP4"
     assert argv[argv.index("--render-codec") + 1] == "H264"
     assert argv[argv.index("--render-mode") + 1] == "single"

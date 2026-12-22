@@ -31,6 +31,24 @@ from app.main import create_app
 BASE_URL = "http://tela.test/api/v1"
 
 
+def _assert_gpu_payload(payload: dict) -> None:
+    """Assert the product GPU probe contract for either host outcome.
+
+    ``/system/gpu`` returns ``status="available"`` with parsed ``gpus`` when
+    ``nvidia-smi`` succeeds (real Windows GPU hosts) and ``status="unknown"``
+    with a reason and an empty ``gpus`` list when probing is unavailable,
+    disabled or failed (e.g. macOS hosts without ``nvidia-smi``).
+    """
+
+    assert payload["status"] in ("available", "unknown")
+    if payload["status"] == "available":
+        assert payload["gpus"] and payload["count"] == len(payload["gpus"])
+        assert payload["reason"] is None
+    else:
+        assert payload["gpus"] == [] and payload["count"] == 0
+        assert payload["reason"]
+
+
 class ClientTransportAdapter:
     """Adapt a FastAPI ``TestClient`` to the SDK transport protocol."""
 
@@ -194,7 +212,7 @@ def test_sdk_series_episode_script_render_wait_and_errors(tmp_path, monkeypatch)
 
         # gpu / leases / ops runs / webhook outbox / assets pagination
         gpu = client.get_gpu()
-        assert gpu["status"] in ("ok", "unknown")
+        _assert_gpu_payload(gpu)
         assert "gpus" in gpu
         assert "leases" in client.list_gpu_leases()
         ops = client.list_ops_runs()
@@ -496,9 +514,14 @@ def test_sdk_system_status_history_openapi_resolve_auto_and_similarity(tmp_path)
         assert "disk" in status and "gpu" in status and "jobs" in status
         assert status["jobs"]["recent_renders"] == []
         assert "free_bytes" in client.get_system_disk()
-        assert client.get_system_gpu()["status"] in ("ok", "unknown")
+        _assert_gpu_payload(client.get_system_gpu())
         history = client.get_gpu_history(hours=1, limit=10, gpu_index=0)
-        assert history["status"] == "empty" and history["samples"] == []
+        # On a host with a working GPU probe (real Windows GPU host) the
+        # preceding /system/gpu calls record history samples; otherwise the
+        # fresh data root has no history yet.
+        assert history["status"] in ("empty", "available")
+        assert history["count"] == len(history["samples"])
+        assert (history["status"] == "available") == bool(history["samples"])
         assert client.get_c_scan_status()["scan_executed"] is False
         c_history = client.get_c_scan_history(limit=5, include_findings=False)
         assert c_history["status"] == "empty" and c_history["entries"] == []
