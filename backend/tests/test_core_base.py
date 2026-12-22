@@ -73,6 +73,27 @@ def test_guards_layout_matches_windows_env_ps1(tmp_path):
     assert env["NODE_COMPILE_CACHE"] == str((root / "cache" / "node-compile-cache").resolve())
 
 
+def test_windows_env_ps1_strata_defaults():
+    env_ps1 = Path(__file__).resolve().parents[2] / "scripts" / "windows" / "env.ps1"
+    raw = env_ps1.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")  # PowerShell 5.1 needs UTF-8 BOM
+    text = raw.decode("utf-8-sig")
+    start = text.index("$featureMap = [ordered]@{")
+    block = text[start : text.index("\n}", start)]
+    scalars = dict(re.findall(r"'([^']+)'\s*=\s*'([^']*)'", block))
+    assert scalars["TELA_STRATA_STATE_FILE"] == r"C:\Users\user\.strata\data\state.json"
+    assert scalars["TELA_STRATA_THINK"] == "false"
+    assert scalars["TELA_STRATA_TIMEOUT"] == "60"
+    # BASE_URL is documented as an explicit opt-in (loopback is the code default),
+    # so it must not be assigned by env.ps1.
+    active_base = [
+        line
+        for line in block.splitlines()
+        if "TELA_STRATA_BASE_URL" in line and not line.lstrip().startswith("#")
+    ]
+    assert active_base == []
+
+
 def test_tree():
     with process_tree([sys.executable, "-c", "import time;time.sleep(60)"]) as proc:
         assert proc.poll() is None
