@@ -100,6 +100,20 @@ def create_app(settings: Settings | None = None):
             logger.warning("file logging disabled: %s", logging_state.error)
         app.state.db.init()
         try:
+            from .audio_api.routes_lipsync import recover_orphaned_lipsync_jobs
+
+            with app.state.db.write() as db:
+                recovered_lipsync = recover_orphaned_lipsync_jobs(
+                    db, settings, force=True
+                )
+            if recovered_lipsync:
+                logger.info(
+                    "marked %s orphaned lip-sync job(s) from a previous process",
+                    recovered_lipsync,
+                )
+        except Exception:
+            logger.exception("lipsync orphan recovery failed")
+        try:
             recovered = library_ops.recover_interrupted_runs(settings.data_root)
             if recovered:
                 logger.info(

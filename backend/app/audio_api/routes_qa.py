@@ -12,7 +12,7 @@ from ..audio.qa import FfmpegAudioProbe
 from ..core.auth import Principal, require
 from ..core.errors import Error
 from .audio_probe import find_ffprobe
-from .common import ensure_ready
+from .common import check_path_series_access, ensure_ready
 from .listen_qa import (
     LISTEN_QA_SCHEMA,
     ListenQaError,
@@ -35,12 +35,13 @@ class ListenQaRequest(BaseModel):
     expected_total_duration_sec: float | None = Field(default=None, gt=0)
 
 
-def _resolve_audio_path(data_root: Path, raw: str) -> Path:
+def _resolve_audio_path(data_root: Path, raw: str, user: Principal) -> Path:
     candidate = Path(raw).expanduser()
     root = data_root.expanduser().resolve()
     target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
     if not target.is_relative_to(root):
         raise Error("invalid_path", 422, fields=["audio_path"])
+    check_path_series_access(user, root, target)
     if not target.is_file():
         raise Error("not_found", 404, resource="audio", path=str(raw))
     return target
@@ -83,7 +84,7 @@ def listen_qa_endpoint(
 ):
     settings = getattr(request.app.state, "settings", None)
     data_root = Path(settings.data_root) if settings is not None else Path.home() / ".tela"
-    audio_path = _resolve_audio_path(data_root, body.audio_path)
+    audio_path = _resolve_audio_path(data_root, body.audio_path, user)
     transcriber = None
     if body.transcript is None:
         transcriber = _resolve_transcriber(request)

@@ -6,7 +6,7 @@ import wave
 from pathlib import Path
 
 import pytest
-from test_audio_api_support import BASE, auth, ctx  # noqa: F401 (pytest fixture)
+from test_audio_api_support import BASE, add_token, auth, ctx  # noqa: F401 (pytest fixture)
 
 from app.audio.qa import AudioMeasurements, SilenceSegment
 from app.audio_api.listen_qa import (
@@ -295,3 +295,34 @@ def test_listen_qa_endpoint_with_injected_whisper_and_probe(ctx):
         json={"audio_path": "audio/line.wav", "lines": []},
         headers=auth(ctx, "producer"),
     ).status_code == 422
+
+
+def test_listen_qa_series_scoped_key_cannot_read_other_series_audio(ctx):
+    _write_wav(ctx.tmp_path / "projects" / "s1" / "audio" / "a.wav", 1.0)
+    _write_wav(ctx.tmp_path / "projects" / "s2" / "audio" / "b.wav", 1.0)
+    _write_wav(ctx.tmp_path / "audio" / "shared.wav", 1.0)
+    ctx.app.state.audio_probe = FakeProbe(_passing(duration_sec=1.0))
+    add_token(ctx, "s1_only_qa", ["produce", "read"], series=["s1"])
+    payload = {
+        "lines": ["Hello"],
+        "transcript": [{"start": 0.0, "end": 1.0, "text": "Hello"}],
+    }
+    denied = ctx.client.post(
+        BASE + "/audio/listen-qa",
+        json={"audio_path": "projects/s2/audio/b.wav", **payload},
+        headers=auth(ctx, "s1_only_qa"),
+    )
+    assert denied.status_code == 403, denied.text
+    outside = ctx.client.post(
+        BASE + "/audio/listen-qa",
+        json={"audio_path": "audio/shared.wav", **payload},
+        headers=auth(ctx, "s1_only_qa"),
+    )
+    assert outside.status_code == 403, outside.text
+    allowed = ctx.client.post(
+        BASE + "/audio/listen-qa",
+        json={"audio_path": "projects/s1/audio/a.wav", **payload},
+        headers=auth(ctx, "s1_only_qa"),
+    )
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()["transcript"]["source"] == "request.transcript"

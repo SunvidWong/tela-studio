@@ -44,6 +44,13 @@ EXIT_OK = 0
 EXIT_REQUEST = 2
 EXIT_RUNTIME = 3
 
+# Upstream wav2lip_gan.pth (camenduru/Wav2Lip HF mirror) SHA-256 allowlist.
+# ``torch.load`` is only called with ``weights_only=True`` and only after the
+# checkpoint hash matches this server-side allowlist.
+ALLOWED_CHECKPOINT_SHA256 = frozenset(
+    {"ca9ab7b7b812c0e80a6e70a5977c545a1e8a365a6c49d5e533023c034d7ac3d8"}
+)
+
 DEFAULT_REPO = os.environ.get("TELA_WAV2LIP_DIR") or r"D:\AI-Models\lipsync\wav2lip"
 DEFAULT_YUNET = os.environ.get("TELA_YUNET_MODEL") or ""
 DEFAULT_FFMPEG = os.environ.get("TELA_FFMPEG") or r"<tela-root>\tools\ffmpeg\bin\ffmpeg.exe"
@@ -56,6 +63,37 @@ class BridgeError(RuntimeError):
     def __init__(self, message: str, *, exit_code: int = EXIT_RUNTIME):
         super().__init__(message)
         self.exit_code = exit_code
+
+
+def _validate_local_path(value: str, field: str) -> str:
+    text = str(value or "").strip()
+    if (
+        not text
+        or text.startswith("-")
+        or text.startswith(("\\\\", "//"))
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+    ):
+        raise BridgeError(
+            f"{field} must be a local filesystem path (no UNC/option-like values)",
+            exit_code=EXIT_REQUEST,
+        )
+    return text
+
+
+def verify_checkpoint(
+    checkpoint_path: Path,
+    *,
+    allowed_sha256: frozenset[str] | None = None,
+) -> str:
+    digest = _sha256_file(checkpoint_path)
+    if not digest:
+        raise BridgeError(f"checkpoint not readable: {checkpoint_path}")
+    allowed = ALLOWED_CHECKPOINT_SHA256 if allowed_sha256 is None else allowed_sha256
+    if digest not in allowed:
+        raise BridgeError(
+            f"checkpoint sha256 {digest} is not in the allowlist; refusing to load"
+        )
+    return digest
 
 
 def _numeric_list(value: str | None, *, length: int, default: list[float]) -> list[float]:
@@ -184,17 +222,33 @@ def _melspectrogram(wav: Any) -> Any:
     return np.clip(normalized, -4.0, 4.0).astype(np.float32)
 
 
-def _load_model(repo_dir: Path, checkpoint_path: Path, device: str):
+def _load_model(
+    repo_dir: Path,
+    checkpoint_path: Path,
+    device: str,
+    *,
+    expected_sha: str | None = None,
+):
     import torch
 
+    _validate_local_path(str(repo_dir), "repo_dir")
+    _validate_local_path(str(checkpoint_path), "checkpoint")
+    digest = verify_checkpoint(checkpoint_path) if expected_sha is None else expected_sha
+    if digest not in ALLOWED_CHECKPOINT_SHA256:
+        raise BridgeError(
+            f"checkpoint sha256 {digest} is not in the allowlist; refusing to load"
+        )
     sys.path.insert(0, str(repo_dir))
     from models import Wav2Lip
 
     model = Wav2Lip()
     try:
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
-    except Exception:
-        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    except Exception as exc:
+        raise BridgeError(
+            "checkpoint must load with torch.load(weights_only=True): "
+            f"{type(exc).__name__}"
+        ) from exc
     state = checkpoint.get("state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
     cleaned = {key.replace("module.", ""): value for key, value in state.items()}
     model.load_state_dict(cleaned)
@@ -237,6 +291,7 @@ def _read_video(video_path: Path, resize_factor: int):
 def _detect_sfd(frames: list[Any], device: str, repo_dir: Path, batch_size: int = 16):
     import numpy as np
 
+    _validate_local_path(str(repo_dir), "repo_dir")
     sys.path.insert(0, str(repo_dir))
     import face_detection
 
@@ -405,6 +460,7 @@ def main(argv: list[str] | None = None) -> int:
     audio_path = Path(args.audio).expanduser()
     out_path = Path(args.out_path).expanduser()
     repo_dir = Path(args.repo_dir).expanduser()
+    _validate_local_path(str(repo_dir), "repo_dir")
     if not video_path.is_file():
         raise BridgeError(f"video not found: {video_path}", exit_code=EXIT_REQUEST)
     if not audio_path.is_file():
@@ -418,6 +474,10 @@ def main(argv: list[str] | None = None) -> int:
         raise BridgeError(f"Wav2Lip checkpoint not found: {checkpoint}", exit_code=EXIT_REQUEST)
     if not repo_dir.is_dir():
         raise BridgeError(f"Wav2Lip repo dir not found: {repo_dir}", exit_code=EXIT_REQUEST)
+    _validate_local_path(str(checkpoint), "checkpoint")
+    checkpoint_sha = verify_checkpoint(checkpoint)
+    if args.yunet_model:
+        _validate_local_path(str(args.yunet_model), "yunet_model")
     ffmpeg = args.ffmpeg
     if not Path(ffmpeg).is_file():
         found = shutil.which("ffmpeg")
@@ -515,7 +575,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
 
-        model = _load_model(repo_dir, checkpoint, device)
+        model = _load_model(
+            repo_dir, checkpoint, device, expected_sha=checkpoint_sha
+        )
         cv2 = _cv2()
         raw_video_path = work_dir / "video_only.mp4"
         writer = cv2.VideoWriter(
@@ -598,7 +660,7 @@ def main(argv: list[str] | None = None) -> int:
             "model": args.model_name,
             "model_snapshot": checkpoint.name,
             "checkpoint_path": str(checkpoint),
-            "checkpoint_sha256": _sha256_file(checkpoint),
+            "checkpoint_sha256": checkpoint_sha,
             "device": device,
             "detector": detector_used,
             "frames": frame_count,

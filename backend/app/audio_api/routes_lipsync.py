@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
@@ -14,11 +15,12 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 from ..core import events
 from ..core.auth import Principal, require
-from ..core.config import adapter_setting
+from ..core.config import adapter_float, adapter_setting
 from ..core.errors import Error
 from .common import (
     OptionalKey,
     atomic_write_bytes,
+    check_path_series_access,
     check_series,
     dumps,
     ensure_ready,
@@ -28,12 +30,14 @@ from .common import (
     run_write,
     safe_component,
 )
-from .errors import AdapterError
+from .errors import AdapterBadOutput, AdapterError
 from .lipsync import SUPPORTED_BACKEND_KINDS, lipsync_error_details
 from .lipsync_backends import (
+    LIPSYNC_OPTION_KEYS,
     CommandLipSyncProvider,
     LipSyncRequest,
     resolve_lipsync_mode,
+    validate_lipsync_options,
 )
 from .lipsync_qa import run_lipsync_qa
 from .serializers import serialize_lipsync_job
@@ -74,12 +78,23 @@ class LipSyncCreateRequest(BaseModel):
     @field_validator("options")
     @classmethod
     def _options(cls, value):
+        unknown = sorted(set(value) - LIPSYNC_OPTION_KEYS)
+        if unknown:
+            raise ValueError(
+                "unsupported lip sync option(s): "
+                + ", ".join(unknown)
+                + "; path settings are server-side env only"
+            )
         try:
             encoded = json.dumps(value, ensure_ascii=False)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"options must be JSON-serializable: {exc}") from exc
         if len(encoded) > 16384:
             raise ValueError("options is too large")
+        try:
+            validate_lipsync_options(value)
+        except AdapterBadOutput as exc:
+            raise ValueError(exc.detail) from exc
         return value
 
 
@@ -100,8 +115,12 @@ def _resolve_under_root(root: Path, raw: str, *, field: str) -> Path:
     return target
 
 
-def _resolve_input_file(root: Path, raw: str, *, field: str) -> Path:
+def _resolve_input_file(
+    root: Path, raw: str, *, field: str, user: Principal | None = None
+) -> Path:
     target = _resolve_under_root(root, raw, field=field)
+    if user is not None:
+        check_path_series_access(user, root, target)
     if not target.is_file():
         raise Error("not_found", 404, resource=field, path=str(raw))
     return target
@@ -112,6 +131,18 @@ def _relative_to_root(root: Path, path: Path) -> str:
         return path.resolve().relative_to(root).as_posix()
     except ValueError:
         return path.name
+
+
+def _series_from_projects_path(root: Path, target: Path) -> str | None:
+    try:
+        relative = target.expanduser().resolve().relative_to(
+            (Path(root).expanduser().resolve() / "projects").resolve()
+        )
+    except (ValueError, OSError):
+        return None
+    if len(relative.parts) < 2:
+        return None
+    return relative.parts[0]
 
 
 def _audio_from_asset(db, root: Path, asset_id: str, user: Principal) -> tuple[Path, dict[str, Any]]:
@@ -128,12 +159,22 @@ def _audio_from_asset(db, root: Path, asset_id: str, user: Principal) -> tuple[P
         if suffix in _AUDIO_EXTS:
             candidates.append(raw_path)
         elif suffix == ".json":
-            sidecar = load_json(
-                Path(raw_path).read_text(encoding="utf8")
-                if Path(raw_path).is_file()
-                else None,
-                None,
-            )
+            sidecar = None
+            try:
+                sidecar_path = _resolve_under_root(
+                    root, raw_path, field="asset_sidecar_path"
+                )
+                check_path_series_access(user, root, sidecar_path)
+                if sidecar_path.is_file():
+                    sidecar = load_json(
+                        sidecar_path.read_text(encoding="utf8"), None
+                    )
+            except Error as exc:
+                if exc.code == "forbidden":
+                    raise
+                sidecar = None
+            except OSError:
+                sidecar = None
             if isinstance(sidecar, dict):
                 for stem in sidecar.get("stems") or []:
                     if isinstance(stem, dict) and stem.get("kind") == "dialogue" and stem.get("status") == "ready":
@@ -154,6 +195,7 @@ def _audio_from_asset(db, root: Path, asset_id: str, user: Principal) -> tuple[P
             target = _resolve_under_root(root, candidate, field="asset_audio_path")
         except Error:
             continue
+        check_path_series_access(user, root, target)
         if target.is_file() and str(target) not in existing:
             existing.append(str(target))
     if not existing:
@@ -202,7 +244,9 @@ def _audio_from_dubbing_job(
                 "(single line or combined dialogue stem) explicitly"
             ),
         )
-    target = _resolve_input_file(root, candidates[0], field="dubbing_audio_path")
+    target = _resolve_input_file(
+        root, candidates[0], field="dubbing_audio_path", user=user
+    )
     return target, data
 
 
@@ -334,11 +378,15 @@ def execute_lipsync_job(app, job_id: str) -> None:
                 result_metadata=video_metadata,
                 ffprobe=adapter_setting(settings, "TELA_FFPROBE"),
             )
-        license_status = str(
-            video_metadata.get("license_status") or "unverified"
-        ).strip().lower()
-        if license_status not in ("unverified", "verified", "rejected", "pending"):
-            license_status = "unverified"
+        # License status is a server decision: adapter sidecar values are never
+        # trusted (a command/sidecar claiming verified must not bypass the gate).
+        reported_license_status = video_metadata.get("license_status")
+        license_status = "unverified"
+        license_notes = video_metadata.get(
+            "license_notes",
+            "Wav2Lip open-source weights are research/personal/non-commercial only; "
+            "verify license before production delivery",
+        )
         sidecar_doc = {
             "schema": "tela.audio.lipsync.v1",
             "job_id": job_id,
@@ -367,11 +415,8 @@ def execute_lipsync_job(app, job_id: str) -> None:
             "qa": qa_report,
             "metadata": video_metadata,
             "license_status": license_status,
-            "license_notes": video_metadata.get(
-                "license_notes",
-                "Wav2Lip open-source weights are research/personal/non-commercial only; "
-                "verify license before production delivery",
-            ),
+            "reported_license_status": reported_license_status,
+            "license_notes": license_notes,
             "usage": {
                 "seconds": result.usage.seconds,
                 "calls": result.usage.calls,
@@ -403,6 +448,7 @@ def execute_lipsync_job(app, job_id: str) -> None:
                 "method": qa_report.get("method"),
             },
             "license_notes": sidecar_doc["license_notes"],
+            "reported_license_status": reported_license_status,
             "stems": [
                 {
                     "name": "lipsync",
@@ -513,6 +559,98 @@ def _file_sha256(path: Path) -> str | None:
         return None
 
 
+def _parse_iso_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def recover_orphaned_lipsync_jobs(
+    db,
+    settings: Any,
+    *,
+    force: bool = False,
+    job_id: str | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Fail lip-sync jobs that cannot finish (restart orphan or timeout).
+
+    ``force=True`` (used at app startup) fails every ``queued``/``started`` row
+    because in-process BackgroundTasks are gone after a restart.  ``force=False``
+    (used on GET) only fails rows older than
+    ``TELA_LIPSYNC_CMD_TIMEOUT + TELA_LIPSYNC_ORPHAN_GRACE_SEC``.
+    """
+
+    sql = (
+        "SELECT id,status,episode_id,series_id,started_at,created_at,provider,model "
+        "FROM lipsync_job WHERE status IN ('queued','started')"
+    )
+    params: tuple[Any, ...] = ()
+    if job_id is not None:
+        sql += " AND id=?"
+        params = (job_id,)
+    try:
+        rows = db.execute(sql, params).fetchall()
+    except Exception as exc:  # missing table on apps that never used audio API
+        if "no such table" in str(exc).lower():
+            return 0
+        raise
+    timeout = adapter_float(
+        settings, "TELA_LIPSYNC_CMD_TIMEOUT", 600.0, minimum=5.0, maximum=7200.0
+    )
+    grace = adapter_float(
+        settings, "TELA_LIPSYNC_ORPHAN_GRACE_SEC", 120.0, minimum=0.0, maximum=3600.0
+    )
+    threshold = timeout + grace
+    current = now or datetime.now(UTC)
+    recovered = 0
+    for row in rows:
+        if not force:
+            raw_ts = (
+                row["started_at"]
+                if row["status"] == "started" and row["started_at"]
+                else row["created_at"]
+            )
+            parsed = _parse_iso_timestamp(raw_ts)
+            if parsed is not None:
+                age = (current - parsed).total_seconds()
+                if age < threshold:
+                    continue
+        now_text = now_iso()
+        error = (
+            "orphaned: lip sync job interrupted by restart or exceeded "
+            f"timeout ({threshold:g}s)"
+        )
+        db.execute(
+            "UPDATE lipsync_job SET status='failed', error=?, finished_at=?, "
+            "updated_at=? WHERE id=?",
+            (error, now_text, now_text, row["id"]),
+        )
+        events.append(
+            db,
+            "lipsync.failed",
+            row["id"],
+            {
+                "job_id": row["id"],
+                "episode_id": row["episode_id"],
+                "error": error,
+                "reason": "orphaned",
+                "provider": row["provider"],
+                "model": row["model"],
+            },
+            row["series_id"],
+        )
+        recovered += 1
+    return recovered
+
+
 def _require_adapter(request: Request):
     adapters = getattr(request.app.state, "audio_adapters", None)
     adapter = getattr(adapters, "lipsync", None) if adapters is not None else None
@@ -551,7 +689,9 @@ def create_lipsync_job(
             series_id = episode["series_id"]
         resolved_audio: Path | None = None
         if body.audio_path:
-            resolved_audio = _resolve_input_file(root, body.audio_path, field="audio_path")
+            resolved_audio = _resolve_input_file(
+                root, body.audio_path, field="audio_path", user=user
+            )
         elif audio_asset_id:
             resolved_audio, asset_row = _audio_from_asset(db, root, audio_asset_id, user)
             series_id = series_id or asset_row.get("series_id")
@@ -563,7 +703,9 @@ def create_lipsync_job(
             series_id = series_id or dub_row.get("series_id")
             episode_id = episode_id or dub_row.get("episode_id")
         if body.video_path:
-            resolved_video = _resolve_input_file(root, body.video_path, field="video_path")
+            resolved_video = _resolve_input_file(
+                root, body.video_path, field="video_path", user=user
+            )
         else:
             raise Error(
                 "video_path_required",
@@ -573,6 +715,10 @@ def create_lipsync_job(
             )
         if resolved_audio is None:
             resolved_audio = resolved_video
+        if series_id is None:
+            series_id = _series_from_projects_path(
+                root, resolved_video
+            ) or _series_from_projects_path(root, resolved_audio)
         if series_id:
             check_series(user, series_id)
         job_id = "ls_" + uuid4().hex
@@ -650,7 +796,23 @@ def get_lipsync_job(request: Request, job_id: str, user: Reader):
             raise Error("not_found", 404, resource="lipsync_job", id=job_id)
         if row["series_id"]:
             check_series(user, row["series_id"])
-        return serialize_lipsync_job(db, row)
+    if row["status"] in ("queued", "started"):
+        with request.app.state.db.write() as db:
+            recover_orphaned_lipsync_jobs(
+                db,
+                getattr(request.app.state, "settings", None),
+                job_id=job_id,
+            )
+            row = db.execute(
+                "SELECT * FROM lipsync_job WHERE id=?", (job_id,)
+            ).fetchone()
+    with request.app.state.db.connect() as db:
+        final_row = db.execute(
+            "SELECT * FROM lipsync_job WHERE id=?", (job_id,)
+        ).fetchone()
+        if final_row is None:
+            raise Error("not_found", 404, resource="lipsync_job", id=job_id)
+        return serialize_lipsync_job(db, final_row)
 
 
 @router.get("/audio/lipsync/status")

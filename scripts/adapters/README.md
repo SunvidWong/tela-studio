@@ -485,6 +485,9 @@ Both accept `--request <request.json>` (or `TELA_TRAINER_REQUEST_JSON` /
 
 ## Wav2Lip lip-sync (`wav2lip_lipsync.py`, `TELA_LIPSYNC_CMD`)
 
+> **License warning:** upstream Wav2Lip code/weights are **personal/research/non-commercial only**. Tela forces every lipsync asset to `license_status=unverified` (delivery gate blocks it); the raw output mp4 is not part of the delivery gate pipeline — do not distribute it externally without a license decision.
+
+
 `wav2lip_lipsync.py` is the lip-sync command adapter behind
 `TELA_LIPSYNC_ADAPTER_MODE=command` (`backend/app/audio_api/lipsync_backends.py`)
 and `POST /api/v1/audio/lipsync` (202 async job; default mode stays
@@ -512,6 +515,16 @@ gpu-host install (P: only, ~526 MB; no C: writes):
   `lip_sync_metrics` (`face_detected_ratio`, `mouth_changed_frames`,
   `mouth_region_mean_abs_diff`, ...) used by `lipsync_qa.py`
   (`method=structural`, **not** SyncNet LSE-C/LSE-D).
+- **security/PR #98 review**: request `options` only accept `box`/`pads`/
+  `detector`/`device`/`resize_factor` (unknown keys including `repo_dir`/
+  `checkpoint`/`yunet_model` are rejected with 422).  `repo_dir`/
+  `checkpoint`/`yunet_model` are server-side env only (`TELA_WAV2LIP_DIR`,
+  `TELA_WAV2LIP_CHECKPOINT`, `TELA_YUNET_MODEL`); the script rejects UNC /
+  option-like paths, verifies the checkpoint sha256 allowlist
+  (`ca9ab7b7…`) and only calls `torch.load(..., weights_only=True)` (no
+  `weights_only=False` fallback).  Series-scoped keys may only use raw paths
+  under `projects/<allowed series>/...`; lipsync `license_status` is forced to
+  `unverified` server-side (adapter sidecar claims are ignored).
 
 ```powershell
 . <tela-root>\scripts\windows\env.ps1 -Quiet
@@ -522,10 +535,12 @@ $env:TELA_WAV2LIP_DIR = "D:\AI-Models\lipsync\wav2lip"
 $env:TELA_YUNET_MODEL = "<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\custom_nodes\comfyui-vrgamedevgirl\assets\face_detection_yunet_2023mar.onnx"
 $env:TELA_LIPSYNC_CMD_TIMEOUT = "900"
 
-# Request options (box derived for Ollie 1376x768; detector=box):
+# Request options (only box/pads/detector/device/resize_factor; box derived for Ollie):
 # POST /api/v1/audio/lipsync
 # {"episode_id":"ep1","video_path":"renders/ollie.mp4","audio_path":"renders/ollie.mp4",
 #  "backend":"wav2lip","options":{"box":[120,410,440,900],"detector":"box","device":"cuda"}}
+# repo_dir / checkpoint / yunet_model are NOT valid request options (422); set env only:
+# $env:TELA_WAV2LIP_CHECKPOINT = 'D:\AI-Models\lipsync\wav2lip\checkpoints\wav2lip_gan.pth'
 ```
 
 Exit codes: `0` ok, `2` request/config error, `3` model/inference/output error.
@@ -533,4 +548,4 @@ Sidecar fields include `duration_sec`, `frames`, `fps`, `width`, `height`,
 `detector`, `device`, `face_detected_ratio`, `frames_changed`,
 `mouth_changed_frames`, `face_region_mean_abs_diff`,
 `mouth_region_mean_abs_diff`, `checkpoint_sha256`, `lip_sync_metrics`,
-`license_status`, `license_notes`.
+`license_status`, `license_notes` (route sidecar also records `reported_license_status`, but the asset is always server-forced to `unverified`).

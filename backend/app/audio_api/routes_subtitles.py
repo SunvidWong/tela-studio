@@ -24,7 +24,7 @@ from ..audio.timeline import SubtitleCue, TimelineError
 from ..core.auth import Principal, require
 from ..core.errors import Error
 from .audio_probe import ffprobe_duration
-from .common import ensure_ready
+from .common import check_path_series_access, ensure_ready
 
 router = APIRouter(dependencies=[Depends(ensure_ready)])
 
@@ -93,12 +93,13 @@ class RetimeRequest(BaseModel):
         return value
 
 
-def _resolve_audio_path(data_root: Path, raw: str) -> Path:
+def _resolve_audio_path(data_root: Path, raw: str, user: Principal) -> Path:
     candidate = Path(raw).expanduser()
     root = data_root.expanduser().resolve()
     target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
     if not target.is_relative_to(root):
         raise Error("invalid_path", 422, fields=["audio_path"])
+    check_path_series_access(user, root, target)
     if not target.is_file():
         raise Error("not_found", 404, resource="audio", path=str(raw))
     return target
@@ -109,13 +110,14 @@ def _duration_from_item(
     *,
     index: int,
     data_root: Path,
+    user: Principal,
 ) -> float | None:
     if isinstance(item, (int, float)) and not isinstance(item, bool):
         return float(item) if item > 0 else None
     if isinstance(item, dict):
         value = item.get("duration_sec", item.get("duration"))
         if value is None and item.get("audio_path"):
-            path = _resolve_audio_path(data_root, str(item["audio_path"]))
+            path = _resolve_audio_path(data_root, str(item["audio_path"]), user)
             value = ffprobe_duration(path) or None
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
             return float(value)
@@ -123,20 +125,27 @@ def _duration_from_item(
         if item.duration_sec is not None:
             return float(item.duration_sec)
         if item.audio_path:
-            path = _resolve_audio_path(data_root, item.audio_path)
+            path = _resolve_audio_path(data_root, item.audio_path, user)
             value = ffprobe_duration(path)
             if value is not None and value > 0:
                 return float(value)
     return None
 
 
-def _resolve_durations(raw: Any, cues: list[CueInput], data_root: Path) -> dict[int, float] | list[float | None] | None:
+def _resolve_durations(
+    raw: Any,
+    cues: list[CueInput],
+    data_root: Path,
+    user: Principal,
+) -> dict[int, float] | list[float | None] | None:
     if raw is None:
         return None
     if isinstance(raw, dict):
         result: dict[int, float] = {}
         for key, value in raw.items():
-            value_f = _duration_from_item(value, index=-1, data_root=data_root)
+            value_f = _duration_from_item(
+                value, index=-1, data_root=data_root, user=user
+            )
             if value_f is None:
                 continue
             try:
@@ -155,7 +164,9 @@ def _resolve_durations(raw: Any, cues: list[CueInput], data_root: Path) -> dict[
                     index = int(raw_index)
                 except (TypeError, ValueError):
                     index = position
-                value = _duration_from_item(item, index=index, data_root=data_root)
+                value = _duration_from_item(
+                    item, index=index, data_root=data_root, user=user
+                )
                 if value is not None:
                     by_index[index] = value
             return by_index
@@ -175,14 +186,18 @@ def _resolve_durations(raw: Any, cues: list[CueInput], data_root: Path) -> dict[
                     cue_index = int(raw_index)
                 except (TypeError, ValueError):
                     pass
-            value = _duration_from_item(item, index=cue_index, data_root=data_root)
+            value = _duration_from_item(
+                item, index=cue_index, data_root=data_root, user=user
+            )
             if value is not None:
                 by_index[cue_index] = value
         return by_index
     raise Error("invalid_input", 422, fields=["durations"])
 
 
-def _transcript_from_request(request: Request, body: RetimeRequest) -> list[dict[str, Any]]:
+def _transcript_from_request(
+    request: Request, body: RetimeRequest, user: Principal
+) -> list[dict[str, Any]]:
     if body.transcript:
         return [
             {
@@ -201,7 +216,7 @@ def _transcript_from_request(request: Request, body: RetimeRequest) -> list[dict
 
     settings = getattr(request.app.state, "settings", None)
     data_root = Path(settings.data_root) if settings is not None else Path.home() / ".tela"
-    audio_path = _resolve_audio_path(data_root, body.audio_path)
+    audio_path = _resolve_audio_path(data_root, body.audio_path, user)
     sandbox = None
     try:
         if settings is not None:
@@ -247,8 +262,8 @@ def retime_subtitles_endpoint(
         ]
     except TimelineError as exc:
         raise Error("invalid_input", 422, fields=["cues"], detail=str(exc)) from exc
-    durations = _resolve_durations(body.durations, body.cues, data_root)
-    segments = _transcript_from_request(request, body)
+    durations = _resolve_durations(body.durations, body.cues, data_root, user)
+    segments = _transcript_from_request(request, body, user)
     try:
         result = retime_cues_to_durations(
             cues,

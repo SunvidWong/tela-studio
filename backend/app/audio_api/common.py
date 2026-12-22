@@ -121,6 +121,21 @@ def check_series(user: Principal, series_id: str | None) -> None:
         user.check(series_id)
 
 
+def check_path_series_access(user: Principal, root: Path, target: Path) -> None:
+    """Series-scoped API keys may only reference projects/<allowed series>/..."""
+
+    if user.series is None:
+        return
+    projects_root = (Path(root).expanduser().resolve() / "projects").resolve()
+    try:
+        relative = target.expanduser().resolve().relative_to(projects_root)
+    except (ValueError, OSError):
+        raise Error("forbidden", 403, detail="path is outside the allowed series scope") from None
+    if not relative.parts:
+        raise Error("forbidden", 403, detail="path is outside the allowed series scope")
+    user.check(relative.parts[0])
+
+
 def get_episode(db, episode_id: str, user: Principal):
     row = db.execute(
         "SELECT e.id AS id, e.series_id AS series_id, e.status AS status, "

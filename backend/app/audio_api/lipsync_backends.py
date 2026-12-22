@@ -47,6 +47,9 @@ from .errors import (
 )
 
 LIPSYNC_ADAPTER_MODES = ("unavailable", "mock", "command")
+LIPSYNC_OPTION_KEYS = frozenset({"box", "pads", "detector", "device", "resize_factor"})
+LIPSYNC_DEVICES = frozenset({"auto", "cuda", "cpu"})
+LIPSYNC_DETECTORS = frozenset({"auto", "sfd", "yunet", "box"})
 _DEFAULT_MAX_BYTES = 500 * 1024 * 1024
 _PLACEHOLDER = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
 _SAFE_EXT = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
@@ -160,6 +163,7 @@ class LipSyncCommandConfig:
     out_ext: str
     ffprobe: str | None = None
     wav2lip_dir: str = r"D:\AI-Models\lipsync\wav2lip"
+    checkpoint: str = ""
     yunet_model: str = ""
     device: str = "auto"
 
@@ -203,6 +207,7 @@ def load_lipsync_command_config(
             settings, "TELA_WAV2LIP_DIR", r"D:\AI-Models\lipsync\wav2lip"
         )
         or r"D:\AI-Models\lipsync\wav2lip",
+        checkpoint=adapter_setting(settings, "TELA_WAV2LIP_CHECKPOINT", "") or "",
         yunet_model=adapter_setting(settings, "TELA_YUNET_MODEL", "") or "",
         device=adapter_setting(settings, "TELA_LIPSYNC_DEVICE", "auto") or "auto",
     )
@@ -329,42 +334,152 @@ def _is_video_bytes(data: bytes) -> bool:
     return False
 
 
-def _format_number_list(value: Any, default: str, *, length: int, field: str) -> str:
+def _safe_config_path(value: Any, *, field: str) -> str:
+    """Server-configured paths only: reject option-like/UNC/control values."""
+
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        raise AdapterNotConfigured(detail=f"{field} must be a string")
+    text = value.strip()
+    if (
+        not text
+        or len(text) > 1024
+        or text.startswith("-")
+        or text.startswith(("\\\\", "//"))
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+    ):
+        raise AdapterNotConfigured(
+            detail=f"{field} must be a local filesystem path (no UNC/option-like values)"
+        )
+    return text
+
+
+def _enum_option(
+    value: Any, allowed: frozenset[str], default: str, *, field: str
+) -> str:
     if value is None or value == "":
         return default
+    if not isinstance(value, str):
+        raise AdapterBadOutput(detail=f"lip sync option {field} must be a string")
+    text = value.strip().lower()
+    if text not in allowed:
+        raise AdapterBadOutput(
+            detail=f"lip sync option {field} must be one of {', '.join(sorted(allowed))}"
+        )
+    return text
+
+
+def _int_option(
+    value: Any, default: int, *, field: str, minimum: int = 1, maximum: int = 8
+) -> str:
+    if value is None or value == "":
+        return str(default)
+    if isinstance(value, bool):
+        raise AdapterBadOutput(detail=f"lip sync option {field} must be an integer")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
+    else:
+        raise AdapterBadOutput(detail=f"lip sync option {field} must be an integer")
+    if not (minimum <= number <= maximum):
+        raise AdapterBadOutput(
+            detail=f"lip sync option {field} must be within {minimum}..{maximum}"
+        )
+    return str(number)
+
+
+def _int_list_option(
+    value: Any,
+    default: str,
+    *,
+    length: int,
+    field: str,
+    minimum: int = 0,
+    maximum: int = 100000,
+) -> list[int]:
+    if value is None or value == "":
+        return [int(part) for part in default.split()]
     if isinstance(value, str):
         parts = [part for part in value.replace(",", " ").split() if part]
     elif isinstance(value, (list, tuple)):
         parts = [str(item) for item in value]
     else:
-        raise AdapterBadOutput(detail=f"lip sync option {field} must be a number list")
+        raise AdapterBadOutput(detail=f"lip sync option {field} must be an integer list")
     if len(parts) != length:
         raise AdapterBadOutput(
-            detail=f"lip sync option {field} requires {length} numbers"
+            detail=f"lip sync option {field} requires {length} integers"
         )
-    cleaned: list[str] = []
+    numbers: list[int] = []
     for part in parts:
-        try:
-            number = float(part)
-        except (TypeError, ValueError) as exc:
+        text = str(part).strip()
+        if not text or (text[0] == "-" and not text[1:].isdigit()) or (
+            not text.lstrip("-").isdigit()
+        ):
             raise AdapterBadOutput(
-                detail=f"lip sync option {field} must contain numbers"
-            ) from exc
-        if not math.isfinite(number):
-            raise AdapterBadOutput(detail=f"lip sync option {field} must be finite")
-        cleaned.append(str(int(number)) if number.is_integer() else f"{number:g}")
-    return " ".join(cleaned)
+                detail=f"lip sync option {field} must contain integers"
+            )
+        number = int(text)
+        if not (minimum <= number <= maximum):
+            raise AdapterBadOutput(
+                detail=f"lip sync option {field} values must be within {minimum}..{maximum}"
+            )
+        numbers.append(number)
+    return numbers
 
 
-def _safe_option_text(value: Any, default: str, *, field: str) -> str:
-    if value is None or value == "":
-        return default
-    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
-        raise AdapterBadOutput(detail=f"lip sync option {field} must be a string")
-    text = str(value).strip()
-    if len(text) > 500 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
-        raise AdapterBadOutput(detail=f"lip sync option {field} is invalid")
-    return text
+def _box_option(value: Any) -> str:
+    numbers = _int_list_option(
+        value, "", length=4, field="box", minimum=0, maximum=100000
+    )
+    if not numbers:
+        return ""
+    top, bottom, left, right = numbers
+    if bottom <= top or right <= left:
+        raise AdapterBadOutput(
+            detail="lip sync option box requires top < bottom and left < right"
+        )
+    return " ".join(str(number) for number in numbers)
+
+
+def _pads_option(value: Any) -> str:
+    numbers = _int_list_option(
+        value, "0 10 0 0", length=4, field="pads", minimum=0, maximum=10000
+    )
+    return " ".join(str(number) for number in numbers)
+
+
+def _validate_option_keys(options: Any) -> dict[str, Any]:
+    if options is None:
+        return {}
+    if not isinstance(options, dict):
+        raise AdapterBadOutput(detail="lip sync options must be an object")
+    unknown = sorted(set(options) - LIPSYNC_OPTION_KEYS)
+    if unknown:
+        raise AdapterBadOutput(
+            detail=(
+                "unsupported lip sync option(s): "
+                + ", ".join(unknown)
+                + " (server-side TELA_WAV2LIP_DIR/TELA_WAV2LIP_CHECKPOINT/"
+                "TELA_YUNET_MODEL configure paths)"
+            )
+        )
+    return options
+
+
+def validate_lipsync_options(options: Any) -> dict[str, Any]:
+    """Validate caller options (keys and value domains) for lip-sync jobs."""
+
+    validated = _validate_option_keys(options)
+    _enum_option(validated.get("device"), LIPSYNC_DEVICES, "auto", field="device")
+    _enum_option(
+        validated.get("detector"), LIPSYNC_DETECTORS, "auto", field="detector"
+    )
+    _box_option(validated.get("box"))
+    _pads_option(validated.get("pads"))
+    _int_option(validated.get("resize_factor"), 1, field="resize_factor")
+    return validated
 
 
 class CommandLipSyncProvider:
@@ -415,6 +530,26 @@ class CommandLipSyncProvider:
     def apply(self, request: LipSyncRequest) -> LipSyncResult:
         if self._cancel is not None and getattr(self._cancel, "cancelled", False):
             raise AdapterCancelled(detail="lip sync command cancelled before start")
+        options = validate_lipsync_options(request.options)
+        repo_dir = _safe_config_path(self.config.wav2lip_dir, field="TELA_WAV2LIP_DIR")
+        checkpoint = _safe_config_path(
+            self.config.checkpoint, field="TELA_WAV2LIP_CHECKPOINT"
+        )
+        yunet_model = _safe_config_path(
+            self.config.yunet_model, field="TELA_YUNET_MODEL"
+        )
+        device = _enum_option(
+            options.get("device"),
+            LIPSYNC_DEVICES,
+            _enum_option(self.config.device, LIPSYNC_DEVICES, "auto", field="device"),
+            field="device",
+        )
+        detector = _enum_option(
+            options.get("detector"), LIPSYNC_DETECTORS, "auto", field="detector"
+        )
+        box = _box_option(options.get("box"))
+        pads = _pads_option(options.get("pads"))
+        resize_factor = _int_option(options.get("resize_factor"), 1, field="resize_factor")
         tokens = self._command_tokens()
         if not any("{out_path}" in token for token in tokens):
             raise AdapterNotConfigured(
@@ -465,42 +600,14 @@ class CommandLipSyncProvider:
             "model": self.config.model,
             "provider": self.config.provider_id,
             "capability": "lipsync",
-            "repo_dir": _safe_option_text(
-                (request.options or {}).get("repo_dir"),
-                self.config.wav2lip_dir,
-                field="repo_dir",
-            ),
-            "checkpoint": _safe_option_text(
-                (request.options or {}).get("checkpoint"), "", field="checkpoint"
-            ),
-            "device": _safe_option_text(
-                (request.options or {}).get("device"),
-                self.config.device,
-                field="device",
-            ),
-            "detector": _safe_option_text(
-                (request.options or {}).get("detector"), "auto", field="detector"
-            ),
-            "box": _format_number_list(
-                (request.options or {}).get("box"),
-                "-1 -1 -1 -1",
-                length=4,
-                field="box",
-            ),
-            "pads": _format_number_list(
-                (request.options or {}).get("pads"),
-                "0 10 0 0",
-                length=4,
-                field="pads",
-            ),
-            "resize_factor": _safe_option_text(
-                (request.options or {}).get("resize_factor"), "1", field="resize_factor"
-            ),
-            "yunet_model": _safe_option_text(
-                (request.options or {}).get("yunet_model"),
-                self.config.yunet_model,
-                field="yunet_model",
-            ),
+            "repo_dir": repo_dir,
+            "checkpoint": checkpoint,
+            "device": device,
+            "detector": detector,
+            "box": box,
+            "pads": pads,
+            "resize_factor": resize_factor,
+            "yunet_model": yunet_model,
         }
         argv = self._substitute(tokens, substitutions)
         env = build_env(self.config.data_root)

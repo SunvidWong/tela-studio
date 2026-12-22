@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from test_audio_api_support import (
     BASE,
+    add_token,
     auth,
     create_voice,
     ctx,  # noqa: F401 (pytest fixture)
@@ -357,3 +358,43 @@ def test_dubbing_job_auto_retimes_subtitles_to_tts_durations(ctx):
     assert disabled.status_code == 201, disabled.text
     assert disabled.json()["subtitles"] is None
     assert "subtitles" not in disabled.json()["results"][0]
+
+
+def test_retime_series_scoped_key_cannot_read_other_series_audio(ctx):
+    _write_wav(ctx.tmp_path / "projects" / "s1" / "audio" / "a.wav", 0.8)
+    _write_wav(ctx.tmp_path / "projects" / "s2" / "audio" / "b.wav", 0.8)
+    add_token(ctx, "s1_only_retime", ["produce", "read"], series=["s1"])
+    cues = [{"index": 0, "start_sec": 0.0, "end_sec": 2.0, "text": "Hi"}]
+    denied = ctx.client.post(
+        BASE + "/audio/subtitles:retime",
+        json={
+            "cues": cues,
+            "durations": [{"index": 0, "audio_path": "projects/s2/audio/b.wav"}],
+            "total_duration_sec": 2.0,
+        },
+        headers=auth(ctx, "s1_only_retime"),
+    )
+    assert denied.status_code == 403, denied.text
+    whisper_denied = ctx.client.post(
+        BASE + "/audio/subtitles:retime",
+        json={
+            "cues": cues,
+            "durations": [0.8],
+            "total_duration_sec": 2.0,
+            "audio_path": "projects/s2/audio/b.wav",
+            "whisper": True,
+        },
+        headers=auth(ctx, "s1_only_retime"),
+    )
+    assert whisper_denied.status_code == 403, whisper_denied.text
+    allowed = ctx.client.post(
+        BASE + "/audio/subtitles:retime",
+        json={
+            "cues": cues,
+            "durations": [{"index": 0, "audio_path": "projects/s1/audio/a.wav"}],
+            "total_duration_sec": 2.0,
+        },
+        headers=auth(ctx, "s1_only_retime"),
+    )
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()["cues"][0]["end_sec"] - allowed.json()["cues"][0]["start_sec"] == pytest.approx(0.8, abs=0.01)
