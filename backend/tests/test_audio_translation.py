@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import httpx
 import pytest
 from test_audio_api_support import (
     BASE,
+    add_token,
     auth,
     create_voice,
     ctx,  # noqa: F401 (pytest fixture)
@@ -26,19 +28,24 @@ from app.audio_api import (
     build_audio_adapters,
     build_translation_adapter,
 )
-from app.audio_api.adapters import TTSRequest
+from app.audio_api.adapters import TTSRequest, TTSResult
 from app.audio_api.errors import (
     AdapterBadOutput,
+    AdapterEgressBlocked,
+    AdapterInputTooLarge,
     AdapterNotConfigured,
     AdapterTimeout,
 )
 from app.audio_api.translation import (
     TranslationRequest,
+    TranslationResult,
     _extract_translations,
 )
 from app.core.config import Settings
 from app.providers.base import ModelResponse, Usage
 from app.providers.ollama import OllamaProvider
+from app.providers.openai_compatible import OpenAICompatibleProvider
+from app.providers.secrets import SecretRef
 
 OLLIE = [
     "Hello!",
@@ -295,7 +302,16 @@ def test_build_translation_adapter_modes(monkeypatch, tmp_path):
         "TELA_TRANSLATION_NUM_PREDICT",
         "TELA_TRANSLATION_API_KEY",
         "TELA_TRANSLATION_API_KEY_ENV",
+        "TELA_TRANSLATION_ALLOW_ONLINE",
+        "TELA_TRANSLATION_LOCAL_ONLY",
+        "TELA_TRANSLATION_MAX_CHARS",
+        "TELA_TRANSLATION_MAX_BATCHES",
+        "TELA_TRANSLATION_BATCH_MAX_CHARS",
+        "TELA_TRANSLATION_BATCH_MAX_LINES",
         "TELA_OPENAI_COMPATIBLE_BASE_URL",
+        "TELA_OPENAI_COMPATIBLE_API_KEY",
+        "TELA_OPENAI_COMPATIBLE_API_KEY_ENV",
+        "TELA_AUDIO_ALLOW_ONLINE",
         "TELA_OLLAMA_URL",
         "OLLAMA_HOST",
         "TELA_OLLAMA_OPTIONS",
@@ -321,8 +337,11 @@ def test_build_translation_adapter_modes(monkeypatch, tmp_path):
 
     monkeypatch.setenv("TELA_TRANSLATION_MODEL", "qwen3.5:27b")
     monkeypatch.setenv("TELA_TRANSLATION_BASE_URL", "127.0.0.1:11434")
-    monkeypatch.setenv("TELA_TRANSLATION_THINK", "0")
     monkeypatch.setenv("TELA_TRANSLATION_NUM_PREDICT", "64")
+    default_think = build_translation_adapter(Settings(data_root=tmp_path))
+    assert isinstance(default_think, ProviderTranslator)
+    assert default_think.think is None
+    monkeypatch.setenv("TELA_TRANSLATION_THINK", "0")
     configured = build_translation_adapter(Settings(data_root=tmp_path))
     assert isinstance(configured, ProviderTranslator)
     assert configured.provider_id == "ollama-translate"
@@ -357,6 +376,14 @@ def test_build_translation_adapter_modes(monkeypatch, tmp_path):
     )
     assert isinstance(online, ProviderTranslator)
     assert online.adapter_mode == "openai-compatible"
+    assert online.endpoint_local is False
+    with pytest.raises(AdapterEgressBlocked):
+        online.translate(TranslationRequest(("Hello!",), target_language="es"))
+    monkeypatch.setenv("TELA_TRANSLATION_ALLOW_ONLINE", "1")
+    online = build_translation_adapter(
+        Settings(data_root=tmp_path), transport=httpx.MockTransport(handle)
+    )
+    assert isinstance(online, ProviderTranslator)
     result = online.translate(TranslationRequest(("Hello!",), target_language="es"))
     assert result.translations == ("Hola!",)
     assert result.usage == Usage(7, 3)
@@ -544,6 +571,453 @@ def test_lipsync_stub_reports_missing_backends_and_install_options(ctx):
     assert details["docs"] == "docs/LIPSYNC_AND_MULTILINGUAL_DUBBING_REPORT.md"
     assert (Path(__file__).resolve().parents[2] / details["docs"]).is_file()
     assert "Wav2Lip" in details["detail"]
+    # generic API response: host paths / host names stay in the report only
+    assert "D:\\" not in response.text and "D:\\" not in response.text
+    assert "gpu-host" not in details["detail"]
+    assert "gpu-host" not in json.dumps(details["missing_components"])
     assert ctx.client.post(
         BASE + "/audio/lipsync", json={}, headers=auth(ctx, "reader")
     ).status_code == 403
+
+
+def test_online_translation_key_fallback_matches_base_url(monkeypatch, tmp_path):
+    monkeypatch.setenv("TELA_TRANSLATION_ADAPTER_MODE", "openai-compatible")
+    monkeypatch.setenv("TELA_TRANSLATION_MODEL", "online-model")
+    monkeypatch.setenv("TELA_TRANSLATION_ALLOW_ONLINE", "1")
+    monkeypatch.setenv("TELA_OPENAI_COMPATIBLE_BASE_URL", "https://api.example/v1")
+    monkeypatch.setenv("TELA_OPENAI_COMPATIBLE_API_KEY", "fallback-key")
+    monkeypatch.delenv("TELA_TRANSLATION_BASE_URL", raising=False)
+    monkeypatch.delenv("TELA_TRANSLATION_API_KEY", raising=False)
+    monkeypatch.delenv("TELA_TRANSLATION_API_KEY_ENV", raising=False)
+    monkeypatch.delenv("TELA_OPENAI_COMPATIBLE_API_KEY_ENV", raising=False)
+    seen = {}
+
+    def handle(req):
+        seen["auth"] = req.headers["authorization"]
+        seen["path"] = req.url.path
+        return httpx.Response(
+            200,
+            json={
+                "model": "online-model",
+                "id": "cmpl-fallback",
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+                "choices": [
+                    {"message": {"content": '{"translations": ["Hola!"]}'}}
+                ],
+            },
+        )
+
+    adapter = build_translation_adapter(
+        Settings(data_root=tmp_path), transport=httpx.MockTransport(handle)
+    )
+    assert isinstance(adapter, ProviderTranslator)
+    result = adapter.translate(TranslationRequest(("Hello!",), target_language="es"))
+    assert result.translations == ("Hola!",)
+    assert seen == {
+        "auth": "Bearer fallback-key",
+        "path": "/v1/chat/completions",
+    }
+
+    # Explicit TELA_TRANSLATION_BASE_URL keeps the TELA_TRANSLATION_API_KEY default.
+    monkeypatch.setenv("TELA_TRANSLATION_BASE_URL", "https://translation.example/v1")
+    monkeypatch.setenv("TELA_TRANSLATION_API_KEY", "explicit-key")
+    seen.clear()
+    explicit = build_translation_adapter(
+        Settings(data_root=tmp_path), transport=httpx.MockTransport(handle)
+    )
+    explicit.translate(TranslationRequest(("Hello!",), target_language="es"))
+    assert seen["auth"] == "Bearer explicit-key"
+
+
+def test_translate_endpoint_egress_and_local_only_policy(ctx):
+    _set_translator(ctx, FakeTranslator())
+    remote_provider = OpenAICompatibleProvider(
+        ["online-model"],
+        base_url="https://api.example/v1",
+        api_key_ref=SecretRef("TELA_TEST_TRANSLATE_KEY"),
+    )
+    blocked = ProviderTranslator(
+        remote_provider,
+        "online-model",
+        adapter_mode="openai-compatible",
+        allow_online=False,
+    )
+    _set_translator(ctx, blocked)
+    response = ctx.client.post(
+        BASE + "/audio/translate",
+        json={"texts": ["Hello!"], "target_language": "es"},
+        headers=auth(ctx, "producer"),
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["code"] == "adapter_egress_blocked"
+
+    # Local-only persisted route blocks remote translators even when online is allowed.
+    allowed = ProviderTranslator(
+        remote_provider,
+        "online-model",
+        adapter_mode="openai-compatible",
+        allow_online=True,
+    )
+    _set_translator(ctx, allowed)
+    route = ctx.client.post(
+        BASE + "/model-routes/dialogue.translate",
+        json={
+            "targets": [
+                {
+                    "provider": "ollama",
+                    "model": "local-model",
+                    "price": {"call": 0},
+                }
+            ],
+            "local_only": True,
+            "budget": {"per_episode": None, "per_day": None, "per_call": None},
+            "timeout": 30.0,
+        },
+        headers=auth(ctx, "admin"),
+    )
+    assert route.status_code == 200, route.text
+    response = ctx.client.post(
+        BASE + "/audio/translate",
+        json={"texts": ["Hello!"], "target_language": "es"},
+        headers=auth(ctx, "producer"),
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["code"] == "adapter_egress_blocked"
+
+    # A local translator still works under the local_only policy.
+    _set_translator(ctx, FakeTranslator())
+    ok = ctx.client.post(
+        BASE + "/audio/translate",
+        json={"texts": ["Hello!"], "target_language": "es"},
+        headers=auth(ctx, "producer"),
+    )
+    assert ok.status_code == 200, ok.text
+
+
+def test_translate_endpoint_total_chars_batch_limits_and_series(ctx, monkeypatch):
+    translator = FakeTranslator(prefix="[zh] ")
+    _set_translator(ctx, translator)
+    too_big = ctx.client.post(
+        BASE + "/audio/translate",
+        json={"texts": ["x" * 4000] * 6, "target_language": "zh"},
+        headers=auth(ctx, "producer"),
+    )
+    assert too_big.status_code == 413, too_big.text
+    body = too_big.json()
+    assert body["code"] == "payload_too_large"
+    assert "translation input too large" in body["details"]["detail"]
+    assert translator.calls == 0
+
+    monkeypatch.setenv("TELA_TRANSLATION_MAX_CHARS", "500")
+    over_env_limit = ctx.client.post(
+        BASE + "/audio/translate",
+        json={"texts": ["y" * 600], "target_language": "zh"},
+        headers=auth(ctx, "producer"),
+    )
+    assert over_env_limit.status_code == 413
+    assert over_env_limit.json()["code"] == "payload_too_large"
+    assert translator.calls == 0
+    monkeypatch.delenv("TELA_TRANSLATION_MAX_CHARS")
+
+    monkeypatch.setenv("TELA_TRANSLATION_BATCH_MAX_CHARS", "200")
+    monkeypatch.setenv("TELA_TRANSLATION_MAX_BATCHES", "1")
+    too_many_batches = ctx.client.post(
+        BASE + "/audio/translate",
+        json={"texts": ["a" * 150, "b" * 150], "target_language": "zh"},
+        headers=auth(ctx, "producer"),
+    )
+    assert too_many_batches.status_code == 413
+    assert too_many_batches.json()["code"] == "payload_too_large"
+    monkeypatch.delenv("TELA_TRANSLATION_BATCH_MAX_CHARS")
+    monkeypatch.delenv("TELA_TRANSLATION_MAX_BATCHES")
+
+    missing = ctx.client.post(
+        BASE + "/audio/translate",
+        json={"texts": ["Hi"], "target_language": "zh", "series_id": "missing"},
+        headers=auth(ctx, "producer"),
+    )
+    assert missing.status_code == 404
+    with_series = ctx.client.post(
+        BASE + "/audio/translate",
+        json={"texts": ["Hi"], "target_language": "zh", "series_id": "s1"},
+        headers=auth(ctx, "producer"),
+    )
+    assert with_series.status_code == 200, with_series.text
+    assert with_series.json()["series_id"] == "s1"
+    with ctx.app.state.db.connect() as db:
+        row = db.execute(
+            "SELECT series_id FROM provider_call WHERE task='dialogue.translate' "
+            "ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+    assert row["series_id"] == "s1"
+
+    add_token(ctx, "s2_producer_tx", ["produce", "read"], series=["s2"])
+    wrong_series = ctx.client.post(
+        BASE + "/audio/translate",
+        json={"texts": ["Hi"], "target_language": "zh", "series_id": "s1"},
+        headers=auth(ctx, "s2_producer_tx"),
+    )
+    assert wrong_series.status_code == 403
+
+
+def test_translate_endpoint_generic_error_detail_is_sanitized(ctx):
+    _set_translator(ctx, FakeTranslator(error=RuntimeError("super-secret-internal")))
+    response = ctx.client.post(
+        BASE + "/audio/translate",
+        json={"texts": ["Hello!"], "target_language": "zh"},
+        headers=auth(ctx, "producer"),
+    )
+    assert response.status_code == 502
+    body = response.json()
+    assert body["code"] == "translation_failed"
+    assert body["details"]["detail"] == "RuntimeError"
+    assert "super-secret-internal" not in response.text
+
+
+def test_provider_translator_enforces_caps_and_egress_gates():
+    provider = StubProvider(['{"translations": ["a"]}'])
+    translator = ProviderTranslator(
+        provider, "m", max_total_chars=10, max_batches=2
+    )
+    with pytest.raises(AdapterInputTooLarge):
+        translator.translate(TranslationRequest(("x" * 11,), target_language="es"))
+    assert provider.calls == []
+
+    provider = StubProvider(
+        [
+            '{"translations": ["a"]}',
+            '{"translations": ["b"]}',
+            '{"translations": ["c"]}',
+        ]
+    )
+    translator = ProviderTranslator(
+        provider,
+        "m",
+        batch_max_lines=1,
+        max_batches=2,
+        max_total_chars=100,
+    )
+    with pytest.raises(AdapterInputTooLarge):
+        translator.translate(
+            TranslationRequest(("one", "two", "three"), target_language="es")
+        )
+    assert provider.calls == []
+
+    remote = ProviderTranslator(
+        StubProvider([]),
+        "m",
+        allow_online=False,
+    )
+    remote.endpoint_local = False
+    with pytest.raises(AdapterEgressBlocked):
+        remote.translate(TranslationRequest(("one",), target_language="es"))
+    remote.local_only = True
+    remote.allow_online = True
+    with pytest.raises(AdapterEgressBlocked):
+        remote.translate(TranslationRequest(("one",), target_language="es"))
+
+
+class RealishTTSProvider:
+    provider_id = "command-real-tts"
+    model = "real-tts"
+    local = True
+
+    def __init__(self):
+        self.calls = 0
+
+    def synthesize(self, request: TTSRequest):  # pragma: no cover - must not run
+        self.calls += 1
+        raise AssertionError("real TTS must not synthesize mock translations")
+
+
+class WorkingRealTTSProvider:
+    provider_id = "command-real-tts"
+    model = "real-tts"
+    local = True
+
+    def __init__(self):
+        self.calls = 0
+        self.texts: list[str] = []
+
+    def synthesize(self, request: TTSRequest) -> TTSResult:
+        self.calls += 1
+        self.texts.append(request.text)
+        return TTSResult(
+            provider=self.provider_id,
+            model=self.model,
+            model_snapshot="real-tts@local",
+            request_id=f"real-{self.calls}",
+            duration_sec=1.0,
+            audio=b"RIFF" + b"\x00" * 128,
+            usage=Usage(seconds=1, calls=1),
+            metadata={
+                "placeholder": False,
+                "adapter_mode": "command",
+                "audio_format": "wav",
+            },
+        )
+
+
+def test_dubbing_mock_translation_with_real_tts_rejected(ctx):
+    voice = create_voice(ctx)
+    real_tts = RealishTTSProvider()
+    set_adapters(
+        ctx,
+        AudioAdapters(
+            translator=FakeTranslator(prefix="[zh] "),
+            tts=real_tts,
+        ),
+    )
+    response = ctx.client.post(
+        BASE + "/dubbing/jobs",
+        json={
+            "episode_id": "ep1",
+            "script_version": 1,
+            "target_language": "zh",
+            "translate": True,
+            "voice_map": {"ollie": voice["id"]},
+            "lines": [
+                {"start_frame": 0, "end_frame": 72, "text": "Hello!", "speaker": "ollie"}
+            ],
+        },
+        headers=auth(ctx, "producer"),
+    )
+    assert response.status_code == 503, response.text
+    body = response.json()
+    assert body["code"] == "translation_adapter_not_configured"
+    assert real_tts.calls == 0
+    with ctx.app.state.db.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM dubbing_job").fetchone()[0] == 0
+
+
+def test_dubbing_real_provider_translator_with_real_tts_and_default_think_omitted(
+    ctx, monkeypatch
+):
+    voice = create_voice(ctx)
+    payloads: list[dict] = []
+
+    def handle(req):
+        payloads.append(json.loads(req.content))
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen3.5:27b",
+                "message": {"content": json.dumps({"translations": ["你好！"]})},
+                "prompt_eval_count": 5,
+                "eval_count": 2,
+            },
+        )
+
+    monkeypatch.setenv("TELA_TRANSLATION_ADAPTER_MODE", "ollama")
+    monkeypatch.setenv("TELA_TRANSLATION_MODEL", "qwen3.5:27b")
+    monkeypatch.setenv("TELA_TRANSLATION_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.delenv("TELA_TRANSLATION_THINK", raising=False)
+    translator = build_translation_adapter(
+        Settings(data_root=ctx.tmp_path), transport=httpx.MockTransport(handle)
+    )
+    assert isinstance(translator, ProviderTranslator)
+    assert translator.think is None
+    real_tts = WorkingRealTTSProvider()
+    _set_translator(ctx, translator, tts=real_tts)
+    response = ctx.client.post(
+        BASE + "/dubbing/jobs",
+        json={
+            "episode_id": "ep1",
+            "script_version": 1,
+            "target_language": "zh",
+            "source_language": "en",
+            "translate": True,
+            "voice_map": {"ollie": voice["id"]},
+            "lines": [
+                {"start_frame": 0, "end_frame": 72, "text": "Hello!", "speaker": "ollie"}
+            ],
+        },
+        headers=auth(ctx, "producer"),
+    )
+    assert response.status_code == 201, response.text
+    job = response.json()
+    assert job["status"] == "succeeded"
+    assert job["translated"] is True
+    assert job["translation"]["placeholder"] is False
+    assert job["output"]["metadata"]["placeholder"] is False
+    assert real_tts.calls == 1 and real_tts.texts == ["你好！"]
+    assert "think" not in payloads[-1]
+
+
+class LockCheckingTranslator(FakeTranslator):
+    def __init__(self, db_path: str, **kwargs):
+        super().__init__(**kwargs)
+        self.db_path = db_path
+        self.write_lock_free: list[bool] = []
+
+    def translate(self, request: TranslationRequest) -> TranslationResult:
+        conn = sqlite3.connect(self.db_path, timeout=0.05)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.rollback()
+            self.write_lock_free.append(True)
+        except sqlite3.OperationalError:
+            self.write_lock_free.append(False)
+        finally:
+            conn.close()
+        return super().translate(request)
+
+
+def test_dubbing_translation_outside_write_transaction_and_idempotent_replay(ctx):
+    voice = create_voice(ctx)
+    probe = LockCheckingTranslator(str(ctx.app.state.db.path), prefix="[zh] ")
+    _set_translator(ctx, probe, tts=FakeTTSProvider())
+    body = {
+        "episode_id": "ep1",
+        "script_version": 1,
+        "target_language": "zh",
+        "translate": True,
+        "voice_map": {"ollie": voice["id"]},
+        "lines": [
+            {"start_frame": 0, "end_frame": 72, "text": "Hello!", "speaker": "ollie"}
+        ],
+    }
+    headers_key = headers(ctx, "producer", "translate-no-lock")
+    first = ctx.client.post(BASE + "/dubbing/jobs", json=body, headers=headers_key)
+    assert first.status_code == 201, first.text
+    assert probe.calls == 1
+    assert probe.write_lock_free == [True], "translation ran inside a write transaction"
+
+    replay = ctx.client.post(BASE + "/dubbing/jobs", json=body, headers=headers_key)
+    assert replay.status_code == 201
+    assert replay.json()["id"] == first.json()["id"]
+    # Idempotent replay is served before translation: no second LLM call.
+    assert probe.calls == 1
+    assert probe.write_lock_free == [True]
+
+
+def test_dubbing_translation_total_chars_cap_rejects_before_llm(ctx):
+    voice = create_voice(ctx)
+    translator = FakeTranslator(prefix="[zh] ")
+    _set_translator(ctx, translator, tts=FakeTTSProvider())
+    lines = [
+        {
+            "start_frame": index * 26,
+            "end_frame": (index + 1) * 26,
+            "text": "a" * 2000,
+            "speaker": "ollie",
+        }
+        for index in range(11)
+    ]
+    response = ctx.client.post(
+        BASE + "/dubbing/jobs",
+        json={
+            "episode_id": "ep1",
+            "script_version": 1,
+            "target_language": "zh",
+            "translate": True,
+            "voice_map": {"ollie": voice["id"]},
+            "lines": lines,
+        },
+        headers=auth(ctx, "producer"),
+    )
+    assert response.status_code == 413, response.text
+    assert response.json()["code"] == "payload_too_large"
+    assert translator.calls == 0
+    with ctx.app.state.db.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM dubbing_job").fetchone()[0] == 0

@@ -27,16 +27,29 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ..core.config import Settings, adapter_mode, adapter_setting
+from ..core.config import Settings, adapter_flag, adapter_int, adapter_mode, adapter_setting
 from ..providers.base import ModelProvider, ProviderError, ProviderTimeout, Usage
-from ..providers.ollama import OllamaProvider, read_ollama_env
+from ..providers.ollama import (
+    OllamaProvider,
+    normalize_ollama_base_url,
+    read_ollama_env,
+)
 from ..providers.openai_compatible import OpenAICompatibleProvider
 from ..providers.secrets import SecretRef
-from .errors import AdapterBadOutput, AdapterError, AdapterNotConfigured, AdapterTimeout
+from .errors import (
+    AdapterBadOutput,
+    AdapterEgressBlocked,
+    AdapterError,
+    AdapterInputTooLarge,
+    AdapterNotConfigured,
+    AdapterTimeout,
+)
 
 TRANSLATION_ADAPTER_MODES = ("mock", "ollama", "openai-compatible")
 MAX_TRANSLATION_LINES = 200
 MAX_TRANSLATION_CHARS = 4000
+MAX_TRANSLATION_TOTAL_CHARS = 20_000
+MAX_TRANSLATION_BATCHES = 8
 BATCH_MAX_LINES = 40
 BATCH_MAX_CHARS = 6000
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -65,6 +78,77 @@ def language_label(code: str | None) -> str:
     if not text:
         return "auto-detected source language"
     return LANGUAGE_NAMES.get(text.lower(), text)
+
+
+def translation_limits(settings: Settings | None = None) -> dict[str, int]:
+    """Resolve translation input caps from env/YAML (defensive bounds)."""
+
+    return {
+        "max_chars": adapter_int(
+            settings,
+            "TELA_TRANSLATION_MAX_CHARS",
+            MAX_TRANSLATION_TOTAL_CHARS,
+            minimum=500,
+            maximum=1_000_000,
+        ),
+        "max_batches": adapter_int(
+            settings,
+            "TELA_TRANSLATION_MAX_BATCHES",
+            MAX_TRANSLATION_BATCHES,
+            minimum=1,
+            maximum=100,
+        ),
+        "batch_max_chars": adapter_int(
+            settings,
+            "TELA_TRANSLATION_BATCH_MAX_CHARS",
+            BATCH_MAX_CHARS,
+            minimum=200,
+            maximum=64_000,
+        ),
+        "batch_max_lines": adapter_int(
+            settings,
+            "TELA_TRANSLATION_BATCH_MAX_LINES",
+            BATCH_MAX_LINES,
+            minimum=1,
+            maximum=MAX_TRANSLATION_LINES,
+        ),
+    }
+
+
+def count_translation_batches(
+    texts: Sequence[str],
+    *,
+    batch_max_lines: int = BATCH_MAX_LINES,
+    batch_max_chars: int = BATCH_MAX_CHARS,
+) -> int:
+    """Count batches using the same chunking rules as ProviderTranslator."""
+
+    lines = max(1, int(batch_max_lines))
+    chars = max(1, int(batch_max_chars))
+    batches = 0
+    current_lines = 0
+    current_chars = 0
+    for text in texts:
+        if current_lines and (
+            current_lines >= lines or current_chars + len(text) > chars
+        ):
+            batches += 1
+            current_lines = 0
+            current_chars = 0
+        current_lines += 1
+        current_chars += len(text)
+    if current_lines:
+        batches += 1
+    return batches
+
+
+def translator_is_local(translator: Any) -> bool:
+    """Best-effort locality used for local_only / egress policy checks."""
+
+    endpoint_local = getattr(translator, "endpoint_local", None)
+    if isinstance(endpoint_local, bool):
+        return endpoint_local
+    return bool(getattr(translator, "local", True))
 
 
 @dataclass(frozen=True)
@@ -232,17 +316,26 @@ class ProviderTranslator:
         adapter_mode: str = "provider",
         batch_max_lines: int = BATCH_MAX_LINES,
         batch_max_chars: int = BATCH_MAX_CHARS,
+        max_total_chars: int = MAX_TRANSLATION_TOTAL_CHARS,
+        max_batches: int = MAX_TRANSLATION_BATCHES,
+        allow_online: bool = True,
+        local_only: bool = False,
     ):
         self.provider = provider
         self.provider_id = provider.provider_id
         self.model = model
-        self.local = bool(getattr(provider, "local", False))
+        self.endpoint_local = _provider_endpoint_local(provider)
+        self.local = self.endpoint_local
         self.timeout = timeout
         self.think = think
         self.options = options
         self.adapter_mode = adapter_mode
         self.batch_max_lines = max(1, int(batch_max_lines))
         self.batch_max_chars = max(1, int(batch_max_chars))
+        self.max_total_chars = max(1, int(max_total_chars))
+        self.max_batches = max(1, int(max_batches))
+        self.allow_online = bool(allow_online)
+        self.local_only = bool(local_only)
 
     def _batches(self, texts: Sequence[str]) -> list[list[str]]:
         batches: list[list[str]] = []
@@ -300,7 +393,8 @@ class ProviderTranslator:
     def _chat(self, messages: list[dict[str, str]]):
         kwargs: dict[str, Any] = {"timeout": self.timeout}
         if isinstance(self.provider, OllamaProvider):
-            kwargs["think"] = self.think
+            if self.think is not None:
+                kwargs["think"] = self.think
             if self.options is not None:
                 kwargs["options"] = self.options
         try:
@@ -323,7 +417,23 @@ class ProviderTranslator:
             raise AdapterBadOutput(detail="translation input is empty")
         if any(not isinstance(text, str) or not text.strip() for text in texts):
             raise AdapterBadOutput(detail="translation input contains an empty line")
+        self._check_egress()
+        total_chars = sum(len(text) for text in texts)
+        if total_chars > self.max_total_chars:
+            raise AdapterInputTooLarge(
+                detail=(
+                    f"translation input too large: {total_chars} chars "
+                    f"> {self.max_total_chars}"
+                )
+            )
         batches = self._batches(texts)
+        if len(batches) > self.max_batches:
+            raise AdapterInputTooLarge(
+                detail=(
+                    f"translation input needs {len(batches)} batches "
+                    f"> {self.max_batches}"
+                )
+            )
         all_translations: list[str] = []
         total_usage = Usage(calls=0)
         cost = 0
@@ -367,6 +477,22 @@ class ProviderTranslator:
             },
         )
 
+    def _check_egress(self) -> None:
+        if self.endpoint_local:
+            return
+        if self.local_only:
+            raise AdapterEgressBlocked(
+                detail="translation provider is remote but local-only policy is active"
+            )
+        if not self.allow_online:
+            raise AdapterEgressBlocked(
+                detail=(
+                    "remote translation endpoint blocked; set "
+                    "TELA_TRANSLATION_ALLOW_ONLINE=1 or TELA_AUDIO_ALLOW_ONLINE=1 "
+                    "to allow data egress"
+                )
+            )
+
 
 class UnconfiguredTranslator:
     """Raise a structured 503 when a real translation mode is misconfigured."""
@@ -402,6 +528,19 @@ def _normalize_url(raw: str) -> str:
     return text.rstrip("/")
 
 
+def _provider_endpoint_local(provider: Any) -> bool:
+    url = getattr(provider, "url", None)
+    if url is not None:
+        try:
+            from .http_adapters import is_local_endpoint
+
+            return bool(is_local_endpoint(url))
+        except Exception:
+            host = str(getattr(url, "host", "") or "").strip("[]").lower()
+            return host in ("127.0.0.1", "localhost", "::1")
+    return bool(getattr(provider, "local", True))
+
+
 def _positive_timeout(raw: str | None, *, default: float) -> float:
     if raw is None or not raw.strip():
         return default
@@ -422,6 +561,13 @@ def build_translation_adapter(
     mode = resolve_translation_mode(settings)
     if mode == "mock":
         return FakeTranslator()
+    limits = translation_limits(settings)
+    allow_online = adapter_flag(
+        settings,
+        "TELA_TRANSLATION_ALLOW_ONLINE",
+        adapter_flag(settings, "TELA_AUDIO_ALLOW_ONLINE", False),
+    )
+    local_only = adapter_flag(settings, "TELA_TRANSLATION_LOCAL_ONLY", False)
     if mode == "ollama":
         model = adapter_setting(settings, "TELA_TRANSLATION_MODEL")
         if not model:
@@ -441,10 +587,10 @@ def build_translation_adapter(
                 defaults={"temperature": 0.1},
                 timeout=120.0,
             )
-            think = env["think"] if env["think"] is not None else False
+            think = env["think"]
             provider = OllamaProvider(
                 [model],
-                base_url=_normalize_url(raw_url),
+                base_url=normalize_ollama_base_url(_normalize_url(raw_url)),
                 provider_id=adapter_setting(settings, "TELA_TRANSLATION_PROVIDER")
                 or "ollama-translate",
                 think=think,
@@ -463,19 +609,31 @@ def build_translation_adapter(
             think=think,
             options=env["options"],
             adapter_mode="ollama",
+            batch_max_lines=limits["batch_max_lines"],
+            batch_max_chars=limits["batch_max_chars"],
+            max_total_chars=limits["max_chars"],
+            max_batches=limits["max_batches"],
+            allow_online=allow_online,
+            local_only=local_only,
         )
-    base_url = adapter_setting(settings, "TELA_TRANSLATION_BASE_URL") or os.getenv(
-        "TELA_OPENAI_COMPATIBLE_BASE_URL"
-    )
+    explicit_base = adapter_setting(settings, "TELA_TRANSLATION_BASE_URL")
+    fallback_base = os.getenv("TELA_OPENAI_COMPATIBLE_BASE_URL")
+    base_url = explicit_base or fallback_base
     model = adapter_setting(settings, "TELA_TRANSLATION_MODEL")
     if not base_url or not model:
         return UnconfiguredTranslator(
             "online translation requires TELA_TRANSLATION_BASE_URL and "
             "TELA_TRANSLATION_MODEL"
         )
-    key_name = adapter_setting(settings, "TELA_TRANSLATION_API_KEY_ENV") or (
-        "TELA_TRANSLATION_API_KEY"
-    )
+    key_name = adapter_setting(settings, "TELA_TRANSLATION_API_KEY_ENV")
+    if not key_name:
+        if explicit_base:
+            key_name = "TELA_TRANSLATION_API_KEY"
+        else:
+            key_name = (
+                adapter_setting(settings, "TELA_OPENAI_COMPATIBLE_API_KEY_ENV")
+                or "TELA_OPENAI_COMPATIBLE_API_KEY"
+            )
     timeout = _positive_timeout(
         adapter_setting(settings, "TELA_TRANSLATION_TIMEOUT"), default=120.0
     )
@@ -496,6 +654,12 @@ def build_translation_adapter(
         model,
         timeout=timeout,
         adapter_mode="openai-compatible",
+        batch_max_lines=limits["batch_max_lines"],
+        batch_max_chars=limits["batch_max_chars"],
+        max_total_chars=limits["max_chars"],
+        max_batches=limits["max_batches"],
+        allow_online=allow_online,
+        local_only=local_only,
     )
 
 
@@ -504,8 +668,10 @@ __all__ = [
     "BATCH_MAX_LINES",
     "DEFAULT_OLLAMA_URL",
     "LANGUAGE_NAMES",
+    "MAX_TRANSLATION_BATCHES",
     "MAX_TRANSLATION_CHARS",
     "MAX_TRANSLATION_LINES",
+    "MAX_TRANSLATION_TOTAL_CHARS",
     "TRANSLATION_ADAPTER_MODES",
     "FakeTranslator",
     "ProviderTranslator",
@@ -514,6 +680,9 @@ __all__ = [
     "TranslationResult",
     "UnconfiguredTranslator",
     "build_translation_adapter",
+    "count_translation_batches",
     "language_label",
     "resolve_translation_mode",
+    "translation_limits",
+    "translator_is_local",
 ]

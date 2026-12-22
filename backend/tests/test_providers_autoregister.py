@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+import time
 
 import httpx
+import pytest
 from test_generation_support import env  # noqa: F401 (pytest fixture)
 
 from app.core.config import Settings
@@ -134,6 +138,25 @@ def test_auto_register_ollama_unreachable_is_graceful(env, monkeypatch):
     assert listing.json()["registration"]["entries"][0]["ok"] is False
 
 
+def test_auto_register_ollama_unspecified_host_maps_to_loopback_and_local(env, monkeypatch):
+    monkeypatch.setenv("OLLAMA_HOST", "0.0.0.0:11434")
+    seen = {}
+
+    def handle(req):
+        seen["host"] = req.url.host
+        return _ollama_tags(["qwen3.5:27b", "qwen3.5:27b-cloud"])(req)
+
+    status = env.runtime.providers.auto_register(transport=httpx.MockTransport(handle))
+    entry = status["entries"][0]
+    assert entry["registered"] is True
+    assert seen["host"] == "127.0.0.1"
+    assert entry["models"] == ["qwen3.5:27b"]
+    assert "qwen3.5:27b-cloud" not in entry["models"]
+    provider = env.runtime.providers.provider("ollama")
+    assert provider.url.host == "127.0.0.1"
+    assert provider.local is True
+
+
 def test_auto_register_ollama_invalid_model_list_is_graceful(env, monkeypatch):
     monkeypatch.setenv("OLLAMA_HOST", "127.0.0.1:11434")
 
@@ -213,6 +236,39 @@ def test_auto_register_openai_compatible_shorthand(env, monkeypatch):
     assert "my-online" in env.runtime.providers.ids()
 
 
+def test_online_provider_probes_run_concurrently(env, monkeypatch):
+    barrier = threading.Barrier(2)
+    specs = [
+        {
+            "id": "p1",
+            "base_url": "https://one.example/v1",
+            "models": ["m"],
+            "api_key_env": "TELA_TEST_P1_KEY",
+        },
+        {
+            "id": "p2",
+            "base_url": "https://two.example/v1",
+            "models": ["m"],
+            "api_key_env": "TELA_TEST_P2_KEY",
+        },
+    ]
+    monkeypatch.setenv("TELA_ONLINE_PROVIDERS", json.dumps(specs))
+    monkeypatch.setenv("TELA_TEST_P1_KEY", "k1")
+    monkeypatch.setenv("TELA_TEST_P2_KEY", "k2")
+
+    def handle(req):
+        # Sequential probing would deadlock here until the barrier times out.
+        barrier.wait(timeout=2.0)
+        return httpx.Response(200, json={"data": [{"id": "m"}]})
+
+    status = env.runtime.providers.auto_register(
+        transport=httpx.MockTransport(handle)
+    )
+    assert [entry["id"] for entry in status["entries"]] == ["p1", "p2"]
+    assert all(entry["registered"] for entry in status["entries"])
+    assert set(env.runtime.providers.ids()) == {"fake", "p1", "p2"}
+
+
 def test_auto_register_disabled_and_idempotent(env, monkeypatch):
     calls = {"n": 0}
 
@@ -262,3 +318,42 @@ def test_lifespan_calls_auto_register_and_no_config_is_noop(tmp_path, monkeypatc
     status = app.state.generation.providers.registration_status()
     assert status["ran"] is False and status["entries"] == []
     assert status["reason"] == "no provider config env"
+
+
+@pytest.mark.asyncio
+async def test_lifespan_auto_register_does_not_block_event_loop(tmp_path, monkeypatch):
+    from app.core.config import Settings
+    from app.main import create_app
+
+    gate = threading.Event()
+    started = threading.Event()
+    ticks = {"n": 0}
+
+    def slow_auto_register(self, **kwargs):
+        started.set()
+        gate.wait(timeout=3)
+        return self.registration_status()
+
+    monkeypatch.setattr(ProviderRuntime, "auto_register", slow_auto_register)
+    app = create_app(Settings(data_root=tmp_path / "nonblocking"))
+
+    async def release():
+        await asyncio.sleep(0.05)
+        gate.set()
+
+    async def ticker():
+        while not gate.is_set():
+            ticks["n"] += 1
+            await asyncio.sleep(0.005)
+
+    releaser = asyncio.create_task(release())
+    tick_task = asyncio.create_task(ticker())
+    t0 = time.monotonic()
+    async with app.router.lifespan_context(app):
+        pass
+    elapsed = time.monotonic() - t0
+    await releaser
+    await tick_task
+    assert started.is_set()
+    assert ticks["n"] > 0, "event loop was blocked by auto_register"
+    assert elapsed < 1.5

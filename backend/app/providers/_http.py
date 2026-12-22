@@ -66,6 +66,7 @@ class HttpProvider(AllowedModels):
         if self.key is not None:
             headers["Authorization"] = "Bearer " + self.key.resolve()
         method = "POST" if payload else "GET"
+        is_post = payload is not None
         url = str(self.url) + path
         effective_timeout = timeout or self.timeout
         attempts = self.retries + 1
@@ -97,18 +98,26 @@ class HttpProvider(AllowedModels):
                     raise ProviderError("provider error")
                 return data, res.headers.get("x-request-id")
             except ProviderTimeout:
+                # 408/504 on a billable POST may already have been executed;
+                # never retry it implicitly (avoids duplicate billing).
+                raise
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                # Connecting failed before the request was sent: always safe.
                 if retry_sleep:
                     self._backoff(attempt)
                     continue
-                raise
+                if isinstance(exc, httpx.ConnectTimeout):
+                    raise ProviderTimeout("provider timeout") from None
+                raise ProviderError("provider request failed") from None
             except (httpx.TimeoutException, TimeoutError):
-                if retry_sleep:
+                # Read/write timeouts are only retried for idempotent GETs.
+                if not is_post and retry_sleep:
                     self._backoff(attempt)
                     continue
                 raise ProviderTimeout("provider timeout") from None
             except httpx.TransportError:
-                # Connect/read/write/remote-protocol errors are transient.
-                if retry_sleep:
+                # Only idempotent GETs retry mid-request transport errors.
+                if not is_post and retry_sleep:
                     self._backoff(attempt)
                     continue
                 raise ProviderError("provider request failed") from None

@@ -59,11 +59,18 @@ class AdapterCancelled(AdapterError):
     status = 409
 
 
+class AdapterInputTooLarge(AdapterError):
+    code = "payload_too_large"
+    status = 413
+    fatal = True
+
+
 __all__ = [
     "AdapterBadOutput",
     "AdapterCancelled",
     "AdapterEgressBlocked",
     "AdapterError",
+    "AdapterInputTooLarge",
     "AdapterNotConfigured",
     "AdapterOutputTooLarge",
     "AdapterTimeout",

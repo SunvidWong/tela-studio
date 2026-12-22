@@ -16,11 +16,14 @@ auto-registration, VLM runner and translation adapters share the same parsing.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
 from collections.abc import Mapping
 from typing import Any
+
+import httpx
 
 from ._http import HttpProvider
 from .base import ModelNotAllowed, ProviderError, Usage
@@ -62,6 +65,53 @@ def parse_bool(value: Any, *, field: str = "value") -> bool | None:
         if text in ("0", "false", "no", "off"):
             return False
     raise ProviderError(f"invalid {field}")
+
+
+def normalize_ollama_base_url(raw: Any) -> str:
+    """Validate an Ollama base URL and map bind-any hosts to loopback.
+
+    ``OLLAMA_HOST=0.0.0.0:11434`` / ``[::]:11434`` is a server *bind* address
+    commonly present on hosts running Ollama; clients must connect through
+    loopback instead.  Mapping it also keeps the provider marked ``local`` so
+    cloud-tag filtering and local_only policies stay correct.
+    """
+
+    if not isinstance(raw, str) or not raw.strip():
+        raise ProviderError("empty ollama url")
+    text = raw.strip()
+    if "://" not in text:
+        text = "http://" + text
+    try:
+        url = httpx.URL(text)
+    except (TypeError, ValueError):
+        raise ProviderError("invalid ollama url") from None
+    if (
+        url.scheme not in ("http", "https")
+        or not url.host
+        or url.userinfo
+        or url.query
+        or url.fragment
+    ):
+        raise ProviderError("invalid ollama url")
+    host = (url.host or "").strip("[]").lower()
+    if host in ("0.0.0.0", "::", "*"):
+        url = url.copy_with(host="127.0.0.1")
+    return str(url).rstrip("/")
+
+
+def is_loopback_host(host: Any) -> bool:
+    """True for loopback (and unspecified) hosts; never for LAN/public hosts."""
+
+    text = str(host or "").strip("[]").lower()
+    if not text:
+        return False
+    if text == "localhost" or text.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return bool(address.is_loopback or address.is_unspecified)
 
 
 def normalize_ollama_think(value: Any) -> bool | None:
@@ -260,6 +310,7 @@ class OllamaProvider(HttpProvider):
         retry_backoff=0.5,
         transport=None,
     ):
+        base_url = normalize_ollama_base_url(base_url)
         super().__init__(
             provider_id,
             models,
@@ -270,7 +321,7 @@ class OllamaProvider(HttpProvider):
             retries=retries,
             retry_backoff=retry_backoff,
         )
-        self.local = self.url.host in ("127.0.0.1", "::1", "localhost")
+        self.local = is_loopback_host(self.url.host)
         self.keep_alive = keep_alive
         self.think = normalize_ollama_think(think)
         self.options = normalize_ollama_options(options)

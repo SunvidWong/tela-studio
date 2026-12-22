@@ -1,11 +1,9 @@
 """Lip-sync availability metadata, missing components and install guidance.
 
 ``POST /api/v1/audio/lipsync`` stays a structured 501 ``lipsync_planned`` on
-this branch: the gpu-host audit (2026-12-22) found no lip-sync model weights
-and no lip-sync ComfyUI custom node installed, so the endpoint cannot honestly
-run.  The route returns the same structured status documented below instead
-of a bare error, and ``docs/LIPSYNC_AND_MULTILINGUAL_DUBBING_REPORT.md``
-records the investigation and the installation options.
+this branch: no lip-sync backend is wired yet.  The API response stays generic
+(no host paths or scan artefacts); the concrete host audit and commands live
+in ``docs/LIPSYNC_AND_MULTILINGUAL_DUBBING_REPORT.md``.
 """
 
 from __future__ import annotations
@@ -17,21 +15,15 @@ MISSING_COMPONENTS = (
     {
         "component": "model_weights",
         "detail": (
-            "No Wav2Lip / LatentSync / MuseTalk / SyncNet / InfiniteTalk weights under "
-            "<comfyui-root>\\ComfyUI-Shared\\models (nor D:\\Models, D:\\AI-Models, "
-            "A:\\models). The only lip-sync related files are old output videos "
-            "(<comfyui-root>\\ComfyUI-Shared\\output\\chuan_yue\\v3test\\*lipsync*.mp4) "
-            "with no matching model weights or workflow."
+            "No lip-sync model weights are installed or configured "
+            "(Wav2Lip, LatentSync, MuseTalk, InfiniteTalk or SyncNet)."
         ),
     },
     {
         "component": "comfyui_custom_node",
         "detail": (
-            "No lip-sync custom node in "
-            "<comfyui-root>\\ComfyUI-Installs\\ComfyUI\\ComfyUI\\custom_nodes "
-            "(110+ nodes, none matching wav2lip/latentsync/musetalk/lipsync/talking-head). "
-            "Only a bundled workflow template video_wan2_1_infinitetalk.json exists in "
-            "comfyui_workflow_templates_json; the Wan2.1/InfiniteTalk weights are not installed."
+            "No lip-sync ComfyUI custom node or standalone lip-sync service is "
+            "available/configured."
         ),
     },
     {
@@ -51,9 +43,9 @@ INSTALL_OPTIONS = (
         "license": "Wav2Lip research/non-commercial license — confirm before production use",
         "steps": (
             "Download wav2lip_gan.pth (~436 MB) and the s3fd face detector (~86 MB); place "
-            "them in <comfyui-root>\\ComfyUI-Shared\\models\\lipsync\\wav2lip\\; install "
-            "a ComfyUI Wav2Lip node (or a standalone CLI script) and expose it through a "
-            "future Tela lipsync command adapter; verify with a short face clip + WAV.",
+            "them under <ComfyUI models>/lipsync/wav2lip/; install a ComfyUI Wav2Lip node "
+            "(or a standalone CLI script) and expose it through a future Tela lipsync "
+            "command adapter; verify with a short face clip + WAV.",
         ),
     },
     {
@@ -64,8 +56,8 @@ INSTALL_OPTIONS = (
         "steps": (
             "Install the LatentSync ComfyUI node or upstream repo, download "
             "latentsync_unet.pt + stable_syncnet.pt (~5 GB total) into "
-            "<comfyui-root>\\ComfyUI-Shared\\models\\lipsync\\latentsync\\; run one short "
-            "clip+WAV smoke on gpu-host (RTX 6000D) before wiring the adapter.",
+            "<ComfyUI models>/lipsync/latentsync/; run one short clip+WAV smoke "
+            "before wiring the adapter.",
         ),
     },
     {
@@ -75,8 +67,8 @@ INSTALL_OPTIONS = (
         "license": "MuseTalk license (MIT code; check model weights terms)",
         "steps": (
             "Install MuseTalk (weights ~4-6 GB incl. dwpose/face-parse/whisper) under "
-            "<comfyui-root>\\ComfyUI-Shared\\models\\lipsync\\musetalk\\ or a dedicated "
-            "venv; validate a short 12.25s Ollie-style clip before writing the adapter.",
+            "<ComfyUI models>/lipsync/musetalk/ or a dedicated venv; validate a short "
+            "12.25s clip before writing the adapter.",
         ),
     },
     {
@@ -85,18 +77,18 @@ INSTALL_OPTIONS = (
         "vram_gb": 16,
         "license": "Wan2.1 / InfiniteTalk model licenses (check commercial terms)",
         "steps": (
-            "Download Wan2.1-I2V-14B + InfiniteTalk checkpoints into "
-            "<comfyui-root>\\ComfyUI-Shared\\models\\{diffusion_models,text_encoders,vae,clip_vision}\\; "
-            "open the bundled video_wan2_1_infinitetalk.json template in ComfyUI, run one "
-            "short clip+WAV smoke on gpu-host, then wire the Tela adapter.",
+            "Download Wan2.1-I2V-14B + InfiniteTalk checkpoints into the ComfyUI "
+            "diffusion_models/text_encoders/vae/clip_vision model folders; open the "
+            "bundled video_wan2_1_infinitetalk.json template in ComfyUI, run one short "
+            "clip+WAV smoke, then wire the Tela adapter.",
         ),
     },
 )
 
 _DETAIL = (
-    "lip sync (TBDub, P1) is not implemented on this host: no Wav2Lip, LatentSync, "
-    "MuseTalk or InfiniteTalk weights/ComfyUI node were found on gpu-host and no "
-    "Tela lip-sync adapter is configured, so no video+audio inference can run. "
+    "lip sync (TBDub, P1) is not implemented: no Wav2Lip, LatentSync, MuseTalk or "
+    "InfiniteTalk model/ComfyUI node is installed or configured and no Tela "
+    "lip-sync adapter is configured, so no video+audio inference can run. "
     "Missing components and per-backend install steps are listed in "
     "details.missing_components / details.install_options and "
     f"{LIPSYNC_DOCS}. The endpoint contract stays reserved for P1."

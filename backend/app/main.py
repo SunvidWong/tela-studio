@@ -110,7 +110,10 @@ def create_app(settings: Settings | None = None):
         generation = app.state.generation
         generation.init()
         try:
-            generation.providers.auto_register()
+            # Provider discovery performs blocking HTTP probes (Ollama / online
+            # endpoints); keep it off the event loop so startup/requests are not
+            # blocked by unreachable hosts.
+            await asyncio.to_thread(generation.providers.auto_register)
         except Exception:
             # Provider discovery is best-effort: never break app startup.
             logger.exception("provider auto-registration failed")

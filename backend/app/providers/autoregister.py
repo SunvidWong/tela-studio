@@ -30,13 +30,20 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 
 from .base import ModelProvider, ProviderError
-from .ollama import OllamaProvider, parse_bool, read_ollama_env
+from .ollama import (
+    OllamaProvider,
+    is_loopback_host,
+    normalize_ollama_base_url,
+    parse_bool,
+    read_ollama_env,
+)
 from .openai_compatible import OpenAICompatibleProvider
 from .secrets import SecretRef
 
@@ -194,7 +201,7 @@ def _ollama_plan(transport) -> list[tuple[dict[str, Any], ModelProvider | None]]
             or os.getenv("OLLAMA_HOST")
             or DEFAULT_OLLAMA_URL
         )
-        base_url = _normalize_base_url(raw_url, field="ollama url")
+        base_url = normalize_ollama_base_url(raw_url)
         allowlist = _comma_list(os.getenv("TELA_OLLAMA_MODELS"))
         vision_env = _comma_list(os.getenv("TELA_OLLAMA_VISION_MODELS"))
         probe_timeout = _bounded_float(
@@ -206,7 +213,7 @@ def _ollama_plan(transport) -> list[tuple[dict[str, Any], ModelProvider | None]]
         )
         client = read_ollama_env("TELA_OLLAMA", timeout=60.0)
         discovered = _probe_ollama_models(base_url, transport=transport, timeout=probe_timeout)
-        local_host = httpx.URL(base_url).host in ("127.0.0.1", "::1", "localhost")
+        local_host = is_loopback_host(httpx.URL(base_url).host)
         available = [name for name in discovered if not (local_host and _is_cloud_tag(name))]
         if allowlist:
             models = allowlist
@@ -315,6 +322,103 @@ def _online_specs() -> list[dict[str, Any]]:
     return specs
 
 
+def _online_plan_for_spec(
+    spec: dict[str, Any], transport, probe_timeout: float
+) -> tuple[dict[str, Any], ModelProvider | None]:
+    started = time.monotonic()
+    raw_id = spec.get("id", spec.get("provider_id", ""))
+    provider_id = str(raw_id).strip() if raw_id is not None else ""
+    if not PROVIDER_ID_PATTERN.match(provider_id) or provider_id in RESERVED_PROVIDER_IDS:
+        return (
+            _entry(
+                provider_id=provider_id or "online-provider",
+                kind="OpenAICompatibleProvider",
+                source="env:TELA_ONLINE_PROVIDERS",
+                started=started,
+                ok=False,
+                error="invalid provider id",
+            ),
+            None,
+        )
+    try:
+        base_url = _normalize_base_url(
+            spec.get("base_url") or spec.get("url"), field="provider base_url"
+        )
+        models = _comma_list(spec.get("models"))
+        if not models:
+            raise ProviderError("provider models are required")
+        vision_models = [
+            name for name in _comma_list(spec.get("vision_models")) if name in models
+        ]
+        key_name = str(
+            spec.get("api_key_env")
+            or spec.get("api_key_ref")
+            or f"TELA_{provider_id.upper().replace('-', '_')}_API_KEY"
+        ).strip()
+        if not SECRET_NAME_PATTERN.match(key_name):
+            raise ProviderError("invalid api_key_env name")
+        timeout = _bounded_float(
+            spec.get("timeout") or os.getenv("TELA_ONLINE_PROVIDER_TIMEOUT"),
+            field="provider timeout",
+            default=_DEFAULT_ONLINE_TIMEOUT,
+            minimum=0.5,
+            maximum=3600.0,
+        )
+        options = {
+            "provider_id": provider_id,
+            "timeout": timeout,
+            "vision_models": vision_models,
+            "transport": transport,
+        }
+        probe = OpenAICompatibleProvider(
+            models,
+            base_url=base_url,
+            api_key_ref=SecretRef(key_name),
+            **{**options, "timeout": min(timeout, probe_timeout)},
+        )
+        probed = probe.list_models()
+        if not probed:
+            raise ProviderError("no configured models available on the endpoint")
+        provider = OpenAICompatibleProvider(
+            models, base_url=base_url, api_key_ref=SecretRef(key_name), **options
+        )
+        entry = _entry(
+            provider_id=provider_id,
+            kind="OpenAICompatibleProvider",
+            source="env:TELA_ONLINE_PROVIDERS",
+            started=started,
+            ok=True,
+            models=list(probed),
+            vision_models=list(vision_models),
+            api_key_env=key_name,
+        )
+        return entry, provider
+    except ProviderError as exc:
+        return (
+            _entry(
+                provider_id=provider_id,
+                kind="OpenAICompatibleProvider",
+                source="env:TELA_ONLINE_PROVIDERS",
+                started=started,
+                ok=False,
+                error=str(exc),
+            ),
+            None,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        return (
+            _entry(
+                provider_id=provider_id,
+                kind="OpenAICompatibleProvider",
+                source="env:TELA_ONLINE_PROVIDERS",
+                started=started,
+                ok=False,
+                error=type(exc).__name__,
+            ),
+            None,
+        )
+
+
 def _online_plans(transport) -> list[tuple[dict[str, Any], ModelProvider | None]]:
     try:
         specs = _online_specs()
@@ -333,7 +437,8 @@ def _online_plans(transport) -> list[tuple[dict[str, Any], ModelProvider | None]
                 None,
             )
         ]
-    plans: list[tuple[dict[str, Any], ModelProvider | None]] = []
+    if not specs:
+        return []
     probe_timeout = _bounded_float(
         os.getenv("TELA_ONLINE_PROBE_TIMEOUT"),
         field="TELA_ONLINE_PROBE_TIMEOUT",
@@ -341,108 +446,18 @@ def _online_plans(transport) -> list[tuple[dict[str, Any], ModelProvider | None]
         minimum=0.1,
         maximum=60.0,
     )
-    for spec in specs:
-        started = time.monotonic()
-        raw_id = spec.get("id", spec.get("provider_id", ""))
-        provider_id = str(raw_id).strip() if raw_id is not None else ""
-        if not PROVIDER_ID_PATTERN.match(provider_id) or provider_id in RESERVED_PROVIDER_IDS:
-            plans.append(
-                (
-                    _entry(
-                        provider_id=provider_id or "online-provider",
-                        kind="OpenAICompatibleProvider",
-                        source="env:TELA_ONLINE_PROVIDERS",
-                        started=started,
-                        ok=False,
-                        error="invalid provider id",
-                    ),
-                    None,
-                )
+    workers = min(4, len(specs))
+    if workers <= 1:
+        return [_online_plan_for_spec(spec, transport, probe_timeout) for spec in specs]
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="tela-provider-probe"
+    ) as pool:
+        return list(
+            pool.map(
+                lambda spec: _online_plan_for_spec(spec, transport, probe_timeout),
+                specs,
             )
-            continue
-        try:
-            base_url = _normalize_base_url(
-                spec.get("base_url") or spec.get("url"), field="provider base_url"
-            )
-            models = _comma_list(spec.get("models"))
-            if not models:
-                raise ProviderError("provider models are required")
-            vision_models = [
-                name for name in _comma_list(spec.get("vision_models")) if name in models
-            ]
-            key_name = str(
-                spec.get("api_key_env")
-                or spec.get("api_key_ref")
-                or f"TELA_{provider_id.upper().replace('-', '_')}_API_KEY"
-            ).strip()
-            if not SECRET_NAME_PATTERN.match(key_name):
-                raise ProviderError("invalid api_key_env name")
-            timeout = _bounded_float(
-                spec.get("timeout")
-                or os.getenv("TELA_ONLINE_PROVIDER_TIMEOUT"),
-                field="provider timeout",
-                default=_DEFAULT_ONLINE_TIMEOUT,
-                minimum=0.5,
-                maximum=3600.0,
-            )
-            options = {
-                "provider_id": provider_id,
-                "timeout": timeout,
-                "vision_models": vision_models,
-                "transport": transport,
-            }
-            probe = OpenAICompatibleProvider(
-                models,
-                base_url=base_url,
-                api_key_ref=SecretRef(key_name),
-                **{**options, "timeout": min(timeout, probe_timeout)},
-            )
-            probed = probe.list_models()
-            if not probed:
-                raise ProviderError("no configured models available on the endpoint")
-            provider = OpenAICompatibleProvider(
-                models, base_url=base_url, api_key_ref=SecretRef(key_name), **options
-            )
-            entry = _entry(
-                provider_id=provider_id,
-                kind="OpenAICompatibleProvider",
-                source="env:TELA_ONLINE_PROVIDERS",
-                started=started,
-                ok=True,
-                models=list(probed),
-                vision_models=list(vision_models),
-                api_key_env=key_name,
-            )
-            plans.append((entry, provider))
-        except ProviderError as exc:
-            plans.append(
-                (
-                    _entry(
-                        provider_id=provider_id,
-                        kind="OpenAICompatibleProvider",
-                        source="env:TELA_ONLINE_PROVIDERS",
-                        started=started,
-                        ok=False,
-                        error=str(exc),
-                    ),
-                    None,
-                )
-            )
-        except Exception as exc:  # pragma: no cover - defensive
-            plans.append(
-                (
-                    _entry(
-                        provider_id=provider_id,
-                        kind="OpenAICompatibleProvider",
-                        source="env:TELA_ONLINE_PROVIDERS",
-                        started=started,
-                        ok=False,
-                        error=type(exc).__name__,
-                    ),
-                    None,
-                )
-            )
-    return plans
+        )
 
 
 def discover_providers(transport=None) -> list[tuple[dict[str, Any], ModelProvider | None]]:

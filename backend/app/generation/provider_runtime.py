@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
@@ -75,6 +76,7 @@ class ProviderRuntime:
             "entries": [],
         }
         self._auto_registration_done = False
+        self._auto_registration_lock = threading.Lock()
         if providers is None:
             self.register(
                 FakeProvider("fake", ["fake-chat", "fake-vl"], local=True)
@@ -111,6 +113,12 @@ class ProviderRuntime:
 
         if self._auto_registration_done and not force:
             return self.registration_status()
+        with self._auto_registration_lock:
+            if self._auto_registration_done and not force:
+                return self.registration_status()
+            return self._auto_register_impl(transport=transport)
+
+    def _auto_register_impl(self, *, transport=None) -> dict[str, Any]:
         started = time.monotonic()
         started_at = now_iso()
         raw_mode = os.getenv(autoregister.AUTOREGISTER_ENV)

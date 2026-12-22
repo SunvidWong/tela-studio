@@ -138,7 +138,7 @@ def test_timeout_retries_and_http_503_retry():
     def flaky(req):
         calls["n"] += 1
         if calls["n"] == 1:
-            raise httpx.ReadTimeout("slow")
+            raise httpx.ConnectError("refused")
         return _response()
 
     provider = OllamaProvider(
@@ -190,7 +190,7 @@ def test_timeout_exhausts_retries():
 
     def slow(req):
         calls["n"] += 1
-        raise httpx.ReadTimeout("slow")
+        raise httpx.ConnectTimeout("slow")
 
     provider = OllamaProvider(
         ["v"],
@@ -201,6 +201,54 @@ def test_timeout_exhausts_retries():
     with pytest.raises(ProviderTimeout):
         provider.chat(MSG, "v")
     assert calls["n"] == 2
+
+
+def test_post_read_timeout_is_not_retried_to_avoid_duplicate_billing():
+    calls = {"n": 0}
+
+    def slow(req):
+        calls["n"] += 1
+        raise httpx.ReadTimeout("slow")
+
+    provider = OllamaProvider(
+        ["v"],
+        retries=2,
+        retry_backoff=0,
+        transport=httpx.MockTransport(slow),
+    )
+    with pytest.raises(ProviderTimeout):
+        provider.chat(MSG, "v")
+    assert calls["n"] == 1
+
+
+def test_get_read_timeout_is_retried():
+    calls = {"n": 0}
+
+    def flaky_tags(req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.ReadTimeout("slow")
+        return httpx.Response(200, json={"models": [{"name": "v"}]})
+
+    provider = OllamaProvider(
+        ["v"],
+        retries=1,
+        retry_backoff=0,
+        transport=httpx.MockTransport(flaky_tags),
+    )
+    assert provider.list_models() == ["v"]
+    assert calls["n"] == 2
+
+
+def test_ollama_provider_maps_unspecified_host_to_loopback():
+    for raw, expected_host in (
+        ("http://0.0.0.0:11434", "127.0.0.1"),
+        ("0.0.0.0:11434", "127.0.0.1"),
+        ("http://[::]:11434", "127.0.0.1"),
+    ):
+        provider = OllamaProvider(["v"], base_url=raw)
+        assert provider.url.host == expected_host
+        assert provider.local is True
 
 
 @pytest.mark.parametrize(

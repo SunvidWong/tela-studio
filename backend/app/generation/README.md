@@ -108,15 +108,19 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
   deferred by the scheduler until admitted.
 * **Providers / routes / usage** — providers come from an injectable registry
   (`FakeProvider` by default). At startup `app.main` lifespan calls
-  `ProviderRuntime.auto_register()` (`app/providers/autoregister.py`): when
-  configured via env (`OLLAMA_HOST`/`TELA_OLLAMA_URL`/`TELA_OLLAMA_MODELS`,
+  `await asyncio.to_thread(generation.providers.auto_register)`
+  (`app/providers/autoregister.py`) so blocking probes never run on the event
+  loop: when configured via env (`OLLAMA_HOST`/`TELA_OLLAMA_URL`/`TELA_OLLAMA_MODELS`,
   `TELA_ONLINE_PROVIDERS` JSON or `TELA_OPENAI_COMPATIBLE_*`) it probes
-  `/api/tags` / `/v1/models` and registers `OllamaProvider` /
-  `OpenAICompatibleProvider`; failures never break startup and are exposed as
+  `/api/tags` / `/v1/models` (online specs probed concurrently) and registers
+  `OllamaProvider` / `OpenAICompatibleProvider`; bind-any Ollama hosts
+  (`0.0.0.0`/`::`) map to `127.0.0.1` and stay `local`. Failures never break
+  startup and are exposed as
   `GET /providers` → `registration` (`entries[]` with `ok`/`error`/`models`/
   `registered`). No provider env means a pure no-op. `OllamaProvider` passes
   `think`, `options` (`temperature`/`num_ctx`/`num_predict`/...), `timeout`,
-  `retries` and `retry_backoff`; see `providers/ollama.py` and
+  `retries` and `retry_backoff` (POST retries only on connect errors/502/503 to
+  avoid duplicate billing); see `providers/ollama.py` and
   `docs/LIPSYNC_AND_MULTILINGUAL_DUBBING_REPORT.md`. Routes live in `gen_model_route`
   with `version`/`expected_version`; `ProviderRuntime.routes_map()` converts them
   to `providers.routing.TaskRoute` for `ProviderRouter`. Usage uses the
