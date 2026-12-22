@@ -1583,12 +1583,14 @@ export class MockTelaApi {
   leases: Json = {
     leases: [
       {
-        id: 'lease_mock_1',
+        id: 'gl_e2e_1',
         job_type: 'render',
         target: 'EP07-01',
         vram_mb: 14336,
         mode: 'shared',
         preemptible: true,
+        origin: 'http',
+        owner: 'e2e-admin',
         state: 'active',
         expired: false,
         lease_expires_at: 1790000600,
@@ -1603,6 +1605,107 @@ export class MockTelaApi {
     active_count: 1,
     checked_at: T,
   };
+
+  webhooks: Json[] = [
+    {
+      id: 'wh_e2e_1',
+      name: '交付通知',
+      url: 'http://127.0.0.1:9911/hook',
+      host: '127.0.0.1',
+      events: ['episode.delivered'],
+      description: 'e2e fixture 訂閱',
+      enabled: true,
+      signed: true,
+      secret_present: true,
+      secret_masked: 'whsec_…abcd',
+      created_by: 'e2e-admin',
+      created_at: T,
+      updated_at: T,
+      last_delivery_at: T2,
+      last_status: 'delivered',
+      last_status_code: 200,
+      last_error: null,
+    },
+  ];
+
+  webhookDeliveries: Record<string, Json[]> = {
+    wh_e2e_1: [
+      {
+        id: 'whd_e2e_1',
+        subscription_id: 'wh_e2e_1',
+        event: 'episode.delivered',
+        payload_id: 'evt_e2e_1',
+        status: 'delivered',
+        delivered: true,
+        status_code: 200,
+        attempts: 1,
+        duration_ms: 42,
+        error: null,
+        trigger: 'event',
+        receipt: { configured: true, status: 'delivered', delivered: true, status_code: 200 },
+        created_at: T,
+      },
+    ],
+  };
+  private webhookCounter = 1;
+  private leaseCounter = 1;
+
+  storedReports: Record<string, Json> = {};
+
+  blindReviews: Record<string, Json> = {
+    brs_e2e_seed: {
+      id: 'brs_e2e_seed',
+      title: 'Ollie 盲審 e2e',
+      job_id: 'trj_e2e_done',
+      skill_id: null,
+      series_id: 'ollie',
+      status: 'open',
+      item_count: 2,
+      created_by: 'e2e-admin',
+      created_at: T,
+      updated_at: T,
+      closed_by: null,
+      closed_at: null,
+      salt_present: true,
+      items: [
+        {
+          id: 'bri_e2e_1',
+          pair_id: 'pair_001',
+          position: 0,
+          prompt: 'Ollie 在沙灘',
+          base_image: 'blind/base_1.png',
+          candidate_image: 'blind/cand_1.png',
+          base_sha256: 'a'.repeat(64),
+          candidate_sha256: 'b'.repeat(64),
+          a_is_candidate: true,
+        },
+        {
+          id: 'bri_e2e_2',
+          pair_id: 'pair_002',
+          position: 1,
+          prompt: 'Pinch 在海邊',
+          base_image: 'blind/base_2.png',
+          candidate_image: 'blind/cand_2.png',
+          base_sha256: 'c'.repeat(64),
+          candidate_sha256: 'd'.repeat(64),
+          a_is_candidate: false,
+        },
+      ],
+      votes: [
+        {
+          item_id: 'bri_e2e_1',
+          reviewer_id: 'reviewer-1',
+          reviewer: 'reviewer-1',
+          vote: 'a',
+          created_at: T,
+          updated_at: T,
+        },
+      ],
+      reviewer_count: 1,
+      warning: 'organizer view contains the secret A/B mapping; keep it away from reviewers',
+    },
+  };
+  private blindCounter = 1;
 
   opsRuns: Json[] = [];
   private opsRunCounter = 0;
@@ -1651,6 +1754,8 @@ export class MockTelaApi {
   deletedScenes: Set<string> = new Set();
   deletedModels: Set<string> = new Set();
   deletedLibraryAssets: Set<string> = new Set();
+  deletedArtifacts: Set<string> = new Set();
+  deletedRenders: Set<string> = new Set();
   uploadCounter = 0;
 
   /** Queue a one-shot failure (e.g. 409/500) consumed by the next matching request. */
@@ -1804,6 +1909,41 @@ export class MockTelaApi {
             ),
             202,
           );
+        }
+        if (seg[1] === 'reports' && seg[2] === 'daily' && method === 'GET') {
+          const day = query.day || '2026-12-19';
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+            return apiError(422, 'invalid_day', `invalid day ${day}`);
+          }
+          const stored = this.storedReports[day];
+          if (stored && query.refresh !== 'true') {
+            return json({ ...stored, cached: true, stored: true });
+          }
+          const revision = stored ? Number(stored.revision ?? 0) : 0;
+          return json(
+            this.buildDailyReport(day, {
+              stored: false,
+              trigger: query.refresh === 'true' ? 'refresh' : 'lazy',
+              push: false,
+              revision,
+            }),
+          );
+        }
+        if (seg[1] === 'reports:daily' && method === 'POST') {
+          if (!this.principal.admin) return apiError(403, 'forbidden', 'admin scope required');
+          const day = body?.day || '2026-12-19';
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(String(day))) {
+            return apiError(422, 'invalid_day', `invalid day ${day}`);
+          }
+          const previous = this.storedReports[day];
+          const report = this.buildDailyReport(day, {
+            stored: true,
+            trigger: 'api',
+            push: body?.push !== false,
+            revision: previous ? Number(previous.revision ?? 0) + 1 : 1,
+          });
+          this.storedReports[day] = report;
+          return json(report);
         }
         if (seg[1] === 'ops' && seg[2] === 'runs') {
           if (!this.principal.admin) return apiError(403, 'forbidden', 'admin scope required');
@@ -2390,15 +2530,62 @@ export class MockTelaApi {
           });
         }
         if (seg[2] === 'artifacts' && method === 'GET' && seg.length === 3) {
-          const list = (this.artifacts[epId] ?? []).filter((a) => !query.kind || a.kind === query.kind);
+          const list = (this.artifacts[epId] ?? []).filter(
+            (a) =>
+              !this.deletedArtifacts.has(String(a.id)) &&
+              (!query.kind || a.kind === query.kind),
+          );
           return json({ episode_id: epId, count: list.length, artifacts: list });
         }
         if (seg[2] === 'artifacts' && seg[3] && method === 'GET' && seg.length === 4) {
+          if (this.deletedArtifacts.has(String(seg[3]))) {
+            return apiError(404, 'not_found', `找不到 artifact ${seg[3]}`);
+          }
           const found = (this.artifacts[epId] ?? []).find((a) => a.id === seg[3]) ?? artifact({ id: seg[3], episode_id: epId });
           return json(found);
         }
         if (seg[2] === 'artifacts' && seg[3] && seg[4] === 'content' && method === 'GET') {
           return text('1\n00:00:00,400 --> 00:00:02,200\nWhat color is it?\n');
+        }
+        return null;
+      }
+      case 'artifacts': {
+        if (seg.length === 2 && method === 'DELETE') {
+          if (!this.principal.admin) return apiError(403, 'forbidden', 'admin scope required');
+          const artifactId = seg[1];
+          const source = Object.values(this.artifacts)
+            .flat()
+            .find((item) => item.id === artifactId);
+          if (!source && !this.deletedArtifacts.has(artifactId)) {
+            return apiError(404, 'not_found', `找不到 artifact ${artifactId}`);
+          }
+          const already = this.deletedArtifacts.has(artifactId);
+          this.deletedArtifacts.add(artifactId);
+          const cascade = query.cascade === 'true';
+          const force = query.force === 'true';
+          return json({
+            id: artifactId,
+            episode_id: source?.episode_id ?? 'EP07',
+            kind: source?.kind ?? 'srt',
+            deleted: true,
+            already_deleted: already,
+            soft_deleted: true,
+            deleted_at: T2,
+            deleted_by: this.principal.agent,
+            file_deleted: !already,
+            file_deleted_reason: already ? 'already_deleted' : null,
+            reclaimed_bytes: already ? 0 : Number(source?.size_bytes ?? 512),
+            cascaded: cascade ? [{ id: `${artifactId}_child` }] : [],
+            forced: force,
+            references_at_force: [],
+            ...(force
+              ? {
+                  warning:
+                    'forced deletion left delivery receipts/webhooks/reviews referencing this artifact; receipts are immutable and were not rewritten',
+                }
+              : {}),
+            event: 'delivery.artifact.deleted',
+          });
         }
         return null;
       }
@@ -2734,6 +2921,196 @@ export class MockTelaApi {
         return null;
       }
       case 'training': {
+        if (seg[1] === 'blind-reviews') {
+          if (seg.length === 2 && method === 'POST') {
+            const denied = this.requireOrganizer();
+            if (denied) return denied;
+            const pairs = body?.pairs;
+            if (!Array.isArray(pairs) || pairs.length === 0) {
+              return apiError(422, 'invalid_input', 'pairs must contain at least one pair', {
+                fields: [['body', 'pairs']],
+              });
+            }
+            const items = pairs.map((pair: Json, index: number) => {
+              const baseImage = String(pair?.base_image ?? '').trim();
+              const candidateImage = String(pair?.candidate_image ?? '').trim();
+              return {
+                id: `bri_e2e_new_${index + 1}`,
+                pair_id: pair?.id || `pair_${String(index + 1).padStart(3, '0')}`,
+                position: index,
+                prompt: String(pair?.prompt ?? ''),
+                base_image: baseImage,
+                candidate_image: candidateImage,
+                base_sha256: 'a'.repeat(64),
+                candidate_sha256: 'b'.repeat(64),
+                a_is_candidate: index % 2 === 0,
+              };
+            });
+            if (items.some((item) => !item.base_image || !item.candidate_image)) {
+              return apiError(422, 'invalid_input', 'base_image 與 candidate_image 必填', {
+                fields: [['body', 'pairs']],
+              });
+            }
+            this.blindCounter += 1;
+            const id = `brs_e2e_${this.blindCounter}`;
+            const session: Json = {
+              id,
+              title: String(body?.title ?? '').trim() || 'Tela training A/B blind review',
+              job_id: body?.job_id ?? null,
+              skill_id: body?.skill_id ?? null,
+              series_id: body?.series_id ?? 'ollie',
+              status: 'open',
+              item_count: items.length,
+              created_by: this.principal.agent,
+              created_at: T2,
+              updated_at: T2,
+              closed_by: null,
+              closed_at: null,
+              salt_present: true,
+              items,
+              votes: [],
+              reviewer_count: 0,
+              warning: 'organizer view contains the secret A/B mapping; keep it away from reviewers',
+            };
+            this.blindReviews[id] = session;
+            return json(this.blindSessionView(session), 201);
+          }
+          const sessionId = seg[2];
+          const session = sessionId ? this.blindReviews[sessionId] : undefined;
+          if (!session) return apiError(404, 'not_found', `找不到盲審 session ${sessionId}`);
+          if (seg.length === 3 && method === 'GET') {
+            const denied = this.requireOrganizer();
+            if (denied) return denied;
+            return json(this.blindSessionView(session));
+          }
+          if (seg.length === 4 && seg[3] === 'next' && method === 'POST') {
+            const denied = this.requireReviewer(session);
+            if (denied) return denied;
+            if (session.status !== 'open') {
+              return apiError(409, 'blind_review_closed', 'session 已關閉', {
+                session_id: sessionId,
+                session_status: session.status,
+              });
+            }
+            const reviewerId = String(this.principal.agent);
+            const items = (session.items as Json[]) ?? [];
+            const votes = (session.votes as Json[]) ?? [];
+            const next = items.find(
+              (item) =>
+                !votes.some(
+                  (vote) => vote.item_id === item.id && vote.reviewer_id === reviewerId,
+                ),
+            );
+            const progress = this.blindProgressFor(session, reviewerId);
+            if (!next) {
+              return json({
+                session_id: sessionId,
+                title: session.title,
+                done: true,
+                item: null,
+                progress,
+              });
+            }
+            const base = `/api/v1/training/blind-reviews/${sessionId}/items/${next.id}/image`;
+            return json({
+              session_id: sessionId,
+              title: session.title,
+              done: false,
+              item: {
+                id: next.id,
+                number: Number(next.position) + 1,
+                prompt: next.prompt ?? '',
+                a_url: `${base}/a`,
+                b_url: `${base}/b`,
+              },
+              progress,
+            });
+          }
+          if (seg.length === 7 && seg[3] === 'items' && seg[5] === 'image' && method === 'GET') {
+            const denied = this.requireReviewer(session);
+            if (denied) return denied;
+            const item = ((session.items as Json[]) ?? []).find((entry) => entry.id === seg[4]);
+            if (!item) return apiError(404, 'not_found', `找不到盲審 item ${seg[4]}`);
+            if (seg[6] !== 'a' && seg[6] !== 'b') {
+              return apiError(422, 'invalid_input', 'side must be a or b', { fields: ['side'] });
+            }
+            return {
+              status: 200,
+              text: `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#111827"/><text x="160" y="96" fill="#e5e7eb" text-anchor="middle">${seg[6].toUpperCase()} · ${item.id}</text></svg>`,
+              contentType: 'image/svg+xml',
+              headers: { 'Cache-Control': 'no-store' },
+            };
+          }
+          if (seg.length === 4 && seg[3] === 'votes' && method === 'POST') {
+            const denied = this.requireReviewer(session);
+            if (denied) return denied;
+            if (session.status !== 'open') {
+              return apiError(409, 'blind_review_closed', 'session 已關閉', {
+                session_id: sessionId,
+                session_status: session.status,
+              });
+            }
+            const itemId = String(body?.item_id ?? '');
+            const vote = String(body?.vote ?? '');
+            const allowed = ['a', 'b', 'tie', 'both_bad', 'skip'];
+            if (!allowed.includes(vote)) {
+              return apiError(422, 'invalid_input', 'invalid vote', { fields: [['body', 'vote']] });
+            }
+            const items = (session.items as Json[]) ?? [];
+            if (!items.some((item) => item.id === itemId)) {
+              return apiError(404, 'not_found', `找不到盲審 item ${itemId}`);
+            }
+            const reviewerId = String(this.principal.agent);
+            const votes = (session.votes as Json[]) ?? [];
+            const existing = votes.find(
+              (entry) => entry.item_id === itemId && entry.reviewer_id === reviewerId,
+            );
+            if (existing) {
+              existing.vote = vote;
+              existing.updated_at = T2;
+            } else {
+              votes.push({
+                item_id: itemId,
+                reviewer_id: reviewerId,
+                reviewer: reviewerId,
+                vote,
+                created_at: T2,
+                updated_at: T2,
+              });
+            }
+            session.votes = votes;
+            return json({
+              session_id: sessionId,
+              item_id: itemId,
+              vote,
+              recorded: true,
+              updated: Boolean(existing),
+              progress: this.blindProgressFor(session, reviewerId),
+            });
+          }
+          if (seg.length === 4 && seg[3] === 'close' && method === 'POST') {
+            const denied = this.requireOrganizer();
+            if (denied) return denied;
+            const already = session.status === 'closed';
+            session.status = 'closed';
+            session.closed_by = this.principal.agent;
+            session.closed_at = T2;
+            session.updated_at = T2;
+            return json({
+              session_id: sessionId,
+              closed: true,
+              already_closed: already,
+              status: 'closed',
+              closed_at: T2,
+            });
+          }
+          if (seg.length === 4 && seg[3] === 'aggregate' && method === 'GET') {
+            const denied = this.requireOrganizer();
+            if (denied) return denied;
+            return json(this.blindAggregate(session, query.include_unblinded === 'true'));
+          }
+          return null;
+        }
         if (seg[1] === 'datasets') {
           if (seg.length === 2 && method === 'GET') return json(this.trainingDatasets);
           if (seg.length === 2 && method === 'POST') {
@@ -3170,6 +3547,83 @@ export class MockTelaApi {
             });
             this.libraryCharacters.unshift(created);
             return json(created, 201);
+          }
+          if (seg.length === 4 && seg[3] === 'similarity' && method === 'POST') {
+            const scopes = (this.principal.scopes as string[]) ?? [];
+            if (!this.principal.admin && !scopes.includes('produce')) {
+              return apiError(403, 'forbidden', 'produce or admin scope required');
+            }
+            const target = this.libraryCharacters.find(
+              (item) => item.id === seg[2] && !this.deletedCharacters.has(item.id),
+            );
+            if (!target) return apiError(404, 'not_found', `找不到角色卡 ${seg[2]}`);
+            const candidates = this.libraryCharacters.filter(
+              (item) => item.id !== target.id && !this.deletedCharacters.has(item.id),
+            );
+            const includeDetails = body?.include_details !== false;
+            const comparisons = candidates.map((candidate, index) => {
+              const score = index === 0 ? 0.91 : 0.35;
+              const advisory = true;
+              return {
+                candidate: {
+                  id: candidate.id,
+                  name: candidate.name,
+                  role: candidate.role ?? null,
+                  status: candidate.status,
+                  series_id: candidate.series_id ?? null,
+                  reference_image_count: Array.isArray(candidate.reference_images)
+                    ? candidate.reference_images.length
+                    : 0,
+                },
+                score,
+                suggestion:
+                  score >= 0.8
+                    ? 'advisory_same_character_suspected'
+                    : score >= 0.65
+                      ? 'advisory_related_or_variant'
+                      : 'distinct',
+                within_threshold: score >= 0.8,
+                advisory,
+                ...(includeDetails ? { components: { text: score, image: null } } : {}),
+              };
+            });
+            comparisons.sort((a, b) => b.score - a.score);
+            const suggestions = comparisons
+              .filter((item) => item.suggestion !== 'distinct')
+              .map((item) => ({
+                character_id: item.candidate.id,
+                name: item.candidate.name,
+                score: item.score,
+                suggestion: item.suggestion,
+              }));
+            return json({
+              character_id: target.id,
+              name: target.name,
+              mode: body?.mode ?? 'auto',
+              backend: 'local',
+              provider: 'tela',
+              model: 'local_feature_hash',
+              model_version: 'v1',
+              semantic: false,
+              reliability: 'low',
+              advisory: true,
+              thresholds: { duplicate: 0.8, related: 0.65 },
+              duplicate_threshold: 0.8,
+              related_threshold: 0.65,
+              compared_count: comparisons.length,
+              truncated: false,
+              comparisons,
+              best_match: comparisons[0] ?? null,
+              suggestions,
+              reference_images_considered: Array.isArray(target.reference_images)
+                ? target.reference_images.length
+                : 0,
+              missing_reference_images: [],
+              computed_at: T2,
+              notes: [
+                'no external similarity backend configured; using local deterministic text/image feature similarity (not a learned semantic embedding)',
+              ],
+            });
           }
           const row = this.libraryCharacters.find(
             (item) => item.id === seg[2] && !this.deletedCharacters.has(item.id),
@@ -3728,6 +4182,28 @@ export class MockTelaApi {
           if (!body?.prompt) return apiError(422, 'invalid_input', 'invalid_input', { fields: [['body', 'prompt']] });
           return json(renderResponse('job_free_1', 'r_free_1', body.type ?? 'video', body.priority ?? 0, body.gpu?.mode ?? 'shared'), 202);
         }
+        if (seg.length === 2 && method === 'DELETE') {
+          if (!this.principal.admin) return apiError(403, 'forbidden', 'admin scope required');
+          const renderId = seg[1];
+          const already = this.deletedRenders.has(renderId);
+          this.deletedRenders.add(renderId);
+          const force = query.force === 'true' || query.cascade === 'true';
+          return json({
+            id: renderId,
+            deleted: true,
+            already_deleted: already,
+            soft_deleted: true,
+            series_id: 'ollie',
+            file_deleted: !already,
+            reclaimed_bytes: already ? 0 : 1024,
+            files_deleted: already ? [] : [{ path: `clips/${renderId}.mp4`, deleted: true, reclaimed_bytes: 1024 }],
+            references: [],
+            forced: force,
+            ...(force ? { warnings: ['forced deletion left references in place'] } : {}),
+            ...(query.cascade === 'true' ? { override_alias: 'force' } : {}),
+            event: 'render.deleted',
+          });
+        }
         if (seg[2] === 'vlm-review' && method === 'POST') {
           const renderId = seg[1];
           return json({
@@ -3763,6 +4239,9 @@ export class MockTelaApi {
           });
         }
         if (seg.length === 2 && method === 'GET') {
+          if (this.deletedRenders.has(seg[1])) {
+            return apiError(404, 'not_found', `找不到 render ${seg[1]}`);
+          }
           return json(renderOut(seg[1], 'EP07-01'));
         }
         return null;
@@ -3770,7 +4249,12 @@ export class MockTelaApi {
       case 'shots': {
         const shotId = seg[1];
         if (seg[2] === 'renders' && method === 'GET') {
-          return json([renderOut('r_ep07_01', shotId), { ...renderOut('r_ep07_00', shotId), status: 'stale', stale: true, stale_reason: 'superseded' }]);
+          return json(
+            [
+              renderOut('r_ep07_01', shotId),
+              { ...renderOut('r_ep07_00', shotId), status: 'stale', stale: true, stale_reason: 'superseded' },
+            ].filter((item) => !this.deletedRenders.has(String(item.id))),
+          );
         }
         if (seg[2] === 'render' && method === 'POST') {
           return json(renderResponse('job_shot_render', 'r_shot_new', body?.type ?? 'video', body?.priority ?? 0, body?.gpu?.mode ?? 'shared'), 202);
@@ -4224,11 +4708,505 @@ export class MockTelaApi {
       }
       case 'gpu': {
         if (seg[1] === 'leases' && method === 'GET') return json(this.leases);
+        if (seg[1] === 'leases' && seg.length === 2 && method === 'POST') {
+          const scopes = (this.principal.scopes as string[]) ?? [];
+          if (!this.principal.admin && !scopes.includes('produce') && !scopes.includes('train')) {
+            return apiError(403, 'forbidden', 'produce, train or admin scope required');
+          }
+          const jobType = String(body?.job_type ?? '').trim();
+          const target = String(body?.target ?? '').trim();
+          const vram = Number(body?.vram_mb ?? 0);
+          if (!jobType || !target || !Number.isFinite(vram) || vram <= 0) {
+            return apiError(422, 'invalid_input', 'job_type、target、vram_mb 必填', {
+              fields: [['body', 'job_type']],
+            });
+          }
+          const mode = body?.mode === 'exclusive' ? 'exclusive' : 'shared';
+          if (
+            (mode === 'exclusive' || jobType.toLowerCase() === 'training' || jobType.toLowerCase() === 'train') &&
+            !this.principal.admin &&
+            !scopes.includes('train')
+          ) {
+            return apiError(403, 'forbidden', 'exclusive or training GPU leases require train or admin scope');
+          }
+          this.leaseCounter += 1;
+          const ttl = Math.max(1, Math.min(3600, Number(body?.ttl_sec ?? 60) || 60));
+          const now = 1790000600;
+          const lease = {
+            id: `gl_e2e_${this.leaseCounter}`,
+            job_type: jobType,
+            target,
+            vram_mb: Math.floor(vram),
+            mode,
+            preemptible: Boolean(body?.preemptible),
+            origin: 'http',
+            owner: this.principal.agent,
+            ttl_sec: ttl,
+            state: 'active',
+            expired: false,
+            lease_expires_at: now + ttl,
+            heartbeat_at: now,
+            created_at: now,
+            lease_token_present: true,
+          };
+          (this.leases.leases as Json[]).unshift(lease);
+          this.recountLeases();
+          return json(lease, 201);
+        }
+        if (seg[1] === 'leases' && seg.length === 3 && method === 'DELETE') {
+          const scopes = (this.principal.scopes as string[]) ?? [];
+          if (!this.principal.admin && !scopes.includes('produce') && !scopes.includes('train')) {
+            return apiError(403, 'forbidden', 'produce, train or admin scope required');
+          }
+          const leaseId = seg[2];
+          const lease = (this.leases.leases as Json[]).find((item) => item.id === leaseId);
+          if (!lease) return apiError(404, 'gpu_lease_not_found', `找不到租約 ${leaseId}`);
+          if (!String(leaseId).startsWith('gl_') || lease.origin !== 'http') {
+            return apiError(403, 'gpu_lease_not_releasable', 'only HTTP-created leases can be released');
+          }
+          if (!this.principal.admin && lease.owner !== this.principal.agent) {
+            return apiError(403, 'gpu_lease_forbidden', 'only the lease owner or an admin can release this lease');
+          }
+          const already = lease.state === 'released';
+          const wasActive = lease.state === 'active' && !lease.expired;
+          lease.state = 'released';
+          this.recountLeases();
+          return json({ ...lease, released: true, already_released: already, was_active: wasActive });
+        }
+        return null;
+      }
+      case 'webhooks': {
+        if (!this.principal.admin) return apiError(403, 'forbidden', 'admin scope required');
+        if (seg.length === 1 && method === 'GET') {
+          let items = [...this.webhooks];
+          if (query.enabled !== undefined) {
+            items = items.filter((item) => Boolean(item.enabled) === (query.enabled === 'true'));
+          }
+          if (query.event) {
+            items = items.filter(
+              (item) =>
+                (item.events as string[]).includes(query.event) ||
+                (item.events as string[]).includes('*'),
+            );
+          }
+          const limit = Math.max(1, Math.min(200, Number(query.limit ?? 100) || 100));
+          const page = items.slice(0, limit);
+          return json({
+            count: page.length,
+            items: page,
+            legacy: {
+              configured: false,
+              events: [],
+              signed: false,
+              host: null,
+              allow_online: false,
+              allowed_hosts: [],
+            },
+            checked_at: T,
+          });
+        }
+        if (seg.length === 1 && method === 'POST') {
+          const name = String(body?.name ?? '').trim();
+          const url = String(body?.url ?? '').trim();
+          const events = Array.isArray(body?.events) ? (body.events as string[]) : [];
+          if (!name || !url || events.length === 0) {
+            return apiError(422, 'invalid_input', 'name、url 與 events 必填', {
+              fields: [!name ? ['body', 'name'] : ['body', 'url']],
+            });
+          }
+          const allowedEvents = ['episode.delivered', 'resolve_bridge.completed', 'report.daily', '*'];
+          if (events.some((eventName) => !allowedEvents.includes(String(eventName)))) {
+            return apiError(422, 'invalid_input', 'unsupported event', {
+              fields: [['body', 'events']],
+              allowed: allowedEvents,
+            });
+          }
+          if (!/^https?:\/\//i.test(url)) {
+            return apiError(422, 'webhook_target_not_allowed', 'invalid webhook target', {
+              reason: 'invalid_url',
+            });
+          }
+          this.webhookCounter += 1;
+          const id = `wh_e2e_${this.webhookCounter}`;
+          const secret = `whsec_e2e_secret_${this.webhookCounter}`;
+          const record = {
+            id,
+            name,
+            url,
+            host: new URL(url).hostname,
+            events,
+            description: body?.description ?? null,
+            enabled: body?.enabled !== false,
+            signed: true,
+            secret_present: true,
+            secret_masked: `whsec_…${secret.slice(-4)}`,
+            created_by: this.principal.agent,
+            created_at: T2,
+            updated_at: T2,
+            last_delivery_at: null,
+            last_status: null,
+            last_status_code: null,
+            last_error: null,
+          };
+          this.webhooks.unshift(record);
+          this.webhookDeliveries[id] = [];
+          return json({ ...record, secret, secret_returned_once: true }, 201);
+        }
+        const webhookId = seg[1];
+        const found = this.webhooks.find((item) => item.id === webhookId);
+        if (!found) return apiError(404, 'webhook_not_found', `找不到 webhook ${webhookId}`);
+        if (seg.length === 2 && method === 'GET') return json(found);
+        if (seg.length === 2 && method === 'PATCH') {
+          if (body?.events !== undefined) {
+            const events = Array.isArray(body.events) ? (body.events as string[]) : [];
+            const allowedEvents = ['episode.delivered', 'resolve_bridge.completed', 'report.daily', '*'];
+            if (events.length === 0 || events.some((eventName) => !allowedEvents.includes(String(eventName)))) {
+              return apiError(422, 'invalid_input', 'unsupported event', { fields: [['body', 'events']] });
+            }
+            found.events = events;
+          }
+          for (const key of ['name', 'url', 'description', 'enabled'] as const) {
+            if (body && key in body) found[key] = body[key];
+          }
+          found.updated_at = T2;
+          if (body?.rotate_secret) {
+            this.webhookCounter += 1;
+            const secret = `whsec_e2e_secret_${this.webhookCounter}`;
+            found.secret_masked = `whsec_…${secret.slice(-4)}`;
+            return json({ ...found, secret, secret_returned_once: true });
+          }
+          return json(found);
+        }
+        if (seg.length === 2 && method === 'DELETE') {
+          this.webhooks = this.webhooks.filter((item) => item.id !== webhookId);
+          delete this.webhookDeliveries[webhookId];
+          return json({ deleted: true, id: webhookId });
+        }
+        if (seg.length === 3 && seg[2] === 'test' && method === 'POST') {
+          this.webhookCounter += 1;
+          const deliveryId = `whd_e2e_test_${this.webhookCounter}`;
+          const receipt = {
+            configured: true,
+            subscription_id: webhookId,
+            subscription_name: found.name,
+            event: 'webhook.test',
+            signed: true,
+            trigger: 'test',
+            host: found.host,
+            status: 'delivered',
+            delivered: true,
+            status_code: 200,
+            attempts: [{ attempt: 1, status_code: 200, error: null, retryable: false, duration_ms: 12 }],
+            attempt_count: 1,
+            duration_ms: 12,
+            error: null,
+            payload_id: 'evt_test_e2e',
+          };
+          const delivery = {
+            id: deliveryId,
+            subscription_id: webhookId,
+            event: 'webhook.test',
+            payload_id: 'evt_test_e2e',
+            status: 'delivered',
+            delivered: true,
+            status_code: 200,
+            attempts: 1,
+            duration_ms: 12,
+            error: null,
+            trigger: 'test',
+            receipt,
+            created_at: T2,
+          };
+          (this.webhookDeliveries[webhookId] ??= []).unshift(delivery);
+          found.last_delivery_at = T2;
+          found.last_status = 'delivered';
+          found.last_status_code = 200;
+          found.last_error = null;
+          return json({
+            webhook_id: webhookId,
+            event: 'webhook.test',
+            webhook: receipt,
+            delivery_id: deliveryId,
+            subscription: found,
+          });
+        }
+        if (seg.length === 3 && seg[2] === 'deliveries' && method === 'GET') {
+          const limit = Math.max(1, Math.min(200, Number(query.limit ?? 50) || 50));
+          const items = (this.webhookDeliveries[webhookId] ?? []).slice(0, limit);
+          return json({ subscription_id: webhookId, count: items.length, items });
+        }
         return null;
       }
       default:
         return null;
     }
+  }
+
+  private buildDailyReport(
+    day: string,
+    options: { stored: boolean; trigger: string; push: boolean; revision?: number },
+  ): Json {
+    const isCurrent = day === '2026-12-19';
+    const revision = options.revision ?? (options.stored ? 1 : 0);
+    return {
+      schema: 'tela.ops.daily_report.v1',
+      id: `dr_${day.replace(/-/g, '')}`,
+      day,
+      generated_at: T2,
+      trigger: options.trigger,
+      generated_by: 'e2e-admin',
+      timezone: 'UTC',
+      window: { start: `${day}T00:00:00Z`, end: `${day}T23:59:59Z` },
+      revision,
+      stored: options.stored,
+      cached: options.stored,
+      snapshot: {
+        captured_at: T2,
+        is_current_day: isCurrent,
+        note: 'disk/gpu/gpu_leases/backups/jobs.backlog/qa.pending_current are live values captured at captured_at',
+      },
+      renders: {
+        source: 'gen_render',
+        total: 2,
+        by_status: { succeeded: 1, failed: 0, running: 1 },
+        succeeded_today: 1,
+        failed_today: 0,
+        cancelled_today: 0,
+      },
+      jobs: {
+        source: 'job',
+        total: 2,
+        by_status: { succeeded: 1, queued: 1 },
+        succeeded_today: 1,
+        failed_today: 0,
+        cancelled_today: 0,
+        backlog: 1,
+        backlog_snapshot_at: T2,
+        backlog_snapshot_is_current_day: isCurrent,
+      },
+      qa: {
+        source: 'review',
+        total: 2,
+        by_status: { pending: 1, decided: 1 },
+        by_verdict: { pass: 1 },
+        decided_today: 1,
+        failed_today: 0,
+        pending_current: 1,
+        pending_current_snapshot_at: T2,
+        pending_current_snapshot_is_current_day: isCurrent,
+      },
+      deliveries: {
+        source: 'delivery_receipt',
+        total: 1,
+        episodes: 1,
+        items: [],
+        artifacts_today: 1,
+        artifacts_by_kind: { srt: 1 },
+      },
+      failures: {
+        source: 'none',
+        by_kind: { jobs: 0, renders: 0, reviews: 0 },
+        items: [],
+        checked_at: T2,
+      },
+      disk: {
+        available: true,
+        path: '<tela-root>',
+        free_bytes: 520_000_000_000,
+        total_bytes: 2_000_000_000_000,
+        percent_used: 74,
+        low_space: false,
+        snapshot_at: T2,
+        snapshot_is_current_day: isCurrent,
+      },
+      gpu: {
+        status: 'available',
+        count: 2,
+        source: 'nvidia-smi',
+        snapshot_at: T2,
+        snapshot_is_current_day: isCurrent,
+      },
+      gpu_leases: {
+        active_count: 1,
+        counts: { active: 1, expired: 0, released: 0, other: 0 },
+        total: 1,
+        snapshot_at: T2,
+        snapshot_is_current_day: isCurrent,
+      },
+      backups: {
+        status: 'none',
+        count: 0,
+        latest: null,
+        recent: [],
+        snapshot_at: T2,
+        snapshot_is_current_day: isCurrent,
+      },
+      webhook: options.push
+        ? {
+            event: 'report.daily',
+            schema: 'tela.webhook.daily_report.v1',
+            payload_id: 'evt_report_e2e_1',
+            delivered: true,
+            legacy: { status: 'delivered', delivered: true },
+            managed: { attempted: 1, delivered: 1, subscriptions: [] },
+            checked_at: T2,
+          }
+        : null,
+    };
+  }
+
+  private blindProgressFor(session: Json, reviewerId: string): Json {
+    const items = (session.items as Json[]) ?? [];
+    const votes = (session.votes as Json[]) ?? [];
+    const answered = votes.filter((vote) => vote.reviewer_id === reviewerId).length;
+    return { total: items.length, answered, remaining: Math.max(0, items.length - answered) };
+  }
+
+  private blindSessionView(session: Json): Json {
+    const votes = (session.votes as Json[]) ?? [];
+    return {
+      ...session,
+      reviewer_count: new Set(votes.map((vote) => vote.reviewer_id)).size,
+      warning:
+        session.warning ??
+        'organizer view contains the secret A/B mapping; keep it away from reviewers',
+    };
+  }
+
+  private requireOrganizer(): ApiResult | null {
+    const scopes = (this.principal.scopes as string[]) ?? [];
+    if (!this.principal.admin && !scopes.includes('train')) {
+      return apiError(403, 'forbidden', 'train or admin scope required');
+    }
+    return null;
+  }
+
+  private requireReviewer(session: Json): ApiResult | null {
+    const scopes = (this.principal.scopes as string[]) ?? [];
+    if (!scopes.includes('review')) {
+      return apiError(403, 'forbidden', 'review scope required');
+    }
+    if (this.principal.admin || scopes.includes('train')) {
+      return apiError(403, 'organizer_scopes_cannot_vote', 'organizer scopes cannot vote');
+    }
+    if (session.created_by && session.created_by === this.principal.agent) {
+      return apiError(403, 'session_creator_cannot_vote', 'session creator cannot vote');
+    }
+    return null;
+  }
+
+  private recountLeases(): void {
+    const leases = (this.leases.leases as Json[]) ?? [];
+    const counts = { active: 0, expired: 0, released: 0, other: 0 };
+    for (const lease of leases) {
+      if (lease.state === 'active' && !lease.expired) counts.active += 1;
+      else if (lease.expired) counts.expired += 1;
+      else if (lease.state === 'released') counts.released += 1;
+      else counts.other += 1;
+    }
+    this.leases.counts = counts;
+    this.leases.active_count = counts.active;
+    this.leases.total = leases.length;
+    this.leases.count = leases.length;
+  }
+
+  private blindAggregate(session: Json, includeUnblinded: boolean): Json {
+    const items = (session.items as Json[]) ?? [];
+    const votes = (session.votes as Json[]) ?? [];
+    const counts = { a: 0, b: 0, tie: 0, both_bad: 0, skip: 0 };
+    let candidateWins = 0;
+    let baseWins = 0;
+    const perItem = items.map((item) => {
+      const itemVotes = votes.filter((vote) => vote.item_id === item.id);
+      const itemCounts = { a: 0, b: 0, tie: 0, both_bad: 0, skip: 0 };
+      for (const vote of itemVotes) {
+        const choice = String(vote.vote) as keyof typeof itemCounts;
+        if (choice in itemCounts) itemCounts[choice] += 1;
+      }
+      const aIsCandidate = Boolean(item.a_is_candidate);
+      const itemCandidate = aIsCandidate ? itemCounts.a : itemCounts.b;
+      const itemBase = aIsCandidate ? itemCounts.b : itemCounts.a;
+      counts.a += itemCounts.a;
+      counts.b += itemCounts.b;
+      counts.tie += itemCounts.tie;
+      counts.both_bad += itemCounts.both_bad;
+      counts.skip += itemCounts.skip;
+      candidateWins += itemCandidate;
+      baseWins += itemBase;
+      return {
+        item_id: item.id,
+        pair_id: item.pair_id,
+        a_is_candidate: aIsCandidate,
+        votes: itemVotes.length,
+        counts: itemCounts,
+        candidate_wins: itemCandidate,
+        base_wins: itemBase,
+        ties: itemCounts.tie,
+        both_bad: itemCounts.both_bad,
+        skipped: itemCounts.skip,
+      };
+    });
+    const scored = candidateWins + baseWins + counts.tie;
+    const preference = scored ? (candidateWins + 0.5 * counts.tie) / scored : null;
+    const conclusion =
+      preference === null
+        ? 'undecided'
+        : preference > 0.5
+          ? 'candidate'
+          : preference < 0.5
+            ? 'base'
+            : 'tie';
+    const reviewerIds = Array.from(new Set(votes.map((vote) => String(vote.reviewer_id))));
+    return {
+      session_id: session.id,
+      title: session.title,
+      status: session.status,
+      mapping_source: 'server_salt',
+      items_total: items.length,
+      items_voted: perItem.filter((item) => item.votes > 0).length,
+      votes_received: votes.length,
+      votes_total: votes.length,
+      unblinded_votes: [],
+      unblinded_count: 0,
+      unblinded_excluded: false,
+      include_unblinded: includeUnblinded,
+      total: votes.length,
+      voted: votes.length,
+      decided: votes.length - counts.skip,
+      completed: items.length > 0 && perItem.every((item) => item.votes > 0),
+      reviewers: reviewerIds.map((reviewerId) => ({
+        reviewer_id: reviewerId,
+        reviewer: String(votes.find((vote) => vote.reviewer_id === reviewerId)?.reviewer ?? ''),
+        votes: votes.filter((vote) => vote.reviewer_id === reviewerId).length,
+      })),
+      reviewer_count: reviewerIds.length,
+      counts,
+      candidate_wins: candidateWins,
+      base_wins: baseWins,
+      ties: counts.tie,
+      both_bad: counts.both_bad,
+      skipped: counts.skip,
+      scored,
+      candidate_win_rate: scored ? Number((candidateWins / scored).toFixed(4)) : null,
+      base_win_rate: scored ? Number((baseWins / scored).toFixed(4)) : null,
+      tie_rate: scored ? Number((counts.tie / scored).toFixed(4)) : null,
+      preference_score: preference === null ? null : Number(preference.toFixed(4)),
+      conclusion,
+      per_item: perItem,
+      by_reviewer: reviewerIds.map((reviewerId) => {
+        const reviewerVotes = votes.filter((vote) => vote.reviewer_id === reviewerId);
+        return {
+          reviewer_id: reviewerId,
+          reviewer: String(reviewerVotes[0]?.reviewer ?? ''),
+          votes: reviewerVotes.length,
+          candidate_wins: 0,
+          base_wins: 0,
+          ties: 0,
+          both_bad: 0,
+          skipped: 0,
+        };
+      }),
+    };
   }
 
   private handleAudioGenerate(kind: 'music' | 'sfx', body: any): ApiResult {

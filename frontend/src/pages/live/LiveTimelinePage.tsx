@@ -32,7 +32,7 @@ import { formatTimestamp, parseLines, prettyJson, truncateText } from '../../lib
 import type { PageProps } from '../../lib/nav';
 import { getSelectedEpisodeId, setSelectedEpisodeId } from '../../lib/selection';
 import { pickEpisodeId, useEpisodeOptions } from '../../lib/useEpisodes';
-import { useAction, useLiveResource } from '../../lib/useLive';
+import { useAction, useLiveResource, usePrincipal } from '../../lib/useLive';
 import { NoticeBar, useNotice } from '../../lib/useNotice';
 
 const TRACK_TYPES: BackendTrackType[] = ['native', 'dialogue', 'music', 'sfx'];
@@ -57,6 +57,9 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
   const [episodeId, setEpisodeId] = useState<string | null>(() => getSelectedEpisodeId());
   const [notice, pushNotice] = useNotice();
   const action = useAction();
+  const artifactDeleteAction = useAction();
+  const principalState = usePrincipal();
+  const isAdmin = principalState.isAdmin;
   const [lastOp, setLastOp] = useState<string | null>(null);
 
   useEffect(() => {
@@ -81,6 +84,7 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
     setExportResult(null);
     setArtifactPreview(null);
     setArtifactMeta(null);
+    setConfirmDeleteArtifactId(null);
   };
 
   const cutsRes = useLiveResource(
@@ -183,6 +187,7 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
   );
   const [artifactPreview, setArtifactPreview] = useState<{ id: string; text: string } | null>(null);
   const [artifactMeta, setArtifactMeta] = useState<ArtifactOut | null>(null);
+  const [confirmDeleteArtifactId, setConfirmDeleteArtifactId] = useState<string | null>(null);
 
   const busy = action.pending;
 
@@ -433,6 +438,22 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
     }
   };
 
+  const deleteArtifact = async (
+    artifact: ArtifactOut,
+    options: { cascade?: boolean; force?: boolean } = {},
+  ) => {
+    const result = await artifactDeleteAction.run(() => api.deleteArtifact(artifact.id, options));
+    if (result) {
+      pushNotice(
+        `已刪除 artifact ${result.id}（reclaimed ${result.reclaimed_bytes} B；file_deleted=${String(result.file_deleted)}；already_deleted=${String(result.already_deleted)}；cascade ${result.cascaded.length} 筆${result.forced ? '；forced' : ''}）`,
+      );
+      setConfirmDeleteArtifactId(null);
+      if (artifactPreview?.id === result.id) setArtifactPreview(null);
+      if (artifactMeta?.id === result.id) setArtifactMeta(null);
+      artifactsRes.reload();
+    }
+  };
+
   /* ── 表格欄位 ─────────────────────────────────────────── */
 
   const cutColumns: Column<CutOut>[] = [
@@ -568,6 +589,47 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
           >
             URL
           </button>
+          {isAdmin &&
+            (confirmDeleteArtifactId === artifact.id ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  disabled={artifactDeleteAction.pending}
+                  onClick={() => void deleteArtifact(artifact)}
+                >
+                  確認刪除
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={artifactDeleteAction.pending}
+                  onClick={() => void deleteArtifact(artifact, { cascade: true })}
+                >
+                  cascade 刪除
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={artifactDeleteAction.pending}
+                  onClick={() => void deleteArtifact(artifact, { force: true })}
+                >
+                  force 刪除（admin）
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => setConfirmDeleteArtifactId(null)}>
+                  取消
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={artifactDeleteAction.pending}
+                onClick={() => setConfirmDeleteArtifactId(artifact.id)}
+              >
+                刪除
+              </button>
+            ))}
         </div>
       ),
     },
@@ -1534,6 +1596,11 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
                     <LoadingBlock label="讀取 artifacts 中…" />
                   </div>
                 )}
+                {artifactDeleteAction.error && (
+                  <div className="panel-body">
+                    <ErrorBlock error={artifactDeleteAction.error} title="刪除 artifact 失敗" />
+                  </div>
+                )}
                 {artifactsRes.error && (
                   <div className="panel-body">
                     <ErrorBlock error={artifactsRes.error} onRetry={artifactsRes.reload} title="讀取 artifacts 失敗" />
@@ -1574,7 +1641,7 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
                   )}
                 </div>
                 <div className="panel-foot-note">
-                  內容端點：GET /episodes/{'{ep}'}/artifacts/{'{artifact_id}'}/content（FileResponse；影片／音檔不回傳預覽文字，請以帶 token 的連結下載）。
+                  內容端點：GET /episodes/{'{ep}'}/artifacts/{'{artifact_id}'}/content（FileResponse；影片／音檔不回傳預覽文字，請以帶 token 的連結下載）。刪除（DELETE /artifacts/{'{id}'}）僅 admin 顯示；被 receipt／webhook outbox／review evidence／其他 active artifact／進行中工作參照時回 409 artifact_in_use（列出 references／active_jobs），admin 可用 cascade／force（active job 一律阻擋）。
                 </div>
               </Panel>
 

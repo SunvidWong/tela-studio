@@ -62,6 +62,31 @@ def test_frontend_e2e_fixture_routes_exist_in_backend_openapi(tmp_path):
         ("POST", "/api/v1/library/uploads"),
         ("GET", "/api/v1/library/assets/{asset_id}/content"),
         ("POST", "/api/v1/episodes/{episode_id}/prompt-tasks"),
+        # Webhook 訂閱管理
+        ("GET", "/api/v1/webhooks"),
+        ("POST", "/api/v1/webhooks"),
+        ("GET", "/api/v1/webhooks/{webhook_id}"),
+        ("PATCH", "/api/v1/webhooks/{webhook_id}"),
+        ("DELETE", "/api/v1/webhooks/{webhook_id}"),
+        ("POST", "/api/v1/webhooks/{webhook_id}/test"),
+        ("GET", "/api/v1/webhooks/{webhook_id}/deliveries"),
+        # 每日報表／GPU 租約
+        ("GET", "/api/v1/system/reports/daily"),
+        ("POST", "/api/v1/system/reports:daily"),
+        ("POST", "/api/v1/gpu/leases"),
+        ("DELETE", "/api/v1/gpu/leases/{lease_id}"),
+        # A/B 盲審
+        ("POST", "/api/v1/training/blind-reviews"),
+        ("GET", "/api/v1/training/blind-reviews/{session_id}"),
+        ("POST", "/api/v1/training/blind-reviews/{session_id}/next"),
+        ("GET", "/api/v1/training/blind-reviews/{session_id}/items/{item_id}/image/{side}"),
+        ("POST", "/api/v1/training/blind-reviews/{session_id}/votes"),
+        ("POST", "/api/v1/training/blind-reviews/{session_id}/close"),
+        ("GET", "/api/v1/training/blind-reviews/{session_id}/aggregate"),
+        # 角色相似度／artifact・render 刪除
+        ("POST", "/api/v1/library/characters/{character_id}/similarity"),
+        ("DELETE", "/api/v1/artifacts/{id}"),
+        ("DELETE", "/api/v1/renders/{id}"),
     }
     missing_families = required_families - seen
     assert not missing_families, (

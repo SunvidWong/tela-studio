@@ -29,13 +29,15 @@ import {
   LiveBackupsPanel,
   LiveCScanPanel,
   LiveDiskPanel,
+  LiveGpuLeasesPanel,
   LiveGpuMetricsPanel,
   LiveOpsRunsPanel,
   LiveOpsStatGrid,
   useLiveOperations,
 } from '../components/LiveOperations';
+import { DailyReportPanel, WebhookSubscriptionsPanel } from '../components/LiveGovernance';
 
-type TabId = 'paths' | 'guard' | 'rules' | 'license';
+type TabId = 'paths' | 'guard' | 'webhooks' | 'reports' | 'rules' | 'license';
 
 const LICENSES = [
   { name: 'MiniMax H3 權重', license: 'MiniMax H3 Community License（含地區限制）', note: '工作台需在設定頁顯示授權資訊；擴散前確認合規。', tone: 'warn' as const },
@@ -122,7 +124,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
       <ApiConnectionPanel />
       {api.mode === 'live' && (
         <InfoNote tone="info">
-          Live 模式：磁碟用量（GET /system/disk）、C: 掃描 baseline 摘要（GET /system/c-scan）、備份摘要（GET /system/backups）、GPU 租約（GET /gpu/leases）與 GPU 即時指標（GET /system/gpu：利用率／顯存／溫度）改為真實唯讀資料，沒有資料時顯示 unknown／尚未執行（不偽造掃描結果或 GPU 讀數）；C: 掃描執行／備份執行（POST /system/c-scan:run、POST /system/backups:run，202＋回執）與 GET /system/ops/runs 回執列表只對本機 admin token 顯示（非 admin 隱藏按鈕並說明）；路徑規劃表、C: 守衛開關、音訊政策與審核規則仍是靜態規劃／尚未有寫入端點。API base、token 與連線測試見上方「API 連線與認證」。
+          Live 模式：磁碟用量（GET /system/disk）、C: 掃描 baseline 摘要（GET /system/c-scan）、備份摘要（GET /system/backups）、GPU 租約（GET/POST/DELETE /gpu/leases）與 GPU 即時指標（GET /system/gpu：利用率／顯存／溫度）改為真實資料，沒有資料時顯示 unknown／尚未執行（不偽造掃描結果或 GPU 讀數）；C: 掃描執行／備份執行（POST /system/c-scan:run、POST /system/backups:run，202＋回執）與 GET /system/ops/runs 回執列表只對本機 admin token 顯示（非 admin 隱藏按鈕並說明）；本頁新增「Webhooks 訂閱」與「每日報表」分頁（Webhook 管理需 admin；日報 GET 可讀、POST 需 admin；GPU 租約申請需 produce／train／admin、釋放僅 owner／admin）。路徑規劃表、C: 守衛開關、音訊政策與審核規則仍是靜態規劃／尚未有寫入端點。API base、token 與連線測試見上方「API 連線與認證」。
         </InfoNote>
       )}
 
@@ -141,6 +143,8 @@ export function SettingsPage({ onNavigate }: PageProps) {
         items={[
           { id: 'paths', label: '路徑與磁碟' },
           { id: 'guard', label: 'env／C: 守衛', count: ENV_GUARD_ITEMS.length },
+          { id: 'webhooks', label: 'Webhooks 訂閱' },
+          { id: 'reports', label: '每日報表' },
           { id: 'rules', label: '音訊政策、審核與備份' },
           { id: 'license', label: '授權與安全' },
         ]}
@@ -152,6 +156,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
         <>
           {api.mode === 'live' && <LiveGpuMetricsPanel ops={ops} />}
           {api.mode === 'live' && <LiveDiskPanel ops={ops} />}
+          {api.mode === 'live' && <LiveGpuLeasesPanel ops={ops} />}
           <Panel title="路徑規劃（不使用 C:）" subtitle="專案檔、快取、模型、工具、DB、備份全部落在 <tela-root>（可選 R: 歸檔、B: 備份）。" padded={false}>
             <Table columns={pathColumns} rows={PATH_SETTINGS} rowKey={(p) => p.key} dense />
             <div className="panel-foot-note">
@@ -268,6 +273,14 @@ export function SettingsPage({ onNavigate }: PageProps) {
             <Table columns={envColumns} rows={ENV_GUARD_ITEMS} rowKey={(e) => e.name} dense />
           </Panel>
         </>
+      )}
+
+      {tab === 'webhooks' && (
+        <WebhookSubscriptionsPanel isAdmin={api.mode === 'live' ? ops.isAdmin : true} />
+      )}
+
+      {tab === 'reports' && (
+        <DailyReportPanel isAdmin={api.mode === 'live' ? ops.isAdmin : true} />
       )}
 
       {tab === 'rules' && (

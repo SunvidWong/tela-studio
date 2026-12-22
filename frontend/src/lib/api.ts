@@ -62,6 +62,7 @@ import type {
   DubbingJobOut,
   EpisodeTracksOut,
   GpuLeaseFilters,
+  GpuLeaseOut,
   GpuLeasesResponse,
   GpuMetricsOut,
   ImpactBody,
@@ -183,6 +184,32 @@ import type {
   VerdictBody,
   VlmReviewBody,
   VlmReviewResultOut,
+  WebhookDeliveryListOut,
+  WebhookDeleteResultOut,
+  WebhookSubscriptionCreateBody,
+  WebhookSubscriptionListOut,
+  WebhookSubscriptionOut,
+  WebhookSubscriptionUpdateBody,
+  WebhookTestResultOut,
+  DailyReportGenerateBody,
+  DailyReportOut,
+  GpuLeaseCreateBody,
+  GpuLeaseReleaseResultOut,
+  BlindReviewAggregateOut,
+  BlindReviewCloseOut,
+  BlindReviewCreateBody,
+  BlindReviewNextOut,
+  BlindReviewProgressOut,
+  BlindReviewSessionOut,
+  BlindReviewVoteChoice,
+  BlindReviewVoteIn,
+  BlindReviewVoteResultOut,
+  CharacterSimilarityOut,
+  CharacterSimilarityRequestBody,
+  ArtifactDeleteOptions,
+  ArtifactDeleteResultOut,
+  RenderDeleteOptions,
+  RenderDeleteResultOut,
 } from './backendTypes';
 
 /**
@@ -475,8 +502,62 @@ function problemsFromDetails(details: Record<string, unknown>): string[] {
   if (typeof details.limit_bytes === 'number') {
     problems.push(`大小上限：${details.limit_bytes} bytes`);
   }
+  const references = details.references;
+  if (Array.isArray(references)) {
+    for (const item of references) {
+      if (typeof item === 'string') {
+        problems.push(`參照：${item}`);
+      } else if (item && typeof item === 'object') {
+        const entry = item as Record<string, unknown>;
+        const type = typeof entry.type === 'string' ? entry.type : 'reference';
+        const id = typeof entry.id === 'string' ? entry.id : '';
+        const extra = [
+          typeof entry.kind === 'string' ? entry.kind : '',
+          typeof entry.episode_id === 'string' ? `episode ${entry.episode_id}` : '',
+          typeof entry.gate === 'string' ? entry.gate : '',
+          typeof entry.status === 'string' ? entry.status : '',
+          typeof entry.artifact_id === 'string' ? `artifact ${entry.artifact_id}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const line = [type, id].filter(Boolean).join(' ') + (extra ? `（${extra}）` : '');
+        if (line.trim()) problems.push(`參照：${line}`);
+      }
+    }
+  }
+  const activeJobs = details.active_jobs;
+  if (Array.isArray(activeJobs)) {
+    for (const item of activeJobs) {
+      if (item && typeof item === 'object') {
+        const entry = item as Record<string, unknown>;
+        const type = typeof entry.type === 'string' ? entry.type : 'job';
+        const id = typeof entry.id === 'string' ? entry.id : '';
+        const state = typeof entry.status === 'string' ? entry.status : typeof entry.state === 'string' ? entry.state : '';
+        if (id || state) {
+          problems.push(`進行中工作：${type} ${id}${state ? `（${state}）` : ''}`.trim());
+        }
+      } else if (typeof item === 'string') {
+        problems.push(`進行中工作：${item}`);
+      }
+    }
+  }
+  const cascadeTargets = details.cascade_targets;
+  if (Array.isArray(cascadeTargets) && cascadeTargets.length > 0) {
+    const labels = cascadeTargets
+      .map((item) => (typeof item === 'string' ? item : JSON.stringify(item)))
+      .join('、');
+    problems.push(`可 cascade 一併刪除：${labels}`);
+  }
+  const warnings = details.warnings;
+  if (Array.isArray(warnings)) {
+    for (const item of warnings) {
+      if (typeof item === 'string') problems.push(`警告：${item}`);
+    }
+  }
   const detail = details.detail;
   if (typeof detail === 'string' && detail.trim()) problems.push(detail);
+  const hint = details.hint;
+  if (typeof hint === 'string' && hint.trim()) problems.push(`提示：${hint}`);
   return problems;
 }
 
@@ -519,6 +600,10 @@ const CONFLICT_HINTS: Record<string, string> = {
   voice_consent_expired: '聲音同意已到期（409 voice_consent_expired）：請更新同意後再使用。',
   invalid_path: '路徑不合法（422 invalid_path）：必須是 data_root 內的相對路徑，且不可指向目錄。',
   payload_too_large: '上傳內容超過後端大小上限（413 payload_too_large）；請縮小檔案或調整 TELA_LIBRARY_UPLOAD_MAX_BYTES。',
+  artifact_in_use: 'artifact 被 delivery receipt／webhook outbox／review evidence／其他 active artifact／進行中工作參照（409 artifact_in_use）；需先解除參照，或由 admin 使用 cascade／force（active job 一律阻擋）。',
+  render_in_use: 'render 被 cut／review／dataset_item／delivery_artifact 或進行中工作參照（409 render_in_use）；admin 可用 force／cascade 覆寫非 job 參照，active job 一律阻擋。',
+  blind_review_closed: 'A/B 盲審 session 已關閉（409 blind_review_closed）：不可再取得題目或投票。',
+  webhook_not_found: '找不到 webhook 訂閱（404 webhook_not_found）；請重新整理清單。',
 };
 
 export function describeApiError(err: unknown): ApiErrorInfo {
@@ -1037,6 +1122,46 @@ export interface TelaApiClient {
   runBackup(body?: BackupRunBody): Promise<OpsRunOut>;
   listOpsRuns(filters?: OpsRunFilters): Promise<OpsRunsResponse>;
   getOpsRun(runId: string): Promise<OpsRunOut>;
+
+  /* Webhook 訂閱管理（admin） */
+  listWebhooks(filters?: { enabled?: boolean; event?: string; limit?: number }): Promise<WebhookSubscriptionListOut>;
+  createWebhook(body: WebhookSubscriptionCreateBody): Promise<WebhookSubscriptionOut>;
+  getWebhook(webhookId: string): Promise<WebhookSubscriptionOut>;
+  updateWebhook(webhookId: string, body: WebhookSubscriptionUpdateBody): Promise<WebhookSubscriptionOut>;
+  deleteWebhook(webhookId: string): Promise<WebhookDeleteResultOut>;
+  testWebhook(webhookId: string): Promise<WebhookTestResultOut>;
+  listWebhookDeliveries(webhookId: string, limit?: number): Promise<WebhookDeliveryListOut>;
+
+  /* 每日報表 */
+  getDailyReport(options?: { day?: string; refresh?: boolean }): Promise<DailyReportOut>;
+  generateDailyReport(body?: DailyReportGenerateBody): Promise<DailyReportOut>;
+
+  /* GPU 租約申請／釋放 */
+  acquireGpuLease(body: GpuLeaseCreateBody): Promise<GpuLeaseOut>;
+  releaseGpuLease(leaseId: string): Promise<GpuLeaseReleaseResultOut>;
+
+  /* A/B 盲審 session */
+  createBlindReview(body: BlindReviewCreateBody, idempotencyKey?: string): Promise<BlindReviewSessionOut>;
+  getBlindReview(sessionId: string): Promise<BlindReviewSessionOut>;
+  nextBlindReviewItem(sessionId: string): Promise<BlindReviewNextOut>;
+  submitBlindReviewVote(
+    sessionId: string,
+    body: BlindReviewVoteIn,
+    idempotencyKey?: string,
+  ): Promise<BlindReviewVoteResultOut>;
+  closeBlindReview(sessionId: string, idempotencyKey?: string): Promise<BlindReviewCloseOut>;
+  aggregateBlindReview(sessionId: string, includeUnblinded?: boolean): Promise<BlindReviewAggregateOut>;
+  fetchBlindReviewImage(imagePath: string): Promise<AssetBlobResult>;
+
+  /* 角色相似度 */
+  characterSimilarity(
+    characterId: string,
+    body?: CharacterSimilarityRequestBody,
+  ): Promise<CharacterSimilarityOut>;
+
+  /* artifact／render 刪除（admin；guard 409） */
+  deleteArtifact(artifactId: string, options?: ArtifactDeleteOptions): Promise<ArtifactDeleteResultOut>;
+  deleteRender(renderId: string, options?: RenderDeleteOptions): Promise<RenderDeleteResultOut>;
 }
 
 /* ── HttpTelaApi ─────────────────────────────────────────── */
@@ -2537,6 +2662,186 @@ export class HttpTelaApi implements TelaApiClient {
   getOpsRun(runId: string): Promise<OpsRunOut> {
     return this.get<OpsRunOut>(`/system/ops/runs/${encodeURIComponent(runId)}`);
   }
+
+  /* Webhook 訂閱管理（admin） */
+
+  listWebhooks(
+    filters: { enabled?: boolean; event?: string; limit?: number } = {},
+  ): Promise<WebhookSubscriptionListOut> {
+    return this.get<WebhookSubscriptionListOut>(
+      `/webhooks${this.query({
+        enabled: filters.enabled,
+        event: filters.event,
+        limit: filters.limit,
+      })}`,
+    );
+  }
+
+  createWebhook(body: WebhookSubscriptionCreateBody): Promise<WebhookSubscriptionOut> {
+    return this.post<WebhookSubscriptionOut>('/webhooks', body);
+  }
+
+  getWebhook(webhookId: string): Promise<WebhookSubscriptionOut> {
+    return this.get<WebhookSubscriptionOut>(`/webhooks/${encodeURIComponent(webhookId)}`);
+  }
+
+  updateWebhook(
+    webhookId: string,
+    body: WebhookSubscriptionUpdateBody,
+  ): Promise<WebhookSubscriptionOut> {
+    return this.patch<WebhookSubscriptionOut>(
+      `/webhooks/${encodeURIComponent(webhookId)}`,
+      body,
+    );
+  }
+
+  deleteWebhook(webhookId: string): Promise<WebhookDeleteResultOut> {
+    return this.delete<WebhookDeleteResultOut>(`/webhooks/${encodeURIComponent(webhookId)}`);
+  }
+
+  testWebhook(webhookId: string): Promise<WebhookTestResultOut> {
+    return this.post<WebhookTestResultOut>(`/webhooks/${encodeURIComponent(webhookId)}/test`);
+  }
+
+  listWebhookDeliveries(webhookId: string, limit?: number): Promise<WebhookDeliveryListOut> {
+    return this.get<WebhookDeliveryListOut>(
+      `/webhooks/${encodeURIComponent(webhookId)}/deliveries${this.query({ limit })}`,
+    );
+  }
+
+  /* 每日報表 */
+
+  getDailyReport(options: { day?: string; refresh?: boolean } = {}): Promise<DailyReportOut> {
+    return this.get<DailyReportOut>(
+      `/system/reports/daily${this.query({
+        day: options.day?.trim() ? options.day.trim() : undefined,
+        refresh: options.refresh || undefined,
+      })}`,
+    );
+  }
+
+  generateDailyReport(body: DailyReportGenerateBody = {}): Promise<DailyReportOut> {
+    return this.post<DailyReportOut>('/system/reports:daily', body);
+  }
+
+  /* GPU 租約申請／釋放 */
+
+  acquireGpuLease(body: GpuLeaseCreateBody): Promise<GpuLeaseOut> {
+    return this.post<GpuLeaseOut>('/gpu/leases', body);
+  }
+
+  releaseGpuLease(leaseId: string): Promise<GpuLeaseReleaseResultOut> {
+    return this.delete<GpuLeaseReleaseResultOut>(`/gpu/leases/${encodeURIComponent(leaseId)}`);
+  }
+
+  /* A/B 盲審 session */
+
+  createBlindReview(
+    body: BlindReviewCreateBody,
+    idempotencyKey?: string,
+  ): Promise<BlindReviewSessionOut> {
+    return this.post<BlindReviewSessionOut>(
+      '/training/blind-reviews',
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  getBlindReview(sessionId: string): Promise<BlindReviewSessionOut> {
+    return this.get<BlindReviewSessionOut>(
+      `/training/blind-reviews/${encodeURIComponent(sessionId)}`,
+    );
+  }
+
+  nextBlindReviewItem(sessionId: string): Promise<BlindReviewNextOut> {
+    return this.post<BlindReviewNextOut>(
+      `/training/blind-reviews/${encodeURIComponent(sessionId)}/next`,
+    );
+  }
+
+  submitBlindReviewVote(
+    sessionId: string,
+    body: BlindReviewVoteIn,
+    idempotencyKey?: string,
+  ): Promise<BlindReviewVoteResultOut> {
+    return this.post<BlindReviewVoteResultOut>(
+      `/training/blind-reviews/${encodeURIComponent(sessionId)}/votes`,
+      body,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  closeBlindReview(sessionId: string, idempotencyKey?: string): Promise<BlindReviewCloseOut> {
+    return this.post<BlindReviewCloseOut>(
+      `/training/blind-reviews/${encodeURIComponent(sessionId)}/close`,
+      undefined,
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  aggregateBlindReview(
+    sessionId: string,
+    includeUnblinded = false,
+  ): Promise<BlindReviewAggregateOut> {
+    return this.get<BlindReviewAggregateOut>(
+      `/training/blind-reviews/${encodeURIComponent(sessionId)}/aggregate${
+        includeUnblinded ? '?include_unblinded=true' : ''
+      }`,
+    );
+  }
+
+  fetchBlindReviewImage(imagePath: string): Promise<AssetBlobResult> {
+    // 後端 a_url／b_url 為 /api/v1/training/...；baseUrl 可能已是 /api/v1，避免重複前綴。
+    let path = imagePath;
+    if (/^https?:\/\//i.test(path)) {
+      path = path.replace(/^https?:\/\/[^/]+/i, '');
+    }
+    if (path.startsWith('/api/v1/')) {
+      path = path.slice('/api/v1'.length);
+    }
+    return this.fetchBlobPath(
+      path.startsWith('/') ? path : `/${path}`,
+      '無法讀取盲審圖片或請求被瀏覽器 CORS 封鎖',
+    );
+  }
+
+  /* 角色相似度 */
+
+  characterSimilarity(
+    characterId: string,
+    body: CharacterSimilarityRequestBody = {},
+  ): Promise<CharacterSimilarityOut> {
+    return this.post<CharacterSimilarityOut>(
+      `/library/characters/${encodeURIComponent(characterId)}/similarity`,
+      body,
+    );
+  }
+
+  /* artifact／render 刪除（admin） */
+
+  deleteArtifact(
+    artifactId: string,
+    options: ArtifactDeleteOptions = {},
+  ): Promise<ArtifactDeleteResultOut> {
+    return this.delete<ArtifactDeleteResultOut>(
+      `/artifacts/${encodeURIComponent(artifactId)}${this.query({
+        cascade: options.cascade,
+        force: options.force,
+      })}`,
+    );
+  }
+
+  deleteRender(
+    renderId: string,
+    options: RenderDeleteOptions = {},
+  ): Promise<RenderDeleteResultOut> {
+    return this.delete<RenderDeleteResultOut>(
+      `/renders/${encodeURIComponent(renderId)}${this.query({
+        cascade: options.cascade,
+        force: options.force,
+      })}`,
+    );
+  }
 }
 
 /* ── MockTelaApi（預設；不發網路請求） ───────────────────── */
@@ -3936,12 +4241,14 @@ function mockGpuLeases(): GpuLeasesResponse {
   return {
     leases: [
       {
-        id: 'lease_mock_1',
+        id: 'gl_mock_1',
         job_type: 'render',
         target: 'EP07-03',
         vram_mb: 14336,
         mode: 'shared',
         preemptible: true,
+        origin: 'http',
+        owner: 'mock-admin',
         state: 'active',
         expired: false,
         lease_expires_at: now + 600,
@@ -3956,6 +4263,8 @@ function mockGpuLeases(): GpuLeasesResponse {
         vram_mb: 80000,
         mode: 'exclusive',
         preemptible: false,
+        origin: 'training',
+        owner: 'mock-trainer',
         state: 'released',
         expired: false,
         lease_expires_at: now - 300,
@@ -3987,6 +4296,51 @@ class MockTelaApi implements TelaApiClient {
   private voiceOverrides = new Map<string, Partial<VoiceOut>>();
   private skillOverrides = new Map<string, Partial<TrainingSkillOut>>();
   private opsRuns: OpsRunOut[] = [];
+  private webhooks: Array<Record<string, unknown>> = [
+    {
+      id: 'wh_mock_1',
+      name: '交付通知',
+      url: 'http://127.0.0.1:9911/hook',
+      host: '127.0.0.1',
+      events: ['episode.delivered'],
+      description: 'mock 訂閱',
+      enabled: true,
+      signed: true,
+      secret_present: true,
+      secret_masked: 'whsec_…abcd',
+      created_by: 'mock-admin',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+      last_delivery_at: null,
+      last_status: null,
+      last_status_code: null,
+      last_error: null,
+    },
+  ];
+  private webhookDeliveries: Record<string, Array<Record<string, unknown>>> = {
+    wh_mock_1: [
+      {
+        id: 'whd_mock_1',
+        subscription_id: 'wh_mock_1',
+        event: 'episode.delivered',
+        payload_id: 'evt_mock_1',
+        status: 'delivered',
+        delivered: true,
+        status_code: 200,
+        attempts: 1,
+        duration_ms: 42,
+        error: null,
+        trigger: 'event',
+        receipt: { status: 'delivered', delivered: true },
+        created_at: MOCK_TS,
+      },
+    ],
+  };
+  private webhookCounter = 1;
+  private deletedArtifacts = new Set<string>();
+  private deletedRenders = new Set<string>();
+  private blindSessions: Record<string, Record<string, unknown>> = this.seedBlindReviews();
+  private blindCounter = 1;
 
   private appendMockAudit(
     type: string,
@@ -6567,17 +6921,33 @@ class MockTelaApi implements TelaApiClient {
     return mockGpuMetrics();
   }
 
+  private gpuLeases: GpuLeasesResponse = mockGpuLeases();
+
   async listGpuLeases(filters: GpuLeaseFilters = {}): Promise<GpuLeasesResponse> {
     await delay(20);
-    const response = mockGpuLeases();
+    const response = this.gpuLeases;
     const leases = response.leases.filter((lease) => {
       if (filters.state && lease.state !== filters.state) return false;
       if (filters.job_type && lease.job_type !== filters.job_type) return false;
       if (filters.active !== undefined && (lease.state === 'active' && !lease.expired) !== filters.active) return false;
       return true;
     });
+    const counts = { active: 0, expired: 0, released: 0, other: 0 };
+    for (const lease of response.leases) {
+      if (lease.state === 'active' && !lease.expired) counts.active += 1;
+      else if (lease.expired) counts.expired += 1;
+      else if (lease.state === 'released') counts.released += 1;
+      else counts.other += 1;
+    }
     const page = leases.slice(0, filters.limit ?? 200);
-    return { ...response, leases: page, count: page.length };
+    return {
+      ...response,
+      leases: page,
+      count: page.length,
+      total: response.leases.length,
+      counts,
+      active_count: counts.active,
+    };
   }
 
   async systemPrincipal(): Promise<SystemPrincipalOut> {
@@ -6662,6 +7032,686 @@ class MockTelaApi implements TelaApiClient {
     const found = this.opsRuns.find((run) => run.run_id === runId);
     if (!found) this.fail(404, 'ops_run_not_found', `找不到 ops run ${runId}`);
     return found as OpsRunOut;
+  }
+
+  /* Webhook 訂閱管理（admin；mock 不發 HTTP） */
+
+  async listWebhooks(
+    filters: { enabled?: boolean; event?: string; limit?: number } = {},
+  ): Promise<WebhookSubscriptionListOut> {
+    await delay(20);
+    const items = this.webhooks.filter((item) => {
+      if (filters.enabled !== undefined && Boolean(item.enabled) !== filters.enabled) return false;
+      const events = Array.isArray(item.events) ? (item.events as string[]) : [];
+      if (filters.event && filters.event !== '*' && !events.includes(filters.event) && !events.includes('*')) {
+        return false;
+      }
+      return true;
+    });
+    const limit = filters.limit ?? 100;
+    return {
+      count: Math.min(items.length, limit),
+      items: items.slice(0, limit) as unknown as WebhookSubscriptionOut[],
+      legacy: {
+        configured: false,
+        events: [],
+        signed: false,
+        host: null,
+        allow_online: false,
+        allowed_hosts: [],
+      },
+      checked_at: MOCK_TS,
+    };
+  }
+
+  async createWebhook(body: WebhookSubscriptionCreateBody): Promise<WebhookSubscriptionOut> {
+    await delay(60);
+    if (!body.name.trim() || !body.url.trim()) {
+      this.fail(422, 'invalid_input', 'name 與 url 必填');
+    }
+    if (!Array.isArray(body.events) || body.events.length === 0) {
+      this.fail(422, 'invalid_input', '至少需要一個 event');
+    }
+    this.webhookCounter += 1;
+    const id = `wh_mock_${this.webhookCounter}`;
+    const secret = `whsec_mock_secret_${this.webhookCounter}`;
+    const record: Record<string, unknown> = {
+      id,
+      name: body.name.trim(),
+      url: body.url.trim(),
+      host: '127.0.0.1',
+      events: body.events,
+      description: body.description ?? null,
+      enabled: body.enabled !== false,
+      signed: true,
+      secret_present: true,
+      secret_masked: `whsec_…${secret.slice(-4)}`,
+      created_by: 'mock-admin',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+      last_delivery_at: null,
+      last_status: null,
+      last_status_code: null,
+      last_error: null,
+    };
+    this.webhooks.unshift(record);
+    return { ...record, secret, secret_returned_once: true } as unknown as WebhookSubscriptionOut;
+  }
+
+  async getWebhook(webhookId: string): Promise<WebhookSubscriptionOut> {
+    await delay(20);
+    const found = this.webhooks.find((item) => item.id === webhookId);
+    if (!found) this.fail(404, 'webhook_not_found', `找不到 webhook ${webhookId}`);
+    return found as unknown as WebhookSubscriptionOut;
+  }
+
+  async updateWebhook(
+    webhookId: string,
+    body: WebhookSubscriptionUpdateBody,
+  ): Promise<WebhookSubscriptionOut> {
+    await delay(60);
+    const found = this.webhooks.find((item) => item.id === webhookId);
+    if (!found) this.fail(404, 'webhook_not_found', `找不到 webhook ${webhookId}`);
+    const record = found as Record<string, unknown>;
+    for (const key of ['name', 'url', 'events', 'description', 'enabled'] as const) {
+      if (body[key] !== undefined) record[key] = body[key];
+    }
+    record.updated_at = MOCK_TS;
+    if (body.rotate_secret) {
+      this.webhookCounter += 1;
+      const secret = `whsec_mock_secret_${this.webhookCounter}`;
+      record.secret_masked = `whsec_…${secret.slice(-4)}`;
+      return { ...record, secret, secret_returned_once: true } as unknown as WebhookSubscriptionOut;
+    }
+    return record as unknown as WebhookSubscriptionOut;
+  }
+
+  async deleteWebhook(webhookId: string): Promise<WebhookDeleteResultOut> {
+    await delay(60);
+    const index = this.webhooks.findIndex((item) => item.id === webhookId);
+    if (index < 0) this.fail(404, 'webhook_not_found', `找不到 webhook ${webhookId}`);
+    this.webhooks.splice(index, 1);
+    delete this.webhookDeliveries[webhookId];
+    return { deleted: true, id: webhookId };
+  }
+
+  async testWebhook(webhookId: string): Promise<WebhookTestResultOut> {
+    await delay(80);
+    const found = this.webhooks.find((item) => item.id === webhookId);
+    if (!found) this.fail(404, 'webhook_not_found', `找不到 webhook ${webhookId}`);
+    const record = found as Record<string, unknown>;
+    const deliveryId = `whd_mock_${Date.now()}`;
+    const receipt = {
+      configured: true,
+      subscription_id: webhookId,
+      event: 'webhook.test',
+      status: 'delivered',
+      delivered: true,
+      status_code: 200,
+      attempts: [{ attempt: 1, status_code: 200, error: null, retryable: false, duration_ms: 12 }],
+      attempt_count: 1,
+      duration_ms: 12,
+      error: null,
+      trigger: 'test',
+    };
+    const delivery = {
+      id: deliveryId,
+      subscription_id: webhookId,
+      event: 'webhook.test',
+      payload_id: 'evt_mock_test',
+      status: 'delivered',
+      delivered: true,
+      status_code: 200,
+      attempts: 1,
+      duration_ms: 12,
+      error: null,
+      trigger: 'test',
+      receipt,
+      created_at: MOCK_TS,
+    };
+    (this.webhookDeliveries[webhookId] ??= []).unshift(delivery);
+    record.last_delivery_at = MOCK_TS;
+    record.last_status = 'delivered';
+    record.last_status_code = 200;
+    record.last_error = null;
+    return {
+      webhook_id: webhookId,
+      event: 'webhook.test',
+      webhook: receipt,
+      delivery_id: deliveryId,
+      subscription: record as unknown as WebhookSubscriptionOut,
+    };
+  }
+
+  async listWebhookDeliveries(
+    webhookId: string,
+    limit = 50,
+  ): Promise<WebhookDeliveryListOut> {
+    await delay(20);
+    if (!this.webhooks.some((item) => item.id === webhookId)) {
+      this.fail(404, 'webhook_not_found', `找不到 webhook ${webhookId}`);
+    }
+    const items = (this.webhookDeliveries[webhookId] ?? []).slice(0, limit);
+    return {
+      subscription_id: webhookId,
+      count: items.length,
+      items: items as unknown as WebhookDeliveryListOut['items'],
+    };
+  }
+
+  /* 每日報表 */
+
+  private mockDailyReport(day: string, stored: boolean, push = false): DailyReportOut {
+    const report: DailyReportOut = {
+      schema: 'tela.ops.daily_report.v1',
+      id: `dr_${day.replace(/-/g, '')}`,
+      day,
+      generated_at: MOCK_TS,
+      trigger: stored ? 'api' : 'lazy',
+      generated_by: 'mock-admin',
+      timezone: 'UTC',
+      window: { start: `${day}T00:00:00Z`, end: `${day}T23:59:59Z` },
+      revision: stored ? 1 : 0,
+      stored,
+      cached: stored,
+      snapshot: {
+        captured_at: MOCK_TS,
+        is_current_day: true,
+        note: 'mock snapshot（不發 HTTP）',
+      },
+      renders: { total: 2, succeeded_today: 1, failed_today: 0 },
+      jobs: { total: 3, backlog: 1 },
+      qa: { total: 2, pending_current: 1 },
+      deliveries: { total: 1 },
+      failures: { items: [], by_kind: { jobs: 0, renders: 0, reviews: 0 } },
+      disk: { available: true, free_bytes: 520_000_000_000, snapshot_at: MOCK_TS },
+      gpu: { status: 'available', count: 2, snapshot_at: MOCK_TS },
+      gpu_leases: { active_count: 1, total: 1, snapshot_at: MOCK_TS },
+      backups: { status: 'none', count: 0, snapshot_at: MOCK_TS },
+      webhook: null,
+    };
+    if (push) {
+      report.webhook = {
+        event: 'report.daily',
+        schema: 'tela.webhook.daily_report.v1',
+        payload_id: 'evt_report_mock',
+        delivered: false,
+        legacy: { status: 'not_configured', delivered: false },
+        managed: { attempted: 0, delivered: 0 },
+      };
+    }
+    return report;
+  }
+
+  async getDailyReport(options: { day?: string; refresh?: boolean } = {}): Promise<DailyReportOut> {
+    await delay(20);
+    const day = options.day?.trim() || '2026-12-19';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) this.fail(422, 'invalid_day', `invalid day ${day}`);
+    return this.mockDailyReport(day, false);
+  }
+
+  async generateDailyReport(body: DailyReportGenerateBody = {}): Promise<DailyReportOut> {
+    await delay(80);
+    const day = body.day?.trim() || '2026-12-19';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) this.fail(422, 'invalid_day', `invalid day ${day}`);
+    return this.mockDailyReport(day, true, body.push !== false);
+  }
+
+  /* GPU 租約申請／釋放 */
+
+  async acquireGpuLease(body: GpuLeaseCreateBody): Promise<GpuLeaseOut> {
+    await delay(60);
+    if (!body.job_type?.trim() || !body.target?.trim() || !body.vram_mb || body.vram_mb <= 0) {
+      this.fail(422, 'invalid_input', 'job_type／target／vram_mb 必填');
+    }
+    const now = Math.floor(Date.now() / 1000);
+    this.gpuLeases.leases.unshift({
+      id: `gl_mock_${now}`,
+      job_type: body.job_type,
+      target: body.target,
+      vram_mb: body.vram_mb,
+      mode: body.mode ?? 'shared',
+      preemptible: Boolean(body.preemptible),
+      origin: 'http',
+      owner: 'mock-admin',
+      ttl_sec: body.ttl_sec ?? 60,
+      state: 'active',
+      expired: false,
+      lease_expires_at: now + (body.ttl_sec ?? 60),
+      heartbeat_at: now,
+      created_at: now,
+      lease_token_present: true,
+    });
+    return this.gpuLeases.leases[0];
+  }
+
+  async releaseGpuLease(leaseId: string): Promise<GpuLeaseReleaseResultOut> {
+    await delay(60);
+    const lease = this.gpuLeases.leases.find((item) => item.id === leaseId);
+    if (!lease) this.fail(404, 'gpu_lease_not_found', `找不到租約 ${leaseId}`);
+    const target = lease as GpuLeaseOut;
+    const already = target.state === 'released';
+    target.state = 'released';
+    return { ...target, released: true, already_released: already, was_active: !already };
+  }
+
+  /* A/B 盲審 session */
+
+  private seedBlindReviews(): Record<string, Record<string, unknown>> {
+    const session: Record<string, unknown> = {
+      id: 'brs_mock_seed',
+      title: 'Ollie 盲審（mock）',
+      job_id: null,
+      skill_id: null,
+      series_id: 'ollie',
+      status: 'open',
+      item_count: 2,
+      created_by: 'mock-admin',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+      closed_by: null,
+      closed_at: null,
+      salt_present: true,
+      items: [
+        {
+          id: 'bri_mock_1',
+          pair_id: 'pair_001',
+          position: 0,
+          prompt: 'Ollie 在沙灘',
+          base_image: 'blind/base_1.png',
+          candidate_image: 'blind/cand_1.png',
+          base_sha256: 'a'.repeat(64),
+          candidate_sha256: 'b'.repeat(64),
+          a_is_candidate: true,
+        },
+        {
+          id: 'bri_mock_2',
+          pair_id: 'pair_002',
+          position: 1,
+          prompt: 'Pinch 在海邊',
+          base_image: 'blind/base_2.png',
+          candidate_image: 'blind/cand_2.png',
+          base_sha256: 'c'.repeat(64),
+          candidate_sha256: 'd'.repeat(64),
+          a_is_candidate: false,
+        },
+      ],
+      votes: [
+        {
+          item_id: 'bri_mock_1',
+          reviewer_id: 'rev_mock_1',
+          reviewer: 'reviewer-1',
+          vote: 'a',
+          created_at: MOCK_TS,
+          updated_at: MOCK_TS,
+        },
+      ],
+      reviewer_count: 1,
+      warning: 'organizer view contains the secret A/B mapping; keep it away from reviewers',
+    };
+    return { brs_mock_seed: session };
+  }
+
+  private blindProgress(session: Record<string, unknown>, reviewerId: string): BlindReviewProgressOut {
+    const items = (session.items as Array<Record<string, unknown>>) ?? [];
+    const votes = (session.votes as Array<Record<string, unknown>>) ?? [];
+    const answered = votes.filter((vote) => vote.reviewer_id === reviewerId).length;
+    return { total: items.length, answered, remaining: Math.max(0, items.length - answered) };
+  }
+
+  async createBlindReview(body: BlindReviewCreateBody): Promise<BlindReviewSessionOut> {
+    await delay(80);
+    if (!Array.isArray(body.pairs) || body.pairs.length === 0) {
+      this.fail(422, 'invalid_input', 'pairs 至少 1 對');
+    }
+    this.blindCounter += 1;
+    const id = `brs_mock_${this.blindCounter}`;
+    const items = body.pairs.map((pair, index) => ({
+      id: `bri_mock_${this.blindCounter}_${index + 1}`,
+      pair_id: pair.id || `pair_${String(index + 1).padStart(3, '0')}`,
+      position: index,
+      prompt: pair.prompt ?? '',
+      base_image: pair.base_image,
+      candidate_image: pair.candidate_image,
+      base_sha256: 'a'.repeat(64),
+      candidate_sha256: 'b'.repeat(64),
+      a_is_candidate: index % 2 === 0,
+    }));
+    const session: Record<string, unknown> = {
+      id,
+      title: body.title?.trim() || 'Tela training A/B blind review',
+      job_id: body.job_id ?? null,
+      skill_id: body.skill_id ?? null,
+      series_id: body.series_id ?? 'ollie',
+      status: 'open',
+      item_count: items.length,
+      created_by: 'mock-admin',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+      closed_by: null,
+      closed_at: null,
+      salt_present: true,
+      items,
+      votes: [],
+      reviewer_count: 0,
+      warning: 'organizer view contains the secret A/B mapping; keep it away from reviewers',
+    };
+    this.blindSessions[id] = session;
+    return session as unknown as BlindReviewSessionOut;
+  }
+
+  async getBlindReview(sessionId: string): Promise<BlindReviewSessionOut> {
+    await delay(20);
+    const session = this.blindSessions[sessionId];
+    if (!session) this.fail(404, 'not_found', `找不到盲審 session ${sessionId}`);
+    const votes = (session.votes as Array<Record<string, unknown>>) ?? [];
+    session.reviewer_count = new Set(votes.map((vote) => vote.reviewer_id)).size;
+    return session as unknown as BlindReviewSessionOut;
+  }
+
+  async nextBlindReviewItem(sessionId: string): Promise<BlindReviewNextOut> {
+    await delay(40);
+    const session = this.blindSessions[sessionId];
+    if (!session) this.fail(404, 'not_found', `找不到盲審 session ${sessionId}`);
+    if (session.status !== 'open') this.fail(409, 'blind_review_closed', 'session 已關閉');
+    const reviewerId = 'mock-reviewer';
+    const items = (session.items as Array<Record<string, unknown>>) ?? [];
+    const votes = (session.votes as Array<Record<string, unknown>>) ?? [];
+    const next = items.find(
+      (item) => !votes.some((vote) => vote.item_id === item.id && vote.reviewer_id === reviewerId),
+    );
+    const progress = this.blindProgress(session, reviewerId);
+    if (!next) {
+      return {
+        session_id: sessionId,
+        title: String(session.title),
+        done: true,
+        item: null,
+        progress,
+      };
+    }
+    const base = `/api/v1/training/blind-reviews/${encodeURIComponent(sessionId)}/items/${encodeURIComponent(String(next.id))}/image`;
+    return {
+      session_id: sessionId,
+      title: String(session.title),
+      done: false,
+      item: {
+        id: String(next.id),
+        number: Number(next.position) + 1,
+        prompt: String(next.prompt ?? ''),
+        a_url: `${base}/a`,
+        b_url: `${base}/b`,
+      },
+      progress,
+    };
+  }
+
+  async fetchBlindReviewImage(imagePath: string): Promise<AssetBlobResult> {
+    await delay(10);
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#1f2937"/><text x="160" y="96" fill="#e5e7eb" text-anchor="middle">${imagePath}</text></svg>`;
+    return { blob: new Blob([svg], { type: 'image/svg+xml' }), contentType: 'image/svg+xml' };
+  }
+
+  async submitBlindReviewVote(
+    sessionId: string,
+    body: BlindReviewVoteIn,
+  ): Promise<BlindReviewVoteResultOut> {
+    await delay(40);
+    const session = this.blindSessions[sessionId];
+    if (!session) this.fail(404, 'not_found', `找不到盲審 session ${sessionId}`);
+    if (session.status !== 'open') this.fail(409, 'blind_review_closed', 'session 已關閉');
+    const items = (session.items as Array<Record<string, unknown>>) ?? [];
+    if (!items.some((item) => item.id === body.item_id)) {
+      this.fail(404, 'not_found', `找不到盲審 item ${body.item_id}`);
+    }
+    const reviewerId = 'mock-reviewer';
+    const votes = (session.votes as Array<Record<string, unknown>>) ?? [];
+    const existing = votes.find(
+      (vote) => vote.item_id === body.item_id && vote.reviewer_id === reviewerId,
+    );
+    if (existing) {
+      existing.vote = body.vote;
+      existing.updated_at = MOCK_TS;
+    } else {
+      votes.push({
+        item_id: body.item_id,
+        reviewer_id: reviewerId,
+        reviewer: 'mock-reviewer',
+        vote: body.vote,
+        created_at: MOCK_TS,
+        updated_at: MOCK_TS,
+      });
+    }
+    session.votes = votes;
+    return {
+      session_id: sessionId,
+      item_id: body.item_id,
+      vote: body.vote,
+      recorded: true,
+      updated: Boolean(existing),
+      progress: this.blindProgress(session, reviewerId),
+    };
+  }
+
+  async closeBlindReview(sessionId: string): Promise<BlindReviewCloseOut> {
+    await delay(60);
+    const session = this.blindSessions[sessionId];
+    if (!session) this.fail(404, 'not_found', `找不到盲審 session ${sessionId}`);
+    const already = session.status === 'closed';
+    session.status = 'closed';
+    session.closed_by = 'mock-admin';
+    session.closed_at = MOCK_TS;
+    return {
+      session_id: sessionId,
+      closed: true,
+      already_closed: already,
+      status: 'closed',
+      closed_at: MOCK_TS,
+    };
+  }
+
+  async aggregateBlindReview(
+    sessionId: string,
+    includeUnblinded = false,
+  ): Promise<BlindReviewAggregateOut> {
+    await delay(40);
+    const session = this.blindSessions[sessionId];
+    if (!session) this.fail(404, 'not_found', `找不到盲審 session ${sessionId}`);
+    const items = (session.items as Array<Record<string, unknown>>) ?? [];
+    const votes = (session.votes as Array<Record<string, unknown>>) ?? [];
+    const counts: Record<BlindReviewVoteChoice, number> = {
+      a: 0,
+      b: 0,
+      tie: 0,
+      both_bad: 0,
+      skip: 0,
+    };
+    let candidateWins = 0;
+    let baseWins = 0;
+    for (const vote of votes) {
+      const choice = String(vote.vote) as BlindReviewVoteChoice;
+      if (choice in counts) counts[choice] += 1;
+      const item = items.find((entry) => entry.id === vote.item_id);
+      if (!item) continue;
+      if (choice === 'tie' || choice === 'both_bad' || choice === 'skip') continue;
+      if ((choice === 'a') === Boolean(item.a_is_candidate)) candidateWins += 1;
+      else baseWins += 1;
+    }
+    const scored = candidateWins + baseWins + counts.tie;
+    const preference = scored ? (candidateWins + 0.5 * counts.tie) / scored : null;
+    const conclusion =
+      preference === null ? 'undecided' : preference > 0.5 ? 'candidate' : preference < 0.5 ? 'base' : 'tie';
+    const perItem = items.map((item) => {
+      const itemVotes = votes.filter((vote) => vote.item_id === item.id);
+      const itemCounts: Record<BlindReviewVoteChoice, number> = { a: 0, b: 0, tie: 0, both_bad: 0, skip: 0 };
+      for (const vote of itemVotes) {
+        const choice = String(vote.vote) as BlindReviewVoteChoice;
+        if (choice in itemCounts) itemCounts[choice] += 1;
+      }
+      const aIsCandidate = Boolean(item.a_is_candidate);
+      return {
+        item_id: String(item.id),
+        pair_id: String(item.pair_id),
+        a_is_candidate: aIsCandidate,
+        votes: itemVotes.length,
+        counts: itemCounts,
+        candidate_wins: aIsCandidate ? itemCounts.a : itemCounts.b,
+        base_wins: aIsCandidate ? itemCounts.b : itemCounts.a,
+        ties: itemCounts.tie,
+        both_bad: itemCounts.both_bad,
+        skipped: itemCounts.skip,
+      };
+    });
+    return {
+      session_id: sessionId,
+      title: String(session.title),
+      status: String(session.status),
+      mapping_source: 'server_salt',
+      items_total: items.length,
+      items_voted: perItem.filter((item) => item.votes > 0).length,
+      votes_received: votes.length,
+      votes_total: votes.length,
+      unblinded_votes: [],
+      unblinded_count: 0,
+      unblinded_excluded: false,
+      include_unblinded: includeUnblinded,
+      total: votes.length,
+      voted: votes.length,
+      decided: votes.length - counts.skip,
+      completed: items.length > 0 && perItem.every((item) => item.votes > 0),
+      reviewers: Array.from(new Set(votes.map((vote) => String(vote.reviewer_id)))).map((reviewerId) => ({
+        reviewer_id: reviewerId,
+        reviewer: String(votes.find((vote) => vote.reviewer_id === reviewerId)?.reviewer ?? ''),
+        votes: votes.filter((vote) => vote.reviewer_id === reviewerId).length,
+      })),
+      reviewer_count: new Set(votes.map((vote) => vote.reviewer_id)).size,
+      counts,
+      candidate_wins: candidateWins,
+      base_wins: baseWins,
+      ties: counts.tie,
+      both_bad: counts.both_bad,
+      skipped: counts.skip,
+      scored,
+      candidate_win_rate: scored ? Number((candidateWins / scored).toFixed(4)) : null,
+      base_win_rate: scored ? Number((baseWins / scored).toFixed(4)) : null,
+      tie_rate: scored ? Number((counts.tie / scored).toFixed(4)) : null,
+      preference_score: preference !== null ? Number(preference.toFixed(4)) : null,
+      conclusion,
+      per_item: perItem,
+      by_reviewer: [],
+    };
+  }
+
+  /* 角色相似度 */
+
+  async characterSimilarity(
+    characterId: string,
+    body: CharacterSimilarityRequestBody = {},
+  ): Promise<CharacterSimilarityOut> {
+    await delay(80);
+    const target = this.libraryCharacters.find((item) => item.id === characterId);
+    if (!target) this.fail(404, 'not_found', `找不到角色卡 ${characterId}`);
+    const candidates = this.libraryCharacters.filter((item) => item.id !== characterId);
+    const comparisons = candidates.slice(0, 5).map((candidate, index) => ({
+      candidate: {
+        id: candidate.id,
+        name: candidate.name,
+        role: candidate.role,
+        status: candidate.status,
+        series_id: candidate.series_id,
+        reference_image_count: candidate.reference_images.length,
+      },
+      score: index === 0 ? 0.91 : 0.35,
+      suggestion: index === 0 ? 'advisory_same_character_suspected' : 'distinct',
+      within_threshold: index === 0,
+      advisory: true,
+      components: { text: index === 0 ? 0.9 : 0.3 },
+    }));
+    comparisons.sort((a, b) => b.score - a.score);
+    return {
+      character_id: target.id,
+      name: target.name,
+      mode: body.mode ?? 'auto',
+      backend: 'local',
+      provider: 'tela',
+      model: 'local_feature_hash',
+      model_version: 'v1',
+      semantic: false,
+      reliability: 'low',
+      advisory: true,
+      thresholds: { duplicate: 0.8, related: 0.65 },
+      duplicate_threshold: 0.8,
+      related_threshold: 0.65,
+      compared_count: comparisons.length,
+      truncated: false,
+      comparisons,
+      best_match: comparisons[0] ?? null,
+      suggestions: comparisons
+        .filter((item) => item.suggestion !== 'distinct')
+        .map((item) => ({
+          character_id: item.candidate.id,
+          name: item.candidate.name,
+          score: item.score,
+          suggestion: item.suggestion,
+        })),
+      reference_images_considered: target.reference_images.length,
+      missing_reference_images: [],
+      computed_at: MOCK_TS,
+      notes: [
+        'no external similarity backend configured; using local deterministic text/image feature similarity',
+      ],
+    };
+  }
+
+  /* artifact／render 刪除（admin） */
+
+  async deleteArtifact(
+    artifactId: string,
+    options: ArtifactDeleteOptions = {},
+  ): Promise<ArtifactDeleteResultOut> {
+    await delay(60);
+    const already = this.deletedArtifacts.has(artifactId);
+    this.deletedArtifacts.add(artifactId);
+    return {
+      id: artifactId,
+      episode_id: 'EP07',
+      kind: 'srt',
+      deleted: true,
+      already_deleted: already,
+      soft_deleted: true,
+      deleted_at: MOCK_TS,
+      deleted_by: 'mock-admin',
+      file_deleted: !already,
+      file_deleted_reason: already ? 'already_deleted' : null,
+      reclaimed_bytes: already ? 0 : 512,
+      cascaded: options.cascade ? [{ id: 'art_mock_child' }] : [],
+      forced: Boolean(options.force),
+      references_at_force: [],
+      event: 'delivery.artifact.deleted',
+    };
+  }
+
+  async deleteRender(
+    renderId: string,
+    options: RenderDeleteOptions = {},
+  ): Promise<RenderDeleteResultOut> {
+    await delay(60);
+    const already = this.deletedRenders.has(renderId);
+    this.deletedRenders.add(renderId);
+    return {
+      id: renderId,
+      deleted: true,
+      already_deleted: already,
+      soft_deleted: true,
+      series_id: 'ollie',
+      file_deleted: !already,
+      reclaimed_bytes: already ? 0 : 1024,
+      files_deleted: already ? [] : [{ path: `clips/${renderId}.mp4`, reclaimed_bytes: 1024 }],
+      references: [],
+      forced: Boolean(options.force || options.cascade),
+      warnings: options.force ? ['forced deletion left references in place'] : [],
+      event: 'render.deleted',
+    };
   }
 }
 

@@ -26,7 +26,7 @@ import type {
   SystemPrincipalOut,
 } from '../lib/backendTypes';
 import { formatBytes, formatEpochSeconds, formatTimestamp, prettyJson } from '../lib/format';
-import { useLiveResource, type LiveResource } from '../lib/useLive';
+import { useAction, useLiveResource, type LiveResource } from '../lib/useLive';
 
 export interface LiveOperationsState {
   enabled: boolean;
@@ -554,6 +554,78 @@ export function LiveGpuMetricsPanel({ ops }: { ops: LiveOperationsState }) {
 export function LiveGpuLeasesPanel({ ops }: { ops: LiveOperationsState }) {
   const { leases } = ops;
   const data = leases.data;
+  const principal = ops.principal.data;
+  const action = useAction();
+  const [notice, setNotice] = useState<string | null>(null);
+  const [showAcquire, setShowAcquire] = useState(false);
+  const [jobType, setJobType] = useState('render');
+  const [target, setTarget] = useState('EP07-01');
+  const [vramMb, setVramMb] = useState('14336');
+  const [mode, setMode] = useState<'shared' | 'exclusive'>('shared');
+  const [preemptible, setPreemptible] = useState(true);
+  const [ttlSec, setTtlSec] = useState('60');
+  const [confirmReleaseId, setConfirmReleaseId] = useState<string | null>(null);
+
+  const scopes = principal?.scopes ?? [];
+  const canWrite = Boolean(principal && (principal.admin || scopes.includes('produce') || scopes.includes('train')));
+  const canExclusive = Boolean(principal && (principal.admin || scopes.includes('train')));
+
+  const acquire = async () => {
+    if (!jobType.trim() || !target.trim()) {
+      setNotice('job_type 與 target 為必填');
+      return;
+    }
+    const vram = Number(vramMb);
+    const ttl = Number(ttlSec);
+    if (!Number.isFinite(vram) || vram <= 0) {
+      setNotice('vram_mb 需為正整數');
+      return;
+    }
+    if (!Number.isFinite(ttl) || ttl < 1 || ttl > 3600) {
+      setNotice('ttl_sec 需在 1–3600 之間');
+      return;
+    }
+    const result = await action.run(() =>
+      api.acquireGpuLease({
+        job_type: jobType.trim(),
+        target: target.trim(),
+        vram_mb: Math.floor(vram),
+        mode,
+        preemptible,
+        ttl_sec: Math.floor(ttl),
+      }),
+    );
+    if (result) {
+      setNotice(
+        `已申請 GPU 租約 ${result.id}（${result.job_type}／${result.target}，${result.vram_mb} MB ${result.mode}，ttl ${result.ttl_sec ?? ttl}s）`,
+      );
+      setShowAcquire(false);
+      leases.reload();
+    }
+  };
+
+  const release = async (lease: GpuLeaseOut) => {
+    if (!lease.id) return;
+    const result = await action.run(() => api.releaseGpuLease(lease.id as string));
+    if (result) {
+      setNotice(
+        `已釋放 GPU 租約 ${result.id}（released=${String(result.released)}；already_released=${String(result.already_released)}；was_active=${String(result.was_active)}）`,
+      );
+      setConfirmReleaseId(null);
+      leases.reload();
+    }
+  };
+
+  const releasable = (lease: GpuLeaseOut): boolean =>
+    Boolean(
+      principal &&
+        lease.id &&
+        lease.id.startsWith('gl_') &&
+        lease.origin === 'http' &&
+        lease.state !== 'released' &&
+        (ops.isAdmin || lease.owner === principal.agent),
+    );
+
   const columns: Column<GpuLeaseOut>[] = [
     {
       key: 'lease',
@@ -564,6 +636,16 @@ export function LiveGpuLeasesPanel({ ops }: { ops: LiveOperationsState }) {
           <div className="cell-sub">
             {lease.job_type ?? '—'} · {lease.target ?? '—'}
           </div>
+        </div>
+      ),
+    },
+    {
+      key: 'owner',
+      header: 'origin / owner',
+      render: (lease) => (
+        <div className="cell-sub mono small">
+          <div>{lease.origin ?? '—'}</div>
+          <div>{lease.owner ?? '—'}</div>
         </div>
       ),
     },
@@ -610,19 +692,132 @@ export function LiveGpuLeasesPanel({ ops }: { ops: LiveOperationsState }) {
         </span>
       ),
     },
+    {
+      key: 'op',
+      header: '',
+      align: 'right',
+      render: (lease) => {
+        if (lease.state === 'released') return <span className="muted small">已釋放</span>;
+        if (!releasable(lease)) {
+          return (
+            <span className="cell-sub small" title="僅 HTTP 建立（gl_...）的租約 owner 或 admin 可釋放">
+              {lease.origin === 'http' ? '非 owner／admin' : '不可由此釋放'}
+            </span>
+          );
+        }
+        if (confirmReleaseId === lease.id) {
+          return (
+            <div className="inline-btns">
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                disabled={action.pending}
+                onClick={() => void release(lease)}
+              >
+                確認釋放
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => setConfirmReleaseId(null)}>
+                取消
+              </button>
+            </div>
+          );
+        }
+        return (
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={action.pending}
+            onClick={() => setConfirmReleaseId(lease.id ?? null)}
+          >
+            釋放
+          </button>
+        );
+      },
+    },
   ];
   return (
     <Panel
-      title="GPU 租約（GET /gpu/leases；唯讀）"
-      subtitle="gpu_lease 表列表／狀態（active／expired／released）、vram_mb、mode、preemptible、租約到期與 heartbeat；lease_token 只回 presence。即時 GPU 利用率／顯存請看上方 GET /system/gpu。"
+      title="GPU 租約管理（GET/POST/DELETE /gpu/leases）"
+      subtitle="gpu_lease 列表／狀態（active／expired／released）、vram_mb、mode、preemptible、origin／owner、租約到期與 heartbeat；lease_token 只回 presence。申請需 produce／train／admin scope（exclusive／training 需 train／admin）；釋放僅 HTTP 建立（gl_...）租約的 owner 或 admin。"
       padded={false}
       actions={
-        <button type="button" className="btn btn-sm" onClick={leases.reload} disabled={leases.loading}>
-          {leases.loading ? '載入中…' : '重新整理'}
-        </button>
+        <>
+          <button type="button" className="btn btn-sm" onClick={leases.reload} disabled={leases.loading}>
+            {leases.loading ? '載入中…' : '重新整理'}
+          </button>
+          {canWrite && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => setShowAcquire((value) => !value)}
+            >
+              {showAcquire ? '收合表單' : '＋ 申請租約'}
+            </button>
+          )}
+        </>
       }
     >
       {loadingOrError(leases, leases.reload, '讀取 GPU 租約失敗', '讀取 GPU 租約中…')}
+      {action.error && <ErrorBlock error={action.error} title="GPU 租約操作失敗" />}
+      {notice && <InfoNote tone="info">{notice}</InfoNote>}
+      {!canWrite && ops.principal.data && (
+        <InfoNote tone="info">
+          目前 token 無 produce／train／admin scope：隱藏申請租約表單；釋放按鈕僅對 HTTP 租約（gl_...）的 owner 或 admin 顯示（後端仍會回 403 兜底）。
+        </InfoNote>
+      )}
+      {showAcquire && canWrite && (
+        <div className="live-form-inline">
+          <div className="cell-strong">申請 GPU 租約（POST /gpu/leases；produce／train／admin）</div>
+          <div className="live-form-grid">
+            <label className="live-form-field">
+              <span>job_type（必填）</span>
+              <input className="input" value={jobType} onChange={(event) => setJobType(event.target.value)} placeholder="render / training" />
+            </label>
+            <label className="live-form-field">
+              <span>target（必填）</span>
+              <input className="input" value={target} onChange={(event) => setTarget(event.target.value)} placeholder="EP07-01" />
+            </label>
+            <label className="live-form-field">
+              <span>vram_mb（必填）</span>
+              <input className="input mono" value={vramMb} onChange={(event) => setVramMb(event.target.value)} />
+            </label>
+            <label className="live-form-field">
+              <span>mode</span>
+              <select
+                className="input"
+                value={mode}
+                onChange={(event) => setMode(event.target.value as 'shared' | 'exclusive')}
+              >
+                <option value="shared">shared</option>
+                <option value="exclusive" disabled={!canExclusive}>
+                  exclusive{canExclusive ? '' : '（需 train／admin）'}
+                </option>
+              </select>
+            </label>
+            <label className="live-form-field">
+              <span>ttl_sec（1–3600）</span>
+              <input className="input mono" value={ttlSec} onChange={(event) => setTtlSec(event.target.value)} />
+            </label>
+            <label className="inline-tags">
+              <input
+                type="checkbox"
+                checked={preemptible}
+                onChange={(event) => setPreemptible(event.target.checked)}
+              />
+              <span className="small">preemptible</span>
+            </label>
+          </div>
+          <ActionRow>
+            <button type="button" className="btn btn-primary" disabled={action.pending} onClick={() => void acquire()}>
+              {action.pending ? '申請中…' : '申請 GPU 租約（POST /gpu/leases）'}
+            </button>
+            <button type="button" className="btn" onClick={() => setShowAcquire(false)}>
+              取消
+            </button>
+            <span className="cell-sub">exclusive／training 租約需要 train 或 admin scope；lease_token 永不回傳。</span>
+          </ActionRow>
+        </div>
+      )}
       {!data && !leases.loading && !leases.error && <InfoNote tone="warn">GPU 租約 unknown。</InfoNote>}
       {data && (
         <>
@@ -641,7 +836,7 @@ export function LiveGpuLeasesPanel({ ops }: { ops: LiveOperationsState }) {
             <Table columns={columns} rows={data.leases} rowKey={(lease, index) => lease.id ?? `lease-${index}`} dense />
           )}
           <div className="panel-foot-note">
-            後端只讀 gpu_lease 表（table 不存在時回空列表）；申請／釋放端點為 POST /gpu/leases（produce／train／admin scope）與 DELETE /gpu/leases/&#123;lease_id&#125;（回傳公開 lease id，永不回 lease_token）；本面板維持唯讀列表。
+            DELETE /gpu/leases/&#123;lease_id&#125; 只允許 HTTP 建立（origin=http、id=gl_...）的租約 owner 或 admin；bridge／training／legacy 租約由其生命週期管理，後端回 403 gpu_lease_not_releasable。lease_token 只回 presence。
           </div>
         </>
       )}
@@ -803,7 +998,7 @@ export function LiveOperationsPanel() {
           </span>
         </ActionRow>
         <InfoNote tone="info">
-          磁碟／baseline／備份／GPU 指標與租約列表為唯讀摘要；C: 掃描與備份觸發按鈕、GET /system/ops/runs 回執列表僅對本機 admin token 顯示（非 admin 隱藏並說明）。GPU 租約申請／釋放與每日報表已提供 HTTP 端點（POST／DELETE /gpu/leases、GET／POST /system/reports/daily）。總覽與設定頁不顯示 mock 掃描結果或假裝的磁碟／GPU 數字。
+          磁碟／baseline／備份／GPU 指標與租約列表為唯讀摘要；C: 掃描與備份觸發按鈕、GET /system/ops/runs 回執列表僅對本機 admin token 顯示（非 admin 隱藏並說明）。GPU 租約申請／釋放（POST／DELETE /gpu/leases，owner／admin 才能釋放）已接在租約面板；Webhook 訂閱管理與每日報表（GET／POST /system/reports/daily）在設定頁分頁。總覽與設定頁不顯示 mock 掃描結果或假裝的磁碟／GPU 數字。
         </InfoNote>
       </Panel>
     </>

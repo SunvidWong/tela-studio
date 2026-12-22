@@ -36,8 +36,9 @@ import type { PageProps } from '../../lib/nav';
 import { useEpisodeOptions } from '../../lib/useEpisodes';
 import { useAction, useLiveResource } from '../../lib/useLive';
 import { NoticeBar, useNotice } from '../../lib/useNotice';
+import { BlindReviewPanel } from './BlindReviewPanel';
 
-type TabId = 'datasets' | 'jobs' | 'skills';
+type TabId = 'datasets' | 'jobs' | 'skills' | 'blind';
 
 const DATASET_KINDS: DatasetKind[] = ['style', 'character', 'concept', 'first_frame', 'video'];
 const SOURCE_TYPES: DatasetItemSourceType[] = ['render', 'ff', 'character', 'asset'];
@@ -872,6 +873,7 @@ export function LiveTrainingSkillPage({ onNavigate }: PageProps) {
           { id: 'datasets', label: '資料集與 manifest', count: datasets.length },
           { id: 'jobs', label: '訓練 job／checkpoint／eval', count: jobsRes.data?.length ?? 0 },
           { id: 'skills', label: 'Skill 版本與 promote', count: skillsRes.data?.length ?? 0 },
+          { id: 'blind', label: 'A/B 盲審' },
         ]}
         active={tab}
         onChange={(id) => setTab(id as TabId)}
@@ -1811,13 +1813,15 @@ export function LiveTrainingSkillPage({ onNavigate }: PageProps) {
         </>
       )}
 
+      {tab === 'blind' && <BlindReviewPanel />}
+
       <Panel title="已知限制與後端待接" subtitle="下列能力仍是 fake adapter 或後端未提供端點；UI 明確標示。">
         <div className="stack">
           <BackendPendingNote>
             真實 trainer（miles-diffusion／ai-toolkit／musubi／Unsloth）與 GPU 配置：目前由 fake-trainer 模擬完成（result.simulated=true、placeholder checkpoint），env_lock 為 fake 版本；不會真的訓練或佔用 GPU。
           </BackendPendingNote>
           <BackendPendingNote>
-            自動標註＋人工修訂（caption 編輯）與資料集 item 編輯／刪除端點未提供；目前只能新增 item 與建立不可變快照。A/B 人工盲審流程只有 eval.ab_blind_review 旗標，沒有獨立盲審提交端點。
+            自動標註＋人工修訂（caption 編輯）與資料集 item 編輯／刪除端點未提供；目前只能新增 item 與建立不可變快照。A/B 人工盲審已由「A/B 盲審」分頁接上 `/training/blind-reviews*`（organizer 用 train／admin；reviewer 需僅有 review scope 的 token；secret mapping 只留 server）。
           </BackendPendingNote>
           <BackendPendingNote>
             Skill 編輯（PATCH）與 tela 升版後回歸標記未提供；compatible_engine_versions 只作為 model card 欄位顯示。實際 tela quantize 烘焙列 fake baker placeholder。

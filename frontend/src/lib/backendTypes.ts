@@ -2632,6 +2632,9 @@ export interface GpuLeaseOut {
   vram_mb: number | null;
   mode: string | null;
   preemptible: boolean;
+  origin?: string | null;
+  owner?: string | null;
+  ttl_sec?: number | null;
   state: string | null;
   expired: boolean;
   lease_expires_at: number | string | null;
@@ -2730,4 +2733,421 @@ export interface GpuMetricsOut {
   reason: string | null;
   detail: string | null;
   checked_at: string;
+}
+
+/* ── Webhook 訂閱管理（admin，限本機） ───────────────────── */
+
+export interface WebhookSubscriptionOut {
+  id: string;
+  name: string;
+  url: string;
+  host: string | null;
+  events: string[];
+  description: string | null;
+  enabled: boolean;
+  signed: boolean;
+  secret_present: boolean;
+  secret_masked: string | null;
+  created_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  last_delivery_at: string | null;
+  last_status: string | null;
+  last_status_code: number | null;
+  last_error: string | null;
+  /** Only present in create / rotate_secret responses (returned once). */
+  secret?: string;
+  secret_returned_once?: boolean;
+}
+
+export interface WebhookLegacySummaryOut {
+  configured: boolean;
+  events: string[];
+  signed: boolean;
+  host: string | null;
+  allow_online: boolean;
+  allowed_hosts: string[];
+}
+
+export interface WebhookSubscriptionListOut {
+  count: number;
+  items: WebhookSubscriptionOut[];
+  legacy: WebhookLegacySummaryOut;
+  checked_at: string;
+}
+
+export interface WebhookSubscriptionCreateBody {
+  name: string;
+  url: string;
+  events: string[];
+  description?: string | null;
+  enabled?: boolean;
+}
+
+export interface WebhookSubscriptionUpdateBody {
+  name?: string;
+  url?: string;
+  events?: string[];
+  description?: string | null;
+  enabled?: boolean;
+  rotate_secret?: boolean;
+}
+
+export interface WebhookDeliveryOut {
+  id: string;
+  subscription_id: string;
+  event: string;
+  payload_id: string | null;
+  status: string;
+  delivered: boolean;
+  status_code: number | null;
+  attempts: number | null;
+  duration_ms: number | null;
+  error: string | null;
+  trigger: string | null;
+  receipt: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface WebhookDeliveryListOut {
+  subscription_id: string;
+  count: number;
+  items: WebhookDeliveryOut[];
+}
+
+export interface WebhookTestResultOut {
+  webhook_id: string;
+  event: string;
+  webhook: Record<string, unknown>;
+  delivery_id: string | null;
+  subscription: WebhookSubscriptionOut | null;
+}
+
+export interface WebhookDeleteResultOut {
+  deleted: boolean;
+  id: string;
+}
+
+/* ── 每日營運報表 ────────────────────────────────────────── */
+
+export interface DailyReportSnapshotOut {
+  captured_at: string;
+  is_current_day: boolean;
+  note?: string;
+  preserved?: boolean;
+  preserved_from_generated_at?: string;
+  preserved_fields?: string[];
+}
+
+export interface DailyReportOut {
+  schema: string;
+  id: string;
+  day: string;
+  generated_at: string;
+  trigger: string;
+  generated_by: string | null;
+  timezone: string;
+  window: { start: string; end: string };
+  revision: number;
+  stored: boolean;
+  cached: boolean;
+  snapshot: DailyReportSnapshotOut;
+  redaction?: Record<string, unknown>;
+  renders: Record<string, unknown>;
+  jobs: Record<string, unknown>;
+  qa: Record<string, unknown>;
+  deliveries: Record<string, unknown>;
+  failures: Record<string, unknown>;
+  disk: Record<string, unknown>;
+  gpu: Record<string, unknown>;
+  gpu_leases: Record<string, unknown>;
+  backups: Record<string, unknown>;
+  webhook: Record<string, unknown> | null;
+}
+
+export interface DailyReportGenerateBody {
+  day?: string | null;
+  push?: boolean;
+}
+
+/* ── GPU 租約申請／釋放 ─────────────────────────────────── */
+
+export interface GpuLeaseCreateBody {
+  job_type: string;
+  target: string;
+  vram_mb: number;
+  mode?: 'shared' | 'exclusive';
+  preemptible?: boolean;
+  ttl_sec?: number;
+}
+
+export interface GpuLeaseReleaseResultOut extends GpuLeaseOut {
+  released?: boolean;
+  already_released?: boolean;
+  was_active?: boolean;
+}
+
+/* ── A/B 盲審 session ───────────────────────────────────── */
+
+export type BlindReviewVoteChoice = 'a' | 'b' | 'tie' | 'both_bad' | 'skip';
+
+export interface BlindReviewPairIn {
+  id?: string | null;
+  prompt?: string;
+  base_image: string;
+  candidate_image: string;
+}
+
+export interface BlindReviewCreateBody {
+  title?: string;
+  job_id?: string | null;
+  skill_id?: string | null;
+  series_id?: string | null;
+  pairs: BlindReviewPairIn[];
+}
+
+export interface BlindReviewItemOut {
+  id: string;
+  pair_id: string;
+  position: number;
+  prompt: string;
+  base_image: string;
+  candidate_image: string;
+  base_sha256: string;
+  candidate_sha256: string;
+  a_is_candidate: boolean;
+}
+
+export interface BlindReviewVoteOut {
+  item_id: string;
+  reviewer_id: string;
+  reviewer: string | null;
+  vote: BlindReviewVoteChoice | string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface BlindReviewSessionOut {
+  id: string;
+  title: string;
+  job_id: string | null;
+  skill_id: string | null;
+  series_id: string | null;
+  status: string;
+  item_count: number;
+  created_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  closed_by: string | null;
+  closed_at: string | null;
+  salt_present: boolean;
+  items: BlindReviewItemOut[];
+  votes: BlindReviewVoteOut[];
+  reviewer_count: number;
+  warning: string;
+}
+
+export interface BlindReviewProgressOut {
+  total: number;
+  answered: number;
+  remaining: number;
+}
+
+export interface BlindReviewNextOut {
+  session_id: string;
+  title: string;
+  done: boolean;
+  item: {
+    id: string;
+    number: number;
+    prompt: string;
+    a_url: string;
+    b_url: string;
+  } | null;
+  progress: BlindReviewProgressOut;
+}
+
+export interface BlindReviewVoteIn {
+  item_id: string;
+  vote: BlindReviewVoteChoice;
+}
+
+export interface BlindReviewVoteResultOut {
+  session_id: string;
+  item_id: string;
+  vote: BlindReviewVoteChoice;
+  recorded: boolean;
+  updated: boolean;
+  progress: BlindReviewProgressOut;
+}
+
+export interface BlindReviewCloseOut {
+  session_id: string;
+  closed: boolean;
+  already_closed: boolean;
+  status: string;
+  closed_at: string | null;
+}
+
+export interface BlindReviewAggregateItemOut {
+  item_id: string;
+  pair_id: string;
+  a_is_candidate: boolean;
+  votes: number;
+  counts: Record<BlindReviewVoteChoice, number>;
+  candidate_wins: number;
+  base_wins: number;
+  ties: number;
+  both_bad: number;
+  skipped: number;
+}
+
+export interface BlindReviewAggregateReviewerOut {
+  reviewer_id: string;
+  reviewer: string | null;
+  votes: number;
+  candidate_wins?: number;
+  base_wins?: number;
+  ties?: number;
+  both_bad?: number;
+  skipped?: number;
+}
+
+export interface BlindReviewAggregateOut {
+  session_id: string;
+  title: string;
+  status: string;
+  mapping_source: string;
+  items_total: number;
+  items_voted: number;
+  votes_received: number;
+  votes_total: number;
+  unblinded_votes: Array<{
+    item_id: string;
+    reviewer_id: string;
+    reviewer: string | null;
+    vote: string;
+    reason: string;
+  }>;
+  unblinded_count: number;
+  unblinded_excluded: boolean;
+  include_unblinded: boolean;
+  total: number;
+  voted: number;
+  decided: number;
+  completed: boolean;
+  reviewers: BlindReviewAggregateReviewerOut[];
+  reviewer_count: number;
+  counts: Record<BlindReviewVoteChoice, number>;
+  candidate_wins: number;
+  base_wins: number;
+  ties: number;
+  both_bad: number;
+  skipped: number;
+  scored: number;
+  candidate_win_rate: number | null;
+  base_win_rate: number | null;
+  tie_rate: number | null;
+  preference_score: number | null;
+  conclusion: string;
+  per_item: BlindReviewAggregateItemOut[];
+  by_reviewer: BlindReviewAggregateReviewerOut[];
+}
+
+/* ── 角色相似度（POST /library/characters/{id}/similarity） ── */
+
+export interface CharacterSimilarityRequestBody {
+  candidate_ids?: string[] | null;
+  threshold?: number | null;
+  mode?: 'auto' | 'hybrid' | 'text' | 'image';
+  include_details?: boolean;
+}
+
+export interface CharacterSimilarityComparisonOut {
+  candidate: {
+    id: string;
+    name: string;
+    role: string | null;
+    status: string;
+    series_id: string | null;
+    reference_image_count: number;
+  };
+  score: number;
+  suggestion: string;
+  within_threshold: boolean;
+  advisory: boolean;
+  components?: Record<string, unknown>;
+  details?: Record<string, unknown>;
+}
+
+export interface CharacterSimilarityOut {
+  character_id: string;
+  name: string;
+  mode: string;
+  backend: string;
+  provider: string;
+  model: string;
+  model_version: string;
+  semantic: boolean;
+  reliability: 'low' | 'high' | string;
+  advisory: boolean;
+  thresholds: { duplicate: number; related: number };
+  duplicate_threshold: number;
+  related_threshold: number;
+  compared_count: number;
+  truncated: boolean;
+  comparisons: CharacterSimilarityComparisonOut[];
+  best_match: CharacterSimilarityComparisonOut | null;
+  suggestions: Array<{ character_id: string; name: string; score: number; suggestion: string }>;
+  reference_images_considered: number;
+  missing_reference_images: string[];
+  computed_at: string;
+  notes?: string[];
+}
+
+/* ── artifact／render 刪除（admin；guard 409 帶 references） ── */
+
+export interface ArtifactDeleteOptions {
+  cascade?: boolean;
+  force?: boolean;
+}
+
+export interface ArtifactDeleteResultOut {
+  id: string;
+  episode_id: string;
+  kind: string;
+  deleted: boolean;
+  already_deleted: boolean;
+  soft_deleted: boolean;
+  deleted_at: string | null;
+  deleted_by?: string | null;
+  file_deleted: boolean;
+  file_deleted_reason?: string | null;
+  reclaimed_bytes: number;
+  cascaded: Array<Record<string, unknown>>;
+  forced?: boolean;
+  references_at_force?: Array<Record<string, unknown>>;
+  warning?: string;
+  event: string;
+}
+
+export interface RenderDeleteOptions {
+  cascade?: boolean;
+  force?: boolean;
+}
+
+export interface RenderDeleteResultOut {
+  id: string;
+  deleted: boolean;
+  already_deleted: boolean;
+  soft_deleted: boolean;
+  series_id: string | null;
+  file_deleted: boolean;
+  reclaimed_bytes: number;
+  files_deleted: Array<Record<string, unknown>>;
+  references: Array<Record<string, unknown>>;
+  forced: boolean;
+  warnings?: string[];
+  override_alias?: string;
+  event: string;
 }
