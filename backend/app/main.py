@@ -109,6 +109,14 @@ def create_app(settings: Settings | None = None):
             logger.exception("ops run recovery failed")
         generation = app.state.generation
         generation.init()
+        try:
+            # Provider discovery performs blocking HTTP probes (Ollama / online
+            # endpoints); keep it off the event loop so startup/requests are not
+            # blocked by unreachable hosts.
+            await asyncio.to_thread(generation.providers.auto_register)
+        except Exception:
+            # Provider discovery is best-effort: never break app startup.
+            logger.exception("provider auto-registration failed")
         if generation.worker_enabled:
             generation.start_worker()
         retention_days = _env_int(

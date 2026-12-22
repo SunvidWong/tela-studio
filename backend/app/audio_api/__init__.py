@@ -47,6 +47,7 @@ from .errors import (
     AdapterCancelled,
     AdapterEgressBlocked,
     AdapterError,
+    AdapterInputTooLarge,
     AdapterNotConfigured,
     AdapterOutputTooLarge,
     AdapterTimeout,
@@ -68,6 +69,16 @@ from .http_adapters import (
 )
 from .migrations import apply as apply_audio_migrations
 from .router import router
+from .translation import (
+    FakeTranslator,
+    ProviderTranslator,
+    TranslationProvider,
+    TranslationRequest,
+    TranslationResult,
+    UnconfiguredTranslator,
+    build_translation_adapter,
+    resolve_translation_mode,
+)
 
 
 def include_audio_router(app):
@@ -93,6 +104,7 @@ __all__ = [
     "AdapterCancelled",
     "AdapterEgressBlocked",
     "AdapterError",
+    "AdapterInputTooLarge",
     "AdapterNotConfigured",
     "AdapterOutputTooLarge",
     "AdapterTimeout",
@@ -106,6 +118,7 @@ __all__ = [
     "FakeLLMShortener",
     "FakeMusicProvider",
     "FakeTTSProvider",
+    "FakeTranslator",
     "FakeVoiceCloner",
     "FakeVoiceDesigner",
     "HttpAdapterConfig",
@@ -116,11 +129,17 @@ __all__ = [
     "MusicProvider",
     "MusicRequest",
     "MusicResult",
+    "ProviderTranslator",
     "TTSProvider",
     "TTSRequest",
     "TTSResult",
+    "TranslationProvider",
+    "TranslationRequest",
+    "TranslationResult",
+    "UnconfiguredTranslator",
     "apply_audio_migrations",
     "build_audio_adapters",
+    "build_translation_adapter",
     "can_deliver",
     "default_command_runner",
     "evaluate_consent",
@@ -132,6 +151,7 @@ __all__ = [
     "referenced_voice_ids",
     "require_consent",
     "resolve_audio_modes",
+    "resolve_translation_mode",
     "router",
     "verify_assets_for_delivery",
 ]

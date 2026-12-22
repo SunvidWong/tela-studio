@@ -47,7 +47,7 @@ from ..providers.base import (
     Usage,
 )
 from ..providers.ledger import Budget
-from ..providers.ollama import OllamaProvider
+from ..providers.ollama import OllamaProvider, read_ollama_env
 from ..providers.openai_compatible import OpenAICompatibleProvider
 from ..providers.routing import SeriesPolicy, Target, TaskRoute
 from ..providers.secrets import SecretRef
@@ -1146,11 +1146,19 @@ class LazyVlmRunner:
             if base_url.startswith("127.0.0.1:") or base_url.startswith("localhost:"):
                 base_url = "http://" + base_url
             try:
+                ollama_env = read_ollama_env(
+                    "TELA_VLM", fallback_prefix="TELA_OLLAMA", timeout=60.0
+                )
                 return OllamaProvider(
                     [model],
                     base_url=base_url,
                     vision_models=[model],
                     keep_alive=os.getenv("TELA_VLM_KEEP_ALIVE", "5m"),
+                    think=ollama_env["think"],
+                    options=ollama_env["options"],
+                    timeout=ollama_env["timeout"],
+                    retries=ollama_env["retries"],
+                    retry_backoff=ollama_env["retry_backoff"],
                 )
             except ProviderError:
                 return None

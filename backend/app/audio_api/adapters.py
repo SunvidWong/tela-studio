@@ -12,10 +12,13 @@ import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from ..providers.base import ProviderError, Usage
 from ..providers.ledger import Budget, Price, ProviderCallLedger
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .translation import TranslationProvider
 
 
 @dataclass(frozen=True)
@@ -500,5 +503,6 @@ class AudioAdapters:
     llm_shorten: Callable[[str, float], Any] | None = None
     voice_designer: VoiceDesigner = field(default_factory=FakeVoiceDesigner)
     voice_cloner: VoiceCloner = field(default_factory=FakeVoiceCloner)
+    translator: TranslationProvider | None = None
     ledger: ProviderCallLedger | None = None
     budget: Budget = field(default_factory=Budget)

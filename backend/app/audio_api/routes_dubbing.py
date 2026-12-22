@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -25,11 +27,12 @@ from ..audio.dubbing import (
     fit_dubbing_line,
 )
 from ..audio.timeline import TimelineError, sentence_windows
-from ..core import events
+from ..core import events, idempotency
 from ..core.auth import Principal, require
+from ..core.config import adapter_flag
 from ..core.errors import Error
 from ..providers.base import Usage
-from .adapters import TTSRequest
+from .adapters import FakeTTSProvider, TTSRequest
 from .audio_probe import extension_for_format
 from .common import (
     OptionalKey,
@@ -44,11 +47,27 @@ from .common import (
     safe_component,
 )
 from .consent import require_consent
-from .errors import AdapterError
+from .errors import (
+    AdapterBadOutput,
+    AdapterEgressBlocked,
+    AdapterError,
+    AdapterInputTooLarge,
+    AdapterNotConfigured,
+)
+from .lipsync import lipsync_error_details
 from .serializers import serialize_dubbing_job
+from .translation import (
+    MAX_TRANSLATION_CHARS,
+    MAX_TRANSLATION_LINES,
+    TranslationRequest,
+    count_translation_batches,
+    translation_limits,
+    translator_is_local,
+)
 from .usage import content_hash, record_provider_call, run_provider_call
 
 router = APIRouter(dependencies=[Depends(ensure_ready)])
+logger = logging.getLogger("tela.audio.dubbing")
 
 Reader = Annotated[Principal, Depends(require("read"))]
 Producer = Annotated[Principal, Depends(require("produce"))]
@@ -88,6 +107,16 @@ class DubbingBaseRequest(BaseModel):
             pattern=r"^[A-Za-z][A-Za-z0-9_-]*$",
         ),
     ]
+    source_language: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True,
+            min_length=2,
+            max_length=20,
+            pattern=r"^[A-Za-z][A-Za-z0-9_-]*$",
+        ),
+    ] | None = None
+    translate: bool = False
     voice_map: dict[
         Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)],
         Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)],
@@ -117,6 +146,44 @@ class CancelRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_version: int | None = Field(default=None, ge=1)
     reason: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = None
+
+
+class TranslateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    texts: list[
+        Annotated[
+            str,
+            StringConstraints(
+                strip_whitespace=True,
+                min_length=1,
+                max_length=MAX_TRANSLATION_CHARS,
+            ),
+        ]
+    ] = Field(min_length=1, max_length=MAX_TRANSLATION_LINES)
+    target_language: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True,
+            min_length=2,
+            max_length=20,
+            pattern=r"^[A-Za-z][A-Za-z0-9_-]*$",
+        ),
+    ]
+    source_language: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True,
+            min_length=2,
+            max_length=20,
+            pattern=r"^[A-Za-z][A-Za-z0-9_-]*$",
+        ),
+    ] | None = None
+    context: Annotated[
+        str, StringConstraints(strip_whitespace=True, max_length=2000)
+    ] | None = None
+    series_id: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
+    ] | None = None
 
 
 def _storyboard_beats(db, episode_id: str) -> list[Any]:
@@ -156,8 +223,148 @@ def _fail_job(db, job_id: str, episode_id: str, series_id: str | None, error: st
     return serialize_dubbing_job(db, row), 201
 
 
-def _job_action(request: Request, db, user: Principal, episode_id: str, body: DubbingBaseRequest):
-    episode = get_episode(db, episode_id, user)
+def _usage_doc(usage: Usage) -> dict[str, int]:
+    return {
+        "input_tokens": int(usage.input_tokens),
+        "output_tokens": int(usage.output_tokens),
+        "seconds": int(usage.seconds),
+        "calls": int(usage.calls),
+    }
+
+
+def _translation_requires_local(request: Request) -> bool:
+    """Global env or persisted ``dialogue.translate`` route local_only policy."""
+
+    settings = getattr(request.app.state, "settings", None)
+    try:
+        if adapter_flag(settings, "TELA_TRANSLATION_LOCAL_ONLY", False):
+            return True
+    except Exception:
+        pass
+    generation = getattr(request.app.state, "generation", None)
+    providers = getattr(generation, "providers", None)
+    if providers is None:
+        return False
+    try:
+        route = providers.get_route("dialogue.translate")
+    except Exception:
+        return False
+    return bool(route.get("local_only")) if isinstance(route, dict) else False
+
+
+def _tts_is_placeholder(tts: Any) -> bool:
+    if isinstance(tts, FakeTTSProvider):
+        return True
+    provider_id = str(getattr(tts, "provider_id", "") or "").lower()
+    return provider_id.startswith(("fake", "mock", "placeholder"))
+
+
+def _translate_texts(
+    request: Request,
+    adapters: Any,
+    *,
+    episode_id: str | None,
+    series_id: str | None,
+    texts: list[str],
+    source_language: str | None,
+    target_language: str,
+    context: str | None = None,
+    require_local: bool | None = None,
+):
+    translator = getattr(adapters, "translator", None)
+    if translator is None:
+        raise AdapterNotConfigured(
+            detail=(
+                "translation adapter not configured (set "
+                "TELA_TRANSLATION_ADAPTER_MODE=ollama|openai-compatible or inject "
+                "AudioAdapters.translator)"
+            ),
+        )
+    settings = getattr(request.app.state, "settings", None)
+    limits = translation_limits(settings)
+    total_chars = sum(len(text) for text in texts)
+    if total_chars > limits["max_chars"]:
+        raise AdapterInputTooLarge(
+            detail=(
+                f"translation input too large: {total_chars} chars "
+                f"> {limits['max_chars']}"
+            ),
+        )
+    estimated_batches = count_translation_batches(
+        texts,
+        batch_max_lines=limits["batch_max_lines"],
+        batch_max_chars=limits["batch_max_chars"],
+    )
+    if estimated_batches > limits["max_batches"]:
+        raise AdapterInputTooLarge(
+            detail=(
+                f"translation input needs {estimated_batches} batches "
+                f"> {limits['max_batches']}"
+            ),
+        )
+    if require_local is None:
+        require_local = _translation_requires_local(request)
+    if require_local and not translator_is_local(translator):
+        raise AdapterEgressBlocked(
+            detail="translation provider is remote but local-only policy is active"
+        )
+    provider = getattr(translator, "provider_id", "translator")
+    model = getattr(translator, "model", "translator")
+    payload = TranslationRequest(
+        tuple(texts),
+        target_language=target_language,
+        source_language=source_language,
+        context=context,
+    )
+    hash_value = content_hash(
+        {
+            "texts": list(texts),
+            "target_language": target_language,
+            "source_language": source_language,
+            "context": context,
+        }
+    )
+    chars = sum(len(text) for text in texts)
+    estimate = Usage(
+        input_tokens=max(1, chars // 4),
+        output_tokens=max(1, chars // 4),
+        calls=1,
+    )
+    result = run_provider_call(
+        adapters,
+        task="dialogue.translate",
+        episode_id=episode_id,
+        series_id=series_id,
+        provider=provider,
+        model=model,
+        estimate_usage=estimate,
+        data_types=("text",),
+        content_hash_value=hash_value,
+        call=lambda: translator.translate(payload),
+    )
+    translations = getattr(result, "translations", None)
+    if translations is None or len(translations) != len(texts):
+        raise AdapterBadOutput(detail="translation result line count mismatch")
+    meta = dict(getattr(result, "metadata", {}) or {})
+    doc = {
+        "provider": result.provider,
+        "model": result.model,
+        "model_snapshot": result.model_snapshot,
+        "request_id": result.request_id,
+        "source_language": source_language,
+        "target_language": target_language,
+        "usage": _usage_doc(result.usage),
+        "cost_microcredits": result.cost_microcredits,
+        "line_count": len(texts),
+        "placeholder": bool(meta.get("placeholder")),
+        "adapter_mode": meta.get("adapter_mode"),
+        "batches": meta.get("batches"),
+    }
+    return result, doc, hash_value
+
+
+def _resolve_dubbing_inputs(db, user: Principal, episode_id: str, body: DubbingBaseRequest) -> dict[str, Any]:
+    episode = dict(get_episode(db, episode_id, user))
     series_id = episode["series_id"]
     fps = float(episode["fps"] or 24)
     frame_count = int(episode["frame_count"] or 294)
@@ -224,6 +431,84 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
                 "unmapped_speaker", 422, line_index=window.index, speaker=speaker
             )
         assignments.append((window, speaker, body.voice_map[speaker]))
+    return {
+        "episode": episode,
+        "series_id": series_id,
+        "fps": fps,
+        "frame_count": frame_count,
+        "hard_limit": hard_limit,
+        "beats": beats,
+        "source": source,
+        "windows": windows,
+        "voices": voices,
+        "assignments": assignments,
+    }
+
+
+def _ensure_translation_matches_tts(adapters: Any, translation_doc: dict[str, Any]) -> None:
+    """Reject placeholder mock translations when TTS is a real adapter."""
+
+    if not bool(translation_doc.get("placeholder")):
+        return
+    if _tts_is_placeholder(getattr(adapters, "tts", None)):
+        return
+    raise Error(
+        "translation_adapter_not_configured",
+        503,
+        detail=(
+            "mock/placeholder translator cannot be combined with a real TTS "
+            "adapter; set TELA_TRANSLATION_ADAPTER_MODE=ollama|openai-compatible "
+            "or inject a real translator"
+        ),
+    )
+
+
+def _translate_dubbing(
+    request: Request,
+    db,
+    user: Principal,
+    episode_id: str,
+    body: DubbingBaseRequest,
+):
+    prepared = _resolve_dubbing_inputs(db, user, episode_id, body)
+    adapters = request.app.state.audio_adapters
+    windows = prepared["windows"]
+    result, doc, hash_value = _translate_texts(
+        request,
+        adapters,
+        episode_id=episode_id,
+        series_id=prepared["series_id"],
+        texts=[window.text for window in windows],
+        source_language=body.source_language,
+        target_language=body.target_language,
+    )
+    _ensure_translation_matches_tts(adapters, doc)
+    translated_by_index = {
+        window.index: str(translated)[:2000]
+        for window, translated in zip(windows, result.translations, strict=False)
+    }
+    return result, doc, hash_value, translated_by_index
+
+
+def _job_action(
+    request: Request,
+    db,
+    user: Principal,
+    episode_id: str,
+    body: DubbingBaseRequest,
+    *,
+    translation_ctx=None,
+    translation_error: str | None = None,
+):
+    prepared = _resolve_dubbing_inputs(db, user, episode_id, body)
+    episode = prepared["episode"]
+    series_id = prepared["series_id"]
+    fps = prepared["fps"]
+    frame_count = prepared["frame_count"]
+    hard_limit = prepared["hard_limit"]
+    source = prepared["source"]
+    windows = prepared["windows"]
+    assignments = prepared["assignments"]
 
     adapters = request.app.state.audio_adapters
     tts = adapters.tts
@@ -283,6 +568,47 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
         series_id,
     )
 
+    translate = bool(getattr(body, "translate", False))
+    translated_by_index: dict[int, str] = {}
+    translation_doc: dict[str, Any] | None = None
+    if translate:
+        if translation_error:
+            return _fail_job(db, job_id, episode_id, series_id, translation_error)
+        if translation_ctx is None:
+            raise Error("translation_failed", 500, detail="translation result missing")
+        tr_result, translation_doc, translation_hash, translated_by_index = translation_ctx
+        _ensure_translation_matches_tts(adapters, translation_doc)
+        record_provider_call(
+            db,
+            task="dialogue.translate",
+            provider=tr_result.provider,
+            model=tr_result.model,
+            model_snapshot=tr_result.model_snapshot,
+            request_id=tr_result.request_id,
+            series_id=series_id,
+            episode_id=episode_id,
+            content_hash_value=translation_hash,
+            data_types=("text",),
+            usage=tr_result.usage,
+            cost_microcredits=tr_result.cost_microcredits,
+        )
+        events.append(
+            db,
+            "dubbing.translated",
+            job_id,
+            {
+                "job_id": job_id,
+                "episode_id": episode_id,
+                "line_count": len(windows),
+                "source_language": body.source_language,
+                "target_language": body.target_language,
+                "provider": tr_result.provider,
+                "model": tr_result.model,
+                "placeholder": bool(translation_doc.get("placeholder")),
+            },
+            series_id,
+        )
+
     root = request.app.state.settings.data_root
     audio_dir = (
         root
@@ -295,18 +621,21 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
     line_files: dict[int, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
     for window, speaker, voice_id in assignments:
+        source_text = window.text
+        working_text = translated_by_index.get(window.index, source_text)
         estimate = Usage(seconds=max(1, math.ceil(window.duration_sec)), calls=1)
-        h = content_hash(
-            {
-                "job_id": job_id,
-                "index": window.index,
-                "text": window.text,
-                "voice_id": voice_id,
-                "language": body.target_language,
-            }
-        )
+        hash_payload = {
+            "job_id": job_id,
+            "index": window.index,
+            "text": working_text,
+            "voice_id": voice_id,
+            "language": body.target_language,
+        }
+        if translate:
+            hash_payload["source_text"] = source_text
+        h = content_hash(hash_payload)
         adapter_request = TTSRequest(
-            text=window.text,
+            text=working_text,
             voice_id=voice_id,
             language=body.target_language,
             index=window.index,
@@ -330,7 +659,7 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
             if not math.isfinite(duration) or duration <= 0:
                 raise ValueError("invalid TTS duration")
             fit = fit_dubbing_line(
-                window.text,
+                working_text,
                 window.duration_sec,
                 duration,
                 adapters.llm_shorten,
@@ -394,6 +723,7 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
                 "provider": tts_result.provider,
                 "model": tts_result.model,
                 "episode_id": episode_id,
+                **({"translated": True} if translate else {}),
             },
             series_id,
         )
@@ -407,46 +737,48 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
             status_value = FitStatus.NEEDS_HUMAN.value
             requires_human = True
             notes = (notes + "; safety: overflow over hard limit, human review").strip("; ")
-        results.append(
-            {
-                "index": window.index,
-                "beat_index": window.beat_index,
-                "line_index": window.line_index,
-                "speaker": speaker,
-                "voice_id": voice_id,
-                "text": window.text,
-                "final_text": fit.final_text,
-                "start_frame": window.start_frame,
-                "end_frame": window.end_frame,
-                "start_sec": window.start_sec,
-                "end_sec": window.end_sec,
-                "window_sec": window.duration_sec,
-                "tts_duration_sec": fit.tts_duration_sec,
-                "final_duration_sec": fit.final_duration_sec,
-                "status": status_value,
-                "requires_human": requires_human,
-                "used_stretch": fit.used_stretch,
-                "used_stretch_ratio": fit.used_stretch_ratio,
-                "stretch_speed_factor": fit.stretch_speed_factor,
-                "used_llm": fit.used_llm,
-                "requires_resynthesis": fit.requires_resynthesis,
-                "never_exceeds_clip": never_exceeds,
-                "hard_limit_sec": hard_limit,
-                "overflow_sec": fit.overflow_sec,
-                "llm_target_duration_sec": fit.llm_target_duration_sec,
-                "notes": notes,
-                "audio": line_info,
-                "tts": {
-                    "provider": tts_result.provider,
-                    "model": tts_result.model,
-                    "model_snapshot": tts_result.model_snapshot,
-                    "request_id": tts_result.request_id,
-                    "adapter_mode": tts_metadata.get("adapter_mode"),
-                    "words": tts_metadata.get("words"),
-                    "cues": tts_metadata.get("cues"),
-                },
-            }
-        )
+        result_item = {
+            "index": window.index,
+            "beat_index": window.beat_index,
+            "line_index": window.line_index,
+            "speaker": speaker,
+            "voice_id": voice_id,
+            "text": working_text,
+            "final_text": fit.final_text,
+            "start_frame": window.start_frame,
+            "end_frame": window.end_frame,
+            "start_sec": window.start_sec,
+            "end_sec": window.end_sec,
+            "window_sec": window.duration_sec,
+            "tts_duration_sec": fit.tts_duration_sec,
+            "final_duration_sec": fit.final_duration_sec,
+            "status": status_value,
+            "requires_human": requires_human,
+            "used_stretch": fit.used_stretch,
+            "used_stretch_ratio": fit.used_stretch_ratio,
+            "stretch_speed_factor": fit.stretch_speed_factor,
+            "used_llm": fit.used_llm,
+            "requires_resynthesis": fit.requires_resynthesis,
+            "never_exceeds_clip": never_exceeds,
+            "hard_limit_sec": hard_limit,
+            "overflow_sec": fit.overflow_sec,
+            "llm_target_duration_sec": fit.llm_target_duration_sec,
+            "notes": notes,
+            "audio": line_info,
+            "tts": {
+                "provider": tts_result.provider,
+                "model": tts_result.model,
+                "model_snapshot": tts_result.model_snapshot,
+                "request_id": tts_result.request_id,
+                "adapter_mode": tts_metadata.get("adapter_mode"),
+                "words": tts_metadata.get("words"),
+                "cues": tts_metadata.get("cues"),
+            },
+        }
+        if translate:
+            result_item["source_text"] = source_text
+            result_item["translated"] = True
+        results.append(result_item)
 
     status_counts: dict[str, int] = {}
     for item in results:
@@ -470,6 +802,10 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
         "fps": fps,
         "frame_count": frame_count,
     }
+    if translation_doc is not None:
+        metrics["translated"] = True
+        metrics["translation_line_count"] = len(results)
+        metrics["translation"] = translation_doc
     sidecar_path = audio_dir / f"{safe_component(job_id, 'job_id')}.json"
     stems: list[dict[str, Any]] = []
     for item in results:
@@ -530,6 +866,9 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
             else "real TTS audio written to line stems; sidecar metadata only for the dubbing mix"
         ),
     }
+    if translation_doc is not None:
+        output_meta["translated"] = True
+        output_meta["translation"] = translation_doc
     sidecar_bytes = dumps(output_meta).encode("utf8")
     atomic_write_bytes(root, sidecar_path, sidecar_bytes)
     sha256 = hashlib.sha256(sidecar_bytes).hexdigest()
@@ -554,6 +893,9 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
             results[0]["tts"]["adapter_mode"] if results and results[0]["tts"]["adapter_mode"] else None
         ),
     }
+    if translation_doc is not None:
+        metadata["translated"] = True
+        metadata["translation"] = translation_doc
     db.execute(
         "INSERT INTO audio_asset(id,type,version,path,voice_id,license_status,status,"
         "series_id,episode_id,shot_id,provider,model,model_snapshot,source_request_id,"
@@ -613,6 +955,7 @@ def _job_action(request: Request, db, user: Principal, episode_id: str, body: Du
             "needs_human_count": needs_human_count,
             "lip_sync": bool(body.lip_sync),
             "license_status": "unverified",
+            **({"translated": True} if translate else {}),
         },
         series_id,
     )
@@ -630,12 +973,52 @@ def _create_job(
 ):
     payload = body.model_dump(mode="json") | {"episode_id": episode_id}
     content = ["POST", path, payload]
+    translation_ctx = None
+    translation_error: str | None = None
+    if bool(getattr(body, "translate", False)):
+        # Replays must not pay for a second translation call.
+        with request.app.state.db.connect() as read_db:
+            replay = idempotency.lookup(read_db, user.id, key, content)
+        if replay is not None:
+            replay_payload, replay_status = replay
+            return JSONResponse(replay_payload, status_code=replay_status)
+        # Translation runs outside the write transaction (no long DB lock while
+        # an LLM call is in flight); the job write transaction only persists the
+        # already-translated result.
+        with request.app.state.db.connect() as read_db:
+            try:
+                translation_ctx = _translate_dubbing(
+                    request, read_db, user, episode_id, body
+                )
+            except Error:
+                raise
+            except AdapterError as exc:
+                if exc.fatal:
+                    raise Error(
+                        exc.code,
+                        exc.status,
+                        detail=exc.detail[:300],
+                    ) from exc
+                translation_error = (
+                    f"translation_failed: {exc.code}: {exc.detail}"[:500]
+                )
+            except Exception as exc:
+                logger.exception("dubbing translation failed")
+                translation_error = f"translation_failed: {type(exc).__name__}"
     return run_write(
         request,
         user,
         key,
         content,
-        lambda db: _job_action(request, db, user, episode_id, body),
+        lambda db: _job_action(
+            request,
+            db,
+            user,
+            episode_id,
+            body,
+            translation_ctx=translation_ctx,
+            translation_error=translation_error,
+        ),
     )
 
 
@@ -729,8 +1112,77 @@ def lipsync_stub(
     raise Error(
         "lipsync_planned",
         501,
-        planned=True,
-        milestone="P1",
-        route="POST /api/v1/audio/lipsync",
-        detail="lip sync (TBDub) is planned for P1 and is not implemented",
+        **lipsync_error_details(),
     )
+
+
+@router.post("/audio/translate")
+def translate_dialogue(
+    request: Request,
+    user: Producer,
+    body: TranslateRequest,
+):
+    """Translate dialogue / subtitle lines (provider or mock translator)."""
+
+    adapters = request.app.state.audio_adapters
+    if body.series_id:
+        with request.app.state.db.connect() as db:
+            row = db.execute(
+                "SELECT id FROM series WHERE id=?", (body.series_id,)
+            ).fetchone()
+        if row is None:
+            raise Error("not_found", 404, resource="series", id=body.series_id)
+        user.check(body.series_id)
+    try:
+        result, doc, hash_value = _translate_texts(
+            request,
+            adapters,
+            episode_id=None,
+            series_id=body.series_id,
+            texts=list(body.texts),
+            source_language=body.source_language,
+            target_language=body.target_language,
+            context=body.context,
+        )
+    except AdapterError as exc:
+        raise Error(exc.code, exc.status, detail=exc.detail[:300]) from exc
+    except Exception as exc:
+        logger.exception("translation request failed")
+        raise Error("translation_failed", 502, detail=type(exc).__name__) from exc
+    with request.app.state.db.write() as db:
+        record_provider_call(
+            db,
+            task="dialogue.translate",
+            provider=result.provider,
+            model=result.model,
+            model_snapshot=result.model_snapshot,
+            request_id=result.request_id,
+            series_id=body.series_id,
+            episode_id=None,
+            content_hash_value=hash_value,
+            data_types=("text",),
+            usage=result.usage,
+            cost_microcredits=result.cost_microcredits,
+        )
+    return {
+        "schema": "tela.audio.translation.v1",
+        "series_id": body.series_id,
+        "source_language": body.source_language,
+        "target_language": body.target_language,
+        "count": len(result.translations),
+        "translations": [
+            {"index": index, "source_text": source, "text": text}
+            for index, (source, text) in enumerate(
+                zip(body.texts, result.translations, strict=True)
+            )
+        ],
+        "provider": result.provider,
+        "model": result.model,
+        "model_snapshot": result.model_snapshot,
+        "request_id": result.request_id,
+        "usage": doc["usage"],
+        "cost_microcredits": doc["cost_microcredits"],
+        "placeholder": doc["placeholder"],
+        "adapter_mode": doc["adapter_mode"],
+        "batches": doc.get("batches"),
+    }
