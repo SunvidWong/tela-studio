@@ -16,7 +16,6 @@ auto-registration, VLM runner and translation adapters share the same parsing.
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import math
 import os
@@ -25,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from ._http import HttpProvider
+from ._http import HttpProvider, is_loopback_host
 from .base import ModelNotAllowed, ProviderError, Usage
 
 _OPTION_ENV_KEYS: tuple[tuple[str, str], ...] = (
@@ -97,21 +96,6 @@ def normalize_ollama_base_url(raw: Any) -> str:
     if host in ("0.0.0.0", "::", "*"):
         url = url.copy_with(host="127.0.0.1")
     return str(url).rstrip("/")
-
-
-def is_loopback_host(host: Any) -> bool:
-    """True for loopback (and unspecified) hosts; never for LAN/public hosts."""
-
-    text = str(host or "").strip("[]").lower()
-    if not text:
-        return False
-    if text == "localhost" or text.endswith(".localhost"):
-        return True
-    try:
-        address = ipaddress.ip_address(text)
-    except ValueError:
-        return False
-    return bool(address.is_loopback or address.is_unspecified)
 
 
 def normalize_ollama_think(value: Any) -> bool | None:

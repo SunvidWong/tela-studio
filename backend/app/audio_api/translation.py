@@ -43,7 +43,12 @@ from ..providers.ollama import (
 )
 from ..providers.openai_compatible import OpenAICompatibleProvider
 from ..providers.secrets import SecretRef
-from ..providers.strata import build_strata_provider, read_strata_env
+from ..providers.strata import (
+    StrataProvider,
+    build_strata_provider,
+    probe_strata_models,
+    read_strata_env,
+)
 from .errors import (
     AdapterBadOutput,
     AdapterEgressBlocked,
@@ -510,6 +515,9 @@ class ProviderTranslator:
                 kwargs["think"] = self.think
             if self.options is not None:
                 kwargs["options"] = self.options
+        elif isinstance(self.provider, StrataProvider):
+            if self.think is not None:
+                kwargs["think"] = self.think
         try:
             return self.provider.chat(
                 messages,
@@ -902,13 +910,26 @@ def build_translation_adapter(
     if mode == "strata":
         try:
             strata_config = read_strata_env()
-            model = adapter_setting(settings, "TELA_TRANSLATION_MODEL") or (
-                strata_config["models"][0] if strata_config["models"] else None
-            )
+            model = adapter_setting(settings, "TELA_TRANSLATION_MODEL")
+            if not model and strata_config["models"]:
+                model = strata_config["models"][0]
+            if not model:
+                try:
+                    discovered = probe_strata_models(
+                        strata_config["base_url"],
+                        strata_config["api_key"],
+                        transport=transport,
+                        timeout=strata_config["probe_timeout"],
+                    )
+                except ProviderError as exc:
+                    return UnconfiguredTranslator(
+                        f"invalid translation Strata config: {exc}"
+                    )
+                model = discovered[0]["id"] if discovered else None
             if not model:
                 return UnconfiguredTranslator(
                     "translation model not configured (set TELA_TRANSLATION_MODEL "
-                    "or TELA_STRATA_MODELS)"
+                    "or TELA_STRATA_MODELS, or load a Strata model)"
                 )
             strata_timeout = _positive_timeout(
                 adapter_setting(settings, "TELA_TRANSLATION_TIMEOUT"),
@@ -917,8 +938,7 @@ def build_translation_adapter(
             provider = build_strata_provider(
                 models=[model],
                 vision_models=[],
-                provider_id=adapter_setting(settings, "TELA_TRANSLATION_PROVIDER")
-                or "strata",
+                provider_id="strata",
                 timeout=strata_timeout,
                 transport=transport,
                 config=strata_config,

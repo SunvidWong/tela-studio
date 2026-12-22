@@ -23,9 +23,10 @@ Configuration (all optional; when none is set the startup probe is a no-op):
   ``_VISION_MODELS`` / ``_TIMEOUT``) shorthand.
 * Strata — local Strata LLM (gpu-host): ``TELA_STRATA_BASE_URL`` (aliases
   ``TELA_STRATA_PROVIDER_URL`` / ``TELA_PROVIDER_STRATA_BASE_URL`` /
-  ``TELA_STRATA_URL``; default host-server local share
-  ``http://127.0.0.1:8080/v1``, or the newest
-  ``native-instances/*.json`` port when an instance dir/file is configured),
+  ``TELA_STRATA_URL``; default loopback host share
+  ``http://127.0.0.1:8080/v1``, non-loopback/LAN hosts require an explicit
+  URL, or the newest ``native-instances/*.json`` port when an instance
+  dir/file is configured),
   model ids discovered from ``/v1/models`` unless ``TELA_STRATA_MODELS`` is
   set; credential from
   ``TELA_STRATA_API_KEY`` / ``TELA_STRATA_API_KEY_FILE`` /
@@ -385,6 +386,7 @@ def _strata_plan(transport) -> list[tuple[dict[str, Any], ModelProvider | None]]
             timeout=config["timeout"],
             retries=config["retries"],
             retry_backoff=config["retry_backoff"],
+            think=config.get("think"),
             transport=transport,
         )
         entry = _entry(
@@ -398,6 +400,8 @@ def _strata_plan(transport) -> list[tuple[dict[str, Any], ModelProvider | None]]
             discovered_models=list(available),
             api_key_source=config["api_key"].describe(),
         )
+        if provider.url.scheme == "http" and not is_loopback_host(provider.url.host):
+            entry["warning"] = "plaintext HTTP to non-loopback Strata host"
         return [(entry, provider)]
     except ProviderError as exc:
         return [

@@ -18,6 +18,7 @@ from app.audio_api.translation import (
     build_translation_adapter,
 )
 from app.core.config import Settings
+from app.core.errors import Error
 from app.providers.base import ProviderError, ProviderNotConfigured, Usage
 from app.providers.routing import RouteResolver, SeriesPolicy, Target, TaskRoute
 from app.providers.secrets import SecretRef
@@ -30,6 +31,8 @@ from app.providers.strata import (
     read_strata_env,
     strata_configured,
 )
+from app.reviews import vlm_runner as vlm_runner_mod
+from app.reviews.models import VlmReviewRequest
 from app.reviews.vlm_runner import LazyVlmRunner
 
 MSG = [{"role": "user", "content": "你好"}]
@@ -114,9 +117,47 @@ def test_strata_provider_chat_vision_local_and_reasoning(tmp_path, monkeypatch):
     assert result.raw["thinking_chars"] == len("thinking briefly")
     payload = seen["payload"]
     assert payload["response_format"] == FMT
+    assert "chat_template_kwargs" not in payload
     assert payload["messages"][0]["content"][1]["image_url"]["url"].startswith(
         "data:image/png;base64,"
     )
+
+
+def test_strata_provider_think_option(tmp_path, monkeypatch):
+    monkeypatch.setenv("TELA_STRATA_TEST_KEY", "dummy-secret")
+    seen = []
+
+    def handle(req):
+        payload = json.loads(req.content)
+        seen.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "id": "rid",
+                "model": "m",
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            },
+        )
+
+    provider = StrataProvider(
+        ["m"],
+        api_key_ref=SecretRef("TELA_STRATA_TEST_KEY", tmp_path),
+        think=False,
+        transport=httpx.MockTransport(handle),
+    )
+    provider.chat(MSG, "m")
+    assert seen[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+    provider.chat(MSG, "m", think=True)
+    assert seen[-1]["chat_template_kwargs"] == {"enable_thinking": True}
+    with pytest.raises(ProviderError):
+        provider.chat(MSG, "m", options={"temperature": 0.1})
+    with pytest.raises(ProviderError):
+        StrataProvider(
+            ["m"],
+            api_key_ref=SecretRef("TELA_STRATA_TEST_KEY", tmp_path),
+            think="maybe",
+        )
 
 
 def test_strata_provider_host_classification_and_url_normalization():
@@ -158,6 +199,12 @@ def test_strata_key_ref_sources_rotation_and_redaction(tmp_path, monkeypatch):
     monkeypatch.delenv("TELA_STRATA_API_KEY")
     (tmp_path / "TELA_STRATA_API_KEY").write_text("secret-file-value\n", encoding="utf8")
     assert StrataKeyRef(secret_root=tmp_path).resolve() == "secret-file-value"
+
+    state_priority = tmp_path / "state-priority.json"
+    _write_json(state_priority, {"serving": {"apiKey": "state-ignored-key"}})
+    priority_ref = StrataKeyRef(secret_root=tmp_path, state_file=str(state_priority))
+    assert priority_ref.resolve() == "secret-file-value"
+    assert priority_ref.describe() == "secret:TELA_STRATA_API_KEY"
 
     plain = tmp_path / "key.txt"
     plain.write_text("plain-key\n", encoding="utf8")
@@ -246,9 +293,15 @@ def test_read_strata_env_base_url_instance_port_and_validation(tmp_path, monkeyp
     monkeypatch.setenv("TELA_STRATA_BASE_URL", "ftp://bad")
     with pytest.raises(ProviderError):
         read_strata_env()
+    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8080/v1")
+    monkeypatch.setenv("TELA_STRATA_THINK", "false")
+    assert read_strata_env()["think"] is False
+    monkeypatch.setenv("TELA_STRATA_THINK", "maybe")
+    with pytest.raises(ProviderError):
+        read_strata_env()
 
 
-def test_read_strata_env_defaults_to_lan_share_8080(monkeypatch):
+def test_read_strata_env_defaults_to_loopback_8080(monkeypatch):
     monkeypatch.setenv("TELA_STRATA_API_KEY", "default-url-key")
     cfg = read_strata_env()
     assert cfg["base_url"] == "http://127.0.0.1:8080/v1"
@@ -257,13 +310,13 @@ def test_read_strata_env_defaults_to_lan_share_8080(monkeypatch):
     assert read_strata_env()["base_url"] == "http://127.0.0.1:8080/v1"
 
 
-def test_auto_register_strata_default_lan_share_discovers_models(env, monkeypatch):
-    monkeypatch.setenv("TELA_STRATA_API_KEY", "lan-share-secret")
+def test_auto_register_strata_default_loopback_discovers_models(env, monkeypatch):
+    monkeypatch.setenv("TELA_STRATA_API_KEY", "loopback-share-secret")
     seen = []
 
     def handle(req):
         seen.append((req.url.host, req.url.port, req.url.path, req.headers.get("authorization")))
-        assert req.headers["authorization"] == "Bearer lan-share-secret"
+        assert req.headers["authorization"] == "Bearer loopback-share-secret"
         return httpx.Response(200, json=STRATA_MODELS_PAYLOAD)
 
     status = env.runtime.providers.auto_register(transport=httpx.MockTransport(handle))
@@ -275,16 +328,39 @@ def test_auto_register_strata_default_lan_share_discovers_models(env, monkeypatc
     assert entry["vision_models"] == [MODEL]
     assert entry["discovered_models"] == [MODEL, "text-only-model"]
     assert entry["api_key_source"] == "env:TELA_STRATA_API_KEY"
-    assert "lan-share-secret" not in json.dumps(status)
-    assert seen == [("127.0.0.1", 8080, "/v1/models", "Bearer lan-share-secret")]
+    assert "warning" not in entry
+    assert "loopback-share-secret" not in json.dumps(status)
+    # Only a key configured (no URL env) must never contact a LAN host.
+    assert seen == [("127.0.0.1", 8080, "/v1/models", "Bearer loopback-share-secret")]
     provider = env.runtime.providers.provider("strata")
     assert provider.local is True
     assert provider.url.host == "127.0.0.1" and provider.url.port == 8080
     listing = env.get("reader", "/providers")
-    assert "lan-share-secret" not in listing.text
+    assert "loopback-share-secret" not in listing.text
     providers = {p["id"]: p for p in listing.json()["providers"]}
     assert providers["strata"]["local"] is True
     assert providers["strata"]["models"] == [MODEL, "text-only-model"]
+
+
+def test_auto_register_strata_explicit_lan_marks_local_and_warns_plaintext(
+    env, monkeypatch
+):
+    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8080/v1")
+    monkeypatch.setenv("TELA_STRATA_API_KEY", "lan-key")
+
+    def handle(req):
+        assert req.url.host == "127.0.0.1" and req.url.port == 8080
+        return httpx.Response(200, json={"data": [{"id": MODEL}]})
+
+    status = env.runtime.providers.auto_register(
+        transport=httpx.MockTransport(handle)
+    )
+    entry = status["entries"][0]
+    assert entry["registered"] is True and entry["ok"] is True
+    assert entry["warning"] == "plaintext HTTP to non-loopback Strata host"
+    provider = env.runtime.providers.provider("strata")
+    assert provider.local is True
+    assert "lan-key" not in json.dumps(status)
 
 
 def test_probe_strata_models_errors_do_not_leak_secret(tmp_path, monkeypatch):
@@ -521,6 +597,7 @@ def test_translation_adapter_strata_mode_lan_is_local(tmp_path, monkeypatch):
     monkeypatch.setenv("TELA_TRANSLATION_ADAPTER_MODE", "strata")
     monkeypatch.setenv("TELA_TRANSLATION_MODEL", MODEL)
     monkeypatch.setenv("TELA_TRANSLATION_LOCAL_ONLY", "1")
+    monkeypatch.setenv("TELA_TRANSLATION_PROVIDER", "dashscope")
     monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8081/v1")
     monkeypatch.setenv("TELA_STRATA_STATE_FILE", str(state_file))
     seen = {}
@@ -577,22 +654,17 @@ def test_translation_adapter_strata_mode_model_fallback_and_public_egress(
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("TELA_TRANSLATION_ADAPTER_MODE", "strata")
-    monkeypatch.setenv("TELA_STRATA_MODELS", MODEL)
     monkeypatch.setenv("TELA_STRATA_API_KEY", "public-translate-key")
     monkeypatch.setenv("TELA_STRATA_BASE_URL", "https://strata.example/v1")
     monkeypatch.delenv("TELA_TRANSLATION_MODEL", raising=False)
-    adapter = build_translation_adapter(Settings(data_root=tmp_path))
-    assert isinstance(adapter, ProviderTranslator)
-    assert adapter.model == MODEL
-    assert adapter.endpoint_local is False
-    with pytest.raises(AdapterEgressBlocked):
-        adapter.translate(TranslationRequest(("Hello!",), target_language="zh"))
-
-    monkeypatch.setenv("TELA_TRANSLATION_ALLOW_ONLINE", "1")
-    seen = {}
+    monkeypatch.delenv("TELA_STRATA_MODELS", raising=False)
+    seen = []
 
     def handle(req):
-        seen["path"] = req.url.path
+        if req.url.path == "/v1/models":
+            seen.append(("models", req.url.path))
+            return httpx.Response(200, json={"data": [{"id": MODEL}]})
+        seen.append(("chat", req.url.path))
         return httpx.Response(
             200,
             json={
@@ -605,17 +677,95 @@ def test_translation_adapter_strata_mode_model_fallback_and_public_egress(
             },
         )
 
+    transport = httpx.MockTransport(handle)
+    adapter = build_translation_adapter(Settings(data_root=tmp_path), transport=transport)
+    assert isinstance(adapter, ProviderTranslator)
+    assert adapter.model == MODEL
+    assert adapter.endpoint_local is False
+    with pytest.raises(AdapterEgressBlocked):
+        adapter.translate(TranslationRequest(("Hello!",), target_language="zh"))
+    assert seen == [("models", "/v1/models")]
+
+    monkeypatch.setenv("TELA_TRANSLATION_ALLOW_ONLINE", "1")
+    seen.clear()
     allowed = build_translation_adapter(
         Settings(data_root=tmp_path), transport=httpx.MockTransport(handle)
     )
     result = allowed.translate(TranslationRequest(("Hello!",), target_language="zh"))
     assert result.translations == ("你好！",)
-    assert seen["path"] == "/v1/chat/completions"
+    assert seen == [("models", "/v1/models"), ("chat", "/v1/chat/completions")]
 
+    def failing(req):
+        raise httpx.ConnectError("refused")
+
+    missing = build_translation_adapter(
+        Settings(data_root=tmp_path), transport=httpx.MockTransport(failing)
+    )
+    assert isinstance(missing, UnconfiguredTranslator)
+
+
+def test_translation_adapter_strata_discovers_model_with_only_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("TELA_TRANSLATION_ADAPTER_MODE", "strata")
+    monkeypatch.setenv("TELA_STRATA_API_KEY", "only-key-secret")
+    monkeypatch.setenv("TELA_STRATA_THINK", "false")
     monkeypatch.delenv("TELA_TRANSLATION_MODEL", raising=False)
     monkeypatch.delenv("TELA_STRATA_MODELS", raising=False)
-    missing = build_translation_adapter(Settings(data_root=tmp_path))
-    assert isinstance(missing, UnconfiguredTranslator)
+    monkeypatch.delenv("TELA_STRATA_BASE_URL", raising=False)
+    seen = []
+
+    def handle(req):
+        assert req.headers["authorization"] == "Bearer only-key-secret"
+        if req.url.path == "/v1/models":
+            seen.append(("models", req.url.host, req.url.port))
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": MODEL, "owned_by": "strata"},
+                        {"id": "zz-text-only", "owned_by": "strata"},
+                    ]
+                },
+            )
+        assert req.url.path == "/v1/chat/completions"
+        payload = json.loads(req.content)
+        assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+        seen.append(("chat", payload["model"]))
+        return httpx.Response(
+            200,
+            json={
+                "id": "rid-dynamic",
+                "model": payload["model"],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"translations": ["你好，世界！"]}',
+                        }
+                    }
+                ],
+            },
+        )
+
+    adapter = build_translation_adapter(
+        Settings(data_root=tmp_path), transport=httpx.MockTransport(handle)
+    )
+    assert isinstance(adapter, ProviderTranslator)
+    assert adapter.model == MODEL
+    assert adapter.provider_id == "strata"
+    assert adapter.endpoint_local is True
+    result = adapter.translate(
+        TranslationRequest(("Hello, world!",), target_language="zh", source_language="en")
+    )
+    assert result.translations == ("你好，世界！",)
+    assert result.provider == "strata"
+    assert result.model == MODEL
+    # Only the loopback default URL is contacted when no URL env is set.
+    assert seen == [
+        ("models", "127.0.0.1", 8080),
+        ("chat", MODEL),
+    ]
+
 
 
 def test_vlm_runner_constructs_local_strata_provider(tmp_path, monkeypatch):
@@ -623,6 +773,13 @@ def test_vlm_runner_constructs_local_strata_provider(tmp_path, monkeypatch):
     _write_json(state_file, {"serving": {"apiKey": "vlm-secret"}})
     monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8081/v1")
     monkeypatch.setenv("TELA_STRATA_STATE_FILE", str(state_file))
+    monkeypatch.setattr(
+        vlm_runner_mod,
+        "probe_strata_models",
+        lambda base_url, key_ref, *, transport=None, timeout=3.0: [
+            {"id": MODEL, "vision": True}
+        ],
+    )
     runner = LazyVlmRunner(SimpleNamespace())
     provider = runner._construct_provider("strata", MODEL)
     assert isinstance(provider, StrataProvider)
@@ -644,3 +801,62 @@ def test_vlm_runner_constructs_local_strata_provider(tmp_path, monkeypatch):
     )
     assert len(resolved) == 1 and resolved[0][2] is provider
     assert provider.local is True
+
+
+def test_vlm_runner_rejects_text_only_strata_model(env, monkeypatch):
+    provider = StrataProvider(
+        [MODEL],
+        base_url="http://127.0.0.1:8080/v1",
+        api_key_ref=StrataKeyRef(api_key_env="TELA_TEST_STRATA_KEY"),
+        vision_models=[],
+    )
+    env.runtime.providers.register(provider)
+    monkeypatch.setenv("TELA_VLM_PROVIDER", "strata")
+    monkeypatch.setenv("TELA_VLM_MODEL", MODEL)
+    with pytest.raises(Error) as excinfo:
+        LazyVlmRunner(env.app.state)._build_runner(VlmReviewRequest())
+    assert excinfo.value.status == 503
+    assert excinfo.value.code == "provider_unavailable"
+    assert excinfo.value.details.get("reason") == "model_not_allowed"
+
+
+def test_vlm_runner_discovers_strata_model_from_registry(env, monkeypatch):
+    state_file = env.tmp_path / "state.json"
+    _write_json(state_file, {"serving": {"apiKey": "vlm-registry-secret"}})
+    monkeypatch.setenv("TELA_STRATA_STATE_FILE", str(state_file))
+    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8080/v1")
+    status = env.runtime.providers.auto_register(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json=STRATA_MODELS_PAYLOAD)
+        )
+    )
+    assert status["entries"][0]["registered"] is True
+    monkeypatch.setenv("TELA_VLM_PROVIDER", "strata")
+    monkeypatch.delenv("TELA_VLM_MODEL", raising=False)
+    runner = LazyVlmRunner(env.app.state)
+    assert runner._env_provider_model() == ("strata", MODEL)
+    assert runner.is_configured() is True
+
+
+def test_vlm_runner_discovers_strata_model_without_registry(monkeypatch):
+    monkeypatch.delenv("TELA_VLM_MODEL", raising=False)
+    monkeypatch.setenv("TELA_VLM_PROVIDER", "strata")
+    monkeypatch.setattr(
+        vlm_runner_mod,
+        "read_strata_env",
+        lambda: {
+            "base_url": "http://127.0.0.1:8080/v1",
+            "api_key": object(),
+            "probe_timeout": 3.0,
+        },
+    )
+    monkeypatch.setattr(
+        vlm_runner_mod,
+        "probe_strata_models",
+        lambda base_url, key_ref, *, transport=None, timeout=3.0: [
+            {"id": "text-only", "vision": False},
+            {"id": MODEL, "vision": True},
+        ],
+    )
+    runner = LazyVlmRunner(SimpleNamespace())
+    assert runner._env_provider_model() == ("strata", MODEL)

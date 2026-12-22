@@ -3,11 +3,12 @@
 Strata on gpu-host exposes an OpenAI-compatible inference API on several
 local listeners:
 
-* the Strata host server local-share API (``0.0.0.0:8080``, reachable as
-  ``http://127.0.0.1:8080/v1`` from LAN clients and
-  ``http://127.0.0.1:8080/v1`` on gpu-host; the loopback-only main API is
-  ``127.0.0.1:8081``) authenticated with ``serving.apiKey`` from
-  ``~/.strata/data/state.json``;
+* the Strata host server local-share API (``0.0.0.0:8080``, loopback default
+  ``http://127.0.0.1:8080/v1``; the loopback-only main API is
+  ``127.0.0.1:8081``; LAN clients must opt in explicitly with
+  ``TELA_STRATA_BASE_URL=http://<gpu-host-ip>:8080/v1`` because plaintext
+  HTTP sends the key/content over the LAN) authenticated with
+  ``serving.apiKey`` from ``~/.strata/data/state.json``;
 * the loaded engine directly (``127.0.0.1:8083`` in the current install)
   authenticated with ``api_key`` from the newest
   ``~/.strata/data/native-instances/*.json`` (the key rotates on model
@@ -23,8 +24,11 @@ Configuration (all optional; any one enables auto-registration at startup):
 
 * endpoint — ``TELA_STRATA_BASE_URL`` (aliases ``TELA_STRATA_PROVIDER_URL``,
   ``TELA_PROVIDER_STRATA_BASE_URL``, ``TELA_STRATA_URL``); defaults to
-  ``http://127.0.0.1:8083`` or the port of the newest instance file when
-  ``TELA_STRATA_INSTANCE_DIR`` / ``TELA_STRATA_INSTANCE_FILE`` is set;
+  loopback host share ``http://127.0.0.1:8080/v1``; non-loopback/LAN hosts
+  require an explicit URL (plaintext HTTP is not enabled by default), or use
+  ``http://127.0.0.1:8083`` to hit the engine directly, or the port of the
+  newest instance file when ``TELA_STRATA_INSTANCE_DIR`` /
+  ``TELA_STRATA_INSTANCE_FILE`` is set;
 * credential — resolved per request (so key rotation needs no restart), in
   order: ``TELA_STRATA_API_KEY`` env / ``secret_ref`` file under the Tela
   secrets root, ``TELA_STRATA_API_KEY_FILE`` (plain text or JSON instance /
@@ -34,12 +38,13 @@ Configuration (all optional; any one enables auto-registration at startup):
 * models — ``TELA_STRATA_MODELS`` allowlist, ``TELA_STRATA_VISION_MODELS``
   override (otherwise vision is detected from ``/v1/models`` metadata);
 * client — ``TELA_STRATA_PROBE_TIMEOUT`` (3s), ``TELA_STRATA_TIMEOUT``
-  (60s), ``TELA_STRATA_RETRIES`` (0), ``TELA_STRATA_RETRY_BACKOFF`` (0.5s).
+  (60s), ``TELA_STRATA_RETRIES`` (0), ``TELA_STRATA_RETRY_BACKOFF`` (0.5s),
+  ``TELA_STRATA_THINK`` (optional bool; sends
+  ``chat_template_kwargs.enable_thinking`` to disable/enable reasoning).
 """
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import math
 import os
@@ -49,7 +54,9 @@ from typing import Any
 
 import httpx
 
+from ._http import is_local_host
 from .base import ProviderError, ProviderNotConfigured
+from .ollama import parse_bool
 from .openai_compatible import OpenAICompatibleProvider
 from .secrets import SecretRef
 
@@ -72,6 +79,7 @@ STRATA_KEY_SOURCE_ENVS = (
     "TELA_STRATA_INSTANCE_FILE",
 )
 STRATA_MODEL_ENVS = ("TELA_STRATA_MODELS", "TELA_STRATA_VISION_MODELS")
+STRATA_THINK_ENV = "TELA_STRATA_THINK"
 SECRET_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 _MAX_CONFIG_FILE_BYTES = 1 << 20
 _MAX_DIR_FILES = 64
@@ -80,21 +88,7 @@ _MAX_DIR_FILES = 64
 def is_lan_or_loopback_host(host: Any) -> bool:
     """True for loopback, private LAN and link-local hosts; false for public."""
 
-    text = str(host or "").strip("[]").lower()
-    if not text:
-        return False
-    if text == "localhost" or text.endswith(".localhost") or text.endswith(".local"):
-        return True
-    try:
-        address = ipaddress.ip_address(text)
-    except ValueError:
-        return False
-    return bool(
-        address.is_loopback
-        or address.is_private
-        or address.is_link_local
-        or address.is_unspecified
-    )
+    return is_local_host(host)
 
 
 def normalize_strata_base_url(raw: Any) -> str:
@@ -266,8 +260,14 @@ class StrataKeyRef:
     def describe(self) -> str:
         """Return a non-secret description of the configured key source."""
 
-        if (os.getenv(self.api_key_env) or "").strip():
-            return f"env:{self.api_key_env}"
+        try:
+            self._secret.resolve()
+        except ProviderNotConfigured:
+            pass
+        else:
+            if (os.getenv(self.api_key_env) or "").strip():
+                return f"env:{self.api_key_env}"
+            return f"secret:{self.api_key_env}"
         if self.api_key_file:
             return "file:TELA_STRATA_API_KEY_FILE"
         if self.state_file:
@@ -377,6 +377,7 @@ def strata_configured() -> tuple[bool, str | None]:
         *STRATA_KEY_SOURCE_ENVS,
         "TELA_STRATA_API_KEY_ENV",
         *STRATA_MODEL_ENVS,
+        STRATA_THINK_ENV,
     ):
         if _env_value(name):
             return True, f"env:{name}"
@@ -420,6 +421,11 @@ def read_strata_env() -> dict[str, Any]:
         ),
         "probe_timeout": _bounded_float(
             "TELA_STRATA_PROBE_TIMEOUT", 3.0, minimum=0.1, maximum=30.0
+        ),
+        "think": (
+            parse_bool(os.getenv(STRATA_THINK_ENV), field=STRATA_THINK_ENV)
+            if (os.getenv(STRATA_THINK_ENV) or "").strip()
+            else None
         ),
     }
 
@@ -513,6 +519,7 @@ class StrataProvider(OpenAICompatibleProvider):
         timeout=60,
         retries=0,
         retry_backoff=0.5,
+        think=None,
         transport=None,
     ):
         url = normalize_strata_base_url(base_url)
@@ -528,6 +535,21 @@ class StrataProvider(OpenAICompatibleProvider):
             transport=transport,
         )
         self.local = is_lan_or_loopback_host(self.url.host)
+        self.think = (
+            parse_bool(think, field="strata think") if think is not None else None
+        )
+
+    def _apply_extra(self, payload, extra):
+        unknown = set(extra) - {"think"}
+        if unknown:
+            raise ProviderError(
+                "unsupported Strata chat option(s): " + ", ".join(sorted(unknown))
+            )
+        think = extra["think"] if "think" in extra else self.think
+        if think is not None:
+            think = parse_bool(think, field="strata think")
+            if think is not None:
+                payload["chat_template_kwargs"] = {"enable_thinking": think}
 
     def parse(self, data):
         text, usage, metadata = super().parse(data)
@@ -573,6 +595,7 @@ def build_strata_provider(
         timeout=cfg["timeout"] if timeout is None else timeout,
         retries=cfg["retries"],
         retry_backoff=cfg["retry_backoff"],
+        think=cfg.get("think"),
         transport=transport,
     )
 
@@ -583,6 +606,7 @@ __all__ = [
     "DEFAULT_STRATA_BASE_URL",
     "STRATA_KEY_SOURCE_ENVS",
     "STRATA_MODEL_ENVS",
+    "STRATA_THINK_ENV",
     "STRATA_URL_ENVS",
     "StrataKeyRef",
     "StrataProvider",
