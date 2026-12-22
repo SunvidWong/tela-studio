@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DependencyList } from 'react';
-import { api, subscribeToken, tokenSummary, type TokenSummary } from './api';
+import { ApiError, api, subscribeToken, tokenSummary, type TokenSummary } from './api';
 import type { SystemPrincipalOut } from './backendTypes';
 
 export interface LiveResource<T> {
@@ -113,6 +113,8 @@ export interface PrincipalState {
   loading: boolean;
   error: Error | null;
   isAdmin: boolean;
+  /** GET /system/principal 回 403（例如最小權限的 review／train／produce token 沒有 read scope）時為 true。 */
+  permissionUnknown: boolean;
   hasScope: (scope: string) => boolean;
 }
 
@@ -122,12 +124,19 @@ export function usePrincipal(enabled = true): PrincipalState {
   const principal = resource.data;
   const scopes = useMemo(() => new Set(principal?.scopes ?? []), [principal]);
   const isAdmin = Boolean(principal?.admin);
+  const permissionUnknown = Boolean(
+    !principal &&
+      !resource.loading &&
+      resource.error instanceof ApiError &&
+      resource.error.status === 403,
+  );
   return {
     resource,
     principal,
     loading: resource.loading,
     error: resource.error,
     isAdmin,
-    hasScope: (scope: string) => isAdmin || scopes.has(scope),
+    permissionUnknown,
+    hasScope: (scope: string) => permissionUnknown || isAdmin || scopes.has(scope),
   };
 }

@@ -60,6 +60,7 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
   const artifactDeleteAction = useAction();
   const principalState = usePrincipal();
   const isAdmin = principalState.isAdmin;
+  const canDeleteArtifact = principalState.hasScope('produce');
   const [lastOp, setLastOp] = useState<string | null>(null);
 
   useEffect(() => {
@@ -589,7 +590,7 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
           >
             URL
           </button>
-          {isAdmin &&
+          {canDeleteArtifact &&
             (confirmDeleteArtifactId === artifact.id ? (
               <>
                 <button
@@ -608,14 +609,16 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
                 >
                   cascade 刪除
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={artifactDeleteAction.pending}
-                  onClick={() => void deleteArtifact(artifact, { force: true })}
-                >
-                  force 刪除（admin）
-                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={artifactDeleteAction.pending}
+                    onClick={() => void deleteArtifact(artifact, { force: true })}
+                  >
+                    force 刪除（admin）
+                  </button>
+                )}
                 <button type="button" className="btn btn-sm" onClick={() => setConfirmDeleteArtifactId(null)}>
                   取消
                 </button>
@@ -1601,6 +1604,20 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
                     <ErrorBlock error={artifactDeleteAction.error} title="刪除 artifact 失敗" />
                   </div>
                 )}
+                {principalState.permissionUnknown && (
+                  <div className="panel-body">
+                    <InfoNote tone="warn">
+                      無法讀取 GET /system/principal（HTTP 403）：權限未知；刪除按鈕依「可能具備 produce／admin」顯示，實際由後端 scope 強制（force 仍僅 admin）。
+                    </InfoNote>
+                  </div>
+                )}
+                {!canDeleteArtifact && principalState.principal && (
+                  <div className="panel-body">
+                    <InfoNote tone="info">
+                      刪除（DELETE /artifacts/&#123;id&#125;）需要 produce 或 admin scope（cascade 同；force 僅 admin）；目前 token 未具備，按鈕隱藏（後端仍會 403 兜底）。
+                    </InfoNote>
+                  </div>
+                )}
                 {artifactsRes.error && (
                   <div className="panel-body">
                     <ErrorBlock error={artifactsRes.error} onRetry={artifactsRes.reload} title="讀取 artifacts 失敗" />
@@ -1641,7 +1658,7 @@ export function LiveTimelinePage({ onNavigate }: PageProps) {
                   )}
                 </div>
                 <div className="panel-foot-note">
-                  內容端點：GET /episodes/{'{ep}'}/artifacts/{'{artifact_id}'}/content（FileResponse；影片／音檔不回傳預覽文字，請以帶 token 的連結下載）。刪除（DELETE /artifacts/{'{id}'}）僅 admin 顯示；被 receipt／webhook outbox／review evidence／其他 active artifact／進行中工作參照時回 409 artifact_in_use（列出 references／active_jobs），admin 可用 cascade／force（active job 一律阻擋）。
+                  內容端點：GET /episodes/{'{ep}'}/artifacts/{'{artifact_id}'}/content（FileResponse；影片／音檔不回傳預覽文字，請以帶 token 的連結下載）。刪除（DELETE /artifacts/{'{id}'}）需 produce／admin（cascade 同；force 僅 admin）；被 receipt／webhook outbox／review evidence／其他 active artifact／進行中工作參照時回 409 artifact_in_use（列出 references／active_jobs），admin 可用 cascade／force（active job 一律阻擋）。
                 </div>
               </Panel>
 

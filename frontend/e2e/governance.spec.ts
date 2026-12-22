@@ -150,19 +150,32 @@ test.describe('治理與營運（Webhook／每日報表／GPU 租約）', () => 
     await reportPanel.getByLabel('day（YYYY-MM-DD，UTC；留空 today）').fill('2026-12-19');
     await reportPanel.getByRole('button', { name: '產生並推送報表（POST /system/reports:daily）' }).click();
     await expect(
-      page.getByText(/已產生每日報表 2026-12-19（revision 1，stored=true，trigger api）/),
+      page.getByText(/已產生每日報表 2026-12-19（revision 1，stored=true，trigger api）（未推送）/),
     ).toBeVisible();
     const generatedBody = page.locator('section.panel', { has: page.locator('h2.panel-title', { hasText: '報表 dr_20261219' }) });
     await expect(generatedBody).toContainText('stored=true');
     await expect(generatedBody).toContainText('revision 1');
+    await expect(generatedBody).not.toContainText('webhook receipt');
+    const generateNoPush = api.requests.find(
+      (r) => r.method === 'POST' && r.path === '/system/reports:daily',
+    );
+    expect(generateNoPush).toBeTruthy();
+    expect(generateNoPush!.body).toEqual({ day: '2026-12-19', push: false });
+
+    await reportPanel.getByRole('checkbox', { name: /push=true/ }).check();
+    await reportPanel.getByRole('button', { name: '產生並推送報表（POST /system/reports:daily）' }).click();
+    await expect(
+      page.getByText(/已產生每日報表 2026-12-19（revision 2，stored=true，trigger api），並已推送 report.daily webhook/),
+    ).toBeVisible();
+    await expect(generatedBody).toContainText('revision 2');
     await expect(generatedBody).toContainText('webhook receipt');
     await expect(generatedBody).toContainText('report.daily');
     await expect(generatedBody).toContainText('delivered=true');
-    const generate = api.requests.find(
+    const generatePush = api.requests.filter(
       (r) => r.method === 'POST' && r.path === '/system/reports:daily',
     );
-    expect(generate).toBeTruthy();
-    expect(generate!.body).toEqual({ day: '2026-12-19', push: true });
+    expect(generatePush).toHaveLength(2);
+    expect(generatePush[1].body).toEqual({ day: '2026-12-19', push: true });
 
     await reportPanel.getByRole('checkbox', { name: 'refresh=true（跳過快取）' }).check();
     await reportPanel.getByLabel('day（YYYY-MM-DD，UTC；留空 today）').fill('2026-12-19');

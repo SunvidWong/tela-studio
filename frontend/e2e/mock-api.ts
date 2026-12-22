@@ -1881,7 +1881,13 @@ export class MockTelaApi {
         return json({ status: 'ok' });
       case 'system': {
         if (seg[1] === 'host') return json({ system: 'Linux', machine: 'x86_64', python: '3.12.8' });
-        if (seg[1] === 'principal' && method === 'GET') return json(this.principal);
+        if (seg[1] === 'principal' && method === 'GET') {
+          const scopes = (this.principal.scopes as string[]) ?? [];
+          if (!this.principal.admin && !scopes.includes('read')) {
+            return apiError(403, 'forbidden', 'read or admin scope required');
+          }
+          return json(this.principal);
+        }
         if (seg[1] === 'disk' && method === 'GET') return json(this.disk);
         if (seg[1] === 'c-scan') return json(this.cscan);
         if (seg[1] === 'backups') return json(this.backups);
@@ -2551,7 +2557,16 @@ export class MockTelaApi {
       }
       case 'artifacts': {
         if (seg.length === 2 && method === 'DELETE') {
-          if (!this.principal.admin) return apiError(403, 'forbidden', 'admin scope required');
+          const scopes = (this.principal.scopes as string[]) ?? [];
+          if (!this.principal.admin && !scopes.includes('produce')) {
+            return apiError(403, 'forbidden', 'produce or admin scope required');
+          }
+          if (query.force === 'true' && !this.principal.admin) {
+            return apiError(403, 'forbidden', 'force_requires_admin', {
+              reason: 'force_requires_admin',
+              hint: 'artifact force delete requires an admin token',
+            });
+          }
           const artifactId = seg[1];
           const source = Object.values(this.artifacts)
             .flat()
@@ -4183,7 +4198,17 @@ export class MockTelaApi {
           return json(renderResponse('job_free_1', 'r_free_1', body.type ?? 'video', body.priority ?? 0, body.gpu?.mode ?? 'shared'), 202);
         }
         if (seg.length === 2 && method === 'DELETE') {
-          if (!this.principal.admin) return apiError(403, 'forbidden', 'admin scope required');
+          const scopes = (this.principal.scopes as string[]) ?? [];
+          if (!this.principal.admin && !scopes.includes('produce')) {
+            return apiError(403, 'forbidden', 'produce or admin scope required');
+          }
+          const override = query.force === 'true' || query.cascade === 'true';
+          if (override && !this.principal.admin) {
+            return apiError(403, 'forbidden', 'force_requires_admin', {
+              reason: 'force_requires_admin',
+              hint: 'deleting a referenced render requires an admin token',
+            });
+          }
           const renderId = seg[1];
           const already = this.deletedRenders.has(renderId);
           this.deletedRenders.add(renderId);

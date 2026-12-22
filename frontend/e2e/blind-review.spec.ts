@@ -219,4 +219,56 @@ test.describe('A/B 盲審（Training）', () => {
     await expect(errorBlock).toContainText('blind_review_closed');
     await expect(errorBlock).toContainText('session 已關閉');
   });
+
+  test('minimal review-only token degrades to unknown permissions when /system/principal is 403 and can still vote', async ({ page, api }) => {
+    api.principal = {
+      agent: 'reviewer-min',
+      scopes: ['review'],
+      admin: false,
+      series_restricted: false,
+    };
+    await gotoRoute(page, 'training');
+    await page.getByRole('tab', { name: 'A/B 盲審' }).click();
+
+    await expect(page.getByText(/無法讀取 GET \/system\/principal（HTTP 403/)).toBeVisible();
+    await expect(page.getByText(/Reviewer 介面（權限未知/)).toBeVisible();
+    await expect(page.getByText(/Organizer 介面（權限未知/)).toBeVisible();
+    await expect(page.locator('.live-error', { hasText: '讀取 token 權限失敗' })).toHaveCount(0);
+    expect(
+      api.requests.some((r) => r.method === 'GET' && r.path === '/system/principal'),
+    ).toBe(true);
+
+    const reviewerPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: 'Reviewer：A/B 盲審' }),
+    });
+    await reviewerPanel.getByLabel('session_id').fill('brs_e2e_seed');
+    await reviewerPanel.getByRole('button', { name: '取得下一題（POST next）' }).click();
+    const resultBox = reviewerPanel.locator('.result-box').first();
+    await expect(resultBox).toContainText('第 1 題');
+    const imgA = resultBox.getByAltText('盲審圖 A');
+    await expect(imgA).toBeVisible();
+    await expect(imgA).toHaveAttribute('src', /^blob:/);
+    await expect
+      .poll(() =>
+        api.requests.some(
+          (r) =>
+            r.method === 'GET' &&
+            r.path === '/training/blind-reviews/brs_e2e_seed/items/bri_e2e_1/image/a',
+        ),
+      )
+      .toBe(true);
+    await expect(
+      api.requests.some(
+        (r) => r.method === 'GET' && r.path === '/training/blind-reviews/brs_e2e_seed',
+      ),
+    ).toBe(false);
+
+    await resultBox.getByRole('button', { name: 'A 較好' }).click();
+    await expect(page.getByText(/已記錄 vote=a（updated=false；answered 1\/2，剩餘 1）/)).toBeVisible();
+    expect(
+      api.requests.some(
+        (r) => r.method === 'POST' && r.path === '/training/blind-reviews/brs_e2e_seed/votes',
+      ),
+    ).toBe(true);
+  });
 });

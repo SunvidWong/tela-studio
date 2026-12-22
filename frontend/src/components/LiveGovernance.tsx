@@ -579,7 +579,7 @@ export function DailyReportPanel({ isAdmin }: { isAdmin: boolean }) {
   const [refresh, setRefresh] = useState(false);
   const [applied, setApplied] = useState<{ day: string; refresh: boolean }>({ day: '', refresh: false });
   const [lastGenerated, setLastGenerated] = useState<DailyReportOut | null>(null);
-  const [push, setPush] = useState(true);
+  const [push, setPush] = useState(false);
 
   const reportRes = useLiveResource(
     () =>
@@ -654,7 +654,7 @@ export function DailyReportPanel({ isAdmin }: { isAdmin: boolean }) {
           <ActionRow>
             <label className="inline-tags">
               <input type="checkbox" checked={push} onChange={(event) => setPush(event.target.checked)} />
-              <span className="small">push=true（推 legacy＋受管理 report.daily 訂閱）</span>
+              <span className="small">push=true（推 legacy＋受管理 report.daily 訂閱；預設不推送）</span>
             </label>
             <button
               type="button"
@@ -781,7 +781,7 @@ export function DailyReportPanel({ isAdmin }: { isAdmin: boolean }) {
                 <JsonBlock value={redaction} maxHeight={140} />
               ) : (
                 <div className="cell-sub">
-                  此 GET／POST 回應未附 redaction 物件（脫敏在推送 payload 產生時套用；見 POST push 的 webhook receipt）。
+                  此 GET／POST 回應未附 redaction 物件（脫敏在推送 payload 產生時套用；見 POST push 的 webhook 回執）。
                 </div>
               )}
               {typeof report.failures.details_redacted === 'boolean' && (

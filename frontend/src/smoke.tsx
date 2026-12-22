@@ -1394,6 +1394,41 @@ export async function runSmoke(): Promise<{
   checks.push(
     'tela-ui2 MockTelaApi OK (webhooks CRUD/test/deliveries/rotate/secret-once, daily report GET/generate+push, gpu lease acquire/release, blind review create/next/image/vote/aggregate/close, character similarity, artifact/render delete; 0 real HTTP)',
   );
+  {
+    const realFetchForBlindPath = globalThis.fetch;
+    let blindPathFetchCalled = false;
+    globalThis.fetch = ((..._args: Parameters<typeof fetch>) => {
+      void _args;
+      blindPathFetchCalled = true;
+      return Promise.reject(new Error('unexpected fetch for rejected blind image path'));
+    }) as typeof fetch;
+    try {
+      let rejected = false;
+      try {
+        await new HttpTelaApi('http://127.0.0.1:8000/api/v1', 500).fetchBlindReviewImage(
+          'https://evil.example/api/v1/training/blind-reviews/s/items/i/image/a',
+        );
+      } catch (err) {
+        rejected =
+          err instanceof ApiError && err.status === 422 && err.code === 'invalid_image_path';
+      }
+      check(rejected, 'HttpTelaApi fetchBlindReviewImage rejects absolute URLs');
+      let rejectedOther = false;
+      try {
+        await new HttpTelaApi('http://127.0.0.1:8000/api/v1', 500).fetchBlindReviewImage(
+          '/api/v1/renders/r_1/content',
+        );
+      } catch (err) {
+        rejectedOther =
+          err instanceof ApiError && err.status === 422 && err.code === 'invalid_image_path';
+      }
+      check(rejectedOther, 'HttpTelaApi fetchBlindReviewImage rejects non-blind-review paths');
+      check(!blindPathFetchCalled, 'rejected blind image paths must not call fetch');
+    } finally {
+      globalThis.fetch = realFetchForBlindPath;
+    }
+    checks.push('HttpTelaApi fetchBlindReviewImage accepts only relative blind-review image paths');
+  }
 
   const validPrompt = [
     'integrated_multimodal_description: 3dsrx, timeline 0.00s to 12.25s.',

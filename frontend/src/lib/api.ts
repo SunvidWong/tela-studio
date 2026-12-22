@@ -2791,13 +2791,24 @@ export class HttpTelaApi implements TelaApiClient {
   }
 
   fetchBlindReviewImage(imagePath: string): Promise<AssetBlobResult> {
-    // 後端 a_url／b_url 為 /api/v1/training/...；baseUrl 可能已是 /api/v1，避免重複前綴。
-    let path = imagePath;
-    if (/^https?:\/\//i.test(path)) {
-      path = path.replace(/^https?:\/\/[^/]+/i, '');
+    // 只接受後端 next 回傳的相對路徑（/api/v1/training/blind-reviews/.../items/.../image/a|b），
+    // 拒絕任何 scheme／protocol-relative／其他路徑，避免帶 Authorization 打到未預期的端點。
+    const raw = typeof imagePath === 'string' ? imagePath.trim() : '';
+    if (!raw || raw.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+      return Promise.reject(
+        new ApiError(422, 'invalid_image_path', '盲審圖片只接受 /api/v1/training/blind-reviews/ 相對路徑'),
+      );
     }
-    if (path.startsWith('/api/v1/')) {
-      path = path.slice('/api/v1'.length);
+    const stripped = raw.startsWith('/api/v1/') ? raw.slice('/api/v1'.length) : raw;
+    const path = stripped.startsWith('/') ? stripped : `/${stripped}`;
+    if (
+      !path.startsWith('/training/blind-reviews/') ||
+      !path.includes('/items/') ||
+      !/\/image\/[ab]$/.test(path)
+    ) {
+      return Promise.reject(
+        new ApiError(422, 'invalid_image_path', '盲審圖片路徑必須是 /training/blind-reviews/.../image/a|b'),
+      );
     }
     return this.fetchBlobPath(
       path.startsWith('/') ? path : `/${path}`,

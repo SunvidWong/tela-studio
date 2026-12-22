@@ -68,9 +68,11 @@ function conclusionTone(conclusion: string): 'ok' | 'warn' | 'danger' | 'info' |
 export function BlindReviewPanel() {
   const [notice, pushNotice] = useNotice();
   const principalState = usePrincipal();
-  const { principal, isAdmin, hasScope } = principalState;
+  const { principal, isAdmin, hasScope, permissionUnknown } = principalState;
   const organizer = Boolean(principal) && (isAdmin || hasScope('train'));
   const reviewer = Boolean(principal) && hasScope('review') && !organizer;
+  const organizerAvailable = permissionUnknown || organizer;
+  const reviewerAvailable = permissionUnknown || reviewer;
 
   const [sessionIdInput, setSessionIdInput] = useState('');
   const [sessionId, setSessionId] = useState('');
@@ -92,7 +94,7 @@ export function BlindReviewPanel() {
   const sessionRes = useLiveResource(
     () => (sessionId ? api.getBlindReview(sessionId) : Promise.resolve(null)),
     [sessionId],
-    organizer && Boolean(sessionId),
+    organizerAvailable && Boolean(sessionId),
   );
 
   /* reviewer state */
@@ -110,7 +112,7 @@ export function BlindReviewPanel() {
 
   const nextItem = nextResult?.item ?? null;
   useEffect(() => {
-    if (!reviewer || !nextItem) {
+    if (!reviewerAvailable || !nextItem) {
       setImages({ a: null, b: null, loading: false, error: null });
       return;
     }
@@ -147,7 +149,7 @@ export function BlindReviewPanel() {
       revokeBlobUrl(aUrl);
       revokeBlobUrl(bUrl);
     };
-  }, [reviewer, nextItem]);
+  }, [reviewerAvailable, nextItem]);
 
   if (principalState.loading && !principal) {
     return (
@@ -156,7 +158,7 @@ export function BlindReviewPanel() {
       </Panel>
     );
   }
-  if (principalState.error && !principal) {
+  if (principalState.error && !principal && !permissionUnknown) {
     return (
       <Panel title="A/B 盲審（/training/blind-reviews）">
         <ErrorBlock
@@ -167,7 +169,7 @@ export function BlindReviewPanel() {
       </Panel>
     );
   }
-  if (!organizer && !reviewer) {
+  if (!organizerAvailable && !reviewerAvailable) {
     return (
       <Panel
         title="A/B 盲審（/training/blind-reviews）"
@@ -251,7 +253,6 @@ export function BlindReviewPanel() {
       pushNotice('請輸入 session_id');
       return;
     }
-    setSessionId(id);
     setVoteResult(null);
     setVotedItemId(null);
     const result = await nextAction.run(() => api.nextBlindReviewItem(id));
@@ -408,11 +409,18 @@ export function BlindReviewPanel() {
   return (
     <div className="stack">
       <NoticeBar notice={notice} />
-      {organizer ? (
+      {permissionUnknown && (
+        <InfoNote tone="warn">
+          無法讀取 GET /system/principal（HTTP 403；token 可能沒有 read scope）：目前權限未知，改為降級顯示 organizer／reviewer
+          兩個介面，所有動作由後端 scope 強制（無權限時仍會回 403）。最小權限的 review-only token 可直接使用 reviewer 介面。
+        </InfoNote>
+      )}
+      {organizerAvailable && (
         <>
           <InfoNote tone="info">
-            Organizer 模式（train／admin）：可建立 session、查看含 A/B 映射的 organizer view、關閉與 aggregate。
-            持有 train／admin scope 的 token 不可投票（next／votes 會回 403 organizer_scopes_cannot_vote）；投票請使用僅有 review scope 的 token。
+            {permissionUnknown
+              ? 'Organizer 介面（權限未知；需要 train／admin，後端會強制）：可建立 session、查看含 A/B 映射的 organizer view、關閉與 aggregate。'
+              : 'Organizer 模式（train／admin）：可建立 session、查看含 A/B 映射的 organizer view、關閉與 aggregate。持有 train／admin scope 的 token 不可投票（next／votes 會回 403 organizer_scopes_cannot_vote）；投票請使用僅有 review scope 的 token。'}
           </InfoNote>
 
           <Panel
@@ -644,10 +652,13 @@ export function BlindReviewPanel() {
             </Panel>
           )}
         </>
-      ) : (
+      )}
+      {reviewerAvailable && (
         <>
           <InfoNote tone="info">
-            Reviewer 模式（僅 review scope）：next 只回不透明 a_url／b_url 圖片（已去 metadata）；看不到 base／candidate 路徑或 A/B 映射。organizer 介面已隱藏。
+            {permissionUnknown
+              ? 'Reviewer 介面（權限未知；需要 review scope，後端會強制；持 train／admin 會回 403 organizer_scopes_cannot_vote）：next 只回不透明 a_url／b_url 圖片（已去 metadata）。'
+              : 'Reviewer 模式（僅 review scope）：next 只回不透明 a_url／b_url 圖片（已去 metadata）；看不到 base／candidate 路徑或 A/B 映射。organizer 介面已隱藏。'}
           </InfoNote>
           <Panel
             title="Reviewer：A/B 盲審（POST next／votes、GET image）"

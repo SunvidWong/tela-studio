@@ -219,7 +219,26 @@ test.describe('集數詳情（Live）', () => {
     await expect(rendersPanel.locator('tr', { hasText: 'r_ep07_01' })).toHaveCount(0);
   });
 
-  test('non-admin hides render delete buttons and shows guard note', async ({ page, api }) => {
+  test('read-only token hides render delete buttons and shows scope/guard note', async ({ page, api }) => {
+    api.principal = {
+      agent: 'reader',
+      scopes: ['read'],
+      admin: false,
+      series_restricted: false,
+    };
+    await gotoRoute(page, 'episode');
+    const rendersPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: 'Renders（GET /shots/EP07-01/renders）' }),
+    });
+    await expect(rendersPanel.locator('tr', { hasText: 'r_ep07_01' })).toBeVisible();
+    await expect(rendersPanel.getByRole('button', { name: '刪除' })).toHaveCount(0);
+    await expect(rendersPanel).toContainText('刪除 render（DELETE /renders/{id}）需要 produce 或 admin scope');
+    expect(
+      api.requests.some((r) => r.method === 'DELETE' && r.path.startsWith('/renders/')),
+    ).toBe(false);
+  });
+
+  test('producer deletes a render without force; force stays admin-only', async ({ page, api }) => {
     api.principal = {
       agent: 'producer',
       scopes: ['read', 'produce'],
@@ -230,11 +249,17 @@ test.describe('集數詳情（Live）', () => {
     const rendersPanel = page.locator('section.panel', {
       has: page.locator('h2.panel-title', { hasText: 'Renders（GET /shots/EP07-01/renders）' }),
     });
-    await expect(rendersPanel.locator('tr', { hasText: 'r_ep07_01' })).toBeVisible();
-    await expect(rendersPanel.getByRole('button', { name: '刪除' })).toHaveCount(0);
-    await expect(rendersPanel).toContainText('刪除 render（DELETE /renders/{id}）僅 admin 顯示');
-    expect(
-      api.requests.some((r) => r.method === 'DELETE' && r.path.startsWith('/renders/')),
-    ).toBe(false);
+    const row = rendersPanel.locator('tr', { hasText: 'r_ep07_01' });
+    await row.getByRole('button', { name: '刪除' }).click();
+    await expect(row.getByRole('button', { name: '確認刪除' })).toBeVisible();
+    await expect(row.getByRole('button', { name: 'force 刪除（admin）' })).toHaveCount(0);
+    await row.getByRole('button', { name: '確認刪除' }).click();
+    await expect(page.getByText(/已刪除 render r_ep07_01（reclaimed 1024 B/)).toBeVisible();
+    const del = api.requests.find(
+      (r) => r.method === 'DELETE' && r.path === '/renders/r_ep07_01',
+    );
+    expect(del).toBeTruthy();
+    expect(del!.query).toEqual({});
+    await expect(rendersPanel.locator('tr', { hasText: 'r_ep07_01' })).toHaveCount(0);
   });
 });
