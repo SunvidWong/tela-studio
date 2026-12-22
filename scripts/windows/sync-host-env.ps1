@@ -27,7 +27,8 @@
     非 env.ps1 的 key 會被略過；未設定（null）的值會刪除該變數。
 
     Apply／Restore 支援 PowerShell 標準 -WhatIf／-Confirm（SupportsShouldProcess）；
-    -WhatIf 只顯示預計動作，不寫備份、不改任何環境變數。
+    -WhatIf 只顯示預計動作，不寫備份、不改任何環境變數；非 -WhatIf 時若 -Confirm
+    拒絕備份步驟（Apply 備份或 Restore 還原前備份），立即 exit 1 中止，不寫任何 key。
 
     輸出遮罩：未被 env.ps1 管理的全域 TELA_* 只輸出 key 名、value_set 與 value_length，
     永不輸出原值（名稱含 TOKEN／KEY／SECRET／PASSWORD／PASS／CRED 者另標 sensitive_name）；
@@ -357,6 +358,10 @@ if ($RestorePath -ne '') {
         Write-Info ('已備份目前值到 {0}' -f $preBackupPath)
     }
     else {
+        if (-not [bool]$WhatIfPreference) {
+            Write-Output '[FAIL] 還原前備份步驟被拒絕（-Confirm），未還原任何環境變數'
+            exit 1
+        }
         $whatIfSkipped.Add('backup:' + $preBackupPath)
     }
     $restored = New-Object System.Collections.Generic.List[string]
@@ -453,6 +458,10 @@ if ($Mode -eq 'Apply') {
         Write-Info ('已備份舊 User 值到 {0}' -f $backupPath)
     }
     else {
+        if (-not [bool]$WhatIfPreference) {
+            Write-Output '[FAIL] 備份步驟被拒絕（-Confirm），未修改任何環境變數'
+            exit 1
+        }
         $whatIfSkipped.Add('backup:' + $backupPath)
     }
     foreach ($key in $applyKeys) {
