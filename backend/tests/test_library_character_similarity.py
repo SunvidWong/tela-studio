@@ -103,7 +103,7 @@ def test_character_similarity_local_fallback_scores_and_suggestions(lib, monkeyp
     assert dup["score"] >= 0.95
     assert dup["suggestion"] == "advisory_same_character_suspected"
     assert dup["advisory"] is True
-    assert dup["within_threshold"] is True
+    assert dup["within_threshold"] is False
     assert dup["components"]["text"] >= 0.9
     assert dup["components"]["image"] == pytest.approx(1.0)
     assert dup["components"]["image_method"]["method"] == "sha256_exact"
@@ -305,6 +305,7 @@ def test_character_similarity_command_backend_and_errors(lib, monkeypatch, tmp_p
     assert comparison["suggestion"] == "same_character_suspected"
     assert comparison["advisory"] is False
     assert comparison["details"] == {"why": "fake"}
+    assert comparison["within_threshold"] is True
     assert body["thresholds"] == {"duplicate": 0.9, "related": 0.75}
     seen = json.loads(seen_path.read_text(encoding="utf8"))
     assert seen["schema"] == "tela.character_similarity.request/1"

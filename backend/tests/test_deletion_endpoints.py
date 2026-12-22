@@ -861,3 +861,257 @@ def test_render_delete_production_job_guard_and_cascade_alias(env):
     assert alias.json()["forced"] is True
     assert alias.json()["override_alias"] == "cascade_is_alias_of_force"
     assert not output.exists()
+
+
+def test_admin_force_unblock_cancels_stuck_production_and_gen_jobs(env):
+    from app.production.migrations import apply as apply_production
+
+    with env.app.state.db.write() as db:
+        apply_production(db)
+    artifact_file = _file(env, "projects/s1/EP01/deliver/stuck.mp4", "stuck")
+    _insert_artifact(env, "art_stuck", kind="assembled_video", path=artifact_file)
+    with env.app.state.db.write() as db:
+        db.execute(
+            """INSERT INTO production_job(
+                   id,episode_id,series_id,script_version,status,current_stage,
+                   priority,dry_run,request_json,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "prod_stuck",
+                "EP01",
+                "s1",
+                1,
+                "queued",
+                "assemble",
+                0,
+                0,
+                "{}",
+                "2026-01-01T00:00:00",
+                "2026-01-01T00:00:00",
+            ),
+        )
+        db.execute(
+            """INSERT INTO production_stage(
+                   production_id,name,position,status,details_json,updated_at)
+               VALUES(?,?,?,?,?,?)""",
+            (
+                "prod_stuck",
+                "assemble",
+                4,
+                "pending",
+                json.dumps({"artifact_id": "art_stuck"}),
+                "2026-01-01T00:00:00",
+            ),
+        )
+    # Admin force alone still refuses active jobs.
+    blocked = env.client.delete(
+        BASE + "/artifacts/art_stuck?force=true", headers=h(env, "admin")
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["details"]["reason"] == "active_job"
+    # Non-admin cannot use the unblock path.
+    denied = env.client.delete(
+        BASE
+        + "/artifacts/art_stuck?force=true&force_unblock=true&unblock_reason=stuck",
+        headers=h(env, "producer"),
+    )
+    assert denied.status_code == 403
+    # force_unblock requires both force=true and a reason.
+    missing_force = env.client.delete(
+        BASE
+        + "/artifacts/art_stuck?force_unblock=true&unblock_reason=stuck",
+        headers=h(env, "admin"),
+    )
+    assert missing_force.status_code == 422
+    assert (
+        missing_force.json()["details"]["reason"]
+        == "force_required_with_force_unblock"
+    )
+    missing_reason = env.client.delete(
+        BASE + "/artifacts/art_stuck?force=true&force_unblock=true",
+        headers=h(env, "admin"),
+    )
+    assert missing_reason.status_code == 422
+    assert missing_reason.json()["details"]["reason"] == "unblock_reason_required"
+    assert artifact_file.is_file()
+
+    unblocked = env.client.delete(
+        BASE
+        + "/artifacts/art_stuck?force=true&force_unblock=true"
+        + "&unblock_reason=stuck+production+job",
+        headers=h(env, "admin"),
+    )
+    assert unblocked.status_code == 200, unblocked.text
+    body = unblocked.json()
+    assert body["forced"] is True
+    assert body["file_deleted"] is True
+    assert body["unblock_reason"] == "stuck production job"
+    types = {(item["type"], item["id"]) for item in body["unblocked_jobs"]}
+    assert ("production_job", "prod_stuck") in types
+    assert ("production_stage", "prod_stuck:assemble") in types
+    assert body["unblock_warning"]
+    assert not artifact_file.exists()
+    with env.app.state.db.connect() as db:
+        job_row = db.execute(
+            "SELECT status, error FROM production_job WHERE id='prod_stuck'"
+        ).fetchone()
+        assert job_row["status"] == "cancelled"
+        assert "stuck production job" in job_row["error"]
+        stage_row = db.execute(
+            "SELECT status FROM production_stage "
+            "WHERE production_id='prod_stuck' AND name='assemble'"
+        ).fetchone()
+        assert stage_row["status"] == "cancelled"
+        event_row = db.execute(
+            "SELECT payload_json FROM event WHERE type='delivery.artifact.deleted' "
+            "AND target='art_stuck'"
+        ).fetchone()
+        payload = json.loads(event_row["payload_json"])
+        assert payload["unblock_reason"] == "stuck production job"
+        assert any(
+            item["type"] == "production_job"
+            for item in payload["unblocked_jobs"]
+        )
+
+    # Render blocked by a parked gen_job + queued core job: admin force alone
+    # still refuses, force_unblock cancels both and unlinks the file.
+    render_file = _file(env, "projects/s1/EP01/clips/stuck-render.mp4", "stuck-render")
+    _insert_render(env, "r_stuck", output_path=render_file, core=False)
+    with env.app.state.db.write() as db:
+        db.execute(
+            "INSERT INTO gen_job(id,state,version,data_json) VALUES(?,?,?,?)",
+            (
+                "job_parked",
+                "parked",
+                1,
+                json.dumps(
+                    {
+                        "id": "job_parked",
+                        "state": "parked",
+                        "payload": {"render_id": "r_stuck"},
+                    }
+                ),
+            ),
+        )
+        db.execute(
+            "INSERT INTO job(id,series_id,type,target,priority,status) "
+            "VALUES(?,?,?,?,?,?)",
+            ("job_parked", "s1", "render", "r_stuck", 0, "queued"),
+        )
+    render_blocked = env.client.delete(
+        BASE + "/renders/r_stuck?force=true", headers=h(env, "admin")
+    )
+    assert render_blocked.status_code == 409
+    assert render_blocked.json()["details"]["reason"] == "active_job"
+    render_unblocked = env.client.delete(
+        BASE
+        + "/renders/r_stuck?force=true&force_unblock=true"
+        + "&unblock_reason=parked+gen+job",
+        headers=h(env, "admin"),
+    )
+    assert render_unblocked.status_code == 200, render_unblocked.text
+    render_body = render_unblocked.json()
+    assert render_body["file_deleted"] is True
+    assert render_body["unblock_reason"] == "parked gen job"
+    unblocked_types = {
+        (item["type"], item["id"]) for item in render_body["unblocked_jobs"]
+    }
+    assert ("gen_job", "job_parked") in unblocked_types
+    assert ("job", "job_parked") in unblocked_types
+    assert not render_file.exists()
+    with env.app.state.db.connect() as db:
+        gen_job = db.execute(
+            "SELECT state, version, data_json FROM gen_job WHERE id='job_parked'"
+        ).fetchone()
+        assert gen_job["state"] == "cancelled"
+        assert gen_job["version"] == 2
+        gen_doc = json.loads(gen_job["data_json"])
+        assert gen_doc["state"] == "cancelled"
+        assert gen_doc["cancel_requested"] is True
+        assert "parked gen job" in gen_doc["last_error"]
+        core_job = db.execute(
+            "SELECT status FROM job WHERE id='job_parked'"
+        ).fetchone()
+        assert core_job["status"] == "cancelled"
+
+
+def test_purge_rechecks_shared_paths_after_soft_delete_commit(env, monkeypatch):
+    from app.delivery import deletion as delivery_deletion
+    from app.generation import deletion as generation_deletion
+
+    artifact_file = _file(env, "projects/s1/EP01/race.bin", "race-artifact")
+    _insert_artifact(env, "art_race", kind="text", path=artifact_file)
+    original_artifact_purge = delivery_deletion._execute_purge
+
+    def race_artifact_purge(plan, root, database):
+        with database.write() as db:
+            db.execute(
+                """INSERT INTO delivery_artifact(
+                       id,episode_id,series_id,kind,version,path,sha256,
+                       size_bytes,metadata_json,created_by)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    "art_race_new",
+                    "EP01",
+                    "s1",
+                    "text",
+                    1,
+                    str(artifact_file),
+                    "0" * 64,
+                    len("race-artifact"),
+                    "{}",
+                    "producer",
+                ),
+            )
+        original_artifact_purge(plan, root, database)
+
+    monkeypatch.setattr(delivery_deletion, "_execute_purge", race_artifact_purge)
+    response = env.client.delete(
+        BASE + "/artifacts/art_race", headers=h(env, "producer")
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["file_deleted"] is False
+    assert response.json()["file_deleted_reason"] == "shared_at_purge"
+    assert artifact_file.is_file()
+    monkeypatch.setattr(
+        delivery_deletion, "_execute_purge", original_artifact_purge
+    )
+
+    render_file = _file(env, "projects/s1/EP01/race.mp4", "race-render")
+    _insert_render(env, "r_race", output_path=render_file, core=False)
+    original_render_purge = generation_deletion._execute_purge
+
+    def race_render_purge(plan, database, root):
+        with database.write() as db:
+            db.execute(
+                """INSERT INTO gen_render(
+                       id,shot_id,series_id,type,version,status,output_path,
+                       sidecar_path,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    "r_race_new",
+                    "SH01",
+                    "s1",
+                    "video",
+                    1,
+                    "succeeded",
+                    str(render_file),
+                    None,
+                    "2026-01-01T00:00:00",
+                    "2026-01-01T00:00:00",
+                ),
+            )
+        original_render_purge(plan, database, root)
+
+    monkeypatch.setattr(generation_deletion, "_execute_purge", race_render_purge)
+    render_response = env.client.delete(
+        BASE + "/renders/r_race", headers=h(env, "producer")
+    )
+    assert render_response.status_code == 200, render_response.text
+    render_body = render_response.json()
+    assert render_body["file_deleted"] is False
+    assert any(
+        item["reason"] == "shared_at_purge"
+        for item in render_body["files_deleted"]
+    )
+    assert render_file.is_file()

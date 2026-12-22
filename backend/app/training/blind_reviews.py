@@ -139,7 +139,18 @@ def _ensure_blind_voter(user: Principal, session_row) -> None:
                 "a blind review session"
             ),
         )
-    if user.agent == session_row["created_by"]:
+    creator_id = None
+    try:
+        creator_id = session_row["created_by_id"]
+    except (IndexError, KeyError):
+        creator_id = None
+    if creator_id:
+        is_creator = user.id == creator_id
+    else:
+        # Legacy rows created before created_by_id existed fall back to the
+        # agent name so they remain protected.
+        is_creator = user.agent == session_row["created_by"]
+    if is_creator:
         raise Error(
             "forbidden",
             403,
@@ -295,8 +306,8 @@ def create_session(db, user: Principal, body, data_root: Path | str) -> dict[str
     db.execute(
         """INSERT INTO blind_review_session(
                id,title,job_id,skill_id,series_id,salt,status,item_count,
-               created_by,created_at,updated_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+               created_by,created_by_id,created_at,updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             session_id,
             body.title,
@@ -307,6 +318,7 @@ def create_session(db, user: Principal, body, data_root: Path | str) -> dict[str
             "open",
             len(prepared),
             user.agent,
+            user.id,
             stamp,
             stamp,
         ),

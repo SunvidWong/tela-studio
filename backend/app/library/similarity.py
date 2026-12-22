@@ -965,7 +965,11 @@ def finish_similarity(prepared: dict[str, Any]) -> dict[str, Any]:
             },
             "score": round(score, 4),
             "suggestion": suggestion,
-            "within_threshold": score >= thresholds["duplicate"],
+            # In advisory mode the score is not a reliable duplicate decision,
+            # so never report it as "within threshold".
+            "within_threshold": (
+                False if advisory else score >= thresholds["duplicate"]
+            ),
             "advisory": advisory,
         }
         if include_details:

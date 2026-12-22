@@ -12,6 +12,9 @@ item, delivery artifact or a non-terminal generation/job/production job returns
 409 ``render_in_use``. An admin token can override non-job references with
 ``force=true`` (``cascade=true`` is accepted as a documented alias of
 ``force``; it does not mutate any referencing rows). Active jobs always block.
+An explicit admin ``force=true&force_unblock=true`` with ``unblock_reason``
+cancels exactly the referencing active jobs first (see ``core.job_unblock``);
+the shared-path check is repeated at purge time after the soft-delete commit.
 """
 
 from __future__ import annotations
@@ -24,6 +27,8 @@ from typing import Any
 from ..core import events
 from ..core.auth import Principal
 from ..core.errors import Error
+from ..core.job_unblock import unblock_active_jobs
+from ..core.resource_refs import path_shared_with_active_resource
 from .store import now_iso
 
 logger = logging.getLogger(__name__)
@@ -222,7 +227,7 @@ def _find_references(
             if isinstance(payload, dict) and payload.get("render_id") == render_id:
                 references.append(
                     {
-                        "type": "job",
+                        "type": "gen_job",
                         "id": row["id"],
                         "state": state,
                         "status": state,
@@ -311,38 +316,9 @@ def _resolve_target(path_value: Any, root: Path) -> Path | None:
 def _path_shared(db, render_id: str, target: Path, root: Path) -> bool:
     """True if another live render or artifact still points at ``target``."""
 
-    target_text = str(target)
-    if _table_exists(db, "gen_render"):
-        columns = _table_columns(db, "gen_render")
-        query = (
-            "SELECT output_path, sidecar_path, engine_sidecar_path FROM gen_render WHERE id<>?"
-        )
-        if "deleted_at" in columns:
-            query += " AND deleted_at IS NULL"
-        for row in db.execute(query, (render_id,)).fetchall():
-            for value in row:
-                other = _resolve_target(value, root)
-                if other is not None and str(other) == target_text:
-                    return True
-    if _table_exists(db, "render"):
-        columns = _table_columns(db, "render")
-        query = "SELECT path FROM render WHERE id<>?"
-        if "deleted_at" in columns:
-            query += " AND deleted_at IS NULL"
-        for row in db.execute(query, (render_id,)).fetchall():
-            other = _resolve_target(row["path"], root)
-            if other is not None and str(other) == target_text:
-                return True
-    if _table_exists(db, "delivery_artifact"):
-        columns = _table_columns(db, "delivery_artifact")
-        query = "SELECT path FROM delivery_artifact"
-        if "deleted_at" in columns:
-            query += " WHERE deleted_at IS NULL"
-        for row in db.execute(query).fetchall():
-            other = _resolve_target(row["path"], root)
-            if other is not None and str(other) == target_text:
-                return True
-    return False
+    return path_shared_with_active_resource(
+        db, root, target, exclude_render_id=render_id
+    )
 
 
 def _soft_delete_render(
@@ -353,6 +329,8 @@ def _soft_delete_render(
     *,
     force: bool = False,
     cascade: bool = False,
+    force_unblock: bool = False,
+    unblock_reason: str | None = None,
 ) -> dict[str, Any]:
     override = bool(force or cascade)
     if override and not user.has_scope("admin"):
@@ -362,6 +340,28 @@ def _soft_delete_render(
             reason="force_requires_admin",
             hint="deleting a referenced render requires an admin token",
         )
+    if force_unblock:
+        if not user.has_scope("admin"):
+            raise Error(
+                "forbidden",
+                403,
+                reason="force_unblock_requires_admin",
+                hint="unblocking active jobs requires an admin token",
+            )
+        if not override:
+            raise Error(
+                "invalid_input",
+                422,
+                fields=["force"],
+                reason="force_required_with_force_unblock",
+            )
+        if len(str(unblock_reason or "").strip()) < 3:
+            raise Error(
+                "invalid_input",
+                422,
+                fields=["unblock_reason"],
+                reason="unblock_reason_required",
+            )
     gen_columns = _table_columns(db, "gen_render")
     core_columns = _table_columns(db, "render")
     gen_row = (
@@ -396,6 +396,8 @@ def _soft_delete_render(
                 "files_deleted": [],
                 "references": [],
                 "forced": False,
+                "unblocked_jobs": [],
+                "unblock_reason": None,
                 "event": "render.deleted",
             },
             "files": [],
@@ -410,7 +412,9 @@ def _soft_delete_render(
         if item.get("active")
         and item["type"] in ("job", "gen_job", "production_job", "production_stage")
     ]
-    if active_jobs:
+    stamp = now_iso()
+    unblocked_jobs: list[dict[str, Any]] = []
+    if active_jobs and not force_unblock:
         raise Error(
             "render_in_use",
             409,
@@ -419,6 +423,14 @@ def _soft_delete_render(
             active_jobs=active_jobs,
             references=references,
             hint="finish or cancel the generation/production job before deleting its render",
+        )
+    if active_jobs and force_unblock:
+        unblocked_jobs = unblock_active_jobs(
+            db,
+            active_jobs,
+            reason=unblock_reason,
+            actor=user.agent,
+            stamp=stamp,
         )
     if references and not override:
         raise Error(
@@ -434,7 +446,6 @@ def _soft_delete_render(
         )
 
     root = Path(settings.data_root).resolve()
-    stamp = now_iso()
     candidate_files = _candidate_files(gen_row, core_row)
     if gen_row is not None:
         assignments = ["deleted_at=?", "deleted_by=?"]
@@ -587,6 +598,8 @@ def _soft_delete_render(
         "reclaimed_bytes": 0,
         "references": references,
         "forced": override,
+        "unblocked_jobs": unblocked_jobs,
+        "unblock_reason": str(unblock_reason).strip() if force_unblock else None,
         "event": "render.deleted",
     }
     if cascade and not force:
@@ -597,20 +610,28 @@ def _soft_delete_render(
             + ", ".join(f"{item['type']}:{item['id']}" for item in references)
             + "; references were left intact and may now point at a deleted render"
         ]
+    if unblocked_jobs:
+        response["unblock_warning"] = (
+            "force_unblock cancelled active jobs referencing this render: "
+            + ", ".join(f"{item['type']}:{item['id']}" for item in unblocked_jobs)
+        )
     return {
         "already_deleted": False,
         "response": response,
         "files": file_plan,
         "references": references,
         "forced": override,
+        "unblocked_jobs": unblocked_jobs,
+        "unblock_reason": str(unblock_reason).strip() if force_unblock else None,
         "series_id": series_id,
         "render_id": render_id,
     }
 
 
-def _execute_purge(plan: dict[str, Any]) -> None:
+def _execute_purge(plan: dict[str, Any], database, root: Path) -> None:
     processed: set[str] = set()
     total = 0
+    render_id = plan.get("render_id")
     for item in plan["files"]:
         target_value = item.get("target")
         if not item.get("planned") or not target_value:
@@ -621,7 +642,21 @@ def _execute_purge(plan: dict[str, Any]) -> None:
             continue
         processed.add(target_value)
         target = Path(target_value)
-        if not target.is_file():
+        if not target.is_relative_to(root):
+            item["deleted"] = False
+            item["reason"] = "outside_data_root"
+            item["reclaimed_bytes"] = 0
+            item.pop("planned", None)
+            item.pop("planned_bytes", None)
+            continue
+        elif _target_shared_at_purge(database, root, target, render_id=render_id):
+            item["deleted"] = False
+            item["reason"] = "shared_at_purge"
+            item["reclaimed_bytes"] = 0
+            item.pop("planned", None)
+            item.pop("planned_bytes", None)
+            continue
+        elif not target.is_file():
             item["deleted"] = False
             item["reason"] = "file_not_found"
             item["reclaimed_bytes"] = 0
@@ -648,6 +683,31 @@ def _execute_purge(plan: dict[str, Any]) -> None:
     response["reclaimed_bytes"] = total
 
 
+def _target_shared_at_purge(
+    database,
+    root: Path,
+    target: Path,
+    *,
+    render_id: str | None = None,
+) -> bool:
+    """Re-check shared paths on a fresh connection right before unlinking."""
+
+    try:
+        if hasattr(database, "connect"):
+            with database.connect() as db:
+                return path_shared_with_active_resource(
+                    db, root, target, exclude_render_id=render_id
+                )
+        return path_shared_with_active_resource(
+            database, root, target, exclude_render_id=render_id
+        )
+    except Exception as exc:  # pragma: no cover - fail closed on DB errors
+        logger.warning(
+            "shared-path recheck failed for %s: %s", target, type(exc).__name__
+        )
+        return True
+
+
 def _append_event(db, plan: dict[str, Any], user: Principal) -> None:
     response = plan["response"]
     events.append(
@@ -663,6 +723,8 @@ def _append_event(db, plan: dict[str, Any], user: Principal) -> None:
             "reclaimed_bytes": response["reclaimed_bytes"],
             "references": plan["references"],
             "forced": bool(plan.get("forced")),
+            "unblocked_jobs": plan.get("unblocked_jobs") or [],
+            "unblock_reason": plan.get("unblock_reason"),
             "deleted_by": user.agent,
             "agent": user.agent,
         },
@@ -678,6 +740,8 @@ def delete_render_request(
     *,
     force: bool = False,
     cascade: bool = False,
+    force_unblock: bool = False,
+    unblock_reason: str | None = None,
 ) -> dict[str, Any]:
     with database.write() as db:
         plan = _soft_delete_render(
@@ -687,10 +751,13 @@ def delete_render_request(
             render_id,
             force=force,
             cascade=cascade,
+            force_unblock=force_unblock,
+            unblock_reason=unblock_reason,
         )
     if plan["already_deleted"]:
         return plan["response"]
-    _execute_purge(plan)
+    root = Path(settings.data_root).resolve()
+    _execute_purge(plan, database, root)
     with database.write() as db:
         _append_event(db, plan, user)
     return plan["response"]
@@ -704,6 +771,8 @@ def delete_render(
     *,
     force: bool = False,
     cascade: bool = False,
+    force_unblock: bool = False,
+    unblock_reason: str | None = None,
 ) -> dict[str, Any]:
     """Backwards-compatible single-connection helper (unlinks inside tx)."""
 
@@ -714,9 +783,12 @@ def delete_render(
         render_id,
         force=force,
         cascade=cascade,
+        force_unblock=force_unblock,
+        unblock_reason=unblock_reason,
     )
     if plan["already_deleted"]:
         return plan["response"]
-    _execute_purge(plan)
+    root = Path(settings.data_root).resolve()
+    _execute_purge(plan, db, root)
     _append_event(db, plan, user)
     return plan["response"]

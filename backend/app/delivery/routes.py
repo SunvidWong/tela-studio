@@ -1097,6 +1097,8 @@ def delete_artifact_route(
     user: DeleteUser,
     cascade: bool = Query(False),
     force: bool = Query(False),
+    force_unblock: bool = Query(False),
+    unblock_reason: str | None = Query(None, min_length=3, max_length=240),
 ):
     database = _db(request)
     return delete_artifact_request(
@@ -1106,6 +1108,8 @@ def delete_artifact_route(
         id,
         cascade=cascade,
         force=force,
+        force_unblock=force_unblock,
+        unblock_reason=unblock_reason,
     )
 
 
@@ -1117,6 +1121,8 @@ def delete_episode_artifact_route(
     user: DeleteUser,
     cascade: bool = Query(False),
     force: bool = Query(False),
+    force_unblock: bool = Query(False),
+    unblock_reason: str | None = Query(None, min_length=3, max_length=240),
 ):
     database = _db(request)
     with database.connect() as db:
@@ -1128,6 +1134,8 @@ def delete_episode_artifact_route(
         artifact_id,
         cascade=cascade,
         force=force,
+        force_unblock=force_unblock,
+        unblock_reason=unblock_reason,
         expected_episode_id=ep,
     )
 
