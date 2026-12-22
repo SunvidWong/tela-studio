@@ -19,7 +19,22 @@ It works with either:
 When Resolve is installed but not running, pass ``--launch-nogui`` to start
 ``Resolve.exe -nogui`` for the duration of the bridge run (``--stop-resolve``
 terminates it afterwards).  Resolve Studio also supports external scripting
-from a GUI session; the bridge reuses whichever instance is already running.
+from a GUI session; the bridge reuses whichever instance is already running
+(``--launch-gui`` starts the GUI when none is running).  A GUI / already
+running instance requires ``Preferences > System > General > External
+scripting using`` to be set to ``Local`` (Resolve Studio).
+
+Optional extras:
+
+* ``--render`` renders the imported timeline through the Project Render API
+  (``SetCurrentRenderFormatAndCodec`` / ``SetRenderSettings`` /
+  ``AddRenderJob`` / ``StartRendering`` / ``GetRenderJobStatus``) and records
+  the produced file(s) in the receipt.
+* ``--subtitle`` places SRT cues on the timeline's subtitle track.  Resolve
+  21.2 appends subtitle cues after the end of the timeline regardless of
+  ``recordFrame``; the bridge moves the cues back to their SRT timestamps with
+  ``Timeline.MoveItems`` and verifies the cue positions, falling back to a
+  rollback + empty subtitle track when repositioning fails.
 
 Every failure is returned as a structured receipt
 (``ok=false`` + ``error.code``/``error.message``) and a non-zero exit code so
@@ -259,6 +274,25 @@ def launch_resolve_nogui(
     *,
     popen=None,
 ) -> subprocess.Popen:
+    return _launch_resolve(install_dir, env, ["-nogui"], popen=popen)
+
+
+def launch_resolve_gui(
+    install_dir: Path,
+    env: dict[str, str],
+    *,
+    popen=None,
+) -> subprocess.Popen:
+    return _launch_resolve(install_dir, env, [], popen=popen)
+
+
+def _launch_resolve(
+    install_dir: Path,
+    env: dict[str, str],
+    args: list[str],
+    *,
+    popen=None,
+) -> subprocess.Popen:
     exe_candidates = [
         install_dir / "Resolve.exe",
         install_dir / "DaVinci Resolve.app" / "Contents" / "MacOS" / "Resolve",
@@ -282,7 +316,7 @@ def launch_resolve_nogui(
     }
     try:
         proc = spawn(
-            [str(exe), "-nogui"],
+            [str(exe), *args],
             cwd=str(install_dir),
             env=launch_env,
             stdout=subprocess.DEVNULL,
@@ -292,7 +326,7 @@ def launch_resolve_nogui(
     except OSError as exc:
         raise BridgeError(
             "resolve_start_failed",
-            f"Failed to launch Resolve -nogui: {exc}",
+            f"Failed to launch Resolve ({' '.join(args) or 'gui'}): {exc}",
             details={"install_dir": str(install_dir)},
         ) from exc
     return proc
@@ -330,6 +364,155 @@ def stop_process_tree(proc, *, timeout: float = 10.0) -> None:
                 pass
 
 
+EXTERNAL_SCRIPTING_PREFERENCE = (
+    "Preferences > System > General > External scripting using"
+)
+_EXTERNAL_SCRIPT_RE = re.compile(
+    r"external[\s_.-]*script(?:ing)?[^\n\r:=]{0,48}[:=]\s*['\"]?(none|local|network)",
+    re.IGNORECASE,
+)
+_EXTERNAL_SCRIPT_ENV = "TELA_RESOLVE_EXTERNAL_SCRIPTING"
+
+
+def external_scripting_config_candidates(
+    env: dict[str, str] | None = None,
+) -> list[Path]:
+    """Best-effort locations of Resolve's preference files (read-only)."""
+
+    source = os.environ if env is None else env
+    paths: list[Path] = []
+    if os.name == "nt":
+        appdata = source.get("APPDATA")
+        if appdata:
+            base = Path(appdata) / "Blackmagic Design" / "DaVinci Resolve"
+            paths.extend(
+                [
+                    base / "Preferences" / "config.dat",
+                    base / "Preferences" / "config.dat.bak",
+                    base / "Preferences" / "config.user.xml",
+                    base / "Preferences" / "UI.preset",
+                ]
+            )
+        programdata = source.get("PROGRAMDATA") or r"C:\ProgramData"
+        paths.extend(
+            [
+                Path(programdata)
+                / "Blackmagic Design"
+                / "DaVinci Resolve"
+                / "config.dat",
+                Path(programdata)
+                / "Blackmagic Design"
+                / "DaVinci Resolve"
+                / "config.bin",
+            ]
+        )
+    elif sys.platform == "darwin":
+        home = Path(source.get("HOME") or Path.home())
+        base = (
+            home
+            / "Library"
+            / "Application Support"
+            / "Blackmagic Design"
+            / "DaVinci Resolve"
+        )
+        paths.extend(
+            [
+                base / "Preferences" / "config.dat",
+                base / "config.dat",
+                home
+                / "Library"
+                / "Preferences"
+                / "com.blackmagic-design.DaVinciResolve.plist",
+            ]
+        )
+    else:
+        home = Path(source.get("HOME") or Path.home())
+        paths.extend(
+            [
+                home
+                / ".config"
+                / "Blackmagic Design"
+                / "DaVinci Resolve"
+                / "config.dat",
+                Path("/opt/resolve/config.dat"),
+            ]
+        )
+    return paths
+
+
+def detect_external_scripting(
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Report Resolve's ``External scripting using`` preference when detectable.
+
+    Resolve 21.2 on gpu-host does not persist this value in a readable text
+    preference on a fresh install, so ``detected`` can honestly be
+    ``"unknown"``; the hint still tells operators exactly which UI setting to
+    verify for GUI / existing-instance scripting.  ``TELA_RESOLVE_EXTERNAL_SCRIPTING``
+    (``none`` / ``local`` / ``network``) lets an operator supply the value.
+    """
+
+    source = os.environ if env is None else env
+    override = (source.get(_EXTERNAL_SCRIPT_ENV) or "").strip().lower()
+    base = {
+        "required": "local",
+        "preference": EXTERNAL_SCRIPTING_PREFERENCE,
+    }
+    if override in ("none", "local", "network"):
+        return {
+            **base,
+            "detected": override,
+            "source": "env",
+            "ok": override in ("local", "network"),
+            "note": (
+                f"{EXTERNAL_SCRIPTING_PREFERENCE} reported as {override!r} via "
+                f"{_EXTERNAL_SCRIPT_ENV}."
+            ),
+        }
+    for path in external_scripting_config_candidates(env):
+        try:
+            if not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+                continue
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        for text in (
+            raw.decode("utf8", errors="ignore"),
+            raw.decode("utf-16-le", errors="ignore"),
+        ):
+            match = _EXTERNAL_SCRIPT_RE.search(text)
+            if match:
+                detected = match.group(1).lower()
+                return {
+                    **base,
+                    "detected": detected,
+                    "source": "config_file",
+                    "ok": detected in ("local", "network"),
+                    "note": (
+                        f"Detected {detected!r} for {EXTERNAL_SCRIPTING_PREFERENCE}."
+                    ),
+                }
+    return {
+        **base,
+        "detected": "unknown",
+        "source": "not_detected",
+        "ok": None,
+        "note": (
+            "Resolve did not store a readable external-scripting preference on "
+            "this host; set Preferences > System > General > External scripting "
+            "using to 'Local' before connecting to a GUI / already running "
+            "instance (headless -nogui works without it)."
+        ),
+    }
+
+
+def external_scripting_hint() -> str:
+    return (
+        f"Set {EXTERNAL_SCRIPTING_PREFERENCE} to 'Local' (Resolve Studio) for "
+        "GUI / existing-instance scripting, or pass --launch-nogui / --launch-gui."
+    )
+
+
 def wait_for_resolve(
     *,
     api_module=None,
@@ -338,6 +521,7 @@ def wait_for_resolve(
     clock=time.monotonic,
     sleep=time.sleep,
     connect=connect_resolve,
+    external_scripting: dict[str, Any] | None = None,
 ) -> tuple[Any, float]:
     """Poll ``scriptapp('Resolve')`` until a Resolve instance is ready."""
 
@@ -371,9 +555,14 @@ def wait_for_resolve(
                 details={
                     "waited_sec": round(max(0.0, now - started), 2),
                     "hint": (
-                        "Start DaVinci Resolve (GUI or `Resolve.exe -nogui`), enable "
-                        "Preferences > System > General > External scripting (Local), "
-                        "or pass --launch-nogui."
+                        "Start DaVinci Resolve (GUI or `Resolve.exe -nogui`), set "
+                        "Preferences > System > General > External scripting using = "
+                        "Local, or pass --launch-nogui / --launch-gui."
+                    ),
+                    "external_scripting": (
+                        external_scripting
+                        if external_scripting is not None
+                        else detect_external_scripting()
                     ),
                 },
                 exit_code=2,
@@ -497,9 +686,11 @@ def _collect_timeline(timeline: Any) -> dict[str, Any]:
 def _import_subtitle_media(media_pool: Any, subtitle_path: Path) -> list[Any]:
     """Best-effort SRT import into the media pool (version tolerant)."""
 
+    # Resolve 21.2 accepts a list of path strings; the dict form is kept as a
+    # fallback for older builds and returns [] on 21.2.
     attempts = [
-        ([{"FilePath": str(subtitle_path)}],),
         ([str(subtitle_path)],),
+        ([{"FilePath": str(subtitle_path)}],),
     ]
     last_error: Exception | None = None
     for args in attempts:
@@ -515,6 +706,173 @@ def _import_subtitle_media(media_pool: Any, subtitle_path: Path) -> list[Any]:
     return []
 
 
+_SRT_TIME_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})")
+
+
+def parse_srt_cues(subtitle_path: Path) -> dict[str, Any]:
+    """Parse an SRT file into cue timings (seconds) for placement verification."""
+
+    try:
+        raw = subtitle_path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError as exc:
+        return {"ok": False, "cues": [], "count": 0, "error": f"{type(exc).__name__}: {exc}"}
+    text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    cues: list[dict[str, Any]] = []
+    if text:
+        for block in re.split(r"\n\s*\n+", text):
+            lines = [line.strip() for line in block.split("\n") if line.strip()]
+            timing_line = next((line for line in lines if "-->" in line), None)
+            if timing_line is None:
+                continue
+            left, _, right = timing_line.partition("-->")
+            start_match = _SRT_TIME_RE.search(left)
+            end_match = _SRT_TIME_RE.search(right.split(" ", 1)[0] or right)
+            if start_match is None or end_match is None:
+                continue
+
+            def _seconds(match: re.Match) -> float:
+                hours, minutes, seconds, millis = match.groups()
+                return (
+                    int(hours) * 3600
+                    + int(minutes) * 60
+                    + int(seconds)
+                    + int(millis.ljust(3, "0")) / 1000.0
+                )
+
+            timing_index = lines.index(timing_line)
+            cues.append(
+                {
+                    "index": len(cues) + 1,
+                    "start_sec": _seconds(start_match),
+                    "end_sec": _seconds(end_match),
+                    "text": "\n".join(lines[timing_index + 1 :]),
+                }
+            )
+    if not cues:
+        return {
+            "ok": False,
+            "cues": [],
+            "count": 0,
+            "error": "no SRT cues with valid timestamps were found",
+        }
+    return {"ok": True, "cues": cues, "count": len(cues), "error": None}
+
+
+def _timeline_fps(timeline: Any) -> float:
+    settings = _safe_call(timeline, "GetSettings", default={}) or {}
+    raw = None
+    if isinstance(settings, dict):
+        raw = settings.get("timelineFrameRate") or settings.get("timelinePlaybackFrameRate")
+    fps = _as_float(raw, 24.0)
+    if not 0 < fps <= 240:
+        fps = 24.0
+    return fps
+
+
+def _subtitle_snapshot(timeline: Any) -> list[dict[str, Any]]:
+    """Return every subtitle cue item across subtitle tracks with its frames."""
+
+    count = _as_int(_safe_call(timeline, "GetTrackCount", "subtitle", default=0))
+    items: list[dict[str, Any]] = []
+    for track_index in range(1, count + 1):
+        raw_items = _safe_call(
+            timeline, "GetItemListInTrack", "subtitle", track_index, default=[]
+        ) or []
+        for item in list(raw_items):
+            items.append(
+                {
+                    "track": track_index,
+                    "name": _item_name(item),
+                    "start": _as_float(_safe_call(item, "GetStart", default=0.0)),
+                    "end": _as_float(_safe_call(item, "GetEnd", default=0.0)),
+                    "duration": _as_float(_safe_call(item, "GetDuration", default=0.0)),
+                    "_item": item,
+                }
+            )
+    return items
+
+
+def _public_cues(items: list[dict[str, Any]], limit: int = 32) -> list[dict[str, Any]]:
+    return [
+        {
+            "track": entry.get("track"),
+            "name": entry.get("name"),
+            "start": round(float(entry.get("start") or 0.0), 3),
+            "end": round(float(entry.get("end") or 0.0), 3),
+            "duration": round(float(entry.get("duration") or 0.0), 3),
+        }
+        for entry in items[:limit]
+    ]
+
+
+def _cues_match(
+    reported: list[dict[str, Any]],
+    expected: list[dict[str, Any]],
+    *,
+    tolerance: float = 1.0,
+) -> bool | None:
+    if not expected:
+        return None
+    if len(reported) != len(expected):
+        return False
+    reported_sorted = sorted(reported, key=lambda entry: float(entry.get("start") or 0.0))
+    expected_sorted = sorted(expected, key=lambda entry: float(entry.get("start") or 0.0))
+    for got, want in zip(reported_sorted, expected_sorted, strict=False):
+        if abs(float(got.get("start") or 0.0) - float(want["start"])) > tolerance:
+            return False
+        if abs(float(got.get("end") or 0.0) - float(want["end"])) > tolerance:
+            return False
+    return True
+
+
+def _rollback_subtitle_import(
+    timeline: Any,
+    appended: Any,
+    info: dict[str, Any],
+    warnings: list[str],
+    *,
+    end_before: int,
+    end_after: int,
+    reason: str,
+) -> None:
+    """Undo an SRT append that extended the timeline (existing fallback)."""
+
+    if info["track_count_before"] == 0:
+        track_count = _as_int(
+            _safe_call(timeline, "GetTrackCount", "subtitle", default=0)
+        )
+        for track_index in range(track_count, 0, -1):
+            _safe_call(timeline, "DeleteTrack", "subtitle", track_index)
+        rolled_back = (
+            _as_int(_safe_call(timeline, "GetTrackCount", "subtitle", default=-1)) == 0
+        )
+    else:
+        rolled_back = bool(
+            _safe_call(timeline, "DeleteClips", list(appended or []), False)
+        )
+    end_after_rollback = _as_int(_safe_call(timeline, "GetEndFrame", default=end_after))
+    info["timeline_extended"] = True
+    info["rolled_back"] = rolled_back
+    info["timeline_end_after_rollback"] = end_after_rollback
+    info["timeline_end_restored"] = end_after_rollback <= end_before + 1
+    info["srt_imported"] = False
+    info["method"] = "rollback"
+    if rolled_back and info["timeline_end_restored"]:
+        warning = (
+            "subtitle import extended the timeline "
+            f"({end_before} -> {end_after} frames); rolled back "
+            f"(Resolve scripting appends subtitle cues after the timeline end{reason})"
+        )
+    else:
+        warning = (
+            "subtitle import extended the timeline "
+            f"({end_before} -> {end_after} frames) and rollback failed "
+            f"(rolled_back={rolled_back}, end={end_after_rollback}{reason})"
+        )
+    warnings.append(warning)
+    info["note"] = warning
+
+
 def _add_subtitle(
     media_pool: Any,
     timeline: Any,
@@ -524,6 +882,7 @@ def _add_subtitle(
     warnings: list[str],
 ) -> dict[str, Any]:
     before = _as_int(_safe_call(timeline, "GetTrackCount", "subtitle", default=0))
+    timeline_start = _as_int(_safe_call(timeline, "GetStartFrame", default=0))
     timeline_end_before = _as_int(_safe_call(timeline, "GetEndFrame", default=0))
     info: dict[str, Any] = {
         "requested": bool(subtitle_path is not None or include_track),
@@ -533,6 +892,14 @@ def _add_subtitle(
         "method": None,
         "track_count_before": before,
         "track_count_after": before,
+        "timeline_start_frame": timeline_start,
+        "timeline_end_before": timeline_end_before,
+        "timeline_end_after_append": None,
+        "moved": False,
+        "cue_count": 0,
+        "cue_count_expected": 0,
+        "cues_match": None,
+        "reported_cues": [],
         "note": None,
     }
     if subtitle_path is not None:
@@ -542,6 +909,11 @@ def _add_subtitle(
             info["note"] = warning
         else:
             try:
+                if before == 0:
+                    added = bool(_safe_call(timeline, "AddTrack", "subtitle", default=False))
+                    info["track_added"] = added
+                    if not added:
+                        warnings.append("could not add subtitle track")
                 items = _import_subtitle_media(media_pool, subtitle_path)
                 if items:
                     appended = None
@@ -550,7 +922,7 @@ def _add_subtitle(
                         [
                             {
                                 "mediaPoolItem": item,
-                                "recordFrame": 0,
+                                "recordFrame": timeline_start,
                                 "trackIndex": 1,
                             }
                             for item in items
@@ -565,77 +937,117 @@ def _add_subtitle(
                         if appended:
                             break
                     if appended:
-                        end_after = _as_int(_safe_call(timeline, "GetEndFrame", default=end_before))
-                        if end_after > end_before + 1:
-                            # Resolve's scripting API appends SRT cues after the
-                            # current timeline end (recordFrame is ignored for
-                            # subtitle media pool items).  Roll the import back
-                            # so the timeline length stays identical to the
-                            # Tela export; callers can still add an empty
-                            # subtitle track or import the SRT in the UI.
-                            if info["track_count_before"] == 0:
-                                track_count = _as_int(
-                                    _safe_call(
+                        end_after_append = _as_int(
+                            _safe_call(timeline, "GetEndFrame", default=end_before)
+                        )
+                        info["timeline_end_after_append"] = end_after_append
+                        extended = end_after_append > end_before + 1
+                        snapshot = _subtitle_snapshot(timeline)
+                        info["cue_count"] = len(snapshot)
+                        info["reported_cues"] = _public_cues(snapshot)
+                        fps = _timeline_fps(timeline)
+                        parsed = parse_srt_cues(subtitle_path)
+                        expected: list[dict[str, Any]] = []
+                        if parsed["ok"]:
+                            expected = [
+                                {
+                                    "start": timeline_start
+                                    + round(cue["start_sec"] * fps),
+                                    "end": timeline_start
+                                    + round(cue["end_sec"] * fps),
+                                }
+                                for cue in parsed["cues"]
+                            ]
+                            info["cue_count_expected"] = len(expected)
+                        elif subtitle_path is not None:
+                            warnings.append(
+                                f"could not parse SRT cue timings: {parsed.get('error')}"
+                            )
+                        raw_items = [entry["_item"] for entry in snapshot]
+                        if not snapshot and items:
+                            raw_items = list(appended) if appended else []
+                        current_match = _cues_match(snapshot, expected)
+                        needs_move = bool(
+                            snapshot
+                            and expected
+                            and (extended or current_match is False)
+                        )
+                        if needs_move:
+                            target_start = expected[0]["start"]
+                            moved = bool(
+                                _safe_call(
+                                    timeline,
+                                    "MoveItems",
+                                    raw_items,
+                                    {"trackIndex": 1, "startFrame": target_start},
+                                    False,
+                                    default=False,
+                                )
+                            )
+                            info["moved"] = moved
+                            if moved:
+                                after = _subtitle_snapshot(timeline)
+                                info["cue_count"] = len(after)
+                                info["reported_cues"] = _public_cues(after)
+                                updated_match = _cues_match(after, expected)
+                                info["cues_match"] = updated_match
+                                timeline_end_after = _as_int(
+                                    _safe_call(timeline, "GetEndFrame", default=end_after_append)
+                                )
+                                info["timeline_end_after"] = timeline_end_after
+                                restored = timeline_end_after <= end_before + 1
+                                info["timeline_end_restored"] = restored
+                                if updated_match and restored:
+                                    info["srt_imported"] = True
+                                    info["timeline_extended"] = extended
+                                    info["rolled_back"] = False
+                                    info["method"] = "append_move_items"
+                                    info["note"] = (
+                                        "SRT cues imported onto the subtitle track and "
+                                        "repositioned to their SRT timestamps via "
+                                        "Timeline.MoveItems (Resolve appends cues after the "
+                                        "timeline end; recordFrame is ignored)."
+                                    )
+                                else:
+                                    _rollback_subtitle_import(
                                         timeline,
-                                        "GetTrackCount",
-                                        "subtitle",
-                                        default=0,
+                                        appended,
+                                        info,
+                                        warnings,
+                                        end_before=end_before,
+                                        end_after=end_after_append,
+                                        reason="; cue repositioning did not verify",
                                     )
-                                )
-                                for track_index in range(track_count, 0, -1):
-                                    _safe_call(
-                                        timeline, "DeleteTrack", "subtitle", track_index
-                                    )
-                                rolled_back = (
-                                    _as_int(
-                                        _safe_call(
-                                            timeline,
-                                            "GetTrackCount",
-                                            "subtitle",
-                                            default=-1,
-                                        )
-                                    )
-                                    == 0
-                                )
                             else:
-                                rolled_back = bool(
-                                    _safe_call(
-                                        timeline, "DeleteClips", list(appended), False
-                                    )
+                                _rollback_subtitle_import(
+                                    timeline,
+                                    appended,
+                                    info,
+                                    warnings,
+                                    end_before=end_before,
+                                    end_after=end_after_append,
+                                    reason="; Timeline.MoveItems failed",
                                 )
-                            end_after_rollback = _as_int(
-                                _safe_call(timeline, "GetEndFrame", default=end_after)
+                        elif extended:
+                            _rollback_subtitle_import(
+                                timeline,
+                                appended,
+                                info,
+                                warnings,
+                                end_before=end_before,
+                                end_after=end_after_append,
+                                reason="",
                             )
-                            info["timeline_extended"] = True
-                            info["rolled_back"] = rolled_back
-                            info["timeline_end_after_rollback"] = end_after_rollback
-                            info["timeline_end_restored"] = (
-                                end_after_rollback <= end_before + 1
-                            )
-                            info["method"] = "rollback"
-                            if rolled_back and info["timeline_end_restored"]:
-                                warning = (
-                                    "subtitle import extended the timeline "
-                                    f"({end_before} -> {end_after} frames); rolled back "
-                                    "(Resolve scripting appends subtitle cues after the timeline end)"
-                                )
-                            else:
-                                warning = (
-                                    "subtitle import extended the timeline "
-                                    f"({end_before} -> {end_after} frames) and rollback failed "
-                                    f"(rolled_back={rolled_back}, end={end_after_rollback})"
-                                )
-                            warnings.append(warning)
-                            info["note"] = warning
                         else:
                             info["srt_imported"] = True
                             info["timeline_extended"] = False
                             info["rolled_back"] = False
                             info["timeline_end_restored"] = True
+                            info["cues_match"] = current_match
                             info["method"] = "media_pool_append"
                             info["note"] = (
                                 "SRT imported onto the subtitle track via "
-                                "MediaPool.AppendToTimeline(recordFrame=0)."
+                                "MediaPool.AppendToTimeline(recordFrame=timeline start)."
                             )
                     else:
                         info["note"] = "media pool imported the SRT but timeline append returned no items"
@@ -664,6 +1076,297 @@ def _add_subtitle(
     return info
 
 
+TERMINAL_RENDER_STATUSES = (
+    "Complete",
+    "Failed",
+    "Cancelled",
+    "Background Render Cancelled",
+    "Remote Render Cancelled",
+)
+
+
+def _safe_render_name(value: str, fallback: str = "tela_render") -> str:
+    name = re.sub(r"[^\w .\-()]+", "_", str(value or "").strip()).strip(" .")
+    return name[:80] or fallback
+
+
+def _pick_render_format(
+    project: Any, output_path: Path, requested: str | None, warnings: list[str]
+) -> tuple[str, str]:
+    formats = _safe_call(project, "GetRenderFormats", default={}) or {}
+    if not isinstance(formats, dict):
+        formats = {}
+    requested = (requested or "").strip()
+    if requested:
+        for name, ext in formats.items():
+            if requested.lower() in (
+                str(name).lower(),
+                str(ext).lower().lstrip("."),
+            ):
+                return str(name), str(ext).lstrip(".")
+        warnings.append(
+            f"render format {requested!r} is not in GetRenderFormats(); requesting it anyway"
+        )
+        return requested, requested.lstrip(".")
+    suffix = output_path.suffix.lower().lstrip(".") if output_path.suffix else ""
+    if suffix:
+        for name, ext in formats.items():
+            if str(ext).lower().lstrip(".") == suffix:
+                return str(name), str(ext).lstrip(".")
+    for name, ext in formats.items():
+        if str(ext).lower().lstrip(".") == "mp4":
+            return str(name), str(ext).lstrip(".")
+    if formats:
+        name = next(iter(formats))
+        return str(name), str(formats[name]).lstrip(".")
+    return "MP4", "mp4"
+
+
+def _pick_render_codec(
+    project: Any, fmt: str, requested: str | None, warnings: list[str]
+) -> str:
+    codecs = _safe_call(project, "GetRenderCodecs", fmt, default={}) or {}
+    if not isinstance(codecs, dict):
+        codecs = {}
+    requested = (requested or "").strip()
+    if requested:
+        for desc, name in codecs.items():
+            if requested.lower() in (str(desc).lower(), str(name).lower()):
+                return str(name)
+        warnings.append(
+            f"render codec {requested!r} is not listed for format {fmt!r}; requesting it anyway"
+        )
+        return requested
+    for _desc, name in codecs.items():
+        if str(name).upper() == "H264":
+            return str(name)
+    for desc, name in codecs.items():
+        if "264" in str(desc).lower():
+            return str(name)
+    for _desc, name in codecs.items():
+        if str(name).upper() == "H265":
+            return str(name)
+    if codecs:
+        return str(next(iter(codecs.values())))
+    return ""
+
+
+def render_timeline(
+    project: Any,
+    timeline: Any,
+    *,
+    output_path: str | Path,
+    render_format: str | None = None,
+    render_codec: str | None = None,
+    render_mode: str = "single",
+    subtitle_format: str | None = None,
+    timeout: float = 600.0,
+    poll_interval: float = 1.0,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Render ``timeline`` through Resolve's Project render API (best effort).
+
+    Returns a structured ``render`` receipt section; never raises for API
+    failures so the import receipt is still written.
+    """
+
+    warnings = warnings if warnings is not None else []
+    timeline_name = str(_safe_call(timeline, "GetName", default="") or "timeline")
+    raw_output = Path(output_path)
+    is_dir = str(output_path).endswith(("/", "\\")) or (
+        raw_output.suffix == "" or (raw_output.exists() and raw_output.is_dir())
+    )
+    if is_dir:
+        target_dir = raw_output
+        custom_name = _safe_render_name(timeline_name)
+    else:
+        target_dir = raw_output.parent
+        custom_name = _safe_render_name(raw_output.stem)
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        warnings.append(f"could not create render directory: {exc}")
+    result: dict[str, Any] = {
+        "requested": True,
+        "ok": False,
+        "status": "failed",
+        "job_id": None,
+        "job_status": None,
+        "completion_percentage": None,
+        "format": None,
+        "format_extension": None,
+        "codec": None,
+        "render_mode": render_mode,
+        "subtitle_format": subtitle_format,
+        "target_dir": str(target_dir),
+        "custom_name": custom_name,
+        "output_filename": None,
+        "output_path": None,
+        "output_size_bytes": None,
+        "output_sha256": None,
+        "files": [],
+        "duration_sec": 0.0,
+        "error": None,
+    }
+    started = clock()
+
+    def _fail(code: str, message: str, *, status: str = "failed") -> dict[str, Any]:
+        result["status"] = status
+        result["error"] = {"code": code, "message": message}
+        result["duration_sec"] = round(max(0.0, clock() - started), 2)
+        warnings.append(f"render failed: {message}")
+        return result
+
+    _safe_call(project, "SetCurrentTimeline", timeline)
+    fmt_name, fmt_ext = _pick_render_format(project, raw_output, render_format, warnings)
+    codec_name = _pick_render_codec(project, fmt_name, render_codec, warnings)
+    result["format"] = fmt_name
+    result["format_extension"] = fmt_ext
+    result["codec"] = codec_name
+    set_fc = bool(
+        _safe_call(
+            project, "SetCurrentRenderFormatAndCodec", fmt_name, codec_name, default=False
+        )
+    )
+    current_fc = _safe_call(project, "GetCurrentRenderFormatAndCodec", default=None)
+    result["current_format_and_codec"] = current_fc if isinstance(current_fc, dict) else None
+    if not set_fc:
+        return _fail(
+            "render_format_failed",
+            f"SetCurrentRenderFormatAndCodec({fmt_name!r}, {codec_name!r}) failed",
+        )
+    mode_value = 1 if render_mode != "individual" else 0
+    _safe_call(project, "SetCurrentRenderMode", mode_value)
+    render_settings: dict[str, Any] = {
+        "TargetDir": str(target_dir),
+        "CustomName": custom_name,
+        "ExportVideo": True,
+        "ExportAudio": True,
+        "SelectAllFrames": True,
+    }
+    if subtitle_format:
+        render_settings["ExportSubtitle"] = True
+        render_settings["SubtitleFormat"] = subtitle_format
+    result["settings"] = dict(render_settings)
+    if not bool(_safe_call(project, "SetRenderSettings", render_settings, default=False)):
+        return _fail(
+            "render_settings_failed",
+            f"SetRenderSettings returned false for TargetDir={target_dir} CustomName={custom_name}",
+        )
+    job_id = _safe_call(project, "AddRenderJob", default=None)
+    if not job_id:
+        return _fail("render_job_failed", "AddRenderJob returned no job id")
+    result["job_id"] = str(job_id)
+    jobs = _safe_call(project, "GetRenderJobList", default=None)
+    output_filename = None
+    if isinstance(jobs, list):
+        for job in jobs:
+            if isinstance(job, dict) and str(job.get("JobId")) == str(job_id):
+                output_filename = job.get("OutputFilename")
+                result["job_info"] = {
+                    key: job.get(key)
+                    for key in (
+                        "JobId",
+                        "RenderJobName",
+                        "TimelineName",
+                        "OutputFilename",
+                        "FormatWidth",
+                        "FormatHeight",
+                        "FrameRate",
+                        "VideoFormat",
+                        "VideoCodec",
+                        "AudioCodec",
+                        "RenderMode",
+                    )
+                    if key in job
+                }
+                break
+    if not bool(_safe_call(project, "StartRendering", [job_id], default=False)):
+        return _fail("render_start_failed", "StartRendering returned false")
+    deadline = clock() + max(1.0, float(timeout))
+    last_status: dict[str, Any] | None = None
+    timed_out = False
+    while True:
+        status = _safe_call(project, "GetRenderJobStatus", job_id, default=None)
+        last_status = status if isinstance(status, dict) else {}
+        job_state = last_status.get("JobStatus")
+        if job_state in TERMINAL_RENDER_STATUSES:
+            break
+        if clock() >= deadline:
+            timed_out = True
+            _safe_call(project, "StopRendering")
+            break
+        sleep(max(0.0, poll_interval))
+    result["job_status"] = last_status
+    result["completion_percentage"] = (
+        last_status.get("CompletionPercentage") if isinstance(last_status, dict) else None
+    )
+    if output_filename is None:
+        output_filename = f"{custom_name}.{fmt_ext}" if fmt_ext else custom_name
+    result["output_filename"] = output_filename
+    expected_path = target_dir / str(output_filename)
+    files: list[dict[str, Any]] = []
+    try:
+        candidates = sorted(
+            path
+            for path in target_dir.glob(f"{custom_name}*")
+            if path.is_file()
+        )
+    except OSError:
+        candidates = []
+    for path in candidates:
+        try:
+            files.append(
+                {
+                    "name": path.name,
+                    "size": path.stat().st_size,
+                    "sha256": sha256_file(path),
+                    "path": str(path),
+                }
+            )
+        except OSError:
+            continue
+    result["files"] = files
+    result["file_count"] = len(files)
+    matched = files[0] if files else None
+    result["output_path"] = matched["path"] if matched else str(expected_path)
+    if matched:
+        result["output_filename"] = matched["name"]
+        result["output_size_bytes"] = matched["size"]
+        result["output_sha256"] = matched["sha256"]
+    result["duration_sec"] = round(max(0.0, clock() - started), 2)
+    job_state = (
+        last_status.get("JobStatus") if isinstance(last_status, dict) else None
+    )
+    if timed_out:
+        return _fail(
+            "render_timeout",
+            f"render job {job_id} did not finish within {timeout}s",
+            status="timeout",
+        )
+    if job_state != "Complete":
+        error_text = (
+            last_status.get("Error") if isinstance(last_status, dict) else None
+        )
+        return _fail(
+            "render_failed",
+            f"render job {job_id} ended with status {job_state!r}"
+            + (f": {error_text}" if error_text else ""),
+        )
+    if not matched or int(matched.get("size") or 0) <= 0:
+        return _fail(
+            "render_output_missing",
+            f"render job {job_id} completed but no rendered file matching "
+            f"{custom_name!r} was found in the target directory",
+        )
+    result["ok"] = True
+    result["status"] = "complete"
+    result["error"] = None
+    return result
+
+
 def import_into_resolve(
     resolve: Any,
     *,
@@ -677,6 +1380,16 @@ def import_into_resolve(
     export_project_path: Path | None = None,
     delete_project: bool = False,
     source_clips_path: Path | None = None,
+    render: bool = False,
+    render_output: str | Path | None = None,
+    render_format: str | None = None,
+    render_codec: str | None = None,
+    render_mode: str = "single",
+    render_subtitle_format: str | None = None,
+    render_timeout: float = 600.0,
+    render_poll_interval: float = 1.0,
+    poll_clock=time.monotonic,
+    poll_sleep=time.sleep,
     warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Import ``export_path`` into Resolve and return receipt sections.
@@ -719,7 +1432,15 @@ def import_into_resolve(
         raise BridgeError(
             "project_create_failed",
             f"Could not create or load Resolve project {project_name!r}",
-            details={"project_name": project_name},
+            details={
+                "project_name": project_name,
+                "hint": (
+                    "GUI / already running instances need "
+                    "Preferences > System > General > External scripting using = Local "
+                    "and an interactive desktop session; headless `Resolve.exe -nogui` "
+                    "supports project creation unattended."
+                ),
+            },
         )
     actual_project_name = str(
         _safe_call(project, "GetName", default=project_name) or project_name
@@ -818,6 +1539,29 @@ def import_into_resolve(
             exported_project = False
             warnings.append(f"ExportProject failed: {type(exc).__name__}: {exc}")
 
+    render_info: dict[str, Any] = {"requested": False}
+    if render:
+        if render_output is None or str(render_output).strip() == "":
+            render_path = export_path.parent / "render" / (
+                f"{_safe_render_name(timeline_info['name'] or timeline_name)}.mp4"
+            )
+        else:
+            render_path = Path(render_output)
+        render_info = render_timeline(
+            project,
+            timeline,
+            output_path=render_path,
+            render_format=render_format,
+            render_codec=render_codec,
+            render_mode=render_mode,
+            subtitle_format=render_subtitle_format,
+            timeout=render_timeout,
+            poll_interval=render_poll_interval,
+            clock=poll_clock,
+            sleep=poll_sleep,
+            warnings=warnings,
+        )
+
     deleted = False
     delete_skipped_reason = None
     if delete_project:
@@ -852,6 +1596,7 @@ def import_into_resolve(
         "timeline": timeline_info,
         "subtitles": subtitle_info,
         "media_pool": {"clip_count": len(media_pool_clips), "clips": media_pool_clips},
+        "render": render_info,
         "verification": {"expected_frames": expected_frames, "duration": duration_check},
     }
 
@@ -922,12 +1667,21 @@ def run_bridge(
     export_project_path: str | Path | None = None,
     delete_project: bool = False,
     source_clips_path: str | Path | None = None,
+    render: bool = False,
+    render_output: str | Path | None = None,
+    render_format: str | None = None,
+    render_codec: str | None = None,
+    render_mode: str = "single",
+    render_subtitle_format: str | None = None,
+    render_timeout: float = 600.0,
+    render_poll_interval: float = 1.0,
     resolve: Any | None = None,
     api_module: Any | None = None,
     install_dir: str | Path | None = None,
     script_api: str | Path | None = None,
     script_lib: str | Path | None = None,
     launch_nogui: bool = False,
+    launch_gui: bool = False,
     stop_resolve: bool = False,
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
     env: dict[str, str] | None = None,
@@ -987,10 +1741,50 @@ def run_bridge(
         env=env,
     )
     try:
+        if launch_nogui and launch_gui:
+            raise BridgeError(
+                "invalid_args",
+                "launch_nogui and launch_gui are mutually exclusive",
+                details={
+                    "hint": "pick one launch mode, or omit both to connect to an already running instance"
+                },
+            )
         resolved = resolve
         if resolved is None:
             module = api_module
-            if module is None and not launch_nogui:
+            if launch_nogui or launch_gui:
+                installed = detect_install_dir(install_dir, env)
+                if installed is None:
+                    raise BridgeError(
+                        "resolve_not_installed",
+                        "DaVinci Resolve installation was not found; cannot launch "
+                        + ("-nogui" if launch_nogui else "GUI"),
+                        details={
+                            "hint": "Set TELA_RESOLVE_INSTALL_DIR to the Resolve installation folder."
+                        },
+                        exit_code=2,
+                    )
+                if module is None:
+                    try:
+                        module = load_resolve_module(script_env)
+                    except Exception:
+                        module = None
+                # Reuse an already running instance before spawning a new one.
+                existing = connect_resolve(module) if module is not None else None
+                if existing is not None:
+                    resolved = existing
+                else:
+                    if launch_nogui:
+                        launched_proc = launch_resolve_nogui(
+                            installed, script_env, popen=popen
+                        )
+                    else:
+                        launched_proc = launch_resolve_gui(
+                            installed, script_env, popen=popen
+                        )
+                    if module is None:
+                        module = load_resolve_module(script_env)
+            elif module is None:
                 try:
                     module = load_resolve_module(script_env)
                 except Exception as exc:
@@ -1003,35 +1797,34 @@ def run_bridge(
                             "resolve_script_lib": script_env.get("RESOLVE_SCRIPT_LIB"),
                             "hint": (
                                 "Install DaVinci Resolve Studio (or Resolve 21.1+), or set "
-                                "RESOLVE_SCRIPT_API/RESOLVE_SCRIPT_LIB/PYTHONPATH."
+                                "RESOLVE_SCRIPT_API/RESOLVE_SCRIPT_LIB/PYTHONPATH. "
+                                + external_scripting_hint()
                             ),
+                            "external_scripting": detect_external_scripting(env),
                         },
                         exit_code=2,
                     ) from exc
-            if module is None and launch_nogui:
-                installed = detect_install_dir(install_dir, env)
-                if installed is None:
-                    raise BridgeError(
-                        "resolve_not_installed",
-                        "DaVinci Resolve installation was not found; cannot launch -nogui",
-                        details={
-                            "hint": "Set TELA_RESOLVE_INSTALL_DIR to the Resolve installation folder.",
-                        },
-                        exit_code=2,
-                    )
-                launched_proc = launch_resolve_nogui(installed, script_env, popen=popen)
-                module = load_resolve_module(script_env)
-            resolved, connect_wait = wait_for_resolve(
-                api_module=module,
-                timeout=connect_timeout,
-                clock=clock,
-                sleep=sleep,
-            )
+            if resolved is None:
+                resolved, connect_wait = wait_for_resolve(
+                    api_module=module,
+                    timeout=connect_timeout,
+                    clock=clock,
+                    sleep=sleep,
+                    external_scripting=detect_external_scripting(env),
+                )
         else:
             connect_wait = 0.0
+        if launched_proc is not None and launch_nogui:
+            connection_mode = "launched_nogui"
+        elif launched_proc is not None and launch_gui:
+            connection_mode = "launched_gui"
+        else:
+            connection_mode = "existing"
         resolve_info = {
             **_probe_resolve(resolved),
             "launch_nogui": bool(launch_nogui and launched_proc is not None),
+            "launch_gui": bool(launch_gui and launched_proc is not None),
+            "connection_mode": connection_mode,
             "connect_wait_sec": round(connect_wait, 2),
             "install_dir": str(detect_install_dir(install_dir, env))
             if detect_install_dir(install_dir, env) is not None
@@ -1049,9 +1842,20 @@ def run_bridge(
             export_project_path=Path(project_export_prefix) if project_export_prefix else None,
             delete_project=delete_project,
             source_clips_path=Path(source_clips_path) if source_clips_path else None,
+            render=render,
+            render_output=render_output,
+            render_format=render_format,
+            render_codec=render_codec,
+            render_mode=render_mode,
+            render_subtitle_format=render_subtitle_format,
+            render_timeout=render_timeout,
+            render_poll_interval=render_poll_interval,
+            poll_clock=clock,
+            poll_sleep=sleep,
             warnings=warnings,
         )
         subtitles = sections["subtitles"]
+        render_info = sections.get("render") or {"requested": False}
         verification = dict(sections["verification"])
         duration = verification.get("duration") or {}
         expected_provided = expected_frames is not None and int(expected_frames) > 0
@@ -1072,7 +1876,9 @@ def run_bridge(
         if not subtitles.get("requested"):
             subtitle_ok = True
         elif sub_file is not None:
-            if subtitles.get("timeline_extended"):
+            if subtitles.get("srt_imported"):
+                subtitle_ok = True
+            elif subtitles.get("timeline_extended"):
                 subtitle_ok = (
                     bool(subtitles.get("rolled_back"))
                     and bool(subtitles.get("timeline_end_restored"))
@@ -1092,6 +1898,15 @@ def run_bridge(
                     "subtitle content was not imported into Resolve; "
                     "only an empty subtitle track was left"
                 )
+        render_ok = True
+        if render_info.get("requested"):
+            render_ok = bool(render_info.get("ok"))
+            if not render_ok:
+                render_error = (render_info.get("error") or {}).get("message") or (
+                    "render did not complete"
+                )
+                if not any("render failed" in warning for warning in warnings):
+                    warnings.append(f"render failed: {render_error}")
         checks = {
             "expected_frames_provided": expected_provided,
             "frame_count_matches": frame_ok,
@@ -1099,8 +1914,14 @@ def run_bridge(
             "subtitle_import_ok": subtitle_ok,
             "subtitles_content_imported": subtitles_content_imported,
         }
+        if render_info.get("requested"):
+            checks["render_ok"] = render_ok
         verified = bool(
-            frame_ok and saved_ok and subtitle_ok and subtitles_content_imported
+            frame_ok
+            and saved_ok
+            and subtitle_ok
+            and subtitles_content_imported
+            and render_ok
         )
         verification["expected_frames_provided"] = expected_provided
         verification["checks"] = checks
@@ -1124,6 +1945,7 @@ def run_bridge(
             "timeline": sections["timeline"],
             "subtitles": subtitles,
             "media_pool": sections["media_pool"],
+            "render": render_info,
             "verification": verification,
             "warnings": warnings,
             "error": None,
@@ -1178,6 +2000,7 @@ def run_probe(
         script_lib=script_lib,
         env=env,
     )
+    external_scripting = detect_external_scripting(env)
     try:
         if resolve is not None:
             info = _probe_resolve(resolve)
@@ -1194,10 +2017,18 @@ def run_probe(
                         "generated_at": now_iso(),
                         "resolve": None,
                         "probe": _probe_env(script_env),
+                        "external_scripting": external_scripting,
                         "error": {
                             "code": "resolve_script_api_missing",
                             "message": f"{type(exc).__name__}: {exc}",
-                            "details": {},
+                            "details": {
+                                "hint": (
+                                    "Install DaVinci Resolve Studio (or Resolve 21.1+), or set "
+                                    "RESOLVE_SCRIPT_API/RESOLVE_SCRIPT_LIB/PYTHONPATH. "
+                                    + external_scripting_hint()
+                                ),
+                                "external_scripting": external_scripting,
+                            },
                         },
                     }
             resolved, _ = wait_for_resolve(
@@ -1205,6 +2036,7 @@ def run_probe(
                 timeout=connect_timeout,
                 clock=clock,
                 sleep=sleep,
+                external_scripting=external_scripting,
             )
             info = _probe_resolve(resolved)
         return {
@@ -1214,6 +2046,7 @@ def run_probe(
             "generated_at": now_iso(),
             "resolve": info,
             "probe": _probe_env(script_env),
+            "external_scripting": external_scripting,
             "error": None,
         }
     except BridgeError as exc:
@@ -1224,6 +2057,7 @@ def run_probe(
             "generated_at": now_iso(),
             "resolve": None,
             "probe": _probe_env(script_env),
+            "external_scripting": external_scripting,
             "error": {"code": exc.code, "message": exc.message, "details": exc.details},
         }
 
@@ -1274,9 +2108,38 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resolve-script-api", default=None)
     parser.add_argument("--resolve-script-lib", default=None)
     parser.add_argument("--launch-nogui", action="store_true")
+    parser.add_argument(
+        "--launch-gui",
+        action="store_true",
+        help="Launch DaVinci Resolve with its GUI when no instance is running.",
+    )
     parser.add_argument("--stop-resolve", action="store_true")
     parser.add_argument("--connect-timeout", type=float, default=DEFAULT_CONNECT_TIMEOUT)
     parser.add_argument("--receipt", default=None, help="Write the JSON receipt to this path.")
+    parser.add_argument(
+        "--render",
+        action="store_true",
+        help="Render the imported timeline through Resolve's Project render API.",
+    )
+    parser.add_argument(
+        "--render-output",
+        default=None,
+        help="Output file (or directory) for --render; defaults to <export dir>/render/<timeline>.mp4.",
+    )
+    parser.add_argument("--render-format", default=None, help="Resolve render format name (e.g. MP4).")
+    parser.add_argument("--render-codec", default=None, help="Resolve render codec name (e.g. H264).")
+    parser.add_argument(
+        "--render-mode",
+        choices=["single", "individual"],
+        default="single",
+    )
+    parser.add_argument(
+        "--render-subtitle-format",
+        choices=["BurnIn", "EmbeddedCaptions", "SeparateFile"],
+        default=None,
+    )
+    parser.add_argument("--render-timeout", type=float, default=600.0)
+    parser.add_argument("--render-poll-interval", type=float, default=1.0)
     return parser
 
 
@@ -1311,10 +2174,19 @@ def main(argv: list[str] | None = None) -> int:
             export_project_path=args.export_project,
             delete_project=args.delete_project,
             source_clips_path=args.source_clips_path,
+            render=args.render,
+            render_output=args.render_output,
+            render_format=args.render_format,
+            render_codec=args.render_codec,
+            render_mode=args.render_mode,
+            render_subtitle_format=args.render_subtitle_format,
+            render_timeout=args.render_timeout,
+            render_poll_interval=args.render_poll_interval,
             install_dir=args.resolve_install_dir,
             script_api=args.resolve_script_api,
             script_lib=args.resolve_script_lib,
             launch_nogui=args.launch_nogui,
+            launch_gui=args.launch_gui,
             stop_resolve=args.stop_resolve,
             connect_timeout=args.connect_timeout,
         )

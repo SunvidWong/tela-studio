@@ -102,7 +102,6 @@ NOT_IMPLEMENTED = (
     "q3_final_review",
     "cut_approve_freeze",
     "deliver",
-    "resolve_bridge",
     "p1_sound_continuity",
 )
 TERMINAL_JOB_STATES = ("succeeded", "failed", "parked", "cancelled")
@@ -1753,6 +1752,8 @@ def _build_handoff(
         "delivery_audit": f"/api/v1/episodes/{episode_id}/delivery-audit",
         "audit_report": f"/api/v1/episodes/{episode_id}/audit-report",
         "resolve_export": f"/api/v1/episodes/{episode_id}/resolve-export",
+        "resolve_bridge": f"/api/v1/episodes/{episode_id}/resolve-bridge",
+        "resolve_bridge_auto": f"/api/v1/episodes/{episode_id}/resolve-bridge/auto",
         "deliver": f"/api/v1/episodes/{episode_id}/deliver",
         "events": f"/api/v1/events?episode={episode_id}",
     }
@@ -1818,6 +1819,16 @@ def _build_handoff(
         "not_delivered": True,
         "auto_passed_q2": False,
         "auto_frozen_cut": False,
+        "resolve_bridge_auto": {
+            "enabled_setting": "TELA_RESOLVE_BRIDGE_AUTO_ON_DELIVER",
+            "delivery_field": "auto_resolve_bridge",
+            "note": (
+                "When enabled (server setting or DeliverRequest.auto_resolve_bridge), "
+                "a successful non-replay deliver schedules an asynchronous Resolve "
+                "Bridge push; failures are recorded on GET "
+                "/episodes/{ep}/resolve-bridge/auto and never block delivery."
+            ),
+        },
     }
 
 
@@ -1926,7 +1937,8 @@ def _message(doc: Mapping[str, Any], created: int, existing: int) -> str:
             f"cut draft {cut_info.get('cut_id')} ({cut_info.get('status')}); "
             f"assemble {assemble_info.get('status')} (executed={bool(assemble_info.get('executed'))}). "
             "Human steps remain: Q2 verdicts, cut approve/freeze, Q3 final review and "
-            "deliver; Resolve Bridge/P1 items are still not implemented."
+            "deliver; deliver can auto-trigger Resolve Bridge when enabled, and P1 "
+            "sound continuity remains not implemented."
         )
     return (
         f"Production {doc['production_id']} created with status {status}: "
@@ -1938,7 +1950,8 @@ def _message(doc: Mapping[str, Any], created: int, existing: int) -> str:
         f"{render_info.get('queued', 0)} render(s) queued; "
         f"{pending} pending Q2 review(s); cut draft {cut_info.get('cut_id')}. "
         "Remaining stages will complete once prompts/renders exist; human Q2/Q3, "
-        "cut freeze and deliver are not implemented as automatic actions."
+        "cut freeze and deliver are not implemented as automatic actions "
+        "(deliver may auto-trigger Resolve Bridge when enabled)."
     )
 
 
@@ -2091,6 +2104,11 @@ def _dry_run(
             "handoff": {
                 "status": "awaiting_human_review",
                 "note": "Q2/Q3 verdicts, cut freeze and deliver always remain human",
+            },
+            "resolve_bridge_auto": {
+                "enabled_setting": "TELA_RESOLVE_BRIDGE_AUTO_ON_DELIVER",
+                "delivery_field": "auto_resolve_bridge",
+                "note": "deliver can asynchronously auto-push FCPXML to DaVinci Resolve",
             },
             "not_implemented": list(NOT_IMPLEMENTED),
         },

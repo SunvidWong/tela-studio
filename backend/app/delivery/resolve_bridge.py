@@ -41,6 +41,13 @@ BRIDGE_STATUS_UNAVAILABLE = "unavailable"
 BRIDGE_SCRIPT_RELATIVE = Path("scripts") / "resolve" / "resolve_bridge.py"
 RECEIPT_ARTIFACT_KIND = "resolve_bridge_receipt"
 RECEIPT_SCHEMA = "tela.resolve_bridge.receipt.v1"
+EXTERNAL_SCRIPTING_PREFERENCE = (
+    "Preferences > System > General > External scripting using"
+)
+_EXTERNAL_SCRIPT_RE = re.compile(
+    r"external[\s_.-]*script(?:ing)?[^\n\r:=]{0,48}[:=]\s*['\"]?(none|local|network)",
+    re.IGNORECASE,
+)
 _PLACEHOLDER = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
 _UNAVAILABLE_CODES = {
     "resolve_not_running",
@@ -194,6 +201,139 @@ def resolve_python_path(
     return sys.executable, Path(sys.executable).is_file()
 
 
+def external_scripting_config_candidates(
+    env: dict[str, str] | None = None,
+) -> list[Path]:
+    """Read-only candidate locations of Resolve's preference files."""
+
+    source = os.environ if env is None else env
+    paths: list[Path] = []
+    if os.name == "nt":
+        appdata = source.get("APPDATA")
+        if appdata:
+            base = Path(appdata) / "Blackmagic Design" / "DaVinci Resolve"
+            paths.extend(
+                [
+                    base / "Preferences" / "config.dat",
+                    base / "Preferences" / "config.dat.bak",
+                    base / "Preferences" / "config.user.xml",
+                    base / "Preferences" / "UI.preset",
+                ]
+            )
+        programdata = source.get("PROGRAMDATA") or r"C:\ProgramData"
+        paths.extend(
+            [
+                Path(programdata)
+                / "Blackmagic Design"
+                / "DaVinci Resolve"
+                / "config.dat",
+                Path(programdata)
+                / "Blackmagic Design"
+                / "DaVinci Resolve"
+                / "config.bin",
+            ]
+        )
+    elif sys.platform == "darwin":
+        home = Path(source.get("HOME") or Path.home())
+        base = (
+            home
+            / "Library"
+            / "Application Support"
+            / "Blackmagic Design"
+            / "DaVinci Resolve"
+        )
+        paths.extend(
+            [
+                base / "Preferences" / "config.dat",
+                base / "config.dat",
+                home
+                / "Library"
+                / "Preferences"
+                / "com.blackmagic-design.DaVinciResolve.plist",
+            ]
+        )
+    else:
+        home = Path(source.get("HOME") or Path.home())
+        paths.extend(
+            [
+                home
+                / ".config"
+                / "Blackmagic Design"
+                / "DaVinci Resolve"
+                / "config.dat",
+                Path("/opt/resolve/config.dat"),
+            ]
+        )
+    return paths
+
+
+def detect_external_scripting(
+    settings: Settings | None = None, *, env: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """Best-effort read of Resolve's ``External scripting using`` preference.
+
+    Resolve 21.2 on gpu-host does not persist the value in a readable text
+    config on a fresh install, so ``detected`` may honestly be ``"unknown"``.
+    The accompanying note/hint still names the exact UI setting to verify for
+    GUI / already-running instance scripting.  Operators can override with
+    ``TELA_RESOLVE_EXTERNAL_SCRIPTING`` (``none`` / ``local`` / ``network``).
+    """
+
+    source = os.environ if env is None else env
+    configured = adapter_setting(settings, "TELA_RESOLVE_EXTERNAL_SCRIPTING")
+    override = (configured if configured is not None else source.get("TELA_RESOLVE_EXTERNAL_SCRIPTING") or "").strip().lower()
+    base = {
+        "required": "local",
+        "preference": EXTERNAL_SCRIPTING_PREFERENCE,
+    }
+    if override in ("none", "local", "network"):
+        return {
+            **base,
+            "detected": override,
+            "source": "env",
+            "ok": override in ("local", "network"),
+            "note": (
+                f"{EXTERNAL_SCRIPTING_PREFERENCE} reported as {override!r} via "
+                "TELA_RESOLVE_EXTERNAL_SCRIPTING."
+            ),
+        }
+    for path in external_scripting_config_candidates(source):
+        try:
+            if not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+                continue
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        for text in (
+            raw.decode("utf8", errors="ignore"),
+            raw.decode("utf-16-le", errors="ignore"),
+        ):
+            match = _EXTERNAL_SCRIPT_RE.search(text)
+            if match:
+                detected = match.group(1).lower()
+                return {
+                    **base,
+                    "detected": detected,
+                    "source": "config_file",
+                    "ok": detected in ("local", "network"),
+                    "note": (
+                        f"Detected {detected!r} for {EXTERNAL_SCRIPTING_PREFERENCE}."
+                    ),
+                }
+    return {
+        **base,
+        "detected": "unknown",
+        "source": "not_detected",
+        "ok": None,
+        "note": (
+            "Resolve did not store a readable external-scripting preference on "
+            "this host; set Preferences > System > General > External scripting "
+            "using to 'Local' before connecting to a GUI / already running "
+            "instance (headless -nogui works without it)."
+        ),
+    }
+
+
 def resolve_bridge_status(
     settings: Settings | None = None, *, detailed: bool = False
 ) -> dict[str, Any]:
@@ -224,7 +364,8 @@ def resolve_bridge_status(
         note = (
             "Resolve Bridge is available on this host: POST /api/v1/episodes/{ep}/"
             "resolve-bridge pushes the FCPXML/EDL export into DaVinci Resolve and "
-            "records a receipt."
+            "records a receipt. GUI / already-running instances require Preferences "
+            "> System > General > External scripting using = Local."
         )
     else:
         status = BRIDGE_STATUS_NEEDS_RESOLVE
@@ -233,13 +374,16 @@ def resolve_bridge_status(
             "DaVinci Resolve scripting is not installed/configured on this host; set "
             "TELA_RESOLVE_INSTALL_DIR (or RESOLVE_SCRIPT_API/RESOLVE_SCRIPT_LIB/"
             "TELA_RESOLVE_PYTHON, or TELA_RESOLVE_BRIDGE_CMD) on the Resolve host. "
-            "FCPXML/EDL export + readback validation work without Resolve."
+            "FCPXML/EDL export + readback validation work without Resolve. For a GUI "
+            "/ already running instance set Preferences > System > General > "
+            "External scripting using = Local."
         )
     public = {
         "status": status,
         "note": note,
         "script": BRIDGE_SCRIPT_RELATIVE.as_posix(),
         "installed": install_dir is not None,
+        "external_scripting": detect_external_scripting(settings),
     }
     if not detailed:
         return public
@@ -506,10 +650,18 @@ def _build_command_and_env(
     include_subtitle_track: bool,
     expected_frames: int | None,
     launch_nogui: bool,
+    launch_gui: bool,
     stop_resolve: bool,
     delete_project: bool,
     export_project_path: Path | None,
     source_clips_path: Path | None,
+    render: bool,
+    render_output_path: Path | None,
+    render_format: str | None,
+    render_codec: str | None,
+    render_mode: str,
+    render_subtitle_format: str | None,
+    render_timeout: float | None,
 ) -> tuple[list[str], dict[str, str], Path]:
     script_path = resolve_bridge_script_path(settings)
     install_dir = detect_resolve_install(settings)
@@ -526,11 +678,21 @@ def _build_command_and_env(
         "subtitle": str(subtitle_path) if subtitle_path is not None else "",
         "expected_frames": str(expected_frames) if expected_frames is not None else "",
         "launch_nogui": "1" if launch_nogui else "0",
+        "launch_gui": "1" if launch_gui else "0",
         "stop_resolve": "1" if stop_resolve else "0",
         "delete_project": "1" if delete_project else "0",
         "include_subtitle_track": "1" if include_subtitle_track else "0",
         "export_project": str(export_project_path) if export_project_path else "",
         "source_clips_path": str(source_clips_path) if source_clips_path else "",
+        "render": "1" if render else "0",
+        "render_output": str(render_output_path) if render_output_path else "",
+        "render_format": render_format or "",
+        "render_codec": render_codec or "",
+        "render_mode": render_mode,
+        "render_subtitle_format": render_subtitle_format or "",
+        "render_timeout": (
+            str(render_timeout) if render_timeout is not None else ""
+        ),
         "install_dir": str(install_dir) if install_dir is not None else "",
         "python": python_exe,
     }
@@ -571,6 +733,8 @@ def _build_command_and_env(
             argv += ["--expected-frames", str(int(expected_frames))]
         if launch_nogui:
             argv.append("--launch-nogui")
+        if launch_gui:
+            argv.append("--launch-gui")
         if stop_resolve:
             argv.append("--stop-resolve")
         if delete_project:
@@ -579,6 +743,30 @@ def _build_command_and_env(
             argv += ["--export-project", str(export_project_path)]
         if source_clips_path is not None:
             argv += ["--source-clips-path", str(source_clips_path)]
+        if render:
+            argv.append("--render")
+            if render_output_path is not None:
+                argv += ["--render-output", str(render_output_path)]
+            if render_format:
+                argv += ["--render-format", render_format]
+            if render_codec:
+                argv += ["--render-codec", render_codec]
+            if render_mode:
+                argv += ["--render-mode", render_mode]
+            if render_subtitle_format:
+                argv += ["--render-subtitle-format", render_subtitle_format]
+            effective_render_timeout = (
+                float(render_timeout)
+                if render_timeout is not None
+                else adapter_float(
+                    settings,
+                    "TELA_RESOLVE_RENDER_TIMEOUT",
+                    600.0,
+                    minimum=1.0,
+                    maximum=1800.0,
+                )
+            )
+            argv += ["--render-timeout", str(effective_render_timeout)]
     env = build_env(settings.data_root)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
@@ -642,10 +830,18 @@ def execute_bridge(
     include_subtitle_track: bool = False,
     expected_frames: int | None = None,
     launch_nogui: bool = False,
+    launch_gui: bool = False,
     stop_resolve: bool = False,
     delete_project: bool = False,
     export_project_path: Path | None = None,
     source_clips_path: Path | None = None,
+    render: bool = False,
+    render_output_path: Path | None = None,
+    render_format: str | None = None,
+    render_codec: str | None = None,
+    render_mode: str = "single",
+    render_subtitle_format: str | None = None,
+    render_timeout: float | None = None,
     runner=None,
 ) -> dict[str, Any]:
     """Invoke the Resolve bridge script and return its parsed receipt."""
@@ -663,10 +859,18 @@ def execute_bridge(
             include_subtitle_track=include_subtitle_track,
             expected_frames=expected_frames,
             launch_nogui=launch_nogui,
+            launch_gui=launch_gui,
             stop_resolve=stop_resolve,
             delete_project=delete_project,
             export_project_path=export_project_path,
             source_clips_path=source_clips_path,
+            render=render,
+            render_output_path=render_output_path,
+            render_format=render_format,
+            render_codec=render_codec,
+            render_mode=render_mode,
+            render_subtitle_format=render_subtitle_format,
+            render_timeout=render_timeout,
         )
     except Error as exc:
         return {
@@ -688,6 +892,19 @@ def execute_bridge(
     timeout = adapter_float(
         settings, "TELA_RESOLVE_BRIDGE_TIMEOUT", 180.0, minimum=1.0, maximum=600.0
     )
+    if render:
+        effective_render_timeout = float(
+            render_timeout
+            if render_timeout is not None
+            else adapter_float(
+                settings,
+                "TELA_RESOLVE_RENDER_TIMEOUT",
+                600.0,
+                minimum=1.0,
+                maximum=1800.0,
+            )
+        )
+        timeout = min(3600.0, max(timeout, effective_render_timeout + 60.0))
     execute = runner or run_process
     try:
         result = execute(
@@ -801,6 +1018,54 @@ def public_receipt(receipt: dict[str, Any] | None) -> dict[str, Any] | None:
     subtitles = (
         receipt.get("subtitles") if isinstance(receipt.get("subtitles"), dict) else {}
     )
+    render_info = (
+        receipt.get("render") if isinstance(receipt.get("render"), dict) else {}
+    )
+
+    def _public_render() -> dict[str, Any]:
+        if not render_info.get("requested"):
+            return {"requested": False}
+        error = render_info.get("error")
+        files = []
+        for entry in render_info.get("files") or []:
+            if not isinstance(entry, dict):
+                continue
+            files.append(
+                {
+                    "name": entry.get("name"),
+                    "size": entry.get("size"),
+                    "sha256": entry.get("sha256"),
+                }
+            )
+        return {
+            "requested": True,
+            "ok": bool(render_info.get("ok")),
+            "status": render_info.get("status"),
+            "job_id": render_info.get("job_id"),
+            "job_status": render_info.get("job_status"),
+            "completion_percentage": render_info.get("completion_percentage"),
+            "format": render_info.get("format"),
+            "format_extension": render_info.get("format_extension"),
+            "codec": render_info.get("codec"),
+            "render_mode": render_info.get("render_mode"),
+            "subtitle_format": render_info.get("subtitle_format"),
+            "custom_name": render_info.get("custom_name"),
+            "output_filename": render_info.get("output_filename"),
+            "output_size_bytes": render_info.get("output_size_bytes"),
+            "output_sha256": render_info.get("output_sha256"),
+            "file_count": len(files),
+            "files": files,
+            "duration_sec": render_info.get("duration_sec"),
+            "error": (
+                {
+                    "code": error.get("code"),
+                    "message": sanitize_text(error.get("message")),
+                }
+                if isinstance(error, dict)
+                else None
+            ),
+        }
+
     return {
         "schema": receipt.get("schema"),
         "ok": bool(receipt.get("ok")),
@@ -814,6 +1079,8 @@ def public_receipt(receipt: dict[str, Any] | None) -> dict[str, Any] | None:
             for key in (
                 "version",
                 "launch_nogui",
+                "launch_gui",
+                "connection_mode",
                 "connect_wait_sec",
                 "project_manager",
                 "current_project",
@@ -854,6 +1121,12 @@ def public_receipt(receipt: dict[str, Any] | None) -> dict[str, Any] | None:
                     "timeline_end_after_rollback",
                     "timeline_end_restored",
                     "timeline_end_after",
+                    "timeline_end_after_append",
+                    "timeline_start_frame",
+                    "moved",
+                    "cue_count",
+                    "cue_count_expected",
+                    "cues_match",
                 )
                 if key in subtitles
             },
@@ -862,7 +1135,13 @@ def public_receipt(receipt: dict[str, Any] | None) -> dict[str, Any] | None:
                 if subtitles.get("note") is not None
                 else {}
             ),
+            **(
+                {"reported_cues": subtitles.get("reported_cues")}
+                if isinstance(subtitles.get("reported_cues"), list)
+                else {}
+            ),
         },
+        "render": _public_render(),
         "verification": receipt.get("verification"),
         "warnings": [sanitize_text(item) for item in (receipt.get("warnings") or [])],
         "error": (
@@ -885,18 +1164,26 @@ def bridge_failure_error(outcome: dict[str, Any]) -> Error:
     raw_details = error.get("details") if isinstance(error.get("details"), dict) else {}
     safe_details = {
         key: raw_details[key]
-        for key in ("hint", "waited_sec", "allowed")
+        for key in ("hint", "waited_sec", "allowed", "external_scripting")
         if key in raw_details
     }
     details = {
         "bridge_error": code,
         "message": message,
-        "hint": safe_details.get("hint"),
+        "hint": safe_details.get("hint")
+        or (
+            f"Set {EXTERNAL_SCRIPTING_PREFERENCE} to 'Local' (Resolve Studio) for "
+            "GUI / existing-instance scripting, or use launch_nogui."
+            if code in _UNAVAILABLE_CODES or code.startswith("resolve_")
+            else None
+        ),
         "returncode": outcome.get("returncode"),
         "timed_out": bool(outcome.get("timed_out")),
     }
     if "waited_sec" in safe_details:
         details["waited_sec"] = safe_details["waited_sec"]
+    if "external_scripting" in safe_details:
+        details["external_scripting"] = safe_details["external_scripting"]
     if outcome.get("timed_out") or code in {"resolve_bridge_timeout", "resolve_timeout"}:
         return Error("resolve_bridge_timeout", 504, **details)
     if code in _UNAVAILABLE_CODES or code.startswith("resolve_"):

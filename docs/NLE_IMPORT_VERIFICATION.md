@@ -146,7 +146,8 @@
 ## 6. 限制
 
 1. **Final Cut Pro 未實測**：`nle_import_verified_*` 只代表 DaVinci Resolve Studio 21.2.0.5 headless；FCP 的 FxPlug UID 來自公開 `Filters.bundle` 清單，但 Slide 在 Resolve 已被證實被替換成 Edge Wipe，FCP 本身行為仍未知。
-2. **只驗證 timeline item 結構**（名稱／類型／位置／時長／alignment／media pool 連結），沒有在 Resolve 內 render 或逐幀比對過場畫面；方向／顏色等參數未做視覺驗證（且 FCPXML 未編碼，已標在 `parameter_fidelity`）。
+2. **本文件當時只驗證 timeline item 結構**（名稱／類型／位置／時長／alignment／media pool 連結），沒有在 Resolve 內 render 或逐幀比對過場畫面；方向／顏色等參數未做視覺驗證（且 FCPXML 未編碼，已標在 `parameter_fidelity`）。後續 `tela-resolve-more` 已在同一台 Resolve 21.2.0.5 headless 真機用 Project Render API 渲染 Ollie 294 幀 FCPXML 成 MP4 H.264（1376×768／24fps／294 幀，ffprobe 驗證）並驗 SRT cues 置入與 burn-in（見 [`RESOLVE_BRIDGE_AND_WEBHOOK.md`](RESOLVE_BRIDGE_AND_WEBHOOK.md) §A.6–§A.7）；轉場本身的逐幀影像比對仍未做。
 3. **Resolve 顯示名為中文 UI 字串**（`交叉叠化`／`浸入颜色叠化`／`边缘划像`）；正規英文名來自 `GetProperties()["TransitionType"]`（`Cross Dissolve`／`Dip To Color Dissolve`／`Edge Wipe`），不同 UI 語言版本的 `GetName()` 可能不同。
 4. **EDL caveats**：Resolve 將 dissolve 置中（clip 邊界移動半個 dissolve）、clip 離線（`* SOURCE FILE` 註解無效）、timeline 預設 1920×1080、沒有音軌事件；`DIP TO BLACK/WHITE` 註解被忽略。
 5. 本次只測 24fps／1376×768／12 與 6 幀轉場的樣本，未測其他 fps、解析度、超長 dissolve 或逐片段多軌情境。
+6. 後續 `tela-resolve-more` 已補：headless Resolve 21.2.0.5 真渲染 Ollie FCPXML（MP4/H.264）與 `ExportProject` `.drp`、SRT cues 以 `Timeline.MoveItems` 校正、`--launch-gui` 與 External scripting 診斷（GUI 在非互動 SSH session 只驗連線／probe，專案庫寫入未驗）；詳見 [`RESOLVE_BRIDGE_AND_WEBHOOK.md`](RESOLVE_BRIDGE_AND_WEBHOOK.md) §A.6–§A.9。

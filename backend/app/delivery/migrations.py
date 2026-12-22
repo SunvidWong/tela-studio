@@ -20,6 +20,9 @@ few extra columns plus three small tables:
   subscriptions (``/api/v1/webhooks*`` CRUD + test send) and per-attempt
   delivery receipts.  The subscription secret is stored server-side only and
   never returned by list/get endpoints (create/rotate returns it once).
+* ``resolve_bridge_auto_run``: deliver-triggered Resolve Bridge pushes
+  (queued/running/succeeded/failed) with retry bookkeeping and a safe result
+  summary so asynchronous bridge failures never block delivery.
 
 All statements are idempotent and can be applied repeatedly.
 """
@@ -134,6 +137,29 @@ TABLES: tuple[str, ...] = (
         trigger TEXT,
         created_at TEXT NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS resolve_bridge_auto_run (
+        id TEXT PRIMARY KEY,
+        episode_id TEXT NOT NULL,
+        series_id TEXT,
+        delivery_id TEXT,
+        cut_id TEXT,
+        cut_version INTEGER,
+        status TEXT NOT NULL DEFAULT 'queued',
+        trigger TEXT NOT NULL DEFAULT 'deliver',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        format TEXT NOT NULL DEFAULT 'fcpxml',
+        request_json TEXT NOT NULL DEFAULT '{}',
+        result_json TEXT NOT NULL DEFAULT '{}',
+        error_json TEXT NOT NULL DEFAULT '{}',
+        receipt_artifact_id TEXT,
+        ok INTEGER NOT NULL DEFAULT 0,
+        verified INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT
+    )""",
 )
 
 INDEXES: tuple[str, ...] = (
@@ -168,6 +194,14 @@ INDEXES: tuple[str, ...] = (
     (
         "CREATE INDEX IF NOT EXISTS webhook_delivery_event_idx "
         "ON webhook_delivery(event, created_at)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS resolve_bridge_auto_run_episode_idx "
+        "ON resolve_bridge_auto_run(episode_id, created_at)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS resolve_bridge_auto_run_delivery_idx "
+        "ON resolve_bridge_auto_run(delivery_id)"
     ),
 )
 
