@@ -8,8 +8,10 @@ This module rewrites the container without touching pixel data:
 * PNG: whitelist critical/rendering chunks
   (``IHDR``/``PLTE``/``IDAT``/``IEND``/``tRNS``); drop everything else and
   trailing bytes.
-* JPEG: whitelist marker segments (drop all ``APPn`` (``0xE0``–``0xEF``,
-  including EXIF/XMP/ICC/IPTC) and ``COM`` anywhere in the stream); copy
+* JPEG: whitelist marker segments (``SOF0``–``SOF15`` except ``DHT``/``JPG``/
+  ``DAC``, plus ``DHT``/``DAC``/``DQT``/``DNL``/``DRI``/``SOS``); drop all
+  other length-prefixed markers (every ``APPn`` including EXIF/XMP/ICC/IPTC,
+  ``COM``, ``JPGn`` and unknown/reserved markers) anywhere in the stream; copy
   entropy-coded scans verbatim and stop at the first real ``EOI`` so bytes
   appended after the image are never forwarded.
 * WebP: whitelist rendering chunks (``VP8 ``/``VP8L``/``VP8X``/``ALPH``);
@@ -27,7 +29,32 @@ import struct
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_KEEP_CHUNKS = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS"})
 JPEG_SOI = b"\xff\xd8"
-JPEG_EOI = b"\xff\xd9"
+# SOF0-SOF15 except DHT (C4), JPG (C8) and DAC (CC), plus the tables/markers
+# required to decode a JPEG scan.  APPn (E0-EF), COM (FE), JPGn (F5 etc.) and
+# any unknown/reserved length-prefixed markers are dropped.
+JPEG_KEEP_MARKERS = frozenset(
+    {
+        0xC0,
+        0xC1,
+        0xC2,
+        0xC3,
+        0xC5,
+        0xC6,
+        0xC7,
+        0xC9,
+        0xCA,
+        0xCB,
+        0xCD,
+        0xCE,
+        0xCF,
+        0xC4,  # DHT
+        0xCC,  # DAC
+        0xDB,  # DQT
+        0xDC,  # DNL
+        0xDD,  # DRI
+        0xDA,  # SOS (handled before this check)
+    }
+)
 WEBP_KEEP_CHUNKS = frozenset({b"VP8 ", b"VP8L", b"VP8X", b"ALPH"})
 WEBP_PIXEL_CHUNKS = frozenset({b"VP8 ", b"VP8L"})
 
@@ -119,8 +146,9 @@ def sanitize_jpeg(data: bytes) -> bytes:
                 position = ff_index
                 break
             continue
-        # Drop all APPn (EXIF/XMP/ICC/IPTC/JFIF) and COM metadata segments.
-        if not (0xE0 <= marker <= 0xEF or marker == 0xFE):
+        # True marker whitelist: keep only decoding-critical segments and
+        # drop APPn/COM/JPGn/unknown/reserved segments.
+        if marker in JPEG_KEEP_MARKERS:
             out.extend(bytes([0xFF, marker]))
             out.extend(segment)
         position += length

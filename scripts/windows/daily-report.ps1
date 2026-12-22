@@ -48,6 +48,16 @@ if (Test-Path -LiteralPath $envScript) {
 if (-not $Day) {
     $Day = [DateTime]::UtcNow.AddDays(-1).ToString('yyyy-MM-dd')
 }
+$parsedDay = [DateTime]::MinValue
+if ($Day -notmatch '^\d{4}-\d{2}-\d{2}$' -or -not [DateTime]::TryParseExact(
+        $Day,
+        'yyyy-MM-dd',
+        [Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::None,
+        [ref]$parsedDay)) {
+    Write-Output ('[FAIL] invalid -Day (expected YYYY-MM-DD): ' + $Day)
+    exit 2
+}
 
 $candidates = New-Object System.Collections.Generic.List[string]
 if ($CodeRoot) { $candidates.Add($CodeRoot) }
@@ -87,9 +97,15 @@ $header = "[{0}] code_root={1} day={2} push={3}" -f $stamp, $selected, $Day, [bo
 Push-Location $selected
 $output = @()
 $rc = 1
+$previousEap = $ErrorActionPreference
 try {
+    # PS 5.1 turns native stderr redirected via 2>&1 into NativeCommandError
+    # when EAP=Stop (ssh/remote runs can abort on harmless RuntimeWarning).
+    # Run with Continue and rely solely on $LASTEXITCODE.
+    $ErrorActionPreference = 'Continue'
     $env:TELA_DATA_ROOT = $Root
     $env:PYTHONPATH = $selected
+    $env:PYTHONIOENCODING = 'utf-8'
     $output = @(& $python @cliArgs 2>&1 | ForEach-Object { "$_" })
     $rc = $LASTEXITCODE
 }
@@ -98,10 +114,11 @@ catch {
     $rc = 1
 }
 finally {
+    $ErrorActionPreference = $previousEap
     Pop-Location
 }
 
 $body = @($header) + $output
-$body | Set-Content -LiteralPath $logFile -Encoding UTF8
+Add-Content -LiteralPath $logFile -Encoding UTF8 -Value $body
 Write-Output ($body -join [Environment]::NewLine)
 exit $rc

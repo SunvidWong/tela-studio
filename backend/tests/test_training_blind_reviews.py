@@ -667,9 +667,21 @@ def test_blind_review_strips_image_metadata_before_serving(ctx):
     assert b"TRAILER" not in clean_trailer
     assert b"more-trailing" not in clean_trailer
     assert secret.encode() not in clean_trailer
-    # Progressive/multi-scan JPEGs keep later scans but still stop at EOI.
+    # True marker whitelist: JPGn (FF F5) and other unknown/reserved segments
+    # are dropped; DHT/DQT/SOF/SOS segments are retained.
     dqt = b"\xff\xdb" + struct.pack(">H", 5) + b"\x00\x01\x02"
     sos = b"\xff\xda" + struct.pack(">H", 4) + b"\x01\x02"
+    dht = b"\xff\xc4" + struct.pack(">H", 4) + b"\x01\x02"
+    jpg5_payload = b"LEAK-JPG5"
+    jpg5 = b"\xff\xf5" + struct.pack(">H", len(jpg5_payload) + 2) + jpg5_payload
+    sof0 = b"\xff\xc0" + struct.pack(">H", 11) + b"\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+    whitelist_src = b"\xff\xd8" + sof0 + dht + jpg5 + dqt + sos + b"scan" + b"\xff\xd9"
+    whitelisted = sanitize_jpeg(whitelist_src)
+    assert b"LEAK-JPG5" not in whitelisted
+    assert b"\xff\xf5" not in whitelisted
+    assert b"\xff\xc0" in whitelisted and b"\xff\xc4" in whitelisted
+    assert b"\xff\xdb" in whitelisted and b"\xff\xda" in whitelisted
+    # Progressive/multi-scan JPEGs keep later scans but still stop at EOI.
     multi = (
         b"\xff\xd8"
         + dqt

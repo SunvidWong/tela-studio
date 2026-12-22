@@ -973,31 +973,46 @@ def test_admin_force_unblock_cancels_stuck_production_and_gen_jobs(env):
             for item in payload["unblocked_jobs"]
         )
 
-    # Render blocked by a parked gen_job + queued core job: admin force alone
-    # still refuses, force_unblock cancels both and unlinks the file.
+    # Render blocked by real CoreJobStore jobs (parked + running): admin force
+    # alone still refuses, force_unblock cancels both, leaves readable Job
+    # documents/versions and unlinks the file.
+    from app.generation.store import CoreJobStore
+    from app.jobs.models import Job, JobState
+
     render_file = _file(env, "projects/s1/EP01/clips/stuck-render.mp4", "stuck-render")
     _insert_render(env, "r_stuck", output_path=render_file, core=False)
-    with env.app.state.db.write() as db:
-        db.execute(
-            "INSERT INTO gen_job(id,state,version,data_json) VALUES(?,?,?,?)",
-            (
-                "job_parked",
-                "parked",
-                1,
-                json.dumps(
-                    {
-                        "id": "job_parked",
-                        "state": "parked",
-                        "payload": {"render_id": "r_stuck"},
-                    }
-                ),
-            ),
+    store = CoreJobStore(env.app.state.db)
+    parked = store.insert(
+        Job(
+            id="job_parked",
+            kind="render",
+            payload={
+                "render_id": "r_stuck",
+                "shot_id": "SH01",
+                "series_id": "s1",
+                "type": "video",
+                "target": "r_stuck",
+            },
+            state=JobState.PARKED,
         )
-        db.execute(
-            "INSERT INTO job(id,series_id,type,target,priority,status) "
-            "VALUES(?,?,?,?,?,?)",
-            ("job_parked", "s1", "render", "r_stuck", 0, "queued"),
+    )
+    running = store.insert(
+        Job(
+            id="job_running",
+            kind="render",
+            payload={
+                "render_id": "r_stuck",
+                "shot_id": "SH01",
+                "series_id": "s1",
+                "type": "video",
+                "target": "r_stuck",
+            },
+            state=JobState.RUNNING,
+            lease_token="lease-running",
+            lease_expires_at=9999999999.0,
         )
+    )
+    assert parked.version == 1 and running.version == 1
     render_blocked = env.client.delete(
         BASE + "/renders/r_stuck?force=true", headers=h(env, "admin")
     )
@@ -1018,7 +1033,27 @@ def test_admin_force_unblock_cancels_stuck_production_and_gen_jobs(env):
     }
     assert ("gen_job", "job_parked") in unblocked_types
     assert ("job", "job_parked") in unblocked_types
+    assert ("gen_job", "job_running") in unblocked_types
+    assert ("job", "job_running") in unblocked_types
     assert not render_file.exists()
+    # CoreJobStore round-trip must keep working (P0-1: no unknown fields in
+    # Job documents) and data_json.version must match the column (P1-1).
+    loaded_parked = store.get("job_parked")
+    loaded_running = store.get("job_running")
+    assert loaded_parked.state is JobState.CANCELLED
+    assert loaded_parked.cancel_requested is True
+    assert loaded_parked.version == 2
+    assert loaded_running.state is JobState.CANCELLED
+    assert loaded_running.cancel_requested is True
+    assert loaded_running.version == 2
+    assert {job.id for job in store.list()} == {"job_parked", "job_running"}
+    assert isinstance(loaded_parked.finished_at, float)
+    assert "parked gen job" in (loaded_parked.last_error or "")
+    assert "parked gen job" in (loaded_running.last_error or "")
+    from app.jobs.models import VersionConflict
+
+    with pytest.raises(VersionConflict):
+        store.compare_and_set(loaded_parked, expected_version=1)
     with env.app.state.db.connect() as db:
         gen_job = db.execute(
             "SELECT state, version, data_json FROM gen_job WHERE id='job_parked'"
@@ -1026,13 +1061,26 @@ def test_admin_force_unblock_cancels_stuck_production_and_gen_jobs(env):
         assert gen_job["state"] == "cancelled"
         assert gen_job["version"] == 2
         gen_doc = json.loads(gen_job["data_json"])
+        assert "updated_at" not in gen_doc
+        assert gen_doc["version"] == gen_job["version"] == 2
         assert gen_doc["state"] == "cancelled"
         assert gen_doc["cancel_requested"] is True
+        assert isinstance(gen_doc["finished_at"], float)
         assert "parked gen job" in gen_doc["last_error"]
         core_job = db.execute(
-            "SELECT status FROM job WHERE id='job_parked'"
+            "SELECT status, error FROM job WHERE id='job_parked'"
         ).fetchone()
         assert core_job["status"] == "cancelled"
+        assert "parked gen job" in core_job["error"]
+        core_running = db.execute(
+            "SELECT status FROM job WHERE id='job_running'"
+        ).fetchone()
+        assert core_running["status"] == "cancelled"
+        event_row = db.execute(
+            "SELECT payload_json FROM event WHERE type='job.failed' AND target='job_running'"
+        ).fetchone()
+        event_payload = json.loads(event_row["payload_json"])
+        assert event_payload["cancelled"] is True
 
 
 def test_purge_rechecks_shared_paths_after_soft_delete_commit(env, monkeypatch):
