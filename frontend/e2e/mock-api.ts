@@ -1580,6 +1580,164 @@ export class MockTelaApi {
     checked_at: T,
   };
 
+  gpuHistory: Json = {
+    status: 'available',
+    source: 'nvidia-smi',
+    read_only: true,
+    window_hours: 24,
+    retention_hours: 24,
+    max_samples: 5000,
+    gpu_index: null,
+    count: 2,
+    total: 2,
+    stored: 2,
+    samples: [
+      {
+        ts: T,
+        epoch: 1790000000,
+        source: 'nvidia-smi',
+        gpus: [
+          { index: 0, name: 'NVIDIA RTX 6000D', utilization_percent: 12, memory_used_mb: 1234, memory_total_mb: 85651, memory_used_percent: 1.44, temperature_c: 34 },
+        ],
+        processes: [{ pid: 1234, process_name: 'python.exe', used_memory_mb: 1024 }],
+      },
+      {
+        ts: T2,
+        epoch: 1790000060,
+        source: 'nvidia-smi',
+        gpus: [
+          { index: 0, name: 'NVIDIA RTX 6000D', utilization_percent: 26, memory_used_mb: 2048, memory_total_mb: 85651, memory_used_percent: 2.39, temperature_c: 36 },
+        ],
+        processes: [{ pid: 1234, process_name: 'python.exe', used_memory_mb: 1536 }],
+      },
+    ],
+    latest: {
+      ts: T2,
+      epoch: 1790000060,
+      source: 'nvidia-smi',
+      gpus: [
+        { index: 0, name: 'NVIDIA RTX 6000D', utilization_percent: 26, memory_used_mb: 2048, memory_total_mb: 85651, memory_used_percent: 2.39, temperature_c: 36 },
+      ],
+      processes: [{ pid: 1234, process_name: 'python.exe', used_memory_mb: 1536 }],
+    },
+    summary: {
+      gpus: [
+        {
+          index: 0,
+          name: 'NVIDIA RTX 6000D',
+          samples: 2,
+          utilization_percent: { avg: 19, min: 12, max: 26, last: 26 },
+          memory_used_mb: { avg: 1641, min: 1234, max: 2048, last: 2048 },
+          memory_used_percent: { avg: 1.92, min: 1.44, max: 2.39, last: 2.39 },
+          temperature_c: { avg: 35, min: 34, max: 36, last: 36 },
+        },
+      ],
+      processes: [
+        { pid: 1234, process_name: 'python.exe', samples: 2, last_used_memory_mb: 1536, max_used_memory_mb: 1536 },
+      ],
+      processes_latest: [{ pid: 1234, process_name: 'python.exe', used_memory_mb: 1536 }],
+    },
+    checked_at: T2,
+  };
+
+  cscanHistory: Json = {
+    status: 'available',
+    entries: [
+      {
+        id: 'csh_2',
+        run_id: 'c-scan-e2e-2',
+        status: 'completed',
+        outcome: 'findings',
+        verdict: 'FOUND',
+        verdict_line: 'VERDICT: FOUND (3)',
+        mode: 'since',
+        since: '24h',
+        scanned_at: T2,
+        baseline_updated: false,
+        stats: { dirs_scanned: 120, files_scanned: 480, errors: 0, elapsed_sec: 2.5 },
+        findings_count: 3,
+        findings_truncated: false,
+        diff: {
+          new_findings: [],
+          resolved_findings: [],
+          retained_findings_count: 3,
+          findings_delta: 3,
+          complete: true,
+          paths_omitted: true,
+        },
+        alerts: [
+          {
+            code: 'findings_threshold_exceeded',
+            severity: 'warning',
+            message: 'findings 3 exceeds threshold 0',
+            details: { sample_omitted: true },
+          },
+        ],
+        alert: true,
+        alert_policy: { findings_threshold: 0, alert_on_new_findings: true },
+      },
+      {
+        id: 'csh_1',
+        run_id: 'c-scan-e2e-1',
+        status: 'completed',
+        outcome: 'clean',
+        verdict: 'CLEAN',
+        verdict_line: 'VERDICT: CLEAN',
+        mode: 'since',
+        since: '24h',
+        scanned_at: T,
+        baseline_updated: false,
+        stats: { dirs_scanned: 120, files_scanned: 480, errors: 0, elapsed_sec: 2.1 },
+        findings_count: 0,
+        findings_truncated: false,
+        diff: {
+          new_findings: [],
+          resolved_findings: [],
+          retained_findings_count: 0,
+          findings_delta: 0,
+          complete: true,
+          paths_omitted: true,
+        },
+        alerts: [],
+        alert: false,
+        alert_policy: { findings_threshold: 0, alert_on_new_findings: true },
+      },
+    ],
+    count: 2,
+    total: 2,
+    alert_entries: 1,
+    latest: null,
+    latest_diff: null,
+    latest_alerts: [],
+    thresholds: { findings_threshold: 0, alert_on_new_findings: true },
+    include_findings: false,
+    paths_included: false,
+    alerts_only: false,
+    checked_at: T2,
+  };
+
+  openApiSummary: Json = {
+    title: 'Tela Studio',
+    version: '0.1.0',
+    openapi: '3.1.0',
+    path_count: 182,
+    operation_count: 222,
+    method_path_count: 222,
+    deprecated_operations: 0,
+    groups: [
+      { group: 'system', paths: 12, operations: 18, methods: { GET: 15, POST: 3 } },
+      { group: 'series', paths: 3, operations: 4, methods: { GET: 2, POST: 1, PATCH: 1 } },
+    ],
+    tags: [
+      { tag: 'system', operations: 18 },
+      { tag: 'pipeline', operations: 28 },
+    ],
+    schema_count: 64,
+    security_schemes: ['HTTPBearer'],
+    schema_sha256: 'f'.repeat(64),
+    generated_at: T2,
+  };
+
   leases: Json = {
     leases: [
       {
@@ -1867,6 +2025,139 @@ export class MockTelaApi {
     });
   }
 
+  private buildSystemStatus(limit = 5): Json {
+    const byStatus: Record<string, number> = {};
+    for (const row of this.jobs) {
+      const status = String(row.status ?? 'unknown');
+      byStatus[status] = (byStatus[status] ?? 0) + 1;
+    }
+    const active = (byStatus.queued ?? 0) + (byStatus.running ?? 0);
+    const mapJob = (row: Json): Json => ({
+      id: row.id ?? null,
+      type: row.type ?? row.kind ?? null,
+      target: row.target ?? null,
+      status: row.status ?? null,
+      priority: row.priority ?? null,
+      retry_count: row.attempts ?? null,
+      series_id: row.series_id ?? 'ollie',
+      error: row.error ?? row.last_error ?? null,
+      created_at: row.created_at ?? null,
+      started_at: row.started_at ?? null,
+      finished_at: row.finished_at ?? null,
+    });
+    const recentRenders = this.jobs
+      .filter((row) => String(row.type ?? row.kind ?? '').toLowerCase().includes('render'))
+      .slice(0, limit)
+      .map(mapJob);
+    const recentFailures = this.jobs
+      .filter((row) => ['failed', 'cancelled', 'parked'].includes(String(row.status)))
+      .slice(0, limit)
+      .map(mapJob);
+    const latestEntry = this.cscanHistory.entries[0] ?? null;
+    return {
+      status: 'ok',
+      read_only: true,
+      checked_at: T2,
+      service: { status: 'ok' },
+      disk: this.disk,
+      gpu: this.gpuMetrics,
+      gpu_history: {
+        status: this.gpuHistory.status,
+        window_hours: this.gpuHistory.window_hours,
+        retention_hours: this.gpuHistory.retention_hours,
+        max_samples: this.gpuHistory.max_samples,
+        count: this.gpuHistory.count,
+        total: this.gpuHistory.total,
+        latest: this.gpuHistory.latest,
+        summary: this.gpuHistory.summary,
+      },
+      c_scan: {
+        status: this.cscan.status,
+        source: this.cscan.source,
+        latest: this.cscan.latest,
+        allowlist_count: (this.cscan.allowlist ?? []).length,
+        m0_final: this.cscan.m0_final,
+        scan_executed: this.cscan.scan_executed,
+      },
+      c_scan_history: {
+        status: this.cscanHistory.status,
+        count: this.cscanHistory.count,
+        total: this.cscanHistory.total,
+        alert_entries: this.cscanHistory.alert_entries,
+        latest: latestEntry,
+        latest_diff: latestEntry?.diff ?? null,
+        latest_alerts: latestEntry?.alerts ?? [],
+        thresholds: this.cscanHistory.thresholds,
+      },
+      backups: {
+        status: this.backups.status,
+        count: this.backups.count,
+        latest: this.backups.backups[0] ?? null,
+        names: (this.backups.backups ?? []).slice(0, 10).map((item: Json) => item.name),
+      },
+      jobs: {
+        total: this.jobs.length,
+        by_status: byStatus,
+        active,
+        recent_renders: recentRenders,
+        recent_failures: recentFailures,
+      },
+    };
+  }
+
+  private buildCScanHistory(query: Record<string, string>): Json {
+    const limit = Math.max(1, Math.min(100, Number(query.limit ?? 20) || 20));
+    const includeFindings = query.include_findings === 'true';
+    const alertsOnly = query.alerts_only === 'true';
+    const entries = (this.cscanHistory.entries as Json[])
+      .filter((entry) => (alertsOnly ? Boolean(entry.alert) : true))
+      .slice(0, limit)
+      .map((entry) => {
+        if (includeFindings) return entry;
+        return {
+          ...entry,
+          diff: entry.diff ? { ...entry.diff, new_findings: [], resolved_findings: [], paths_omitted: true } : entry.diff,
+          alerts: (entry.alerts ?? []).map((alert: Json) => ({
+            ...alert,
+            details: alert.details ? { ...alert.details, sample_omitted: true } : alert.details,
+          })),
+        };
+      });
+    const latest = this.cscanHistory.entries[0] ?? null;
+    return {
+      ...this.cscanHistory,
+      entries,
+      count: entries.length,
+      include_findings: includeFindings,
+      paths_included: includeFindings,
+      alerts_only: alertsOnly,
+      latest,
+      latest_diff: latest?.diff ?? null,
+      latest_alerts: latest?.alerts ?? [],
+    };
+  }
+
+  private buildGpuHistory(query: Record<string, string>): Json {
+    const limit = Math.max(1, Math.min(5000, Number(query.limit ?? 200) || 200));
+    const hours = Math.max(0.05, Math.min(720, Number(query.hours ?? this.gpuHistory.window_hours) || this.gpuHistory.window_hours));
+    const gpuIndex = query.gpu_index !== undefined && query.gpu_index !== '' ? Number(query.gpu_index) : null;
+    let samples = [...(this.gpuHistory.samples as Json[])].slice(-limit);
+    if (gpuIndex !== null) {
+      samples = samples
+        .map((sample) => ({ ...sample, gpus: (sample.gpus ?? []).filter((gpu: Json) => gpu.index === gpuIndex) }))
+        .filter((sample) => (sample.gpus ?? []).length > 0);
+    }
+    return {
+      ...this.gpuHistory,
+      window_hours: hours,
+      gpu_index: gpuIndex,
+      samples,
+      count: samples.length,
+      total: samples.length,
+      latest: samples[samples.length - 1] ?? null,
+    };
+  }
+
   private dispatch(method: string, path: string, query: Record<string, string>, body: any): ApiResult | null {
     const seg = path.split('/').filter(Boolean).map((part) => {
       try {
@@ -1888,10 +2179,21 @@ export class MockTelaApi {
           }
           return json(this.principal);
         }
-        if (seg[1] === 'disk' && method === 'GET') return json(this.disk);
-        if (seg[1] === 'c-scan') return json(this.cscan);
-        if (seg[1] === 'backups') return json(this.backups);
-        if (seg[1] === 'gpu') return json(this.gpuMetrics);
+        if (seg[1] === 'status' && seg.length === 2 && method === 'GET') {
+          const limit = Math.max(0, Math.min(50, Number(query.recent_limit ?? 5) || 5));
+          return json(this.buildSystemStatus(limit));
+        }
+        if (seg[1] === 'disk' && seg.length === 2 && method === 'GET') return json(this.disk);
+        if (seg[1] === 'c-scan' && seg.length === 2 && method === 'GET') return json(this.cscan);
+        if (seg[1] === 'c-scan' && seg[2] === 'history' && method === 'GET') {
+          return json(this.buildCScanHistory(query));
+        }
+        if (seg[1] === 'backups' && seg.length === 2 && method === 'GET') return json(this.backups);
+        if (seg[1] === 'gpu' && seg.length === 2 && method === 'GET') return json(this.gpuMetrics);
+        if (seg[1] === 'gpu' && seg[2] === 'history' && method === 'GET') {
+          return json(this.buildGpuHistory(query));
+        }
+        if (seg[1] === 'openapi-summary' && method === 'GET') return json(this.openApiSummary);
         if ((seg[1] === 'c-scan:run' || (seg[1] === 'disk' && seg[2] === 'scan')) && method === 'POST') {
           if (!this.principal.admin) return apiError(403, 'forbidden', 'admin scope required');
           const params = {

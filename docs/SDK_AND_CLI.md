@@ -1,6 +1,6 @@
 # Tela Studio Python SDK 與 CLI
 
-本文件說明 `sdk/`（套件名 `tela-studio-sdk`，import 名稱 `tela_studio`）提供的 **Python SDK** 與 **`tela-studio` CLI**：涵蓋端點、錯誤／重試／逾時策略、分頁、安裝與用法、測試與本機冒煙紀錄，以及目前刻意不覆蓋的範圍。API 本身完整清單見 [`API_AND_MCP.md`](API_AND_MCP.md)；此處只包裝 `/api/v1` 152 paths 中常用的子集，**不是**完整 OpenAPI 生成客戶端。
+本文件說明 `sdk/`（套件名 `tela-studio-sdk`，import 名稱 `tela_studio`）提供的 **Python SDK** 與 **`tela-studio` CLI**：涵蓋端點、錯誤／重試／逾時策略、分頁、安裝與用法、測試與本機冒煙紀錄，以及目前刻意不覆蓋的範圍。API 本身完整清單見 [`API_AND_MCP.md`](API_AND_MCP.md)；此處只包裝 `/api/v1` 182 paths 中常用的子集，**不是**完整 OpenAPI 生成客戶端。
 
 ## 1. 範圍與設計
 
@@ -63,7 +63,7 @@ except ApiError as exc:
     print(exc.code, exc.status_code, exc.details, exc.request_id)
 ```
 
-### 3.2 覆蓋端點（26 個端點方法＋`iter_assets` 分頁迭代輔助）
+### 3.2 覆蓋端點（44 個端點方法＋`iter_assets` 分頁迭代輔助）
 
 | SDK 方法 | HTTP 端點 | 說明 |
 | --- | --- | --- |
@@ -94,6 +94,24 @@ except ApiError as exc:
 | `resend_webhook(outbox_id)` | `POST /webhooks/outbox/{outbox_id}/resend` | 重送 outbox webhook |
 | `list_assets(limit=, offset=, ...)` | `GET /assets` | 可選 `kind`／`episode_id`／`license_status`／`status`／`source`（後端實際過濾）；回傳 `Page`（讀 `X-Total-Count`／`X-Limit`／`X-Offset`／`X-Next-Offset`） |
 | `iter_assets(...)`（輔助） | 多頁 `GET /assets` | 依 `X-Next-Offset` 迭代全部資產（防止原地迴圈） |
+| `get_system_status(recent_limit=)`（tela-ui3） | `GET /system/status` | 唯讀系統彙總（service／disk／gpu／gpu_history／c_scan／c_scan_history／backups／jobs；`recent_limit` 0–50） |
+| `get_system_disk()` | `GET /system/disk` | 唯讀 data_root 磁碟用量 |
+| `get_system_gpu()` | `GET /system/gpu` | `get_gpu()` 別名（唯讀即時 GPU 指標） |
+| `get_gpu_history(hours=, limit=, gpu_index=)` | `GET /system/gpu/history` | GPU 歷史時間序列＋每卡／per-process 摘要（`hours` 0.05–720、`limit` 1–5000、`gpu_index` 0–64） |
+| `get_c_scan_status()` | `GET /system/c-scan` | C: 掃描 baseline／allowlist 唯讀摘要（`scan_executed=false` 不偽造） |
+| `get_c_scan_history(limit=, include_findings=, alerts_only=)` | `GET /system/c-scan/history` | 掃描歷史、diff 與告警（預設不含 finding 路徑） |
+| `get_openapi_summary()` | `GET /system/openapi-summary` | OpenAPI path／operation 計數、分組、tags、schema digest |
+| `list_system_backups()` | `GET /system/backups` | 備份回執摘要（無則 `status=none`） |
+| `get_resolve_bridge_auto(episode_id, limit=)` | `GET /episodes/{episode_id}/resolve-bridge/auto` | deliver 自動觸發的 Resolve Bridge auto runs 清單 |
+| `retry_resolve_bridge_auto(episode_id, run_id)` | `POST /episodes/{episode_id}/resolve-bridge/auto/{run_id}/retry` | 重試失敗的 auto run（202） |
+| `create_blind_review(pairs, title=, job_id=, skill_id=, series_id=, idempotency_key=)` | `POST /training/blind-reviews`（201） | organizer 建立 A/B 盲審 session（pairs 1–64；server 產生隱藏 salt 不回傳） |
+| `get_blind_review(session_id)` | `GET /training/blind-reviews/{session_id}` | organizer view（items 映射／votes／warning） |
+| `next_blind_review_item(session_id)` | `POST /training/blind-reviews/{session_id}/next` | reviewer 取下一筆不透明 A/B item（review scope） |
+| `get_blind_review_image(session_id, item_id, side)` | `GET /training/blind-reviews/{s}/items/{i}/image/{a\|b}` | 回傳去 metadata 圖片的 raw bytes（`bytes`；非 JSON） |
+| `submit_blind_review_vote(session_id, item_id, vote, idempotency_key=)` | `POST /training/blind-reviews/{session_id}/votes` | 投票（a／b／tie／both_bad／skip） |
+| `close_blind_review(session_id, idempotency_key=)` | `POST /training/blind-reviews/{session_id}/close` | 關閉 session（冪等） |
+| `get_blind_review_aggregate(session_id, include_unblinded=)` | `GET /training/blind-reviews/{session_id}/aggregate` | 以 server mapping 匯總（預設排除 unblinded 票） |
+| `character_similarity(character_id, candidate_ids=, threshold=, mode=, include_details=)` | `POST /library/characters/{character_id}/similarity` | 角色卡相似度（produce\|admin；可選 candidate_ids／threshold／mode／include_details） |
 
 另有公開低階入口 `client.request(method, path, params=…, json_body=…, idempotency_key=…, timeout=…, expect_json=False) -> ApiResponse`（`status_code`／`headers`／`data`／`text`／`body` raw bytes，`content` 為 `body` 別名）供未包裝端點使用；預設 `expect_json=False` 不強制 JSON，適合 SVG 縮圖、檔案下載與 SSE，JSON 回應仍會在 `data` 提供解析結果；`expect_json=True` 才套用與包裝方法相同的嚴格 JSON 驗證。`ApiResponse.ok`／`header(name)` 可讀 header。`Client` 參數：`timeout`（預設 10s）、`retries`（預設 2）、`retry_backoff`（0.5s）、`retry_backoff_max`（8s）、`retry_statuses`（408/429/502/503/504）、`transport`、`sleep`、`clock`、`user_agent`。
 
@@ -169,6 +187,10 @@ tela-studio qa report e1
 tela-studio deliver EP01 --cut-id cut_1 --mode strict --template 1080p
 tela-studio resolve-export EP01 --format fcpxml --out EP01.fcpxml
 tela-studio gpu
+tela-studio system status --recent-limit 5
+tela-studio system gpu-history --hours 24 --limit 100
+tela-studio system c-scan-history --limit 10 --alerts-only
+tela-studio system openapi-summary
 tela-studio ops runs --kind backup --limit 10
 tela-studio webhooks list --status failed
 tela-studio assets list --limit 100 --kind render
@@ -193,6 +215,11 @@ tela-studio assets list --limit 100 --kind render
 | `ops runs`／`ops show RUN_ID` | `GET /system/ops/runs[/{run_id}]` | `--kind c_scan\|backup`、`--limit` |
 | `webhooks list`／`webhooks resend OUTBOX_ID` | `GET /webhooks/outbox`、`POST …/resend` | `--status`、`--episode-id`、`--limit` |
 | `assets list` | `GET /assets` | `--limit`、`--offset`、`--kind`、`--episode-id`、`--license-status`、`--status`、`--source`、`--all` |
+| `system status` | `GET /system/status` | `--recent-limit` |
+| `system disk`／`system c-scan`／`system c-scan-history`／`system gpu-history`／`system openapi-summary`／`system backups` | `GET /system/disk`、`/system/c-scan`、`/system/c-scan/history`、`/system/gpu/history`、`/system/openapi-summary`、`/system/backups` | `c-scan-history --limit`、`--include-findings`、`--alerts-only`；`gpu-history --hours`、`--limit`、`--gpu-index` |
+| `resolve-bridge-auto list EPISODE_ID`／`retry EPISODE_ID RUN_ID` | `GET/POST /episodes/{ep}/resolve-bridge/auto*` | `list --limit` |
+| `blind-reviews create`／`show`／`next`／`image`／`vote`／`close`／`aggregate` | `/training/blind-reviews*` | create `--title`、`--job-id`、`--skill-id`、`--series-id`、`--pair BASE\|CANDIDATE[\|PROMPT]`（可重複）、`--idempotency-key`；`next`；`image SESSION ITEM a\|b --out PATH`；`vote --item-id --vote`；`aggregate --include-unblinded` |
+| `character-similarity CHARACTER_ID` | `POST /library/characters/{character_id}/similarity` | `--candidate-id`（可重複）、`--threshold`、`--mode auto\|hybrid\|text\|image`、`--no-details` |
 
 全域選項 `--base-url`／`--token`／`--timeout`／`--retries`／`--json` 可放在子命令前或後；`render submit` 的 prompt 接受位置參數或 `--prompt`（兩者皆可）。`render wait` 的等待上限旗標為 `--wait-timeout`，避免與全域請求逾時 `--timeout` 衝突。
 
@@ -208,9 +235,9 @@ tela-studio assets list --limit 100 --kind render
 
 | 測試檔 | 內容 |
 | --- | --- |
-| `test_sdk_client.py`（33 tests） | Fake transport 單元測試：base URL 正規化／env／`repr` 不洩漏 token、系列／集數／劇本讀寫、render 提交／查詢／取消、`wait_for_job`（成功／failed／cancelled／parked／逾時）、QA 佇列／audit report、deliver／resolve-export、webhooks、GPU／leases／ops runs、`Page` 與 `iter_assets` 分頁、API 錯誤 code／details／request_id（含 5xx 非 JSON `details.body` 與 scrub）、包裝方法 2xx 非 JSON／空 body 的 `invalid_response`（204／205／HEAD 例外、缺 content-type 的合法 JSON 可接受）、低階 `request()` raw SVG／SSE／空 body／`expect_json=True` 對照、`retry`（408／503／429＋Retry-After 上限）／不重試 4xx 與無 key POST、逾時／連線錯誤映射與重試上限、per-request timeout 覆寫。 |
-| `test_sdk_integration.py`（3 tests） | 以 `TestClient` 轉接器打真 `create_app()`（真 auth／scope、SQLite、mock 生成 worker、delivery pipeline、resolve-export、assets 分頁與過濾）：完整 series→episode→script→render→wait、idempotency replay／conflict、401／403／404／422、deliver gate 409 details、成功 deliver＋replay＋resolve-export FCPXML＋assets 分頁，以及 `episode_id`／`license_status`／`status`／`source` 過濾確實縮小結果（render 的 `episode_id` 由 shot 補齊）。 |
-| `test_sdk_cli.py`（11 tests） | Stub client 驗 CLI 參數映射／人類與 JSON 輸出／錯誤格式與 exit code／help／env／timeout／本機設定錯誤（無 traceback、`--json` 結構化）／`--out` 寫檔失敗 `io_error`；另起 **uvicorn 隨機埠**（`127.0.0.1:0`，不用 8765／17860）跑真 app，以真 `urllib` transport 執行 `status`、`series create`、`episodes create/list/show`、`render submit → run_once → wait`、`render submit → cancel`（重複取消 409）、`qa report/queue`、`gpu`／`gpu-leases`、`ops runs`、`assets list`（含 `--all` 與 `--source`／`--episode-id` 過濾）、`webhooks list`、`deliver`／`resolve-export` 錯誤路徑，並以 `python -m tela_studio` 子行程驗 env 設定與 `--help`。 |
+| `test_sdk_client.py`（36 tests） | Fake transport 單元測試：base URL 正規化／env／`repr` 不洩漏 token、系列／集數／劇本讀寫、render 提交／查詢／取消、`wait_for_job`（成功／failed／cancelled／parked／逾時）、QA 佇列／audit report、deliver／resolve-export、webhooks、GPU／leases／ops runs、`Page` 與 `iter_assets` 分頁、API 錯誤 code／details／request_id（含 5xx 非 JSON `details.body` 與 scrub）、包裝方法 2xx 非 JSON／空 body 的 `invalid_response`（204／205／HEAD 例外、缺 content-type 的合法 JSON 可接受）、低階 `request()` raw SVG／SSE／空 body／`expect_json=True` 對照、`retry`（408／503／429＋Retry-After 上限）／不重試 4xx 與無 key POST、逾時／連線錯誤映射與重試上限、per-request timeout 覆寫；tela-ui3 新增系統狀態／磁碟／GPU 歷史／C: 掃描歷史／OpenAPI 摘要／備份、resolve-bridge auto、blind review（含 raw image bytes）與 character similarity 方法參數／query／body 斷言。 |
+| `test_sdk_integration.py`（5 tests） | 以 `TestClient` 轉接器打真 `create_app()`（真 auth／scope、SQLite、mock 生成 worker、delivery pipeline、resolve-export、assets 分頁與過濾）：完整 series→episode→script→render→wait、idempotency replay／conflict、401／403／404／422、deliver gate 409 details、成功 deliver＋replay＋resolve-export FCPXML＋assets 分頁，以及 `episode_id`／`license_status`／`status`／`source` 過濾確實縮小結果（render 的 `episode_id` 由 shot 補齊）；tela-ui3 新增真 app 系統狀態／歷史／OpenAPI 摘要／resolve-bridge auto 列表／角色相似度與盲審 session 全流程（trainer 建 session、reviewer next／圖片 bytes／投票、aggregate、close 後 409 `blind_review_closed`）。 |
+| `test_sdk_cli.py`（13 tests） | Stub client 驗 CLI 參數映射／人類與 JSON 輸出／錯誤格式與 exit code／help／env／timeout／本機設定錯誤（無 traceback、`--json` 結構化）／`--out` 寫檔失敗 `io_error`；另起 **uvicorn 隨機埠**（`127.0.0.1:0`，不用 8765／17860）跑真 app，以真 `urllib` transport 執行 `status`、`series create`、`episodes create/list/show`、`render submit → run_once → wait`、`render submit → cancel`（重複取消 409）、`qa report/queue`、`gpu`／`gpu-leases`、`ops runs`、`assets list`（含 `--all` 與 `--source`／`--episode-id` 過濾）、`webhooks list`、`deliver`／`resolve-export` 錯誤路徑，並以 `python -m tela_studio` 子行程驗 env 設定與 `--help`；tela-ui3 新增 system／resolve-bridge-auto／blind-reviews／character-similarity 子命令參數映射與輸出（含 --out 圖片寫檔）。 |
 
 執行：
 
@@ -247,7 +274,7 @@ PR #91 複核修正後另以 uvicorn 隨機埠（實測 port 55281）冒煙過�
 
 ## 6. 限制與未覆蓋
 
-- 僅覆蓋上述 26 個常用端點方法（＋`iter_assets`）；**未覆蓋** SSE `/events` 串流、artifact／asset 內容下載串流、`/library/uploads`、模型註冊、audio／voices／dubbing、training、library 卡片 CRUD、admin `/api-keys`、engine serve 生命週期、`/episodes/{ep}/produce` 等（需要時可用 `client.request(...)` 自行呼叫）。
+- 僅覆蓋上述 44 個常用端點方法（＋`iter_assets`）；**未覆蓋** SSE `/events` 串流、artifact／asset 內容下載串流、`/library/uploads`、模型註冊、audio／voices／dubbing、training 其餘端點、library 卡片 CRUD、admin `/api-keys`、engine serve 生命週期、`/episodes/{ep}/produce` 等（需要時可用 `client.request(...)` 自行呼叫）。後端沒有 `GET /training/blind-reviews` 列表端點，因此 SDK／CLI 只包裝 session create／get／next／image／vote／close／aggregate，沒有 `list_blind_reviews`。
 - 同步 API only；沒有 async client／連線池；每次請求獨立建立 urllib 連線。大批量高頻呼叫請自行封裝或直接用 MCP。
 - 重試策略保守：未帶 `Idempotency-Key` 的寫入不自動重試，避免重複建立資源；若要安全重試寫入請自行帶 key。
 - 分頁只包 `/assets`（`Page`／`iter_assets`）；`/library/*` 與 `/audit/events` cursor 分頁未包裝。

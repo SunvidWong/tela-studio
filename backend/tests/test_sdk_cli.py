@@ -914,6 +914,42 @@ def test_cli_real_app_smoke_over_http(tmp_path):
         assert code == 0, err
         assert outbox == {"count": 0, "items": []}
 
+        # tela-ui3 system/history/openapi/resolve-bridge-auto CLI over real HTTP
+        code, system_status, err = run_json(
+            [*common, "system", "status", "--recent-limit", "2", "--json"]
+        )
+        assert code == 0, err
+        assert system_status["status"] == "ok"
+        assert system_status["service"] == {"status": "ok"}
+        assert "disk" in system_status and "jobs" in system_status
+        code, system_disk, err = run_json([*common, "system", "disk", "--json"])
+        assert code == 0, err
+        assert "free_bytes" in system_disk
+        code, c_scan, err = run_json([*common, "system", "c-scan", "--json"])
+        assert code == 0, err
+        assert c_scan["scan_executed"] is False
+        code, c_history, err = run_json([*common, "system", "c-scan-history", "--json"])
+        assert code == 0, err
+        assert c_history["status"] in ("empty", "available")
+        code, g_history, err = run_json(
+            [*common, "system", "gpu-history", "--limit", "5", "--json"]
+        )
+        assert code == 0, err
+        assert g_history["status"] in ("empty", "available")
+        code, openapi_summary, err = run_json(
+            [*common, "system", "openapi-summary", "--json"]
+        )
+        assert code == 0, err
+        assert openapi_summary["path_count"] >= 180
+        code, backups, err = run_json([*common, "system", "backups", "--json"])
+        assert code == 0, err
+        assert backups["status"] == "none"
+        code, auto, err = run_json(
+            [*common, "resolve-bridge-auto", "list", "e1", "--json"]
+        )
+        assert code == 0, err
+        assert auto["episode_id"] == "e1" and auto["runs"] == []
+
         # deliver + resolve-export error paths surface real API code/details
         code, parsed, err = run_json([*common, "deliver", "e1", "--json"])
         assert code == 1 and parsed is None
@@ -924,3 +960,198 @@ def test_cli_real_app_smoke_over_http(tmp_path):
         code, parsed, err = run_json([*common, "resolve-export", "e1", "--json"])
         assert code == 1 and parsed is None
         assert json.loads(err)["error"]["code"] in ("cut_not_frozen", "not_found")
+
+
+def test_system_commands_map_queries_and_output():
+    stub = StubClient(
+        get_system_status={
+            "status": "ok",
+            "service": {"status": "ok"},
+            "disk": {"free_bytes": 100, "low_space": False},
+            "gpu": {"status": "unknown", "count": 0},
+            "c_scan": {"status": "unknown"},
+            "backups": {"status": "none", "count": 0},
+            "jobs": {"total": 2, "active": 1},
+        },
+        get_system_disk={"path": "/data", "percent_used": 40, "free_bytes": 10, "low_space": False},
+        get_system_gpu={"status": "unknown"},
+        get_c_scan_status={"status": "unknown", "scan_executed": False, "allowlist": []},
+        get_c_scan_history={
+            "status": "available",
+            "count": 1,
+            "total": 1,
+            "alert_entries": 0,
+            "entries": [{"run_id": "c-scan-1", "status": "completed", "outcome": "clean", "verdict": "CLEAN", "findings_count": 0}],
+        },
+        get_gpu_history={
+            "status": "available",
+            "count": 1,
+            "total": 1,
+            "window_hours": 24,
+            "latest": {"gpus": [{"index": 0, "name": "RTX", "utilization_percent": 12, "memory_used_mb": 10, "memory_total_mb": 20}]},
+        },
+        get_openapi_summary={
+            "title": "Tela Studio",
+            "version": "0.1.0",
+            "path_count": 182,
+            "operation_count": 222,
+            "schema_count": 50,
+            "groups": [{"group": "system", "paths": 10, "operations": 12}],
+        },
+        list_system_backups={"status": "available", "count": 1, "backups": [{"name": "backup-1.json", "size_bytes": 123, "modified_at": "2026-12-19T00:00:00Z"}]},
+    )
+    code, out, err = run_cli(["system", "status", "--recent-limit", "3"], client=stub)
+    assert code == 0 and err == ""
+    assert "system status=ok" in out and "jobs=2 active=1" in out
+    assert stub.calls[-1][0] == "get_system_status"
+    assert stub.calls[-1][2] == {"recent_limit": 3}
+
+    code, out, _ = run_cli(["system", "disk"], client=stub)
+    assert code == 0 and "disk /data used=40%" in out
+    code, out, _ = run_cli(["system", "c-scan"], client=stub)
+    assert code == 0 and "c-scan status=unknown scan_executed=False" in out
+    code, out, _ = run_cli(
+        ["system", "c-scan-history", "--limit", "5", "--include-findings", "--alerts-only"],
+        client=stub,
+    )
+    assert code == 0 and "c-scan history status=available count=1" in out
+    assert stub.calls[-1][2] == {"limit": 5, "include_findings": True, "alerts_only": True}
+    code, out, _ = run_cli(
+        ["system", "gpu-history", "--hours", "12", "--limit", "10", "--gpu-index", "0"],
+        client=stub,
+    )
+    assert code == 0 and "gpu history status=available count=1" in out
+    assert "#0 RTX util=12%" in out
+    assert stub.calls[-1][2] == {"hours": 12.0, "limit": 10, "gpu_index": 0}
+    code, out, _ = run_cli(["system", "openapi-summary"], client=stub)
+    assert code == 0 and "paths=182 operations=222" in out
+    code, out, _ = run_cli(["system", "backups"], client=stub)
+    assert code == 0 and "backups status=available count=1" in out
+    code, parsed, _ = run_json(["system", "status", "--json"], client=stub)
+    assert code == 0 and parsed["status"] == "ok"
+
+
+def test_resolve_bridge_auto_blind_reviews_and_similarity_commands(tmp_path):
+    stub = StubClient(
+        get_resolve_bridge_auto={
+            "episode_id": "EP01",
+            "auto_enabled": True,
+            "runs": [{"run_id": "rba_1", "status": "failed", "format": "fcpxml", "verified": False}],
+        },
+        retry_resolve_bridge_auto={"episode_id": "EP01", "resolve_bridge_auto": {"run_id": "rba_1", "status": "queued", "attempts": 2}},
+        create_blind_review={"id": "br_1", "items": [{"id": "it_1"}], "reviewer_count": 0},
+        get_blind_review={"id": "br_1", "title": "T", "status": "open", "items": []},
+        next_blind_review_item={"session_id": "br_1", "done": False, "item": {"item_id": "it_1"}, "progress": {"answered": 0, "total": 1}},
+        get_blind_review_image=b"\x89PNG\r\n\x1a\nfixture",
+        submit_blind_review_vote={"recorded": True, "updated": False, "progress": {"answered": 1, "total": 1}},
+        close_blind_review={"id": "br_1", "closed": True, "already_closed": False},
+        get_blind_review_aggregate={
+            "items_voted": 1,
+            "items_total": 1,
+            "votes_received": 1,
+            "conclusion": "candidate",
+            "candidate_win_rate": 1.0,
+        },
+        character_similarity={
+            "backend": "local",
+            "model": "local_feature_hash",
+            "semantic": False,
+            "compared_count": 1,
+            "best_match": {"candidate": {"id": "char_2", "name": "Two"}, "score": 0.9, "suggestion": "advisory_same_character_suspected"},
+        },
+    )
+    code, out, _ = run_cli(["resolve-bridge-auto", "list", "EP01", "--limit", "5"], client=stub)
+    assert code == 0 and "episode=EP01 auto_enabled=True runs=1" in out
+    assert stub.calls[-1][2] == {"limit": 5}
+    code, out, _ = run_cli(["resolve-bridge-auto", "retry", "EP01", "rba_1"], client=stub)
+    assert code == 0 and "run=rba_1 status=queued attempts=2" in out
+    assert stub.calls[-1][1] == ("EP01", "rba_1")
+
+    code, out, _ = run_cli(
+        [
+            "blind-reviews",
+            "create",
+            "--title",
+            "T",
+            "--series-id",
+            "ollie",
+            "--pair",
+            "a.png | b.png | a cat",
+            "--pair",
+            "c.png | d.png",
+            "--idempotency-key",
+            "br-create",
+        ],
+        client=stub,
+    )
+    assert code == 0 and "created blind review br_1 items=1" in out
+    name, args, kwargs = stub.calls[-1]
+    assert name == "create_blind_review"
+    assert args[0] == [
+        {"base_image": "a.png", "candidate_image": "b.png", "prompt": "a cat"},
+        {"base_image": "c.png", "candidate_image": "d.png"},
+    ]
+    assert kwargs == {
+        "title": "T",
+        "job_id": None,
+        "skill_id": None,
+        "series_id": "ollie",
+        "idempotency_key": "br-create",
+    }
+    code, out, err = run_cli(["blind-reviews", "create"], client=stub)
+    assert code == 1 and "error [invalid_input]" in err
+    code, out, _ = run_cli(["blind-reviews", "show", "br_1"], client=stub)
+    assert code == 0 and "blind review br_1 title=T" in out
+    code, out, _ = run_cli(["blind-reviews", "next", "br_1"], client=stub)
+    assert code == 0 and "item=it_1 progress=0/1" in out
+    target = tmp_path / "img" / "a.png"
+    code, out, _ = run_cli(
+        ["blind-reviews", "image", "br_1", "it_1", "a", "--out", str(target)],
+        client=stub,
+    )
+    assert code == 0 and target.read_bytes() == b"\x89PNG\r\n\x1a\nfixture"
+    code, parsed, _ = run_json(
+        ["blind-reviews", "image", "br_1", "it_1", "b", "--out", str(tmp_path / "b.png"), "--json"],
+        client=stub,
+    )
+    assert code == 0 and parsed["bytes"] == 15 and parsed["side"] == "b"
+    code, out, _ = run_cli(
+        ["blind-reviews", "vote", "br_1", "--item-id", "it_1", "--vote", "a", "--idempotency-key", "v1"],
+        client=stub,
+    )
+    assert code == 0 and "vote recorded=True updated=False answered=1/1" in out
+    name, args, kwargs = stub.calls[-1]
+    assert name == "submit_blind_review_vote"
+    assert args == ("br_1", "it_1", "a") and kwargs == {"idempotency_key": "v1"}
+    code, out, _ = run_cli(["blind-reviews", "close", "br_1"], client=stub)
+    assert code == 0 and "closed=True already_closed=False" in out
+    code, out, _ = run_cli(["blind-reviews", "aggregate", "br_1", "--include-unblinded"], client=stub)
+    assert code == 0 and "conclusion=candidate" in out
+    assert stub.calls[-1][2] == {"include_unblinded": True}
+
+    code, out, _ = run_cli(
+        [
+            "character-similarity",
+            "char_1",
+            "--candidate-id",
+            "char_2",
+            "--candidate-id",
+            "char_3",
+            "--threshold",
+            "0.8",
+            "--mode",
+            "text",
+            "--no-details",
+        ],
+        client=stub,
+    )
+    assert code == 0 and "similarity backend=local model=local_feature_hash semantic=False" in out
+    name, args, kwargs = stub.calls[-1]
+    assert name == "character_similarity"
+    assert args == ("char_1",)
+    assert kwargs == {
+        "candidate_ids": ["char_2", "char_3"],
+        "threshold": 0.8,
+        "mode": "text",
+        "include_details": False,
+    }

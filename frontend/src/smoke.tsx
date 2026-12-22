@@ -1387,12 +1387,33 @@ export async function runSmoke(): Promise<{
     check(deletedArtifact.deleted === true && deletedArtifact.forced === true, 'mock artifact delete');
     const deletedRender = await api.deleteRender('r_mock_smoke', { force: true });
     check(deletedRender.deleted === true && deletedRender.forced === true, 'mock render delete');
+    const mockStatus = await api.systemStatus({ recent_limit: 2 });
+    check(
+      mockStatus.status === 'ok' && mockStatus.read_only === true && mockStatus.gpu_history.status === 'available',
+      'mock system status aggregate',
+    );
+    const mockGpuHistory = await api.systemGpuHistory({ hours: 12, limit: 5, gpu_index: 0 });
+    check(
+      mockGpuHistory.status === 'available' &&
+        mockGpuHistory.samples.length === 2 &&
+        mockGpuHistory.summary.gpus[0]?.index === 0,
+      'mock gpu history',
+    );
+    const mockCScanHistory = await api.systemCScanHistory({ limit: 5, alerts_only: true });
+    check(
+      mockCScanHistory.status === 'empty' &&
+        mockCScanHistory.entries.length === 0 &&
+        mockCScanHistory.alerts_only === true,
+      'mock c-scan history empty/alerts_only',
+    );
+    const mockOpenApi = await api.systemOpenApiSummary();
+    check(mockOpenApi.path_count === 182 && mockOpenApi.groups.length >= 1, 'mock openapi summary');
   } finally {
     globalThis.fetch = realFetchForTelaUi2;
   }
   check(!telaUi2FetchCalled, 'tela-ui2 mock checks must not call fetch');
   checks.push(
-    'tela-ui2 MockTelaApi OK (webhooks CRUD/test/deliveries/rotate/secret-once, daily report GET/generate+push, gpu lease acquire/release, blind review create/next/image/vote/aggregate/close, character similarity, artifact/render delete; 0 real HTTP)',
+    'tela-ui2 + tela-ui3 MockTelaApi OK (webhooks CRUD/test/deliveries/rotate/secret-once, daily report GET/generate+push, gpu lease acquire/release, blind review create/next/image/vote/aggregate/close, character similarity, artifact/render delete, system status/gpu history/c-scan history/openapi summary; 0 real HTTP)',
   );
   {
     const realFetchForBlindPath = globalThis.fetch;

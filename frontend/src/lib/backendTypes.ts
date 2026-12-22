@@ -2735,6 +2735,240 @@ export interface GpuMetricsOut {
   checked_at: string;
 }
 
+/* ── 系統彙總／GPU 歷史／C: 掃描歷史／OpenAPI 摘要（tela-ui3） ── */
+
+export interface GpuHistoryMetricSummary {
+  avg: number | null;
+  min: number | null;
+  max: number | null;
+  last: number | null;
+}
+
+export interface GpuHistoryGpuSummary {
+  index: number;
+  name: string | null;
+  samples: number;
+  utilization_percent: GpuHistoryMetricSummary;
+  memory_used_mb: GpuHistoryMetricSummary;
+  memory_used_percent: GpuHistoryMetricSummary;
+  temperature_c: GpuHistoryMetricSummary;
+}
+
+export interface GpuHistoryProcessSummary {
+  pid: number | null;
+  process_name: string | null;
+  samples: number;
+  last_used_memory_mb: number | null;
+  max_used_memory_mb: number | null;
+}
+
+export interface GpuHistoryProcess {
+  pid: number | null;
+  process_name: string | null;
+  used_memory_mb: number | null;
+}
+
+export interface GpuHistorySample {
+  ts: string;
+  epoch: number;
+  source: string;
+  gpus: GpuMetricOut[];
+  processes: GpuHistoryProcess[];
+}
+
+export interface GpuHistoryOut {
+  status: string;
+  source: string;
+  read_only: boolean;
+  window_hours: number;
+  retention_hours: number;
+  max_samples: number;
+  gpu_index: number | null;
+  count: number;
+  total: number;
+  stored: number;
+  samples: GpuHistorySample[];
+  latest: GpuHistorySample | null;
+  summary: {
+    gpus: GpuHistoryGpuSummary[];
+    processes: GpuHistoryProcessSummary[];
+    processes_latest: GpuHistoryProcess[];
+  };
+  checked_at: string;
+}
+
+export interface GpuHistoryFilters {
+  hours?: number;
+  limit?: number;
+  gpu_index?: number;
+}
+
+export interface CScanHistoryAlert {
+  code: string;
+  severity: string;
+  message?: string | null;
+  details?: Record<string, unknown>;
+}
+
+export interface CScanHistoryDiff {
+  new_findings?: string[];
+  resolved_findings?: string[];
+  retained_findings_count?: number;
+  findings_delta?: number;
+  complete?: boolean;
+  paths_omitted?: boolean;
+  [key: string]: unknown;
+}
+
+export interface CScanHistoryEntry {
+  id?: string;
+  run_id: string;
+  status?: string | null;
+  outcome?: string | null;
+  verdict?: string | null;
+  verdict_line?: string | null;
+  mode?: string | null;
+  since?: string | number | null;
+  scanned_at?: string | null;
+  baseline_updated?: boolean | null;
+  stats?: {
+    dirs_scanned?: number | null;
+    files_scanned?: number | null;
+    errors?: number | null;
+    elapsed_sec?: number | null;
+    [key: string]: unknown;
+  } | null;
+  findings_count?: number | null;
+  findings_truncated?: boolean;
+  diff?: CScanHistoryDiff | null;
+  alerts?: CScanHistoryAlert[];
+  alert?: boolean;
+  alert_policy?: Record<string, unknown> | null;
+  [key: string]: unknown;
+}
+
+export interface CScanHistoryThresholds {
+  findings_threshold: number;
+  alert_on_new_findings: boolean;
+}
+
+export interface CScanHistoryOut {
+  status: string;
+  entries: CScanHistoryEntry[];
+  count: number;
+  total: number;
+  alert_entries: number;
+  latest: CScanHistoryEntry | null;
+  latest_diff: CScanHistoryDiff | null;
+  latest_alerts: CScanHistoryAlert[];
+  thresholds: CScanHistoryThresholds;
+  include_findings?: boolean;
+  paths_included?: boolean;
+  alerts_only?: boolean;
+  checked_at?: string;
+}
+
+export interface CScanHistoryFilters {
+  limit?: number;
+  include_findings?: boolean;
+  alerts_only?: boolean;
+}
+
+export interface OpenApiGroupOut {
+  group: string;
+  paths: number;
+  operations: number;
+  methods: Record<string, number>;
+}
+
+export interface OpenApiTagOut {
+  tag: string;
+  operations: number;
+}
+
+export interface OpenApiSummaryOut {
+  title: string | null;
+  version: string | null;
+  openapi: string | null;
+  path_count: number;
+  operation_count: number;
+  method_path_count: number;
+  deprecated_operations: number;
+  groups: OpenApiGroupOut[];
+  tags: OpenApiTagOut[];
+  schema_count: number;
+  security_schemes: string[];
+  schema_sha256: string | null;
+  generated_at: string;
+}
+
+export interface SystemStatusJobEntry {
+  id: string | null;
+  type: string | null;
+  target: string | null;
+  status: string | null;
+  priority: number | null;
+  retry_count: number | null;
+  series_id: string | null;
+  error: string | null;
+  created_at: string | number | null;
+  started_at: string | number | null;
+  finished_at: string | number | null;
+}
+
+export interface SystemStatusJobsOut {
+  total: number;
+  by_status: Record<string, number>;
+  active: number;
+  recent_renders: SystemStatusJobEntry[];
+  recent_failures: SystemStatusJobEntry[];
+}
+
+export interface SystemStatusOut {
+  status: string;
+  read_only: boolean;
+  checked_at: string;
+  service: { status: string };
+  disk: SystemDiskOut;
+  gpu: GpuMetricsOut;
+  gpu_history: {
+    status: string;
+    window_hours: number;
+    retention_hours: number;
+    max_samples: number;
+    count: number;
+    total: number;
+    latest: GpuHistorySample | null;
+    summary: GpuHistoryOut['summary'];
+  };
+  c_scan: {
+    status: string;
+    source: string | null;
+    latest: Record<string, unknown> | null;
+    allowlist_count: number;
+    m0_final: CScanM0Final | null;
+    scan_executed: boolean;
+    error?: string;
+  };
+  c_scan_history: {
+    status: string;
+    count: number;
+    total: number;
+    alert_entries: number;
+    latest: CScanHistoryEntry | null;
+    latest_diff: CScanHistoryDiff | null;
+    latest_alerts: CScanHistoryAlert[];
+    thresholds: CScanHistoryThresholds;
+  };
+  backups: {
+    status: string;
+    count: number;
+    latest: BackupEntryOut | null;
+    names: Array<string | null>;
+  };
+  jobs: SystemStatusJobsOut;
+}
+
 /* ── Webhook 訂閱管理（admin，限本機） ───────────────────── */
 
 export interface WebhookSubscriptionOut {

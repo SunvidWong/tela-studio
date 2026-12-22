@@ -1,9 +1,10 @@
-# Tela Studio 前端工作台（W4：Library／Assets／Voices／Skills／Operations live wiring；tela-ui2：Webhook／每日報表／GPU 租約／A/B 盲審／角色相似度／artifact・render 刪除）
+# Tela Studio 前端工作台（W4：Library／Assets／Voices／Skills／Operations live wiring；tela-ui2：Webhook／每日報表／GPU 租約／A/B 盲審／角色相似度／artifact・render 刪除；tela-ui3：系統狀態／GPU 歷史／C: 掃描歷史／OpenAPI 摘要面板＋PWA 離線審核）
 
 Tela Studio 本地影片生產工作台的 React + Vite + TypeScript 前端，對齊 `docs/tela-h3-development-plan.md` v4.7（第七、九、十一、二十二節）與 integration branch `SunvidWong/w2-integration` 實際 `/api/v1` 後端路由。
 
 - **15 頁導航完整保留**（總覽、系列、劇本與分鏡、集數詳情、提示詞工坊、生成任務、審核中心、剪輯時間線、音樂與音效、配音與聲音、資產庫、模型與路由、Agent 與 API、訓練 Skill 工坊、設定），深淺主題與 responsive 樣式沿用原有 CSS 設計系統。
 - **預設 mock 模式**：`VITE_API_MODE=mock`（預設）時所有頁面仍用 `src/lib/mock.ts`，**不發任何網路請求**。
+- **tela-ui3 新增**：設定頁新增「系統狀態與 API」分頁（`LiveSystemStatusPanel`／`LiveGpuHistoryPanel`／`LiveCScanHistoryPanel`／`LiveOpenApiSummaryPanel`，對應 `GET /system/status`、`GET /system/gpu/history`、`GET /system/c-scan/history`、`GET /system/openapi-summary`）；總覽頁加入 compact `LiveSystemStatusPanel`；**PWA 離線審核**：`public/manifest.webmanifest`＋`public/sw.js`（app shell 預快取／runtime 快取＋`GET /api/v1/reviews/queue` 與 `GET /api/v1/reviews/{id}` network-first 快取、`/thumb` cache-first、`/content` 只快取 ≤2 MiB 圖片；快取按 token 指紋分離且有 LRU 上限；PR #102 複核修正）＋`src/pwa.ts` 註冊（僅 production build 或 `VITE_PWA_ENABLED=1`）＋live Shell 全域離線／待同步 banner；審核中心離線時讀取 localStorage 快取佇列並標示「離線快取／唯讀待同步」，送出判定只暫存 localStorage（含 Idempotency-Key），恢復連線後可手動「同步待同步判定」；詳見下文「PWA 離線審核（tela-ui3）與限制」。
 - **live 模式**：`VITE_API_MODE=live` 時全部 15 頁都有 live 分支（W2：總覽／系列／劇本／集數詳情／提示詞工坊／生成任務／審核中心／模型與路由；W3：剪輯時間線、音樂與音效、配音與聲音、訓練 Skill 工坊、資產庫、Agent 與 API、admin 摘要；W4：資產庫角色卡／場景卡 CRUD、模型註冊（checkpoint／LoRA）、Library 上傳與資產庫（base64 上傳、blob 預覽、license 驗證、軟刪除／admin purge）、聲音卡 PATCH／同意 metadata 更新、Skill metadata PATCH、Operations 唯讀（磁碟／C: 掃描 baseline／備份／GPU 租約）；**tela-ui2 本次新增：設定頁 Webhook 訂閱管理與每日報表分頁、GPU 租約申請／釋放（owner／admin 才能釋放）、訓練頁 A/B 盲審（organizer 建 session／看映射／aggregate／close；reviewer 以僅 review scope 取圖投票）、角色卡「找相似」（advisory／reliability 標示）、artifact／render 刪除（produce／admin 二次確認＋409 guard details；force 僅 admin）**）。沒有後端端點的區塊維持 mock 或明確標示「後端待接／unknown／尚未執行」。
 - **相依極簡**：只有 `react`、`react-dom`、`vite`、`@vitejs/plugin-react`、`typescript` 與 React 型別；沒有 UI／router／圖表 library，無外部字型或 CDN。`@playwright/test` 僅為 devDependency，用於真實瀏覽器 E2E。
 - 介面文字全為繁體中文。
@@ -21,7 +22,7 @@ npm run build                        # tsc --noEmit + vite production build → 
 npm run typecheck                    # 只跑 tsc --noEmit（0 錯誤）
 npm run smoke                        # Vite SSR 冒煙：15 頁 mock + Shell + ApiConnectionPanel + 14 頁 live（loading）＋ W4 library/voice/skill/ops/blob URL/client 檢查，不發真 HTTP
 npx playwright install chromium      # 首次跑 E2E 前安裝 Chromium（下載到使用者快取，不進 repo；CI 亦走這步）
-npm run test:e2e                     # Playwright 真實瀏覽器 E2E（Chromium headless；Vite dev + /api/v1 route fixtures，不需要後端）
+npm run test:e2e                     # Playwright 真實瀏覽器 E2E（Chromium headless；dev route fixtures＋production SW 專案，不需要真後端）
 npm run preview                      # 預覽 dist/
 ```
 
@@ -29,11 +30,11 @@ npm run preview                      # 預覽 dist/
 
 ## 真實瀏覽器 E2E（Playwright）
 
-`npm run test:e2e` 會用 `playwright.config.ts` 的 `webServer` 以 `VITE_API_MODE=live` 啟動 Vite dev server（`http://127.0.0.1:4319`，避開 `vite preview` 預設的 4173；本機也不重用既有 server），再用 Chromium headless 開真實頁面；所有 `/api/v1/**` 請求由 `e2e/mock-api.ts` 的 `page.route` fixtures 直接回應（含可變狀態的寫入端點、一次性／持續錯誤注入），**不啟動後端、不發真 HTTP**。`e2e/test.ts` 的共用 fixture 會在載入前寫入 `localStorage` 的 token 與目前系列／集數（`ollie`／`EP07`），並在測試結束時斷言沒有未 fixture 的 `/api/v1` 請求、且所有實際送出的請求都在 `e2e/fixture-routes.json` 路由清單內。
+`npm run test:e2e` 會用 `playwright.config.ts` 的 `webServer` 陣列：① 以 `VITE_API_MODE=live` 啟動 Vite dev server（`http://127.0.0.1:4319`，避開 `vite preview` 預設的 4173；本機也不重用既有 server），`chromium` project 用 Chromium headless 開真實頁面，所有 `/api/v1/**` 請求由 `e2e/mock-api.ts` 的 `page.route` fixtures 直接回應（含可變狀態的寫入端點、一次性／持續錯誤注入），**不啟動後端、不發真 HTTP**；② `chromium-sw` project 由 `node e2e/sw-prod-server.mjs` 以 `VITE_API_MODE=live` build 到 `dist-sw-e2e`（gitignored）並啟動同源靜態＋API fixture server（`http://127.0.0.1:4329`），在真 production build 註冊真 service worker 執行 `pwa-sw-prod.spec.ts`（不使用 page.route，驗 SW 快取策略／離線 shell）。`e2e/test.ts` 的共用 fixture 會在載入前寫入 `localStorage` 的 token 與目前系列／集數（`ollie`／`EP07`），並在測試結束時斷言沒有未 fixture 的 `/api/v1` 請求、且所有實際送出的請求都在 `e2e/fixture-routes.json` 路由清單內。
 
-契約冒煙：`e2e/fixture-routes.json` 是 fixtures 的 method／path 清單（**181 條**，使用 backend OpenAPI 的 path 參數名；tela-ui2 加 `/webhooks*`、`/system/reports/daily`、`/system/reports:daily`、`POST/DELETE /gpu/leases*`、`/training/blind-reviews*` 7 條、`POST /library/characters/{character_id}/similarity`、`DELETE /artifacts/{id}`、`DELETE /renders/{id}`）；`backend/tests/test_frontend_e2e_fixture_contract.py` 在 backend pytest 中呼叫 `app.openapi()`，檢查清單內每個 method/path 都真實存在，並檢查 15 個 live 頁都有 spec 以 `gotoRoute` 覆蓋，以及 tela-ui2 新端點都列入 `required_families`，避免 fixture 與 backend 路由漂移。關鍵 GET 的初始 fixture 資料（voices／audio tracks／delivery gate／training datasets|jobs|skills／library characters|scenes|models|assets）抽到 `e2e/fixture-samples.json`，由 `e2e/mock-api.ts` 直接 import；backend contract test 以各模組的 response serializer（`serialize_voice`／`serialize_asset`／`serialize_dataset`／`serialize_job`／`serialize_skill`／`serialize_character`／`serialize_scene`／`serialize_model`／`serialize_library_asset`）驗證每筆 fixture 的頂層欄位集合與巢狀關鍵欄位形狀（例如 delivery gate 的 `{ok, episode_id, checked, allowed, blocked[]}`、voice consent／consent_valid、job gpu、skill model_card／last_eval、license），避免前端 mock 與真實 API 漂移而 E2E 仍綠。
+契約冒煙：`e2e/fixture-routes.json` 是 fixtures 的 method／path 清單（**185 條**，tela-ui3 加 `GET /system/status`、`GET /system/gpu/history`、`GET /system/c-scan/history`、`GET /system/openapi-summary`；使用 backend OpenAPI 的 path 參數名；tela-ui2 加 `/webhooks*`、`/system/reports/daily`、`/system/reports:daily`、`POST/DELETE /gpu/leases*`、`/training/blind-reviews*` 7 條、`POST /library/characters/{character_id}/similarity`、`DELETE /artifacts/{id}`、`DELETE /renders/{id}`）；`backend/tests/test_frontend_e2e_fixture_contract.py` 在 backend pytest 中呼叫 `app.openapi()`，檢查清單內每個 method/path 都真實存在，並檢查 15 個 live 頁都有 spec 以 `gotoRoute` 覆蓋，以及 tela-ui3 新端點都列入 `required_families`，避免 fixture 與 backend 路由漂移。關鍵 GET 的初始 fixture 資料（voices／audio tracks／delivery gate／training datasets|jobs|skills／library characters|scenes|models|assets）抽到 `e2e/fixture-samples.json`，由 `e2e/mock-api.ts` 直接 import；backend contract test 以各模組的 response serializer（`serialize_voice`／`serialize_asset`／`serialize_dataset`／`serialize_job`／`serialize_skill`／`serialize_character`／`serialize_scene`／`serialize_model`／`serialize_library_asset`）驗證每筆 fixture 的頂層欄位集合與巢狀關鍵欄位形狀（例如 delivery gate 的 `{ok, episode_id, checked, allowed, blocked[]}`、voice consent／consent_valid、job gpu、skill model_card／last_eval、license），避免前端 mock 與真實 API 漂移而 E2E 仍綠。
 
-### 覆蓋頁面（15 個 live 頁，90 tests／17 個 spec）
+### 覆蓋頁面（15 個 live 頁＋production SW，97 tests／20 個 spec；tela-ui3 加 `system-insights.spec.ts` 3 tests、`pwa-offline.spec.ts` 3 tests 與 `pwa-sw-prod.spec.ts` 1 test）
 
 | 頁面 | 測試檔 | 覆蓋重點 |
 | --- | --- | --- |
@@ -216,6 +217,20 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 - 總覽：新增 API keys／Agent 連線／全部資產／最近 Audit tile；最近 audit 事件表；admin／read 資源失敗只顯示警示，不影響核心總覽。**W4**：原 GPU（模擬）／gpu_lease（模擬）／C: 掃描（模擬）／磁碟用量（模擬）區塊已由 `LiveOperationsPanel` 取代：`GET /system/disk`、`GET /system/c-scan`（status=unknown 時明確顯示「尚無 baseline／尚未執行」，`scan_executed=false`）、`GET /system/backups`（none 空狀態）、`GET /gpu/leases`（空列表空狀態、lease_token 只回 presence）、**`GET /system/gpu`（`LiveGpuMetricsPanel`＋stat tile；逐卡利用率／顯存／溫度；unknown 顯示 reason 不偽造）**；C: 掃描／備份觸發按鈕與 ops 回執面板（本 PR）僅對本機 admin token 顯示（非 admin 隱藏並說明，不呼叫 admin 端點）；一般檢視不觸發寫入。設定頁 live 模式同樣以 `LiveOpsStatGrid`／`LiveGpuMetricsPanel`／`LiveDiskPanel`／`LiveCScanPanel`／`LiveBackupsPanel` 取代原 mock 掃描與磁碟數字，路徑規劃表與守衛開關保留為靜態規劃並註明。**tela-ui2 新增**：`LiveGpuLeasesPanel` 可申請／釋放（owner／admin 才顯示釋放）；設定頁新增「Webhooks 訂閱」與「每日報表」分頁；總覽與設定頁不顯示 mock 假資料。
 - 提示詞工坊／審核中心／生成任務等 W2 行為不變（claim 後 lease_token／nonce／signature 只存記憶體；審核 verdict 帶 Idempotency-Key／expected_version）。
 
+## PWA 離線審核（tela-ui3；PR #102 複核修正）與限制
+
+- **Manifest**：`public/manifest.webmanifest`（`display=standalone`、`start_url=/`、192／512 PNG icons；`any` 與 `maskable` 分開兩組，maskable 圖示加大安全區）；`index.html` 加 `<link rel="manifest">`、theme-color、favicon／apple-touch-icon。
+- **Service worker**：`public/sw.js`（cache 名 `tela-shell-<buildId>`／`tela-static-<buildId>`／`tela-api-<tokenFp>`；build id 由 `vite.config.ts` 的 `tela-sw-build-id` 插件在 build 後以 `dist/index.html` sha256 前 10 碼替換 `__TELA_BUILD_ID__`）：
+  - install 預快取 `/`、`/index.html`、manifest、icons，並解析 build 後 `index.html` 內 `/assets/*`；activation 刪除舊版 shell/static cache 並 prune 不在目前 `index.html` 的 `/assets/*`；navigation 只處理 `/` 與 `/index.html`，network-first + shell fallback，**只在 200 + `content-type: text/html` 才更新 `/index.html`**；`/api/*`、`/docs`、`/openapi.json` 的 navigate 直接放行、不覆蓋 shell。
+  - **Reviews**：`GET /api/v1/reviews/queue` 與 `GET /api/v1/reviews/{id}` 一律 **network-first**（在線取新資料；只有網路失敗才回快取並加 `X-Tela-Offline-Cache: 1`，避免 stale `expected_version` 造成 409）；cache 上限 queue 8 筆／4 MiB、detail 80 筆／12 MiB。
+  - **Assets**：metadata GET（`/assets/{id}`、`/library/assets/{id}`）network-first；`/thumb` cache-first + stale-while-revalidate（120 筆／20 MiB LRU）；`/content` network-first 但**只快取 `image/*` 且 `Content-Length` 存在且 ≤2 MiB**（40 筆／16 MiB），影片／大圖／無 length 串流不快取。任何 `Range` 請求直接放行（避免 206 `Cache.put` reject）；只有 status 200 才寫 cache（`safePut` try/catch）。
+  - **身份隔離與清理**：API cache bucket 以 token 指紋（`tela-api-<16 hex>`，非 raw token）命名，無 token 不快取；`CLEAR_API_CACHE` message 會刪除所有 `tela-api-*` bucket。
+  - 只攔截 GET；POST/PUT/PATCH/DELETE 不攔截、不背景重送（離線判定由頁面 localStorage 待同步佇列處理）。
+- **註冊時機**：`src/pwa.ts` 只在 production build（`import.meta.env.PROD`）或 `VITE_PWA_ENABLED=1` 註冊。Vite dev／Playwright dev E2E 不註冊（避免 service worker 繞過 `page.route` fixtures）；另有 `chromium-sw` Playwright project（`e2e/pwa-sw-prod.spec.ts`）用 `e2e/sw-prod-server.mjs` 跑真 production build（live mode）＋真 service worker 攔截，涵蓋 network-first 新鮮度、video 不快取、小圖快取、206 Range、非 shell navigate、離線 shell/queue、`CLEAR_API_CACHE`。
+- **App 端**：`src/lib/offlineKeys.ts`（`tokenFingerprint`、token-scoped storage keys、`clearAllOfflineStorage`、`clearServiceWorkerApiCaches`）；`src/lib/offline.ts`（`useOnlineStatus`、`readReviewQueueCache`／`writeReviewQueueCache` 最多保留 12 組 filter 快取、pending verdicts 為 `tela-offline-v2:<tokenFp>:pending-verdicts`、每筆含 `token_fp`、`removePendingVerdict`／`updatePendingVerdict`、`usePendingVerdictCount`）；`clearApiToken`／`setApiToken` 換 token／清 token／跨 tab storage token 變更時清空所有 offline keys 並通知 SW `CLEAR_API_CACHE`；`LiveReviewCenterPage` 離線或網路錯誤時 fallback 快取佇列／明細並標示「離線快取／唯讀待同步」，送出判定只存 token-scoped localStorage（含 Idempotency-Key），同步時逐筆重新讀 storage 刪除／更新（避免覆蓋其他 tab 新增項目）且比對 `token_fp` 不符即拒絕同步，每筆可「丟棄」；`getReviewQueueWithMeta` 讀 `X-Tela-Offline-Cache` 標記 `fromCache`（在線但後端不可達、SW 回快取時仍進唯讀／待同步模式且不刷新 `savedAt`）。
+- **Cache Storage 內容與共享機器**：SW 會把審核佇列／明細、asset metadata、縮圖與 ≤2 MiB 圖片存入 Cache Storage（`tela-api-<tokenFp>` bucket）；`clearApiToken`／換 token／設定頁清除 token 會自動清空 localStorage offline keys 並送 `CLEAR_API_CACHE` 刪除所有 `tela-api-*` bucket；若使用者直接清 localStorage 或未觸發 logout 就離開共享機器，請在瀏覽器 site data 手動清除 Cache Storage。
+- **限制**：只快取審核佇列／明細 JSON、meta、縮圖與 ≤2 MiB 圖片／app shell；不快取其他 API、完整影片或大圖；不做 Background Sync、推播、自動樂觀更新；待同步判定 409 版本衝突會保留並顯示錯誤，可逐筆丟棄或重新整理後重送；離線期間 detail 若未快取則退回佇列本身內容；`tokenFingerprint` 只用於命名空間隔離（非密碼學用途）；dev mode 不註冊 SW；Banner 依 `navigator.onLine` 判斷，在線但後端不可達時由 `X-Tela-Offline-Cache` 觸發唯讀提示而非 banner；SW 舊 `tela-api-*` bucket 只在 token 變更／清除／`CLEAR_API_CACHE` 時刪除（不會自動過期）。
+
 ## 仍為 mock／後端待接的頁面與端點
 
 以下頁面或區塊在 live 模式仍使用 mock／靜態資料，頁面上有明確「後端待接」標示（沒有偽造後端資料）：
@@ -238,7 +253,7 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 
 ### W4 仍為 mock／缺後端清單（live 模式明確標示，不偽造）
 
-- **仍 mock／缺後端（前端）**：MCP server 狀態查詢／OpenAPI 摘要／GPU 歷史／C: 掃描告警歷史的**前端面板**（後端已於 `tela-misc-api` 提供 `GET /system/status`、`GET /system/openapi-summary`、`GET /system/gpu/history`、`GET /system/c-scan/history`、MCP 8 個系統狀態工具與 8 個 `tela://system/*` resources；MCP 為獨立程序，非 FastAPI 路由）、多語言翻譯配音與時間重排、Resolve Bridge UI（後端 `POST /episodes/{ep}/resolve-bridge` 已實作）、真實 trainer／evaluator／baker 與真實 TTS／音樂 adapters（**預設 fake；W5 可配置 http／command 但模型未安裝未真跑**）、線上音樂／TTS 供應商、同意文件上傳與內容端點（僅 metadata）、參考圖內容端點、`POST /providers`／金鑰管理／預算調整、多卡 GPU 等。**tela-ui2 已補上**：Webhook 訂閱管理、每日報表、GPU 租約申請／釋放、A/B 盲審（organizer／reviewer／aggregate）、角色相似度（advisory／reliability）、artifact／render 刪除（produce／admin 二次確認＋guard；force 僅 admin）；`GET /system/gpu`、C: 掃描／備份觸發按鈕與 ops 回執面板亦已 live（admin-only 顯示）。
+- **tela-ui3 已補**：系統狀態／GPU 歷史／C: 掃描歷史／OpenAPI 摘要面板（總覽 compact＋設定頁分頁）；PWA manifest／service worker／離線審核快取＋待同步佇列（見上節）。**仍 mock／缺後端（前端）**：MCP server 狀態查詢（MCP 為獨立程序，非 FastAPI 路由；前端未另加 MCP 面板；REST 系統狀態面板已於 tela-ui3 接上）、多語言翻譯配音與時間重排、Resolve Bridge UI（後端 `POST /episodes/{ep}/resolve-bridge` 已實作）、真實 trainer／evaluator／baker 與真實 TTS／音樂 adapters（**預設 fake；W5 可配置 http／command 但模型未安裝未真跑**）、線上音樂／TTS 供應商、同意文件上傳與內容端點（僅 metadata）、參考圖內容端點、`POST /providers`／金鑰管理／預算調整、多卡 GPU 等。**tela-ui2 已補上**：Webhook 訂閱管理、每日報表、GPU 租約申請／釋放、A/B 盲審（organizer／reviewer／aggregate）、角色相似度（advisory／reliability）、artifact／render 刪除（produce／admin 二次確認＋guard；force 僅 admin）；`GET /system/gpu`、C: 掃描／備份觸發按鈕與 ops 回執面板亦已 live（admin-only 顯示）。
 - **已移除的 mock**：總覽與設定頁的假磁碟數字、假 C: 掃描結果、假 GPU 使用率／租約、假備份狀態；資產庫的 mock 角色卡／場景卡／檢查點展示（live 模式改由 `/library/*` 真實端點載入，無資料即空狀態）；`Still mock` 區塊只剩純規劃文字（路徑規劃表、C: 守衛開關、音訊政策、審核規則、授權資訊）。
 
 ## 後端 admin_api 對照與限制（原 W4 UI 記錄；一致性項目已於後端 W4 Consistency 修正）
@@ -279,13 +294,17 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 | `tela-ui2`：`npm run typecheck`／`npm run build`／`npm run smoke` | 成功：typecheck **0 錯誤**；build 79 modules（CSS 47.77 kB、JS 1,099.43 kB）；SSR smoke 15 頁 mock＋14 頁 live loading＋fake fetch 全通過（0 次真 HTTP） |
 | `tela-ui2`：`npm run test:e2e` | 成功：**90 passed**（**17 spec／15 live 頁**；新增 `governance.spec.ts` 5 tests、`blind-review.spec.ts` 4 tests，資產庫＋3（相似度×2＋artifact 刪除）、時間線＋3（含 produce 刪除）、集數詳情＋3（含 produce 刪除）；0 次真 HTTP，無未 fixture 的 `/api/v1` 請求，所有請求符合 181 條 `fixture-routes.json`） |
 | `tela-ui2`：backend `tests/test_frontend_e2e_fixture_contract.py` | 成功：**3 passed**（181 條 fixture method/path 全部存在於 backend OpenAPI，含 21 條新端點 required families；15 頁 spec 覆蓋；fixture samples 形狀不變） |
+| `tela-ui3`：`npm run typecheck`／`npm run build`／`npm run smoke`（PR #102 複核修正後） | 成功：typecheck 0 錯誤；build 84 modules（dist JS 1,138.81 kB／CSS 48.61 kB；`dist/sw.js` build id 已替換）；SSR smoke OK（新增 MockTelaApi systemStatus／systemGpuHistory／systemCScanHistory／systemOpenApiSummary 檢查，0 次真 HTTP） |
+| `tela-ui3`：`npm run test:e2e`（PR #102 複核修正後） | 成功：**97 passed (32.6s)**（20 spec／15 live 頁＋production SW；dev `chromium` 96 tests：`system-insights.spec.ts` 3、`pwa-offline.spec.ts` 3；`chromium-sw` 1 test：`pwa-sw-prod.spec.ts` 用 `node e2e/sw-prod-server.mjs` build live production dist 並跑真 SW；fixture-routes 185 條；dev 專案 0 次真 HTTP、無未 fixture 請求） |
+| `tela-ui3`：backend `tests/test_frontend_e2e_fixture_contract.py` | 成功：**3 passed**（185 條 fixture method/path 存在於 OpenAPI，含 4 條 tela-ui3 required families） |
+| `tela-ui3`：`npx playwright test --project=chromium-sw`（PR #102 複核新增） | 成功：**1 passed (3.5s)**；驗 production SW 的 queue/detail/meta network-first 新鮮度（bump 後在線取 v2）、thumb/小圖 content 快取、3 MiB video 不入 cache、Range 請求 206 且不經 SW、`/api/v1/openapi.json` 與 `/docs` navigate 不覆蓋 `/index.html`、離線回傳 `X-Tela-Offline-Cache: 1` 與離線 shell/queue、離線判定入 token-scoped localStorage、`CLEAR_API_CACHE` 只清 `tela-api-*` |
 
 另以 `loadConfigFromFile` 驗證 Vite proxy target：預設 `http://127.0.0.1:8000`、`VITE_BACKEND_TARGET` 覆寫為 7860、`TELA_PORT=8123` 覆寫為 `http://127.0.0.1:8123`。本次驗證沒有啟動後端、沒有發送任何真實 HTTP 請求；live API 行為以 integration branch 的實際 router schema／tests 對照與 TypeScript 型別檢查驗證。
 
 ## 已知限制
 
 - 沒有真實後端整合測試（依指示不發真 HTTP）：`npm run smoke` 只驗 SSR／import／mock 形狀、fake fetch 的 Http client 路徑／header／body 與純函式；`npm run test:e2e` 用 Playwright route fixtures 跑真實瀏覽器與 live wiring，但同樣不啟動後端、不驗證真實後端回應。
-- **瀏覽器 E2E 覆蓋範圍**：已覆蓋全部 15 個 live 頁（90 tests／17 spec，Chromium headless；tela-ui2 加 Webhook／日報／GPU 租約／盲審／相似度／artifact・render 刪除與非 admin 隱藏）；mock 模式 UI、SSE、真實後端整合、視覺回歸與跨瀏覽器尚未覆蓋（詳見上節「真實瀏覽器 E2E」）。
+- **瀏覽器 E2E 覆蓋範圍**：已覆蓋全部 15 個 live 頁＋production SW（97 tests／20 spec，Chromium headless；dev 96 tests + `chromium-sw` 1 test；tela-ui2 加 Webhook／日報／GPU 租約／盲審／相似度／artifact・render 刪除與非 admin 隱藏；tela-ui3 加系統面板／403 降級／PWA 離線／token 隔離／production SW 快取策略）；mock 模式 UI、SSE、真實後端整合、視覺回歸與跨瀏覽器尚未覆蓋。
 - 瀏覽器跨來源打後端需後端 CORS 允許（`TELA_CORS_ORIGINS`，預設只允許 localhost:5173／127.0.0.1:5173）；建議使用同源 `/api/v1`（Vite dev proxy 或後端直接提供 dist）。跨來源時 `GET /assets` 的分頁 headers 未 expose（見上節）。
 - `EventSource` 不能帶 `Authorization` header，因此 live SSE 以 fetch stream 實作；若後端需要在反向代理層終止 SSE，請確認 proxy 不緩衝 `text/event-stream`。
 - artifact 內容下載需要 `Authorization`；`<a href>` 直連不會帶 token，剪輯 artifacts 只提供路徑提示與 fetch 文字預覽；`/assets` 與 W4 `/library/assets` 的縮圖／內容皆為 fetch + Authorization → blob URL 預覽（含影片／音檔／圖片／文字／二進位下載），blob URL 生命週期由 `BlobUrlRegistry` 管理；token 永不放 URL。

@@ -3,7 +3,9 @@
 The client wraps a curated subset of the ``/api/v1`` OpenAPI surface used by
 agents and operations tooling: health/status, series/episodes (read + create),
 script read/write, render submit/poll/cancel, QA (review queue + episode audit
-report), delivery + Resolve export, webhook outbox, GPU/system and ops runs.
+report), delivery + Resolve export, webhook outbox, GPU/system and ops runs,
+system status/GPU history/C: scan history/OpenAPI summary, Resolve Bridge auto
+runs, A/B blind review sessions and character similarity.
 
 Design highlights:
 
@@ -707,6 +709,67 @@ class Client:
         segment = _require_segment(run_id, "run_id")
         return self._json("GET", f"/system/ops/runs/{segment}")
 
+    def get_system_status(self, *, recent_limit: int | None = None) -> dict[str, Any]:
+        """``GET /system/status`` aggregate read-only system/ops snapshot."""
+
+        params = _compact({"recent_limit": recent_limit})
+        return self._json("GET", "/system/status", params=params)
+
+    def get_system_disk(self) -> dict[str, Any]:
+        """``GET /system/disk`` read-only data_root disk usage."""
+
+        return self._json("GET", "/system/disk")
+
+    def get_system_gpu(self) -> dict[str, Any]:
+        """``GET /system/gpu`` read-only live GPU metrics (alias of ``get_gpu``)."""
+
+        return self.get_gpu()
+
+    def get_gpu_history(
+        self,
+        *,
+        hours: float | None = None,
+        limit: int | None = None,
+        gpu_index: int | None = None,
+    ) -> dict[str, Any]:
+        """``GET /system/gpu/history`` stored GPU metrics time series."""
+
+        params = _compact({"hours": hours, "limit": limit, "gpu_index": gpu_index})
+        return self._json("GET", "/system/gpu/history", params=params)
+
+    def get_c_scan_status(self) -> dict[str, Any]:
+        """``GET /system/c-scan`` read-only C: scan baseline/allowlist summary."""
+
+        return self._json("GET", "/system/c-scan")
+
+    def get_c_scan_history(
+        self,
+        *,
+        limit: int | None = None,
+        include_findings: bool | None = None,
+        alerts_only: bool | None = None,
+    ) -> dict[str, Any]:
+        """``GET /system/c-scan/history`` stored scan history, diff and alerts."""
+
+        params = _compact(
+            {
+                "limit": limit,
+                "include_findings": include_findings,
+                "alerts_only": alerts_only,
+            }
+        )
+        return self._json("GET", "/system/c-scan/history", params=params)
+
+    def get_openapi_summary(self) -> dict[str, Any]:
+        """``GET /system/openapi-summary`` path/operation counts and groups."""
+
+        return self._json("GET", "/system/openapi-summary")
+
+    def list_system_backups(self) -> dict[str, Any]:
+        """``GET /system/backups`` backup receipt summary (``status=none`` if empty)."""
+
+        return self._json("GET", "/system/backups")
+
     # --------------------------------------------------------- series / episodes
     def list_series(self) -> list[dict[str, Any]]:
         """``GET /series``."""
@@ -902,6 +965,142 @@ class Client:
         segment = _require_segment(episode_id, "episode_id")
         return self._json("GET", f"/episodes/{segment}/audit-report")
 
+    # --------------------------------------------------- blind review sessions
+    def create_blind_review(
+        self,
+        pairs: list[Mapping[str, Any]],
+        *,
+        title: str | None = None,
+        job_id: str | None = None,
+        skill_id: str | None = None,
+        series_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /training/blind-reviews`` (201) organizer session creation.
+
+        ``pairs`` entries map ``BlindReviewPairIn`` (``base_image`` and
+        ``candidate_image`` data_root-relative paths, optional ``id``/``prompt``).
+        The server generates the hidden A/B salt and never returns it.
+        """
+
+        body = {
+            "pairs": [dict(pair) for pair in pairs],
+            **_compact({"title": title, "job_id": job_id, "skill_id": skill_id, "series_id": series_id}),
+        }
+        return self._json(
+            "POST",
+            "/training/blind-reviews",
+            json_body=body,
+            idempotency_key=idempotency_key,
+        )
+
+    def get_blind_review(self, session_id: str) -> dict[str, Any]:
+        """``GET /training/blind-reviews/{session_id}`` organizer view."""
+
+        segment = _require_segment(session_id, "session_id")
+        return self._json("GET", f"/training/blind-reviews/{segment}")
+
+    def next_blind_review_item(self, session_id: str) -> dict[str, Any]:
+        """``POST /training/blind-reviews/{session_id}/next`` next opaque A/B item."""
+
+        segment = _require_segment(session_id, "session_id")
+        return self._json("POST", f"/training/blind-reviews/{segment}/next")
+
+    def get_blind_review_image(
+        self,
+        session_id: str,
+        item_id: str,
+        side: str,
+    ) -> bytes:
+        """``GET /training/blind-reviews/{s}/items/{i}/image/{side}`` raw image bytes."""
+
+        session = _require_segment(session_id, "session_id")
+        item = _require_segment(item_id, "item_id")
+        side_segment = _require_segment(side, "side")
+        response = self._response(
+            "GET",
+            f"/training/blind-reviews/{session}/items/{item}/image/{side_segment}",
+            expect_json=False,
+        )
+        return response.body
+
+    def submit_blind_review_vote(
+        self,
+        session_id: str,
+        item_id: str,
+        vote: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /training/blind-reviews/{session_id}/votes`` one vote per item."""
+
+        segment = _require_segment(session_id, "session_id")
+        body = {"item_id": item_id, "vote": vote}
+        return self._json(
+            "POST",
+            f"/training/blind-reviews/{segment}/votes",
+            json_body=body,
+            idempotency_key=idempotency_key,
+        )
+
+    def close_blind_review(
+        self,
+        session_id: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /training/blind-reviews/{session_id}/close`` (idempotent)."""
+
+        segment = _require_segment(session_id, "session_id")
+        return self._json(
+            "POST",
+            f"/training/blind-reviews/{segment}/close",
+            idempotency_key=idempotency_key,
+        )
+
+    def get_blind_review_aggregate(
+        self,
+        session_id: str,
+        *,
+        include_unblinded: bool | None = None,
+    ) -> dict[str, Any]:
+        """``GET /training/blind-reviews/{id}/aggregate`` provisional aggregate."""
+
+        segment = _require_segment(session_id, "session_id")
+        params = _compact({"include_unblinded": include_unblinded})
+        return self._json(
+            "GET",
+            f"/training/blind-reviews/{segment}/aggregate",
+            params=params,
+        )
+
+    # ------------------------------------------------------------ library cards
+    def character_similarity(
+        self,
+        character_id: str,
+        *,
+        candidate_ids: list[str] | None = None,
+        threshold: float | None = None,
+        mode: str | None = None,
+        include_details: bool | None = None,
+    ) -> dict[str, Any]:
+        """``POST /library/characters/{character_id}/similarity`` (produce|admin)."""
+
+        segment = _require_segment(character_id, "character_id")
+        body = _compact(
+            {
+                "candidate_ids": list(candidate_ids) if candidate_ids is not None else None,
+                "threshold": threshold,
+                "mode": mode,
+                "include_details": include_details,
+            }
+        )
+        return self._json(
+            "POST",
+            f"/library/characters/{segment}/similarity",
+            json_body=body,
+        )
+
     # -------------------------------------------------------- delivery / export
     def deliver(
         self,
@@ -944,6 +1143,36 @@ class Client:
             }
         )
         return self._json("GET", f"/episodes/{segment}/resolve-export", params=params)
+
+    def get_resolve_bridge_auto(
+        self,
+        episode_id: str,
+        *,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """``GET /episodes/{episode_id}/resolve-bridge/auto`` auto-run list."""
+
+        segment = _require_segment(episode_id, "episode_id")
+        params = _compact({"limit": limit})
+        return self._json(
+            "GET",
+            f"/episodes/{segment}/resolve-bridge/auto",
+            params=params,
+        )
+
+    def retry_resolve_bridge_auto(
+        self,
+        episode_id: str,
+        run_id: str,
+    ) -> dict[str, Any]:
+        """``POST /episodes/{episode_id}/resolve-bridge/auto/{run_id}/retry`` (202)."""
+
+        episode = _require_segment(episode_id, "episode_id")
+        run = _require_segment(run_id, "run_id")
+        return self._json(
+            "POST",
+            f"/episodes/{episode}/resolve-bridge/auto/{run}/retry",
+        )
 
     # ----------------------------------------------------------------- webhooks
     def list_webhook_outbox(

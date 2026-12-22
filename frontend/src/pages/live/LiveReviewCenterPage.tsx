@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ActionRow,
   Badge,
@@ -29,6 +29,23 @@ import type { PageProps } from '../../lib/nav';
 import { getSelectedEpisodeId } from '../../lib/selection';
 import { useAction, useLiveResource } from '../../lib/useLive';
 import { NoticeBar, useNotice } from '../../lib/useNotice';
+import {
+  currentTokenFingerprint,
+  isBrowserOnline,
+  isNetworkLikeError,
+  newOfflineIdempotencyKey,
+  newPendingVerdictId,
+  readPendingVerdicts,
+  readReviewQueueCache,
+  removePendingVerdict,
+  reviewQueueCacheKey,
+  updatePendingVerdict,
+  useOnlineStatus,
+  writePendingVerdicts,
+  writeReviewQueueCache,
+  type PendingVerdict,
+} from '../../lib/offline';
+import { OFFLINE_PENDING_EVENT } from '../../lib/offlineKeys';
 
 const STATUSES: ReviewStatus[] = ['pending', 'decided', 'shadow', 'superseded'];
 const GATES: ReviewGate[] = ['Q0', 'Q1', 'Q1a', 'Q2', 'Q3'];
@@ -110,14 +127,63 @@ export function LiveReviewCenterPage({ onNavigate }: PageProps) {
   const [auditEpisodeId, setAuditEpisodeId] = useState(() => getSelectedEpisodeId() ?? '');
   const [auditTarget, setAuditTarget] = useState<string | null>(null);
 
+  const online = useOnlineStatus();
+  const previousOnline = useRef(online);
+  const [pendingVerdicts, setPendingVerdicts] = useState<PendingVerdict[]>(() => readPendingVerdicts());
+  const [cacheMeta, setCacheMeta] = useState<{ fromCache: boolean; savedAt: string | null; exact: boolean }>({
+    fromCache: false,
+    savedAt: null,
+    exact: true,
+  });
+  const [syncingPending, setSyncingPending] = useState(false);
+
   const filters: ReviewQueueFilters = {
     status: statusFilter,
     ...(gateFilter ? { gate: gateFilter } : {}),
     ...(subjectFilter ? { subject_type: subjectFilter } : {}),
   };
-  const queueRes = useLiveResource(() => api.getReviewQueue(filters), [statusFilter, gateFilter, subjectFilter]);
+  const queueKey = reviewQueueCacheKey(filters);
+  const queueRes = useLiveResource(
+    async () => {
+      try {
+        const result = await api.getReviewQueueWithMeta(filters);
+        if (result.fromCache) {
+          // Service worker served an offline cache entry while the browser
+          // still reports online: keep the original savedAt and mark read-only.
+          const cached = readReviewQueueCache(queueKey);
+          setCacheMeta({
+            fromCache: true,
+            savedAt: cached?.savedAt ?? null,
+            exact: cached?.exact ?? true,
+          });
+          return result.records;
+        }
+        const entry = writeReviewQueueCache(queueKey, result.records);
+        setCacheMeta({ fromCache: false, savedAt: entry?.savedAt ?? new Date().toISOString(), exact: true });
+        return result.records;
+      } catch (err) {
+        if (isBrowserOnline() && !isNetworkLikeError(err)) throw err;
+        const cached = readReviewQueueCache(queueKey);
+        if (!cached) throw err;
+        setCacheMeta({ fromCache: true, savedAt: cached.savedAt, exact: cached.exact });
+        return cached.records;
+      }
+    },
+    [statusFilter, gateFilter, subjectFilter],
+  );
   const detailRes = useLiveResource(
-    () => (selectedId ? api.getReview(selectedId) : Promise.resolve(null)),
+    async () => {
+      if (!selectedId) return null;
+      try {
+        return await api.getReview(selectedId);
+      } catch (err) {
+        if (isBrowserOnline() && !isNetworkLikeError(err)) throw err;
+        const cached = readReviewQueueCache(queueKey);
+        const record = cached?.records.find((item) => item.id === selectedId);
+        if (record) return record;
+        throw err;
+      }
+    },
     [selectedId],
     Boolean(selectedId),
   );
@@ -149,34 +215,138 @@ export function LiveReviewCenterPage({ onNavigate }: PageProps) {
     setVlmResult(null);
   }, [selectedId]);
 
+  useEffect(() => {
+    const wasOnline = previousOnline.current;
+    previousOnline.current = online;
+    if (online && !wasOnline) {
+      pushNotice('已恢復連線：重新載入審核佇列；待同步判定可手動同步。');
+      queueRes.reload();
+      detailRes.reload();
+    }
+  }, [online]);
+
+  useEffect(() => {
+    const refreshPending = () => setPendingVerdicts(readPendingVerdicts());
+    const onStorage = (event: StorageEvent) => {
+      if (
+        !event.key ||
+        event.key.startsWith('tela-offline-v2:') ||
+        event.key === 'tela-offline-pending-verdicts-v1'
+      ) {
+        refreshPending();
+      }
+    };
+    window.addEventListener(OFFLINE_PENDING_EVENT, refreshPending);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(OFFLINE_PENDING_EVENT, refreshPending);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
   const queue = queueRes.data ?? [];
   const selected = detailRes.data ?? queue.find((record) => record.id === selectedId) ?? null;
   const vlm = vlmResult ?? (selected ? extractVlm(selected) : null);
+  const offlineReadOnly = !online || cacheMeta.fromCache;
 
   const submitVerdict = async (nextVerdict?: ReviewVerdict) => {
     if (!selected) return;
     const chosen = nextVerdict ?? verdict;
     setVerdict(chosen);
-    const result = await verdictAction.run(() =>
-      api.submitVerdict(selected.id, {
-        expected_version: selected.expected_version,
+    const payload = {
+      expected_version: selected.expected_version,
+      verdict: chosen,
+      subject_type: selected.subject_type,
+      subject_id: selected.subject_id,
+      gate: selected.gate,
+      reason_code: reasonCode.trim() || null,
+      tags: parseCommaList(tagsInput),
+      notes: notes.trim() || null,
+      reviewer: reviewer.trim() || 'web-ui',
+      agent_name: 'web-ui',
+    };
+    if (offlineReadOnly) {
+      const tokenFp = currentTokenFingerprint();
+      if (!tokenFp) {
+        pushNotice('未設定 API token：離線暫存需要 token 隔離，請先在設定頁輸入 token。');
+        return;
+      }
+      const entry: PendingVerdict = {
+        id: newPendingVerdictId(),
+        review_id: selected.id,
         verdict: chosen,
-        subject_type: selected.subject_type,
-        subject_id: selected.subject_id,
-        gate: selected.gate,
-        reason_code: reasonCode.trim() || null,
-        tags: parseCommaList(tagsInput),
-        notes: notes.trim() || null,
-        reviewer: reviewer.trim() || 'web-ui',
-        agent_name: 'web-ui',
-      }),
-    );
+        payload,
+        idempotency_key: newOfflineIdempotencyKey(selected.id),
+        created_at: new Date().toISOString(),
+        token_fp: tokenFp,
+        status: 'pending',
+        error: null,
+      };
+      const next = [...readPendingVerdicts(), entry];
+      setPendingVerdicts(next);
+      writePendingVerdicts(next);
+      pushNotice(`離線唯讀：${selected.id} → ${chosen} 已暫存待同步（共 ${next.length} 筆，恢復連線後可同步）`);
+      return;
+    }
+    const result = await verdictAction.run(() => api.submitVerdict(selected.id, payload));
     if (result) {
       pushNotice(`已送出判定：${result.id} → ${chosen}（status=${result.status}）`);
       verdictAction.clearError();
       queueRes.reload();
       detailRes.reload();
     }
+  };
+
+  const syncPendingVerdicts = async () => {
+    const currentEntries = readPendingVerdicts();
+    if (currentEntries.length === 0) {
+      setPendingVerdicts([]);
+      return;
+    }
+    if (!online) {
+      pushNotice('目前離線：待同步判定需恢復連線後才能同步。');
+      return;
+    }
+    const tokenFp = currentTokenFingerprint();
+    if (!tokenFp) {
+      pushNotice('未設定 API token：拒絕同步待同步判定（避免以錯誤身分重放）。');
+      return;
+    }
+    const mismatched = currentEntries.filter((entry) => entry.token_fp !== tokenFp);
+    if (mismatched.length > 0) {
+      pushNotice(`token 已變更（${mismatched.length} 筆待同步判定屬於其他 token）：已拒絕同步，請清除後重新操作。`);
+      setPendingVerdicts(readPendingVerdicts());
+      return;
+    }
+    setSyncingPending(true);
+    let synced = 0;
+    let failed = 0;
+    // Iterate over the fresh snapshot but remove/update each entry from storage
+    // so entries added by another tab during sync are not overwritten.
+    for (const entry of currentEntries) {
+      try {
+        await api.submitVerdict(entry.review_id, entry.payload, entry.idempotency_key);
+        removePendingVerdict(entry.id);
+        synced += 1;
+      } catch (err) {
+        failed += 1;
+        const message = err instanceof Error ? err.message : String(err);
+        updatePendingVerdict(entry.id, { status: 'failed', error: message });
+      }
+      setPendingVerdicts(readPendingVerdicts());
+    }
+    setSyncingPending(false);
+    pushNotice(
+      `待同步判定：成功 ${synced} 筆${failed > 0 ? `，失敗 ${failed} 筆（保留待同步，可檢查 409 版本衝突或丟棄）` : ''}`,
+    );
+    queueRes.reload();
+    detailRes.reload();
+  };
+
+  const discardPendingVerdict = (entry: PendingVerdict) => {
+    removePendingVerdict(entry.id);
+    setPendingVerdicts(readPendingVerdicts());
+    pushNotice(`已丟棄待同步判定：${entry.review_id} → ${entry.verdict}`);
   };
 
   const runVlmReview = async () => {
@@ -257,6 +427,67 @@ export function LiveReviewCenterPage({ onNavigate }: PageProps) {
         }
       />
       <NoticeBar notice={notice} />
+      {!online && (
+        <InfoNote tone="warn">
+          離線模式（唯讀）：顯示上次快取的審核佇列（{cacheMeta.savedAt ? `快取時間 ${formatTimestamp(cacheMeta.savedAt)}` : '尚未有快取'}）；此時送出判定只會暫存到 localStorage 待同步，不會送往後端。
+        </InfoNote>
+      )}
+      {online && cacheMeta.fromCache && (
+        <InfoNote tone="warn">
+          後端暫時無法連線（或逾時）：目前顯示 {cacheMeta.savedAt ? formatTimestamp(cacheMeta.savedAt) : '—'} 的快取審核佇列（唯讀待同步）；恢復後請重新整理。
+        </InfoNote>
+      )}
+
+      {pendingVerdicts.length > 0 && (
+        <Panel
+          title={`離線待同步判定（${pendingVerdicts.length} 筆；localStorage）`}
+          subtitle="離線時送出的判定只存本機（含 Idempotency-Key；不寫後端）；恢復連線後按「同步待同步判定」逐筆重送，409 版本衝突會保留並顯示錯誤；可逐筆丟棄。待同步佇列依 token 指紋隔離（localStorage 與 SW 快取不跨 token）。"
+          actions={
+            <div className="inline-btns">
+              <Badge tone={online ? 'warn' : 'danger'} dot>
+                {online ? '待同步' : '離線待同步'}
+              </Badge>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => void syncPendingVerdicts()}
+                disabled={!online || syncingPending}
+              >
+                {syncingPending ? '同步中…' : '同步待同步判定'}
+              </button>
+            </div>
+          }
+        >
+          <div className="stack">
+            {pendingVerdicts.map((entry) => (
+              <div className="offline-pending-row" key={entry.id}>
+                <div>
+                  <div className="cell-strong mono">
+                    {entry.review_id} → {entry.verdict}
+                  </div>
+                  <div className="cell-sub mono small">
+                    {entry.created_at} · status {entry.status} · key {entry.idempotency_key} · token_fp {entry.token_fp}
+                  </div>
+                  {entry.error && <div className="cell-sub text-danger">上次同步失敗：{entry.error}</div>}
+                </div>
+                <div className="inline-btns">
+                  <Badge tone={entry.status === 'failed' ? 'danger' : 'warn'}>
+                    {entry.status === 'failed' ? '同步失敗（保留）' : '待同步'}
+                  </Badge>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => discardPendingVerdict(entry)}
+                    disabled={syncingPending}
+                  >
+                    丟棄
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Panel>
+      )}
 
       <div className="stat-grid stat-grid-4">
         <StatTile label="佇列項目" value={queue.length} hint={`status=${statusFilter}${gateFilter ? ` · gate=${gateFilter}` : ''}${subjectFilter ? ` · ${subjectFilter}` : ''}`} tone="info" icon="≡" />
@@ -279,8 +510,8 @@ export function LiveReviewCenterPage({ onNavigate }: PageProps) {
 
       <div className="grid-2 grid-aside">
         <Panel
-          title="待審佇列（GET /reviews/queue）"
-          subtitle="多型主體 prompt／render／cut；status／gate／subject_type 可篩選。"
+          title={`待審佇列（GET /reviews/queue）${offlineReadOnly ? '［離線快取／唯讀待同步］' : ''}`}
+          subtitle="多型主體 prompt／render／cut；status／gate／subject_type 可篩選；離線時載入 localStorage 快取並標示唯讀待同步。"
           actions={
             <button type="button" className="btn btn-sm" onClick={queueRes.reload} disabled={queueRes.loading}>
               重新整理
@@ -498,6 +729,11 @@ export function LiveReviewCenterPage({ onNavigate }: PageProps) {
                 <InfoNote tone="info">
                   送出會帶 subject_type／subject_id／gate 與 expected_version={selected.expected_version}；idempotency key 自動產生。若審核已被其他操作更新或主體版本變動，後端回 409 stale_version／already_decided。
                 </InfoNote>
+                {offlineReadOnly && (
+                  <InfoNote tone="warn">
+                    離線唯讀／待同步：目前按判定按鈕只會暫存到 localStorage 待同步佇列，不呼叫 POST /reviews/&#123;id&#125;/verdict；恢復連線後在上方「離線待同步判定」面板同步。
+                  </InfoNote>
+                )}
               </Panel>
 
               <Panel

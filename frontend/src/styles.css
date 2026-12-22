@@ -3532,3 +3532,47 @@ tr.row-active td {
   flex-direction: column;
   gap: 8px;
 }
+
+/* Offline / PWA banner */
+.offline-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.offline-banner-offline {
+  border-color: var(--tone-warn);
+  background: color-mix(in srgb, var(--tone-warn) 14%, var(--surface));
+  color: var(--text);
+}
+.offline-banner-online {
+  border-color: var(--tone-ok);
+  background: color-mix(in srgb, var(--tone-ok) 12%, var(--surface));
+}
+.offline-banner-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tone-warn);
+  flex: 0 0 auto;
+}
+.offline-banner-online .offline-banner-dot {
+  background: var(--tone-ok);
+}
+.offline-pending-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+}

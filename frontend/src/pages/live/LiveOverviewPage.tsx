@@ -12,6 +12,7 @@ import {
 } from '../../components/ui';
 import { BackendPendingNote, ErrorBlock, LoadingBlock } from '../../components/LiveStates';
 import { LiveOperationsPanel } from '../../components/LiveOperations';
+import { LiveSystemStatusPanel } from '../../components/LiveSystemInsights';
 import { api, describeApiError } from '../../lib/api';
 import type {
   AgentConnectionOut,
@@ -266,7 +267,7 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
         index={1}
         title="總覽（Live）"
         priorities={['P0-MVP']}
-        subtitle="即時讀取後端 /health、/system/host、/engines、/jobs、/reviews/queue、/approvals、/model-routes、/usage，以及唯讀 Operations：/system/disk、/system/c-scan、/system/backups、/gpu/leases、/system/gpu。"
+        subtitle="即時讀取後端 /health、/system/host、/engines、/jobs、/reviews/queue、/approvals、/model-routes、/usage，以及唯讀 Operations：/system/disk、/system/c-scan、/system/backups、/gpu/leases、/system/gpu，以及 /system/status 彙總（新面板）。"
         actions={
           <>
             <button
@@ -583,6 +584,8 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
           </Panel>
 
           <LiveOperationsPanel />
+
+          <LiveSystemStatusPanel compact />
 
           <Panel title="仍無後端端點／後端待接" subtitle="總覽中屬於 mock 展示的區塊在 live 模式不偽造資料；已接通的頁面不再列於此。">
             <div className="stack">

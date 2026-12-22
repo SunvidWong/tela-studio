@@ -1042,3 +1042,121 @@ def test_retry_after_caps_and_http_date_are_supported():
     )
     client.health()
     assert sleeps == [0.5]
+
+
+def test_system_status_history_and_openapi_methods():
+    client, transport, _sleeps = make_client(
+        [
+            response({"status": "ok"}),
+            response({"path": "/data"}),
+            response({"status": "available", "gpus": []}),
+            response({"status": "available", "samples": []}),
+            response({"status": "unknown"}),
+            response({"status": "empty", "entries": []}),
+            response({"path_count": 182}),
+            response({"status": "none", "backups": []}),
+        ]
+    )
+    assert client.get_system_status(recent_limit=3)["status"] == "ok"
+    assert query(transport.calls[-1]) == {"recent_limit": ["3"]}
+    assert client.get_system_disk()["path"] == "/data"
+    assert transport.calls[-1]["url"].endswith("/system/disk")
+    assert client.get_system_gpu()["status"] == "available"
+    assert transport.calls[-1]["url"].endswith("/system/gpu")
+    assert client.get_gpu_history(hours=12.5, limit=50, gpu_index=2)["samples"] == []
+    assert query(transport.calls[-1]) == {
+        "hours": ["12.5"],
+        "limit": ["50"],
+        "gpu_index": ["2"],
+    }
+    assert client.get_c_scan_status()["status"] == "unknown"
+    assert client.get_c_scan_history(
+        limit=5, include_findings=False, alerts_only=True
+    )["entries"] == []
+    assert query(transport.calls[-1]) == {
+        "limit": ["5"],
+        "include_findings": ["false"],
+        "alerts_only": ["true"],
+    }
+    assert client.get_openapi_summary()["path_count"] == 182
+    assert client.list_system_backups()["status"] == "none"
+    assert len(transport.calls) == 8
+
+
+def test_resolve_bridge_auto_and_character_similarity_methods():
+    client, transport, _sleeps = make_client(
+        [
+            response({"episode_id": "EP01", "runs": []}),
+            response({"episode_id": "EP01", "resolve_bridge_auto": {"run_id": "rba_1"}}, status=202),
+            response({"backend": "local", "best_match": None}),
+        ]
+    )
+    assert client.get_resolve_bridge_auto("EP01", limit=5)["runs"] == []
+    assert transport.calls[-1]["url"].split("?")[0].endswith("/episodes/EP01/resolve-bridge/auto")
+    assert query(transport.calls[-1]) == {"limit": ["5"]}
+    retried = client.retry_resolve_bridge_auto("EP01", "rba_1")
+    assert retried["resolve_bridge_auto"]["run_id"] == "rba_1"
+    assert transport.calls[-1]["method"] == "POST"
+    assert transport.calls[-1]["url"].endswith(
+        "/episodes/EP01/resolve-bridge/auto/rba_1/retry"
+    )
+    similarity = client.character_similarity(
+        "char_1",
+        candidate_ids=["char_2"],
+        threshold=0.75,
+        mode="text",
+        include_details=False,
+    )
+    assert similarity["backend"] == "local"
+    assert transport.calls[-1]["url"].endswith("/library/characters/char_1/similarity")
+    assert body_json(transport.calls[-1]) == {
+        "candidate_ids": ["char_2"],
+        "threshold": 0.75,
+        "mode": "text",
+        "include_details": False,
+    }
+
+
+def test_blind_review_methods_and_raw_image_bytes():
+    png = b"\x89PNG\r\n\x1a\nfixture"
+    client, transport, _sleeps = make_client(
+        [
+            response({"id": "br_1", "items": []}, status=201),
+            response({"id": "br_1", "items": []}),
+            response({"session_id": "br_1", "done": False, "item": {"item_id": "it_1"}}),
+            HttpResponse(200, normalize_headers({"content-type": "image/png"}), png),
+            response({"recorded": True, "progress": {"answered": 1, "total": 1}}),
+            response({"closed": True}),
+            response({"conclusion": "candidate"}),
+        ]
+    )
+    created = client.create_blind_review(
+        [{"base_image": "a.png", "candidate_image": "b.png", "prompt": "cat"}],
+        title="Review",
+        series_id="ollie",
+        idempotency_key="br-create",
+    )
+    assert created["id"] == "br_1"
+    assert body_json(transport.calls[-1]) == {
+        "pairs": [{"base_image": "a.png", "candidate_image": "b.png", "prompt": "cat"}],
+        "title": "Review",
+        "series_id": "ollie",
+    }
+    assert transport.calls[-1]["headers"]["Idempotency-Key"] == "br-create"
+    assert client.get_blind_review("br_1")["id"] == "br_1"
+    assert client.next_blind_review_item("br_1")["item"]["item_id"] == "it_1"
+    assert client.get_blind_review_image("br_1", "it_1", "a") == png
+    assert transport.calls[-1]["method"] == "GET"
+    assert transport.calls[-1]["url"].endswith(
+        "/training/blind-reviews/br_1/items/it_1/image/a"
+    )
+    voted = client.submit_blind_review_vote(
+        "br_1", "it_1", "a", idempotency_key="br-vote"
+    )
+    assert voted["recorded"] is True
+    assert body_json(transport.calls[-1]) == {"item_id": "it_1", "vote": "a"}
+    assert client.close_blind_review("br_1", idempotency_key="br-close")["closed"] is True
+    assert client.get_blind_review_aggregate(
+        "br_1", include_unblinded=True
+    )["conclusion"] == "candidate"
+    assert query(transport.calls[-1]) == {"include_unblinded": ["true"]}
