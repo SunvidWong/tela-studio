@@ -41,11 +41,14 @@ from .comfyui import (
     status_payload,
 )
 from .presets import PresetNotFound, build_workflow, list_presets, load_preset
-from .schemas import ImageGenerateRequest
+from .schemas import ImageGenerateRequest, ImageMaxSeed
 
-TERMINAL_STATUSES = ("completed", "failed")
-JOB_STATUSES = ("submitted", "running", "completed", "failed")
+TERMINAL_STATUSES = ("completed", "failed", "cancelled")
+JOB_STATUSES = ("queued", "submitted", "running", "completed", "failed", "cancelled")
 DEFAULT_PRESET_ID = "krea2-white-marble-t2i"
+DEFAULT_RECONCILE_LIMIT = 3
+MAX_RECONCILE_LIMIT = 20
+RECONCILE_HISTORY_TIMEOUT = 5.0
 _IMAGE_SUFFIX_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -164,6 +167,24 @@ def _validate_filename_prefix(value: str) -> str:
     return text
 
 
+def _snap_16(value: int) -> int:
+    """Round to the nearest multiple of 16 (ComfyUI latent alignment)."""
+
+    snapped = round(value / 16.0) * 16
+    return max(64, min(4096, snapped))
+
+
+def _env_reconcile_limit() -> int:
+    raw = (os.getenv("TELA_IMAGE_HISTORY_RECONCILE_LIMIT") or "").strip()
+    if not raw:
+        return DEFAULT_RECONCILE_LIMIT
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_RECONCILE_LIMIT
+    return max(0, min(MAX_RECONCILE_LIMIT, value))
+
+
 def _merge_nested(defaults: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     merged = dict(defaults)
     for key, value in override.items():
@@ -243,6 +264,8 @@ def resolve_params(
     assert width is not None and height is not None
     if not 64 <= width <= 4096 or not 64 <= height <= 4096:
         raise Error("invalid_input", 422, fields=["width", "height"])
+    requested_width, requested_height = int(width), int(height)
+    width, height = _snap_16(requested_width), _snap_16(requested_height)
 
     steps = int(body.steps if body.steps is not None else defaults.get("steps", 8))
     cfg = float(body.cfg if body.cfg is not None else defaults.get("cfg", 1.0))
@@ -259,7 +282,7 @@ def resolve_params(
     seed = (
         int(body.seed)
         if body.seed is not None
-        else random.SystemRandom().randint(0, 2**63 - 1)
+        else random.SystemRandom().randint(0, ImageMaxSeed)
     )
     if not 1 <= steps <= 100:
         raise Error("invalid_input", 422, fields=["steps"])
@@ -350,6 +373,8 @@ def resolve_params(
         "resolution": resolution_id,
         "width": width,
         "height": height,
+        "requested_width": requested_width,
+        "requested_height": requested_height,
         "steps": steps,
         "cfg": cfg,
         "sampler": sampler,
@@ -374,7 +399,7 @@ def _job_columns() -> str:
     )
 
 
-def serialize_job(row: Any) -> dict[str, Any]:
+def serialize_job(row: Any, *, include_workflow: bool = True) -> dict[str, Any]:
     data = dict(row)
     images = loads(data.get("images_json"), [])
     if not isinstance(images, list):
@@ -392,7 +417,7 @@ def serialize_job(row: Any) -> dict[str, Any]:
     upscale = loads(data.get("upscale_json"), {})
     postprocess = loads(data.get("postprocess_json"), {})
     params = result.get("params") if isinstance(result.get("params"), dict) else {}
-    return {
+    payload = {
         "id": data.get("id"),
         "kind": "image",
         "status": data.get("status"),
@@ -442,6 +467,9 @@ def serialize_job(row: Any) -> dict[str, Any]:
         "error": error,
         "result": result,
     }
+    if not include_workflow:
+        payload.pop("workflow_api", None)
+    return payload
 
 
 def _fetch_job(db, job_id: str) -> dict[str, Any] | None:
@@ -455,90 +483,237 @@ def generate_image(
     body: ImageGenerateRequest,
     key: str | None,
 ) -> tuple[dict[str, Any], int]:
-    """Submit a ComfyUI workflow and persist the local job (idempotent)."""
+    """Reserve a queued job, submit to ComfyUI outside the DB write lock, then finalize.
+
+    The SQLite ``BEGIN IMMEDIATE`` transaction is only held for the short
+    idempotency/job reservation and final update; the potentially slow
+    ``POST /prompt`` HTTP call never runs while the write lock is held.
+    """
 
     settings = request.app.state.settings
     data_root = Path(settings.data_root)
     content = ["POST", "/api/v1/images/generate", body.model_dump(mode="json")]
-    with comfy_client_for(request) as client:
-        with request.app.state.db.write() as db:
-            return idempotency.execute(
-                db,
-                user.id,
-                key,
-                content,
-                lambda: _generate_action(db, data_root, client, user, body),
-            )
-
-
-def _generate_action(
-    db,
-    data_root: Path,
-    client: ComfyUIClient,
-    user: Principal,
-    body: ImageGenerateRequest,
-) -> tuple[dict[str, Any], int]:
     preset = _preset_for(body.preset, data_root)
     params = resolve_params(preset, body)
     try:
         workflow = build_workflow(preset, params)
     except ValueError as exc:
         raise Error("invalid_input", 422, message=str(exc)) from exc
-    started = time.perf_counter()
-    try:
-        submit = client.submit(workflow)
-    except ComfyUIError as exc:
-        raise _raise_comfy(exc) from exc
-    submit_ms = round((time.perf_counter() - started) * 1000, 1)
-    prompt_id = str(submit["prompt_id"])
-    job_id = "imggen_" + uuid.uuid4().hex
-    now = time.time()
-    stamp = now_iso()
-    result_doc = {
-        "params": params,
-        "submit_ms": submit_ms,
-        "comfy_prompt_id": prompt_id,
-        "comfy_number": submit.get("number"),
-    }
-    db.execute(
-        f"INSERT INTO image_job({_job_columns()}) VALUES({','.join('?' * 31)})",
-        (
-            job_id,
-            "submitted",
-            str(params["preset"]),
-            str(params["workflow"]),
-            prompt_id,
-            params["checkpoint"],
-            params["lora_name"],
-            params["lora_weight"],
-            params["prompt"],
-            params["negative_prompt"],
-            params["width"],
-            params["height"],
-            params["steps"],
-            params["cfg"],
-            params["sampler"],
-            params["scheduler"],
-            params["seed"],
-            params["batch_size"],
-            dumps(params["upscale"]),
-            dumps(params["postprocess"]),
-            dumps(body.model_dump(mode="json")),
-            dumps(workflow),
-            dumps(result_doc),
-            "[]",
-            None,
-            now,
-            user.agent,
-            stamp,
-            stamp,
-            None,
-            None,
-        ),
+
+    reservation = _reserve_generation(
+        request,
+        user,
+        body,
+        key,
+        content,
+        params,
+        workflow,
     )
-    row = _fetch_job(db, job_id)
-    assert row is not None
-    return serialize_job(row), 202
+    if reservation[0] == "replay":
+        return reservation[1], reservation[2]
+    job_id = str(reservation[1])
+
+    with comfy_client_for(request) as client:
+        started = time.perf_counter()
+        try:
+            submit = client.submit(workflow)
+        except ComfyUIError as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+            _fail_generation_submit(
+                request, user, job_id, key, exc, elapsed_ms=elapsed_ms
+            )
+            raise _raise_comfy(exc, job_id=job_id) from exc
+        submit_ms = round((time.perf_counter() - started) * 1000, 1)
+        prompt_id = str(submit["prompt_id"])
+        payload, status = _complete_generation_submit(
+            request,
+            user,
+            job_id,
+            key,
+            submit=submit,
+            prompt_id=prompt_id,
+            submit_ms=submit_ms,
+        )
+        return payload, status
+
+
+def _reserve_generation(
+    request: Request,
+    user: Principal,
+    body: ImageGenerateRequest,
+    key: str | None,
+    content: list[Any],
+    params: dict[str, Any],
+    workflow: dict[str, Any],
+) -> tuple[str, Any, Any]:
+    db_state = request.app.state
+    with db_state.db.write() as db:
+        digest: str | None = None
+        if key is not None:
+            if not key.strip():
+                raise Error("invalid_key", 422)
+            digest = idempotency.request_digest(content)
+            existing = db.execute(
+                "SELECT * FROM idempotency WHERE scope=? AND key=?", (user.id, key)
+            ).fetchone()
+            if existing is not None:
+                if existing["content_hash"] != digest:
+                    raise Error("idempotency_conflict")
+                return (
+                    "replay",
+                    json.loads(existing["response_json"]),
+                    existing["status"],
+                )
+        job_id = "imggen_" + uuid.uuid4().hex
+        now = time.time()
+        stamp = now_iso()
+        result_doc = {
+            "params": params,
+            "submit_ms": None,
+            "comfy_prompt_id": None,
+            "comfy_number": None,
+        }
+        db.execute(
+            f"INSERT INTO image_job({_job_columns()}) VALUES({','.join('?' * 31)})",
+            (
+                job_id,
+                "queued",
+                str(params["preset"]),
+                str(params["workflow"]),
+                None,
+                params["checkpoint"],
+                params["lora_name"],
+                params["lora_weight"],
+                params["prompt"],
+                params["negative_prompt"],
+                params["width"],
+                params["height"],
+                params["steps"],
+                params["cfg"],
+                params["sampler"],
+                params["scheduler"],
+                params["seed"],
+                params["batch_size"],
+                dumps(params["upscale"]),
+                dumps(params["postprocess"]),
+                dumps(body.model_dump(mode="json")),
+                dumps(workflow),
+                dumps(result_doc),
+                "[]",
+                None,
+                now,
+                user.agent,
+                stamp,
+                stamp,
+                None,
+                None,
+            ),
+        )
+        row = _fetch_job(db, job_id)
+        assert row is not None
+        payload = serialize_job(row)
+        if key is not None and digest is not None:
+            # Reserve the key immediately so concurrent duplicates reuse this job.
+            db.execute(
+                "INSERT INTO idempotency(scope,key,content_hash,response_json,status) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    user.id,
+                    key,
+                    digest,
+                    json.dumps(payload, ensure_ascii=False),
+                    202,
+                ),
+            )
+        return ("reserved", job_id, payload)
+
+
+def _fail_generation_submit(
+    request: Request,
+    user: Principal,
+    job_id: str,
+    key: str | None,
+    exc: ComfyUIError,
+    *,
+    elapsed_ms: float,
+) -> None:
+    db_state = request.app.state
+    with db_state.db.write() as db:
+        current = _fetch_job(db, job_id)
+        stamp = now_iso()
+        if current is not None and current["status"] not in TERMINAL_STATUSES:
+            raw_ts = current.get("submitted_ts")
+            duration_ms = (
+                round((time.time() - float(raw_ts)) * 1000, 1)
+                if raw_ts is not None
+                else elapsed_ms
+            )
+            error = {
+                "code": exc.code,
+                "message": exc.message,
+                "details": dict(exc.details),
+            }
+            db.execute(
+                "UPDATE image_job SET status='failed', error_json=?, finished_at=?, "
+                "updated_at=?, duration_ms=? WHERE id=? AND status='queued'",
+                (dumps(error), stamp, stamp, duration_ms, job_id),
+            )
+        if key is not None:
+            # Do not cache a transport/workflow submission failure: allow retry.
+            db.execute(
+                "DELETE FROM idempotency WHERE scope=? AND key=?", (user.id, key)
+            )
+
+
+def _complete_generation_submit(
+    request: Request,
+    user: Principal,
+    job_id: str,
+    key: str | None,
+    *,
+    submit: dict[str, Any],
+    prompt_id: str,
+    submit_ms: float,
+) -> tuple[dict[str, Any], int]:
+    db_state = request.app.state
+    with db_state.db.write() as db:
+        current = _fetch_job(db, job_id)
+        if current is None:
+            raise Error("not_found", 404, resource="image_job", id=job_id)
+        if current["status"] in TERMINAL_STATUSES:
+            # Cancelled while the submit request was in flight.
+            return serialize_job(current), 202
+        result_payload = loads(current.get("result_json"), {})
+        if not isinstance(result_payload, dict):
+            result_payload = {}
+        params = (
+            result_payload.get("params")
+            if isinstance(result_payload.get("params"), dict)
+            else {}
+        )
+        result_payload.update(
+            {
+                "params": params,
+                "submit_ms": submit_ms,
+                "comfy_prompt_id": prompt_id,
+                "comfy_number": submit.get("number"),
+            }
+        )
+        stamp = now_iso()
+        db.execute(
+            "UPDATE image_job SET status='submitted', comfy_prompt_id=?, result_json=?, "
+            "updated_at=? WHERE id=? AND status='queued'",
+            (prompt_id, dumps(result_payload), stamp, job_id),
+        )
+        row = _fetch_job(db, job_id)
+        assert row is not None
+        payload = serialize_job(row)
+        if key is not None:
+            db.execute(
+                "UPDATE idempotency SET response_json=?, status=? WHERE scope=? AND key=?",
+                (json.dumps(payload, ensure_ascii=False), 202, user.id, key),
+            )
+        return payload, 202
 
 
 def _history_entry(history: dict[str, Any], prompt_id: str) -> dict[str, Any] | None:
@@ -700,6 +875,7 @@ def _store_artifacts(
     duration_ms: float,
     user_agent: str | None,
     stamp: str,
+    written_paths: list[Path] | None = None,
 ) -> list[dict[str, Any]]:
     stored: list[dict[str, Any]] = []
     job_id = str(job["id"])
@@ -709,7 +885,9 @@ def _store_artifacts(
         content_type, suffix, dimensions = _sniff_image(data, original_name)
         asset_id = "img_" + uuid.uuid4().hex
         relative = f"library/images/comfyui/{asset_id}{suffix}"
-        _write_under_root(data_root, relative, data)
+        written = _write_under_root(data_root, relative, data)
+        if written_paths is not None:
+            written_paths.append(written)
         sha256 = hashlib.sha256(data).hexdigest()
         requested_width = int(job.get("width") or params.get("width") or 0)
         requested_height = int(job.get("height") or params.get("height") or 0)
@@ -805,115 +983,166 @@ def _store_artifacts(
     return stored
 
 
-def get_job(request: Request, job_id: str) -> dict[str, Any]:
-    """Return a job, polling ComfyUI when it is not terminal yet."""
+def _elapsed_ms(row: dict[str, Any], now: float | None = None) -> float:
+    raw = row.get("submitted_ts")
+    if raw is None:
+        return 0.0
+    current = time.time() if now is None else now
+    return round((current - float(raw)) * 1000, 1)
+
+
+def _mark_job_failed(
+    db_state,
+    job_id: str,
+    *,
+    error: dict[str, Any],
+    elapsed_ms: float,
+    only_status: str | None = None,
+) -> dict[str, Any] | None:
+    stamp = now_iso()
+    with db_state.db.write() as db:
+        current = _fetch_job(db, job_id)
+        if current is None:
+            return None
+        if current["status"] in TERMINAL_STATUSES:
+            return current
+        if only_status is not None and current["status"] != only_status:
+            return current
+        db.execute(
+            "UPDATE image_job SET status='failed', error_json=?, finished_at=?, "
+            "updated_at=?, duration_ms=? WHERE id=?",
+            (dumps(error), stamp, stamp, elapsed_ms, job_id),
+        )
+        return _fetch_job(db, job_id)
+
+
+def _advance_job(
+    request: Request,
+    row: dict[str, Any],
+    client: ComfyUIClient,
+    *,
+    raise_comfy: bool = True,
+    history_timeout: float | None = None,
+) -> dict[str, Any]:
+    """Advance one job against ComfyUI (history/download/finalize/timeout)."""
 
     db_state = request.app.state
-    with db_state.db.connect() as db:
-        row = _fetch_job(db, job_id)
-    if row is None:
-        raise Error("not_found", 404, resource="image_job", id=job_id)
+    data_root = Path(request.app.state.settings.data_root)
+    config: ComfyUIConfig = client.config
+    job_id = str(row["id"])
     if row["status"] in TERMINAL_STATUSES:
         return serialize_job(row)
+    prompt_id = str(row.get("comfy_prompt_id") or "")
+    now = time.time()
+    elapsed_ms = _elapsed_ms(row, now)
 
-    data_root = Path(request.app.state.settings.data_root)
-    with comfy_client_for(request) as client:
-        config: ComfyUIConfig = client.config
-        prompt_id = str(row.get("comfy_prompt_id") or "")
-        try:
-            history = client.history(prompt_id)
-        except ComfyUIError as exc:
-            raise _raise_comfy(exc, job_id=job_id) from exc
-        entry = _history_entry(history, prompt_id)
-        now = time.time()
-        raw_submitted = row.get("submitted_ts")
-        submitted_ts = float(raw_submitted) if raw_submitted is not None else now
-        elapsed_ms = round((now - submitted_ts) * 1000, 1)
-
-        if entry is None:
-            if now - submitted_ts > config.poll_timeout:
-                error = {
-                    "code": "comfyui_timeout",
-                    "message": (
-                        f"ComfyUI job did not finish within {config.poll_timeout:g}s"
-                    ),
-                    "details": {
-                        "job_id": job_id,
-                        "comfy_prompt_id": prompt_id,
-                        "poll_timeout": config.poll_timeout,
-                        "elapsed_ms": elapsed_ms,
-                    },
-                }
-                stamp = now_iso()
-                with db_state.db.write() as db:
-                    current = _fetch_job(db, job_id)
-                    if current is not None and current["status"] not in TERMINAL_STATUSES:
-                        db.execute(
-                            "UPDATE image_job SET status='failed', error_json=?, finished_at=?, "
-                            "updated_at=?, duration_ms=? WHERE id=?",
-                            (dumps(error), stamp, stamp, elapsed_ms, job_id),
-                        )
-                        current = _fetch_job(db, job_id)
-                client.cancel(prompt_id)
-                assert current is not None
-                return serialize_job(current)
-            if row["status"] == "submitted":
-                stamp = now_iso()
-                with db_state.db.write() as db:
-                    db.execute(
-                        "UPDATE image_job SET status='running', updated_at=? WHERE id=? AND status='submitted'",
-                        (stamp, job_id),
-                    )
-                    current = _fetch_job(db, job_id)
-                assert current is not None
-                row = current
-            payload = serialize_job(row)
-            payload["elapsed_ms"] = elapsed_ms
-            return payload
-
-        failure = _history_error(entry)
-        if failure is not None:
-            message, details = failure
+    if not prompt_id:
+        # Still in the short queued/submitting window (or a crashed submit).
+        if elapsed_ms / 1000.0 > config.poll_timeout:
             error = {
-                "code": "comfyui_workflow_error",
-                "message": message,
-                "details": details,
+                "code": "comfyui_timeout",
+                "message": (
+                    f"ComfyUI job was not submitted within {config.poll_timeout:g}s"
+                ),
+                "details": {
+                    "job_id": job_id,
+                    "poll_timeout": config.poll_timeout,
+                    "elapsed_ms": elapsed_ms,
+                },
             }
+            updated = _mark_job_failed(
+                db_state, job_id, error=error, elapsed_ms=elapsed_ms
+            )
+            assert updated is not None
+            return serialize_job(updated)
+        payload = serialize_job(row)
+        payload["elapsed_ms"] = elapsed_ms
+        return payload
+
+    try:
+        history = client.history(prompt_id, timeout=history_timeout)
+    except ComfyUIError as exc:
+        if raise_comfy:
+            raise _raise_comfy(exc, job_id=job_id) from exc
+        raise
+    entry = _history_entry(history, prompt_id)
+
+    if entry is None:
+        if elapsed_ms / 1000.0 > config.poll_timeout:
+            error = {
+                "code": "comfyui_timeout",
+                "message": f"ComfyUI job did not finish within {config.poll_timeout:g}s",
+                "details": {
+                    "job_id": job_id,
+                    "comfy_prompt_id": prompt_id,
+                    "poll_timeout": config.poll_timeout,
+                    "elapsed_ms": elapsed_ms,
+                },
+            }
+            updated = _mark_job_failed(
+                db_state, job_id, error=error, elapsed_ms=elapsed_ms
+            )
+            try:
+                client.cancel_prompt(prompt_id)
+            except ComfyUIError:
+                pass
+            assert updated is not None
+            return serialize_job(updated)
+        if row["status"] in ("queued", "submitted"):
             stamp = now_iso()
             with db_state.db.write() as db:
+                db.execute(
+                    "UPDATE image_job SET status='running', updated_at=? "
+                    "WHERE id=? AND status IN ('queued','submitted')",
+                    (stamp, job_id),
+                )
                 current = _fetch_job(db, job_id)
-                if current is not None and current["status"] not in TERMINAL_STATUSES:
-                    db.execute(
-                        "UPDATE image_job SET status='failed', error_json=?, finished_at=?, "
-                        "updated_at=?, duration_ms=? WHERE id=?",
-                        (dumps(error), stamp, stamp, elapsed_ms, job_id),
-                    )
-                    current = _fetch_job(db, job_id)
             assert current is not None
-            return serialize_job(current)
+            row = current
+        payload = serialize_job(row)
+        payload["elapsed_ms"] = elapsed_ms
+        return payload
 
-        outputs = _extract_output_images(entry)
-        if outputs:
-            downloaded: list[dict[str, Any]] = []
-            try:
-                for item in outputs[: config.max_images]:
-                    data = client.view_image(
-                        item["filename"],
-                        subfolder=item.get("subfolder") or "",
-                        folder_type=item.get("type") or "output",
-                    )
-                    downloaded.append({**item, "data": data})
-            except ComfyUIError as exc:
+    failure = _history_error(entry)
+    if failure is not None:
+        message, details = failure
+        error = {
+            "code": "comfyui_workflow_error",
+            "message": message,
+            "details": details,
+        }
+        updated = _mark_job_failed(
+            db_state, job_id, error=error, elapsed_ms=elapsed_ms
+        )
+        assert updated is not None
+        return serialize_job(updated)
+
+    outputs = _extract_output_images(entry)
+    if outputs:
+        downloaded: list[dict[str, Any]] = []
+        try:
+            for item in outputs[: config.max_images]:
+                data = client.view_image(
+                    item["filename"],
+                    subfolder=item.get("subfolder") or "",
+                    folder_type=item.get("type") or "output",
+                )
+                downloaded.append({**item, "data": data})
+        except ComfyUIError as exc:
+            if raise_comfy:
                 raise _raise_comfy(exc, job_id=job_id) from exc
-            result_payload = loads(row.get("result_json"), {})
-            if not isinstance(result_payload, dict):
-                result_payload = {}
-            params = (
-                result_payload.get("params")
-                if isinstance(result_payload.get("params"), dict)
-                else {}
-            )
-            stamp = now_iso()
+            raise
+        result_payload = loads(row.get("result_json"), {})
+        if not isinstance(result_payload, dict):
+            result_payload = {}
+        params = (
+            result_payload.get("params")
+            if isinstance(result_payload.get("params"), dict)
+            else {}
+        )
+        stamp = now_iso()
+        written_paths: list[Path] = []
+        try:
             with db_state.db.write() as db:
                 current = _fetch_job(db, job_id)
                 if current is not None and current["status"] in TERMINAL_STATUSES:
@@ -928,6 +1157,7 @@ def get_job(request: Request, job_id: str) -> dict[str, Any]:
                     duration_ms=elapsed_ms,
                     user_agent=current.get("created_by"),
                     stamp=stamp,
+                    written_paths=written_paths,
                 )
                 result_payload.update(
                     {
@@ -958,41 +1188,153 @@ def get_job(request: Request, job_id: str) -> dict[str, Any]:
                     ),
                 )
                 current = _fetch_job(db, job_id)
-            assert current is not None
-            return serialize_job(current)
+        except Exception:
+            for path in written_paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+        assert current is not None
+        return serialize_job(current)
 
-        status_info = entry.get("status")
-        completed = (
-            bool(status_info.get("completed"))
-            if isinstance(status_info, dict) and "completed" in status_info
-            else True
+    status_info = entry.get("status")
+    completed = (
+        bool(status_info.get("completed"))
+        if isinstance(status_info, dict) and "completed" in status_info
+        else True
+    )
+    if completed:
+        error = {
+            "code": "comfyui_no_output",
+            "message": "ComfyUI prompt completed without image outputs",
+            "details": {
+                "job_id": job_id,
+                "comfy_prompt_id": prompt_id,
+                "outputs": entry.get("outputs"),
+            },
+        }
+        updated = _mark_job_failed(
+            db_state, job_id, error=error, elapsed_ms=elapsed_ms
         )
-        if completed:
-            error = {
-                "code": "comfyui_no_output",
-                "message": "ComfyUI prompt completed without image outputs",
-                "details": {
-                    "job_id": job_id,
-                    "comfy_prompt_id": prompt_id,
-                    "outputs": entry.get("outputs"),
-                },
-            }
-            stamp = now_iso()
-            with db_state.db.write() as db:
-                current = _fetch_job(db, job_id)
-                if current is not None and current["status"] not in TERMINAL_STATUSES:
-                    db.execute(
-                        "UPDATE image_job SET status='failed', error_json=?, finished_at=?, "
-                        "updated_at=?, duration_ms=? WHERE id=?",
-                        (dumps(error), stamp, stamp, elapsed_ms, job_id),
-                    )
-                    current = _fetch_job(db, job_id)
-            assert current is not None
-            return serialize_job(current)
+        assert updated is not None
+        return serialize_job(updated)
 
-        payload = serialize_job(row)
-        payload["elapsed_ms"] = elapsed_ms
-        return payload
+    payload = serialize_job(row)
+    payload["elapsed_ms"] = elapsed_ms
+    return payload
+
+
+def get_job(request: Request, job_id: str) -> dict[str, Any]:
+    """Return a job, advancing it against ComfyUI when not terminal yet."""
+
+    db_state = request.app.state
+    with db_state.db.connect() as db:
+        row = _fetch_job(db, job_id)
+    if row is None:
+        raise Error("not_found", 404, resource="image_job", id=job_id)
+    if row["status"] in TERMINAL_STATUSES:
+        return serialize_job(row)
+    with comfy_client_for(request) as client:
+        return _advance_job(request, row, client, raise_comfy=True)
+
+
+def cancel_job(request: Request, job_id: str, user: Principal) -> dict[str, Any]:
+    """Cancel a non-terminal job; only ever targets this job's ComfyUI prompt."""
+
+    db_state = request.app.state
+    with db_state.db.connect() as db:
+        row = _fetch_job(db, job_id)
+    if row is None:
+        raise Error("not_found", 404, resource="image_job", id=job_id)
+    if row["status"] == "cancelled":
+        return serialize_job(row)
+    if row["status"] in TERMINAL_STATUSES:
+        raise Error(
+            "job_not_cancellable",
+            409,
+            job_id=job_id,
+            job_status=row["status"],
+        )
+    prompt_id = row.get("comfy_prompt_id")
+    cancel_result: dict[str, Any] = {
+        "cancelled": False,
+        "method": "no_prompt",
+        "prompt_id": prompt_id,
+    }
+    if prompt_id:
+        with comfy_client_for(request) as client:
+            try:
+                cancel_result = client.cancel_prompt(str(prompt_id))
+            except ComfyUIError as exc:
+                cancel_result = {
+                    "cancelled": False,
+                    "method": "error",
+                    "prompt_id": str(prompt_id),
+                    "error": exc.to_dict(),
+                }
+    now = time.time()
+    stamp = now_iso()
+    with db_state.db.write() as db:
+        current = _fetch_job(db, job_id)
+        if current is None:
+            raise Error("not_found", 404, resource="image_job", id=job_id)
+        if current["status"] == "cancelled":
+            return serialize_job(current)
+        if current["status"] in TERMINAL_STATUSES:
+            raise Error(
+                "job_not_cancellable",
+                409,
+                job_id=job_id,
+                job_status=current["status"],
+            )
+        duration_ms = _elapsed_ms(current, now)
+        error = {
+            "code": "cancelled",
+            "message": "Cancelled by user",
+            "details": {**cancel_result, "cancelled_by": user.agent},
+        }
+        db.execute(
+            "UPDATE image_job SET status='cancelled', error_json=?, finished_at=?, "
+            "updated_at=?, duration_ms=? WHERE id=? AND status NOT IN "
+            "('completed','failed','cancelled')",
+            (dumps(error), stamp, stamp, duration_ms, job_id),
+        )
+        current = _fetch_job(db, job_id)
+        assert current is not None
+        return serialize_job(current)
+
+
+def _reconcile_pending_jobs(request: Request, limit: int) -> None:
+    if limit <= 0:
+        return
+    db_state = request.app.state
+    with db_state.db.connect() as db:
+        pending = [
+            dict(row)
+            for row in db.execute(
+                "SELECT * FROM image_job WHERE status NOT IN (?,?,?) "
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                (*TERMINAL_STATUSES, limit),
+            ).fetchall()
+        ]
+    if not pending:
+        return
+    with comfy_client_for(request) as client:
+        timeout = min(client.config.request_timeout, RECONCILE_HISTORY_TIMEOUT)
+        for row in pending:
+            try:
+                _advance_job(
+                    request,
+                    row,
+                    client,
+                    raise_comfy=False,
+                    history_timeout=timeout,
+                )
+            except ComfyUIError as exc:
+                if exc.code in ("comfyui_unavailable", "comfyui_timeout"):
+                    break
+                continue
 
 
 def list_history(
@@ -1008,6 +1350,7 @@ def list_history(
             fields=["status"],
             allowed=list(JOB_STATUSES),
         )
+    _reconcile_pending_jobs(request, _env_reconcile_limit())
     query = "SELECT * FROM image_job"
     params: list[Any] = []
     if status is not None:
@@ -1016,8 +1359,8 @@ def list_history(
     query += " ORDER BY created_at DESC, id DESC LIMIT ?"
     params.append(limit)
     with request.app.state.db.connect() as db:
-        rows = db.execute(query, params).fetchall()
-    jobs = [serialize_job(row) for row in rows]
+        rows = [dict(row) for row in db.execute(query, params).fetchall()]
+    jobs = [serialize_job(row, include_workflow=False) for row in rows]
     return {"count": len(jobs), "jobs": jobs}
 
 
@@ -1036,6 +1379,7 @@ __all__ = [
     "DEFAULT_PRESET_ID",
     "JOB_STATUSES",
     "TERMINAL_STATUSES",
+    "cancel_job",
     "comfy_client_for",
     "comfyui_status",
     "ensure_ready",

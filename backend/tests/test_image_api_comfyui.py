@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import struct
+import threading
 import zlib
 from types import SimpleNamespace
 
@@ -70,6 +71,7 @@ def object_info_payload() -> dict:
                 "required": {
                     "lora_name": [
                         [
+                            "krea2\\breast_size_v2_krea2_loraholic.safetensors",
                             "KREA2-胸部滑块.safetensors",
                             "krea2/breast_size_v2_krea2_loraholic.safetensors",
                         ]
@@ -137,6 +139,10 @@ class FakeComfy:
         self.history_error: dict | None = None
         self.view_error_status: int | None = None
         self.cancelled: list[str] = []
+        self.interrupts = 0
+        self.queue_running: list[str] = []
+        self.queue_pending: list[str] = []
+        self.submit_hook = None
 
     def complete(
         self,
@@ -193,6 +199,8 @@ class FakeComfy:
             self.prompt_counter += 1
             prompt_id = f"pid-{self.prompt_counter}"
             self.prompts.append(payload)
+            if self.submit_hook is not None:
+                self.submit_hook(payload)
             return httpx.Response(
                 200, json={"prompt_id": prompt_id, "number": self.prompt_counter, "node_errors": {}}
             )
@@ -210,11 +218,23 @@ class FakeComfy:
             if data is None:
                 return httpx.Response(404, text="not found")
             return httpx.Response(200, content=data, headers={"Content-Type": "image/png"})
+        if path == "/queue" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "queue_running": [[0, pid] for pid in self.queue_running],
+                    "queue_pending": [[0, pid] for pid in self.queue_pending],
+                },
+            )
         if path == "/queue" and request.method == "POST":
             payload = json.loads(request.content.decode("utf-8") or "{}")
-            self.cancelled.extend(str(item) for item in payload.get("delete", []))
+            deleted = [str(item) for item in payload.get("delete", [])]
+            self.cancelled.extend(deleted)
+            self.queue_pending = [pid for pid in self.queue_pending if pid not in deleted]
+            self.queue_running = [pid for pid in self.queue_running if pid not in deleted]
             return httpx.Response(200, json={})
         if path == "/interrupt":
+            self.interrupts += 1
             return httpx.Response(200, json={})
         return httpx.Response(404, json={"error": f"unhandled {path}"})
 
@@ -260,11 +280,14 @@ def test_comfyui_status_resources_and_unreachable(ctx):
     assert data["available"] is True and data["ok"] is True
     assert data["base_url"] == "http://127.0.0.1:8188"
     assert data["server"]["comfyui_version"] == "0.3.78"
+    assert data["system"]["os"] == "nt"
+    assert data["system"]["comfyui_version"] == "0.3.78"
     resources = data["resources"]
     assert resources["checkpoints"] == [
         "Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors",
         "qwen-image-2.1.safetensors",
     ]
+    assert "krea2\\breast_size_v2_krea2_loraholic.safetensors" in resources["loras"]
     assert "KREA2-胸部滑块.safetensors" in resources["loras"]
     assert resources["samplers"] == ["euler", "dpmpp_2m"]
     assert resources["schedulers"] == ["simple", "beta"]
@@ -293,6 +316,10 @@ def test_presets_endpoint_and_workflow_builder(ctx):
     preset = next(p for p in payload["presets"] if p["id"] == "krea2-white-marble-t2i")
     assert preset["defaults"]["checkpoint"] == "Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors"
     assert preset["defaults"]["steps"] == 8 and preset["defaults"]["cfg"] == 1.0
+    assert (
+        preset["defaults"]["lora_name"]
+        == "krea2\\breast_size_v2_krea2_loraholic.safetensors"
+    )
     assert any(item["id"] == "portrait_9_16" and item["width"] == 1088 for item in preset["resolutions"])
 
     loaded = load_preset("krea2-white-marble-t2i", ctx.tmp_path)
@@ -362,10 +389,55 @@ def test_presets_endpoint_and_workflow_builder(ctx):
     assert workflow_fancy["81"]["class_type"] == "SeedVR2LoadDiTModel"
     assert workflow_fancy["82"]["class_type"] == "SeedVR2LoadVAEModel"
     assert workflow_fancy["90"]["inputs"]["resolution"] == 2160
+    assert workflow_fancy["90"]["inputs"]["seed"] == 4242
     assert workflow_fancy["90"]["inputs"]["image"] == ["89", 0]
     assert workflow_fancy["78"]["inputs"]["image"] == ["90", 0]
     assert workflow_fancy["79"]["inputs"]["image"] == ["78", 0]
     assert workflow_fancy["85"]["inputs"]["images"] == ["79", 0]
+
+    # SeedVR2VideoUpscaler seed input max is 2**32-1; fold defensively.
+    folded = build_workflow(loaded, dict(fancy, seed=2**32 + 7))
+    assert folded["70"]["inputs"]["seed"] == 2**32 + 7
+    assert folded["90"]["inputs"]["seed"] == 7
+
+
+def test_seed_cap_and_upscale_seed(ctx):
+    # max schema seed works with upscale on both KSampler and SeedVR2
+    max_seed = 2**32 - 1
+    body = {
+        "prompt": "seed cap",
+        "seed": max_seed,
+        "upscale": {"enabled": True, "resolution": 1440},
+    }
+    response = ctx.client.post(
+        BASE + "/images/generate", json=body, headers=auth(ctx, "producer")
+    )
+    assert response.status_code == 202, response.text
+    assert response.json()["seed"] == max_seed
+    workflow = ctx.fake.prompts[-1]["prompt"]
+    assert workflow["70"]["inputs"]["seed"] == max_seed
+    assert workflow["90"]["inputs"]["seed"] == max_seed
+
+    # omitted seed -> random seed is within the unified 2**32-1 cap
+    random_job = ctx.client.post(
+        BASE + "/images/generate",
+        json={"prompt": "random seed + upscale", "upscale": {"enabled": True, "resolution": 1440}},
+        headers=auth(ctx, "producer"),
+    )
+    assert random_job.status_code == 202, random_job.text
+    seed = random_job.json()["seed"]
+    assert isinstance(seed, int) and 0 <= seed <= max_seed
+    wf = ctx.fake.prompts[-1]["prompt"]
+    assert wf["70"]["inputs"]["seed"] == seed
+    assert wf["90"]["inputs"]["seed"] == seed
+
+    # seed above 2**32-1 -> 422 (not a ComfyUI 502)
+    too_big = ctx.client.post(
+        BASE + "/images/generate",
+        json={"prompt": "too big", "seed": 2**32, "upscale": {"enabled": True}},
+        headers=auth(ctx, "producer"),
+    )
+    assert too_big.status_code == 422
 
 
 def test_generate_poll_completes_artifacts_and_history(ctx):
@@ -463,6 +535,8 @@ def test_generate_poll_completes_artifacts_and_history(ctx):
     assert history["count"] == 1
     assert history["jobs"][0]["id"] == data["id"]
     assert history["jobs"][0]["status"] == "completed"
+    assert "workflow_api" not in history["jobs"][0]
+    assert done.json()["workflow_api"]
     filtered = ctx.client.get(
         BASE + "/images/history", params={"status": "failed"}, headers=auth(ctx, "reader")
     )
@@ -509,8 +583,9 @@ def test_generate_idempotency_auth_and_validation(ctx):
     assert workflow["70"]["inputs"]["cfg"] == 1.0
     assert workflow["70"]["inputs"]["sampler_name"] == "euler"
     assert workflow["70"]["inputs"]["scheduler"] == "simple"
-    assert isinstance(workflow["70"]["inputs"]["seed"], int) and workflow["70"]["inputs"]["seed"] >= 0
-    assert float(workflow["70"]["inputs"]["seed"]) != 7.0
+    assert isinstance(workflow["70"]["inputs"]["seed"], int)
+    assert 0 <= workflow["70"]["inputs"]["seed"] <= 2**32 - 1
+    assert workflow["70"]["inputs"]["seed"] != 7
 
     # resolution preset + custom resolution + upscale scale
     res = ctx.client.post(
@@ -528,6 +603,15 @@ def test_generate_idempotency_auth_and_validation(ctx):
     )
     assert custom.status_code == 202
     assert custom.json()["resolution"] == "custom"
+    snapped = ctx.client.post(
+        BASE + "/images/generate",
+        json={"prompt": "snap", "width": 1080, "height": 1920, "seed": 1},
+        headers=auth(ctx, "producer"),
+    )
+    assert snapped.status_code == 202
+    assert snapped.json()["width"] == 1088 and snapped.json()["height"] == 1920
+    assert snapped.json()["params"]["requested_width"] == 1080
+    assert ctx.fake.prompts[-1]["prompt"]["75"]["inputs"]["width"] == 1088
     scaled = ctx.client.post(
         BASE + "/images/generate",
         json={
@@ -583,13 +667,28 @@ def test_job_errors_timeouts_and_submit_failures(ctx):
         },
     }
     bad = ctx.client.post(
-        BASE + "/images/generate", json={"prompt": "x", "seed": 1}, headers=auth(ctx, "producer")
+        BASE + "/images/generate",
+        json={"prompt": "x", "seed": 1},
+        headers=headers(ctx, "producer", "retry-after-failure"),
     )
     assert bad.status_code == 502, bad.text
     assert bad.json()["code"] == "comfyui_workflow_error"
     assert "node_errors" in bad.json()["details"]
     assert "LoRA not found" in json.dumps(bad.json()["details"])
+    failed_history = ctx.client.get(
+        BASE + "/images/history", params={"status": "failed"}, headers=auth(ctx, "reader")
+    ).json()
+    assert failed_history["count"] >= 1
+    assert failed_history["jobs"][0]["error"]["code"] == "comfyui_workflow_error"
     ctx.fake.submit_error = None
+    # A failed submit releases the idempotency reservation so the same key can retry.
+    retried = ctx.client.post(
+        BASE + "/images/generate",
+        json={"prompt": "x", "seed": 1},
+        headers=headers(ctx, "producer", "retry-after-failure"),
+    )
+    assert retried.status_code == 202, retried.text
+    assert retried.json()["id"] != bad.json().get("id")
 
     # unreachable / timeout on submit -> 503 / 504
     ctx.fake.fail_connect = True
@@ -630,7 +729,8 @@ def test_job_errors_timeouts_and_submit_failures(ctx):
     assert poll_down.json()["details"]["job_id"] == pending["id"]
     ctx.fake.fail_connect = False
 
-    # poll timeout -> job failed comfyui_timeout (and best-effort cancel)
+    # poll timeout -> job failed comfyui_timeout (and safe prompt cancel)
+    ctx.fake.queue_pending = [pending["comfy_prompt_id"]]
     with ctx.app.state.db.write() as db:
         db.execute(
             "UPDATE image_job SET submitted_ts=? WHERE id=?",
@@ -642,6 +742,7 @@ def test_job_errors_timeouts_and_submit_failures(ctx):
     assert expired_body["status"] == "failed"
     assert expired_body["error"]["code"] == "comfyui_timeout"
     assert pending["comfy_prompt_id"] in ctx.fake.cancelled
+    assert ctx.fake.interrupts == 0
 
     # completed without outputs -> failed comfyui_no_output
     empty = ctx.client.post(
@@ -668,6 +769,145 @@ def test_job_errors_timeouts_and_submit_failures(ctx):
     ctx.fake.view_error_status = None
 
     assert ctx.client.get(BASE + "/images/jobs/missing", headers=auth(ctx, "reader")).status_code == 404
+
+
+def test_generate_submit_runs_outside_db_write_lock(ctx):
+    """POST /prompt must not run while SQLite BEGIN IMMEDIATE is held."""
+
+    probe: dict = {}
+
+    def hook(_payload):
+        def worker():
+            try:
+                with ctx.app.state.db.write() as db:
+                    db.execute(
+                        "INSERT INTO event(type,target,payload_json) VALUES(?,?,?)",
+                        ("lock.probe", "image", "{}"),
+                    )
+                probe["ok"] = True
+            except Exception as exc:  # pragma: no cover - only on lock regression
+                probe["error"] = repr(exc)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=1.5)
+        probe["joined"] = not thread.is_alive()
+
+    ctx.fake.submit_hook = hook
+    try:
+        response = ctx.client.post(
+            BASE + "/images/generate",
+            json={"prompt": "lock probe", "seed": 1},
+            headers=auth(ctx, "producer"),
+        )
+    finally:
+        ctx.fake.submit_hook = None
+    assert response.status_code == 202, response.text
+    assert probe.get("joined") is True, probe
+    assert probe.get("ok") is True, probe
+
+
+def test_history_reconciles_pending_jobs(ctx):
+    created = ctx.client.post(
+        BASE + "/images/generate",
+        json={"prompt": "reconcile me", "seed": 11},
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.fake.complete(
+        created["comfy_prompt_id"],
+        filename="reconcile.png",
+        image=png_bytes(32, 64),
+    )
+    # No GET /images/jobs/{id}; GET /images/history advances pending jobs.
+    history = ctx.client.get(BASE + "/images/history", headers=auth(ctx, "reader"))
+    assert history.status_code == 200, history.text
+    item = history.json()["jobs"][0]
+    assert item["id"] == created["id"]
+    assert item["status"] == "completed"
+    assert len(item["images"]) == 1
+    assert item["images"][0]["width"] == 32 and item["images"][0]["height"] == 64
+    assert "workflow_api" not in item
+    detail = ctx.client.get(BASE + f"/images/jobs/{created['id']}", headers=auth(ctx, "reader"))
+    assert detail.status_code == 200
+    assert detail.json()["workflow_api"]
+    content = ctx.client.get(item["images"][0]["content_url"], headers=auth(ctx, "reader"))
+    assert content.status_code == 200 and content.content == png_bytes(32, 64)
+
+
+def test_cancel_job_and_safe_interrupt(ctx):
+    assert ctx.client.post(BASE + "/images/jobs/x/cancel").status_code == 401
+
+    def create(prompt: str) -> dict:
+        response = ctx.client.post(
+            BASE + "/images/generate",
+            json={"prompt": prompt, "seed": 1},
+            headers=auth(ctx, "producer"),
+        )
+        assert response.status_code == 202, response.text
+        return response.json()
+
+    # pending prompt -> /queue delete only, no /interrupt
+    job1 = create("cancel pending")
+    pid1 = job1["comfy_prompt_id"]
+    ctx.fake.queue_pending = [pid1]
+    cancelled = ctx.client.post(
+        BASE + f"/images/jobs/{job1['id']}/cancel", headers=auth(ctx, "producer")
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    body = cancelled.json()
+    assert body["status"] == "cancelled"
+    assert body["error"]["code"] == "cancelled"
+    assert body["error"]["details"]["method"] == "queue_delete"
+    assert pid1 in ctx.fake.cancelled
+    assert ctx.fake.interrupts == 0
+    # idempotent second cancel
+    again = ctx.client.post(
+        BASE + f"/images/jobs/{job1['id']}/cancel", headers=auth(ctx, "producer")
+    )
+    assert again.status_code == 200 and again.json()["status"] == "cancelled"
+
+    # another prompt is running -> never blind /interrupt
+    job2 = create("cancel other running")
+    ctx.fake.queue_running = ["someone-elses-prompt"]
+    ctx.fake.queue_pending = []
+    other = ctx.client.post(
+        BASE + f"/images/jobs/{job2['id']}/cancel", headers=auth(ctx, "producer")
+    )
+    assert other.status_code == 200
+    assert other.json()["status"] == "cancelled"
+    assert other.json()["error"]["details"]["method"] != "interrupt"
+    assert ctx.fake.interrupts == 0
+
+    # own prompt is the current running prompt -> /interrupt is allowed
+    job3 = create("cancel own running")
+    pid3 = job3["comfy_prompt_id"]
+    ctx.fake.queue_running = [pid3]
+    ctx.fake.queue_pending = []
+    own = ctx.client.post(
+        BASE + f"/images/jobs/{job3['id']}/cancel", headers=auth(ctx, "producer")
+    )
+    assert own.status_code == 200
+    assert own.json()["status"] == "cancelled"
+    assert own.json()["error"]["details"]["method"] == "interrupt"
+    assert ctx.fake.interrupts == 1
+
+    # finished job -> 409 job_not_cancellable
+    job4 = create("already done")
+    ctx.fake.complete(job4["comfy_prompt_id"], image=png_bytes(16, 16))
+    done = ctx.client.get(BASE + f"/images/jobs/{job4['id']}", headers=auth(ctx, "reader"))
+    assert done.json()["status"] == "completed"
+    conflict = ctx.client.post(
+        BASE + f"/images/jobs/{job4['id']}/cancel", headers=auth(ctx, "producer")
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["code"] == "job_not_cancellable"
+
+    # reader cannot cancel
+    job5 = create("reader forbidden")
+    forbidden = ctx.client.post(
+        BASE + f"/images/jobs/{job5['id']}/cancel", headers=auth(ctx, "reader")
+    )
+    assert forbidden.status_code == 403
 
 
 def test_validate_base_url_loopback_and_remote(monkeypatch):

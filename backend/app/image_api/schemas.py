@@ -6,7 +6,8 @@ from typing import Annotated
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-ImageMaxSeed = 2**63 - 1
+# ComfyUI SeedVR2VideoUpscaler seed input max is 2**32 - 1; use one cap for both nodes.
+ImageMaxSeed = 2**32 - 1
 
 
 class ImageUpscaleOptions(BaseModel):

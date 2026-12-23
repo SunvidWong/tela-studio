@@ -78,6 +78,13 @@ def image_job(request: Request, job_id: str, user: Reader):
     return service.get_job(request, job_id)
 
 
+@router.post("/images/jobs/{job_id}/cancel")
+def cancel_image_job(request: Request, job_id: str, user: Producer):
+    """Cancel a non-terminal job without interrupting other ComfyUI prompts."""
+
+    return service.cancel_job(request, job_id, user)
+
+
 @router.get("/images/history")
 def image_history(
     request: Request,

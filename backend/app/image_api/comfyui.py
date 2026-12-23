@@ -278,6 +278,21 @@ def parse_object_info(object_info: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _queue_prompt_ids(queue_payload: Mapping[str, Any], key: str) -> list[str]:
+    items = queue_payload.get(key) if isinstance(queue_payload, Mapping) else None
+    if not isinstance(items, list):
+        return []
+    ids: list[str] = []
+    for item in items:
+        if isinstance(item, (list, tuple)) and len(item) > 1:
+            ids.append(str(item[1]))
+        elif isinstance(item, Mapping):
+            prompt_id = item.get("prompt_id") or item.get("id")
+            if prompt_id:
+                ids.append(str(prompt_id))
+    return ids
+
+
 def _error_message(payload: Any, fallback: str) -> str:
     if isinstance(payload, Mapping):
         error = payload.get("error")
@@ -433,9 +448,11 @@ class ComfyUIClient:
             )
         return payload
 
-    def history(self, prompt_id: str) -> dict[str, Any]:
+    def history(self, prompt_id: str, *, timeout: float | None = None) -> dict[str, Any]:
         response = self._request(
-            "GET", f"/history/{urllib.parse.quote(prompt_id, safe='')}"
+            "GET",
+            f"/history/{urllib.parse.quote(prompt_id, safe='')}",
+            timeout=timeout if timeout is not None else self.config.request_timeout,
         )
         if response.status_code == 404:
             return {}
@@ -493,20 +510,62 @@ class ComfyUIClient:
             )
         return content
 
-    def cancel(self, prompt_id: str) -> bool:
-        """Best-effort prompt cancel; never raises."""
+    def cancel_prompt(self, prompt_id: str) -> dict[str, Any]:
+        """Cancel *only* the given prompt; never interrupt a different job.
 
-        try:
+        ``POST /queue {"delete": [...]}`` is prompt-specific and safe.  ``POST
+        /interrupt`` interrupts whichever prompt is currently executing, so it
+        is only sent when ``GET /queue`` confirms our prompt is the first
+        entry in ``queue_running``.
+        """
+
+        result: dict[str, Any] = {
+            "cancelled": False,
+            "method": "not_found",
+            "prompt_id": prompt_id,
+            "was_running": False,
+            "was_pending": False,
+        }
+        queue = self.queue()
+        pending = _queue_prompt_ids(queue, "queue_pending")
+        running = _queue_prompt_ids(queue, "queue_running")
+        if prompt_id in pending:
             response = self._request(
                 "POST", "/queue", json_body={"delete": [prompt_id]}, timeout=5.0
             )
+            result["was_pending"] = True
             if response.status_code < 400:
-                return True
+                result.update(cancelled=True, method="queue_delete")
+            else:
+                result.update(
+                    method="queue_delete_failed",
+                    status=response.status_code,
+                )
+            return result
+        if prompt_id in running:
+            result["was_running"] = True
+            if running and running[0] != prompt_id:
+                # Another prompt is currently executing; do not blind-interrupt it.
+                result["method"] = "running_not_current"
+                return result
+            response = self._request("POST", "/interrupt", json_body={}, timeout=5.0)
+            if response.status_code < 400:
+                result.update(cancelled=True, method="interrupt")
+            else:
+                result.update(method="interrupt_failed", status=response.status_code)
+            return result
+        try:
+            history = self.history(prompt_id, timeout=5.0)
+            result["finished"] = bool(history.get(prompt_id))
         except ComfyUIError:
             pass
+        return result
+
+    def cancel(self, prompt_id: str) -> bool:
+        """Backward-compatible bool wrapper around :meth:`cancel_prompt`."""
+
         try:
-            response = self._request("POST", "/interrupt", json_body={}, timeout=5.0)
-            return response.status_code < 400
+            return bool(self.cancel_prompt(prompt_id).get("cancelled"))
         except ComfyUIError:
             return False
 
@@ -536,19 +595,14 @@ def status_payload(
     }
     try:
         system = client.system_stats(timeout=config.status_timeout)
+        system_info = system.get("system") if isinstance(system.get("system"), Mapping) else {}
         result["available"] = True
         result["ok"] = True
         result["system"] = {
-            "os": system.get("system"),
-            "comfyui_version": system.get("system", {}).get("comfyui_version")
-            if isinstance(system.get("system"), Mapping)
-            else system.get("comfyui_version"),
-            "python_version": system.get("system", {}).get("python_version")
-            if isinstance(system.get("system"), Mapping)
-            else system.get("python_version"),
-            "ram_free": system.get("system", {}).get("ram_free")
-            if isinstance(system.get("system"), Mapping)
-            else system.get("ram_free"),
+            "os": system_info.get("os"),
+            "comfyui_version": system_info.get("comfyui_version"),
+            "python_version": system_info.get("python_version"),
+            "ram_free": system_info.get("ram_free"),
             "devices": system.get("devices") if isinstance(system.get("devices"), list) else [],
         }
         result["server"] = {
@@ -584,6 +638,7 @@ def _iso_now(now: float | None = None) -> str:
 
 __all__ = [
     "DEFAULT_BASE_URL",
+    "LOOPBACK_HOSTS",
     "ComfyUIClient",
     "ComfyUIConfig",
     "ComfyUIError",

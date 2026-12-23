@@ -29,6 +29,7 @@ from typing import Any
 _PRESET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _PRESET_DIR_NAME = ("config", "image-presets")
+SEEDVR2_MAX_SEED = 2**32 - 1
 
 BUILTIN_PRESET: dict[str, Any] = {
     "id": "krea2-white-marble-t2i",
@@ -41,7 +42,7 @@ BUILTIN_PRESET: dict[str, Any] = {
     "source_workflow": "krea2🌸白玉AIO🌸文生图.json",
     "defaults": {
         "checkpoint": "Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors",
-        "lora_name": "KREA2-胸部滑块.safetensors",
+        "lora_name": "krea2\\breast_size_v2_krea2_loraholic.safetensors",
         "lora_weight": 1.0,
         "positive_prompt": "一位亚洲女性，雨夜修表铺门口，暖黄灯光，电影感人像，高清细节",
         "negative_prompt": "",
@@ -102,6 +103,8 @@ BUILTIN_PRESET: dict[str, Any] = {
     ],
     "notes": [
         "预设文件：config/image-presets/krea2-white-marble-t2i.json；此内建副本用于只部署 backend 时的回退。",
+        "默认 LoRA 为 gpu-host 已安装的 krea2\\breast_size_v2_krea2_loraholic.safetensors（Windows 分隔符）；若主机装有原工作流的 KREA2-胸部滑块.safetensors，可在 UI 改选或修改 preset defaults.lora_name。",
+        "SeedVR2VideoUpscaler 的 seed 输入上限为 2**32-1；全流程 seed 统一限制为 0..2**32-1。",
     ],
 }
 
@@ -441,7 +444,8 @@ def build_workflow(preset: dict[str, Any], params: dict[str, Any]) -> dict[str, 
                 "image": ["89", 0],
                 "dit": ["81", 0],
                 "vae": ["82", 0],
-                "seed": seed,
+                # Defensive fold: SeedVR2VideoUpscaler seed max is 2**32-1.
+                "seed": seed % (SEEDVR2_MAX_SEED + 1),
                 "resolution": target_resolution,
                 "max_resolution": max_resolution,
                 "batch_size": 1,
@@ -516,6 +520,7 @@ def build_workflow(preset: dict[str, Any], params: dict[str, Any]) -> dict[str, 
 
 __all__ = [
     "BUILTIN_PRESET",
+    "SEEDVR2_MAX_SEED",
     "PresetNotFound",
     "build_workflow",
     "list_presets",

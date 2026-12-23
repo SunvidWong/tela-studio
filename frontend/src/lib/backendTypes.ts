@@ -3589,7 +3589,7 @@ export interface ImageArtifactOut {
 export interface ImageJobOut {
   id: string;
   kind?: string;
-  status: 'submitted' | 'running' | 'completed' | 'failed' | string;
+  status: 'queued' | 'submitted' | 'running' | 'completed' | 'failed' | 'cancelled' | string;
   preset: string;
   workflow: string | null;
   comfy_prompt_id: string | null;

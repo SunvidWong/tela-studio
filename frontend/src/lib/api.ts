@@ -1038,6 +1038,7 @@ export interface TelaApiClient {
   listImagePresets(): Promise<ImagePresetsOut>;
   generateImage(body: ImageGenerateBody, idempotencyKey?: string): Promise<ImageJobOut>;
   getImageJob(jobId: string): Promise<ImageJobOut>;
+  cancelImageJob(jobId: string, idempotencyKey?: string): Promise<ImageJobOut>;
   listImageHistory(filters?: { limit?: number; status?: string }): Promise<ImageHistoryOut>;
   getDialogueStrategy(body: DialogueStrategyBody): Promise<DialogueStrategyOut>;
 
@@ -1966,6 +1967,14 @@ export class HttpTelaApi implements TelaApiClient {
     return this.get<ImageJobOut>(`/images/jobs/${encodeURIComponent(jobId)}`, {
       timeoutMs: 120000,
     });
+  }
+
+  cancelImageJob(jobId: string, idempotencyKey?: string): Promise<ImageJobOut> {
+    return this.post<ImageJobOut>(
+      `/images/jobs/${encodeURIComponent(jobId)}/cancel`,
+      {},
+      this.idem({ idempotencyKey }),
+    );
   }
 
   listImageHistory(filters: { limit?: number; status?: string } = {}): Promise<ImageHistoryOut> {
@@ -4308,7 +4317,7 @@ function mockComfyPreset(): ImagePresetOut {
     source_workflow: 'krea2🌸白玉AIO🌸文生图.json',
     defaults: {
       checkpoint: 'Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors',
-      lora_name: 'KREA2-胸部滑块.safetensors',
+      lora_name: 'krea2\\breast_size_v2_krea2_loraholic.safetensors',
       lora_weight: 1.0,
       positive_prompt: '一位亚洲女性，雨夜修表铺门口，暖黄灯光，电影感人像，高清细节',
       negative_prompt: '',
@@ -4387,6 +4396,7 @@ function mockComfyStatus(): ComfyUIStatusOut {
         'qwen-image-2.1.safetensors',
       ],
       loras: [
+        'krea2\\breast_size_v2_krea2_loraholic.safetensors',
         'KREA2-胸部滑块.safetensors',
         'krea2/breast_size_v2_krea2_loraholic.safetensors',
         'krea2/krea2_Enhancer.safetensors',
@@ -5902,7 +5912,7 @@ class MockTelaApi implements TelaApiClient {
       ...postOverride,
       enabled: Boolean(postOverride.enabled ?? postDefaults.enabled ?? false),
     };
-    const seed = body.seed ?? Math.floor(Math.random() * 2_147_483_647);
+    const seed = body.seed ?? Math.floor(Math.random() * 4_294_967_295);
     const loraName = body.lora_name === undefined ? (defaults.lora_name ?? null) : (body.lora_name || null);
     const loraWeight = body.lora_weight ?? defaults.lora_weight ?? 1.0;
     const job: ImageJobOut = {
@@ -5991,6 +6001,30 @@ class MockTelaApi implements TelaApiClient {
         this.libraryAssets.unshift(mockComfyImageAsset(assetId, job));
       }
     }
+    return { ...job };
+  }
+
+  async cancelImageJob(jobId: string): Promise<ImageJobOut> {
+    await delay(40);
+    const job = this.imageJobs.find((item) => item.id === jobId);
+    if (!job) {
+      throw new ApiError(404, 'not_found', `找不到生圖任務 ${jobId}`);
+    }
+    if (job.status === 'cancelled') return { ...job };
+    if (job.status === 'completed' || job.status === 'failed') {
+      throw new ApiError(409, 'job_not_cancellable', `生圖任務已結束（${job.status}）`, {
+        details: { job_id: jobId, status: job.status },
+      });
+    }
+    job.status = 'cancelled';
+    job.error = {
+      code: 'cancelled',
+      message: 'Cancelled by user',
+      details: { method: 'queue_delete', prompt_id: job.comfy_prompt_id, cancelled_by: 'mock' },
+    };
+    job.finished_at = MOCK_TS;
+    job.updated_at = MOCK_TS;
+    job.duration_ms = 100;
     return { ...job };
   }
 

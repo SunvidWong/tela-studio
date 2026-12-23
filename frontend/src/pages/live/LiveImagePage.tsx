@@ -29,6 +29,11 @@ import { NoticeBar, useNotice } from '../../lib/useNotice';
 const DEFAULT_PRESET_ID = 'krea2-white-marble-t2i';
 const MAX_POLLS = 1200;
 const POLL_INTERVAL_MS = 900;
+const SEED_MAX = 4_294_967_295; // 2**32 - 1 (SeedVR2VideoUpscaler seed input max)
+
+function isTerminalStatus(status: string): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled';
+}
 const DEFAULT_PROMPT = '一位亚洲女性，雨夜修表铺门口，暖黄灯光，电影感人像，高清细节';
 
 function num(value: string, fallback: number): number {
@@ -236,6 +241,7 @@ function ImageLightbox({
 export function LiveImagePage({ onNavigate }: PageProps) {
   const [notice, pushNotice] = useNotice();
   const action = useAction();
+  const cancelAction = useAction();
   const statusRes = useLiveResource(() => api.getComfyUIStatus(), []);
   const presetsRes = useLiveResource(() => api.listImagePresets(), []);
   const historyRes = useLiveResource(() => api.listImageHistory({ limit: 20 }), []);
@@ -343,10 +349,10 @@ export function LiveImagePage({ onNavigate }: PageProps) {
   const pollCountRef = useRef(0);
   const [lightbox, setLightbox] = useState<{ url: string; artifact: ImageArtifactOut } | null>(null);
 
-  const running = Boolean(job && job.status !== 'completed' && job.status !== 'failed');
+  const running = Boolean(job && !isTerminalStatus(job.status));
 
   useEffect(() => {
-    if (!job || job.status === 'completed' || job.status === 'failed') return;
+    if (!job || isTerminalStatus(job.status)) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       api
@@ -361,6 +367,9 @@ export function LiveImagePage({ onNavigate }: PageProps) {
             historyRes.reload();
           } else if (next.status === 'failed') {
             pushNotice(`生成失敗：${next.error?.message ?? next.error?.code ?? 'unknown'}`);
+            historyRes.reload();
+          } else if (next.status === 'cancelled') {
+            pushNotice(`生圖任務已取消：${next.id}`);
             historyRes.reload();
           }
         })
@@ -397,6 +406,36 @@ export function LiveImagePage({ onNavigate }: PageProps) {
   const vaeOptions = resources?.seedvr2_vae_models?.length
     ? resources.seedvr2_vae_models
     : ['ema_vae_fp16.safetensors'];
+  const nodeAvailability = resources?.nodes;
+  const seedvr2Available = nodeAvailability
+    ? nodeAvailability.seedvr2_dit !== false &&
+      nodeAvailability.seedvr2_vae !== false &&
+      nodeAvailability.seedvr2_upscaler !== false
+    : true;
+  const postprocessAvailable = nodeAvailability
+    ? nodeAvailability.layer_color !== false && nodeAvailability.layer_filter !== false
+    : true;
+  const sageAvailable = nodeAvailability ? nodeAvailability.sage_attention !== false : true;
+
+  // Auto-disable a LoRA that ComfyUI's /object_info does not list instead of
+  // sending an invalid value and getting a 502 from ComfyUI.
+  useEffect(() => {
+    if (!resources || !loraName) return;
+    const loras = resources.loras ?? [];
+    if (loras.length > 0 && !loras.includes(loraName)) {
+      setLoraName('');
+      pushNotice(`LoRA「${loraName}」不在 ComfyUI 資源清單中，已自動改為不使用 LoRA`);
+    }
+  }, [resources, loraName, pushNotice]);
+
+  // Node availability guards from /object_info (frontend auto-off; backend
+  // omits sage when off and only includes postprocess/upscale when enabled).
+  useEffect(() => {
+    if (!nodeAvailability) return;
+    if (sageAvailable === false && sageAttention !== 'off') setSageAttention('off');
+    if (postEnabled && !postprocessAvailable) setPostEnabled(false);
+    if (upscaleEnabled && !seedvr2Available) setUpscaleEnabled(false);
+  }, [nodeAvailability, sageAvailable, sageAttention, postEnabled, postprocessAvailable, upscaleEnabled, seedvr2Available]);
 
   const generate = async () => {
     if (!positivePrompt.trim()) {
@@ -417,7 +456,7 @@ export function LiveImagePage({ onNavigate }: PageProps) {
       cfg: num(cfg, 1),
       sampler,
       scheduler,
-      seed: randomSeed ? null : Math.max(0, Math.trunc(num(seed, 0))),
+      seed: randomSeed ? null : Math.max(0, Math.min(SEED_MAX, Math.trunc(num(seed, 0)))),
       batch_size: num(batchSize, 1),
       upscale: {
         enabled: upscaleEnabled,
@@ -450,6 +489,17 @@ export function LiveImagePage({ onNavigate }: PageProps) {
     if (result) {
       setJob(result);
       pushNotice(`已送出 ComfyUI 工作流：${result.id}（${result.status}；ComfyUI prompt ${result.comfy_prompt_id ?? '—'}）`);
+      historyRes.reload();
+    }
+  };
+
+  const cancelJob = async () => {
+    if (!job) return;
+    const result = await cancelAction.run(() => api.cancelImageJob(job.id));
+    if (result) {
+      setJob(result);
+      setPollError(null);
+      pushNotice(`已取消生圖任務：${result.id}`);
       historyRes.reload();
     }
   };
@@ -769,7 +819,7 @@ export function LiveImagePage({ onNavigate }: PageProps) {
 
           <div className="live-form-grid live-form-4">
             <label className="live-form-field" htmlFor="image-random-seed">
-              <span>Seed 模式</span>
+              <span>Seed 模式（0–4294967295；2^32−1 為 SeedVR2 上限）</span>
               <div className="inline-tags">
                 <label className="field-check image-check">
                   <input
@@ -785,7 +835,8 @@ export function LiveImagePage({ onNavigate }: PageProps) {
                   className="input"
                   type="number"
                   min={0}
-                  max={Number.MAX_SAFE_INTEGER}
+                  max={SEED_MAX}
+                  title="Seed 上限 4294967295（2^32-1，SeedVR2 seed 限制）"
                   value={seed}
                   onChange={(e) => setSeed(e.target.value)}
                   disabled={randomSeed}
@@ -830,6 +881,7 @@ export function LiveImagePage({ onNavigate }: PageProps) {
                 type="checkbox"
                 checked={upscaleEnabled}
                 onChange={(e) => setUpscaleEnabled(e.target.checked)}
+                disabled={!seedvr2Available}
               />
               <strong>SeedVR2 放大</strong>（ImageScaleToTotalPixels → SeedVR2LoadDiTModel /
               SeedVR2LoadVAEModel → SeedVR2VideoUpscaler）
@@ -921,6 +973,7 @@ export function LiveImagePage({ onNavigate }: PageProps) {
                 type="checkbox"
                 checked={postEnabled}
                 onChange={(e) => setPostEnabled(e.target.checked)}
+                disabled={!postprocessAvailable}
               />
               <strong>後期處理</strong>（LayerColor: Brightness &amp; Contrast → LayerFilter: AddGrain）
             </label>
@@ -956,7 +1009,7 @@ export function LiveImagePage({ onNavigate }: PageProps) {
             <div className="live-form-grid live-form-3">
               <label className="live-form-field" htmlFor="image-sage">
                 <span>SageAttention</span>
-                <select id="image-sage" className="input" value={sageAttention} onChange={(e) => setSageAttention(e.target.value)}>
+                <select id="image-sage" className="input" value={sageAttention} onChange={(e) => setSageAttention(e.target.value)} disabled={!sageAvailable}>
                   <option value="auto">auto（PathchSageAttentionKJ）</option>
                   <option value="off">off（略過節點）</option>
                 </select>
@@ -987,9 +1040,21 @@ export function LiveImagePage({ onNavigate }: PageProps) {
           subtitle="POST /images/generate 回傳 job id；輪詢 GET /images/jobs/{id}，完成後圖片存入 Tela artifacts（library_asset）"
           actions={
             job && (
-              <button type="button" className="btn btn-sm" onClick={() => setJob(null)}>
-                清除目前結果
-              </button>
+              <>
+                {running && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={cancelJob}
+                    disabled={cancelAction.pending}
+                  >
+                    {cancelAction.pending ? '取消中…' : '取消生成'}
+                  </button>
+                )}
+                <button type="button" className="btn btn-sm" onClick={() => setJob(null)}>
+                  清除目前結果
+                </button>
+              </>
             )
           }
         >
@@ -1021,11 +1086,16 @@ export function LiveImagePage({ onNavigate }: PageProps) {
               </div>
               {running && (
                 <Progress
-                  value={job.status === 'submitted' ? 12 : 55}
+                  value={job.status === 'queued' || job.status === 'submitted' ? 12 : 55}
                   tone="info"
-                  label={job.status === 'submitted' ? '已提交，等待 ComfyUI 佇列…' : 'ComfyUI 生成中／下載圖片…'}
+                  label={
+                    job.status === 'queued' || job.status === 'submitted'
+                      ? '已提交，等待 ComfyUI 佇列…'
+                      : 'ComfyUI 生成中／下載圖片…'
+                  }
                 />
               )}
+              {cancelAction.error && <ErrorBlock error={cancelAction.error} title="取消生成失敗" />}
               {pollError && (
                 <>
                   <ErrorBlock error={pollError} title="輪詢生成狀態失敗" />
@@ -1048,6 +1118,11 @@ export function LiveImagePage({ onNavigate }: PageProps) {
               {job.status === 'failed' && job.error && (
                 <InfoNote tone="danger">
                   {job.error.code}：{job.error.message}
+                </InfoNote>
+              )}
+              {job.status === 'cancelled' && (
+                <InfoNote tone="warn">
+                  已取消：{job.error?.message ?? 'Cancelled by user'}
                 </InfoNote>
               )}
               {job.status === 'completed' && job.images.length === 0 && (

@@ -897,7 +897,7 @@ function comfyImagePreset(): Json {
     source_workflow: 'krea2🌸白玉AIO🌸文生图.json',
     defaults: {
       checkpoint: 'Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors',
-      lora_name: 'KREA2-胸部滑块.safetensors',
+      lora_name: 'krea2\\breast_size_v2_krea2_loraholic.safetensors',
       lora_weight: 1.0,
       positive_prompt: '一位亚洲女性，雨夜修表铺门口，暖黄灯光，电影感人像，高清细节',
       negative_prompt: '',
@@ -973,6 +973,7 @@ function comfyImageStatus(): Json {
         'qwen-image-2.1.safetensors',
       ],
       loras: [
+        'krea2\\breast_size_v2_krea2_loraholic.safetensors',
         'KREA2-胸部滑块.safetensors',
         'krea2/breast_size_v2_krea2_loraholic.safetensors',
         'krea2/krea2_Enhancer.safetensors',
@@ -1977,6 +1978,8 @@ export class MockTelaApi {
   private blindCounter = 1;
 
   imageJobs: Json[] = [];
+  holdImageJobs = false;
+  comfyLorasOverride: string[] | null = null;
   private imageJobCounter = 0;
 
   opsRuns: Json[] = [];
@@ -3022,7 +3025,9 @@ export class MockTelaApi {
       }
       case 'images': {
         if (seg[1] === 'comfyui' && seg[2] === 'status' && method === 'GET') {
-          return json(comfyImageStatus());
+          const status = comfyImageStatus();
+          if (this.comfyLorasOverride) status.resources.loras = [...this.comfyLorasOverride];
+          return json(status);
         }
         if (seg[1] === 'presets' && method === 'GET') {
           return json({ count: 1, presets: [comfyImagePreset()] });
@@ -3109,10 +3114,36 @@ export class MockTelaApi {
           this.imageJobs.unshift(job);
           return json(job, 202);
         }
+        if (seg[1] === 'jobs' && seg[2] && seg[3] === 'cancel' && method === 'POST') {
+          const job = this.imageJobs.find((item) => item.id === seg[2]);
+          if (!job) return apiError(404, 'not_found', `找不到生圖任務 ${seg[2]}`);
+          if (job.status === 'cancelled') return json(job);
+          if (job.status === 'completed' || job.status === 'failed') {
+            return apiError(409, 'job_not_cancellable', `生圖任務已結束（${job.status}）`, {
+              job_id: job.id,
+              status: job.status,
+            });
+          }
+          job.status = 'cancelled';
+          job.error = {
+            code: 'cancelled',
+            message: 'Cancelled by user',
+            details: { method: 'queue_delete', prompt_id: job.comfy_prompt_id, cancelled_by: 'e2e' },
+          };
+          job.finished_at = T;
+          job.updated_at = T;
+          job.duration_ms = 100;
+          return json(job);
+        }
         if (seg[1] === 'jobs' && seg[2] && method === 'GET') {
           const job = this.imageJobs.find((item) => item.id === seg[2]);
           if (!job) return apiError(404, 'not_found', `找不到生圖任務 ${seg[2]}`);
-          if (job.status !== 'completed' && job.status !== 'failed') {
+          if (job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled') {
+            if (this.holdImageJobs) {
+              job.status = 'running';
+              job.updated_at = T;
+              return json(job);
+            }
             const assetId = `img_e2e_${job.id}`;
             const artifact = {
               index: 0,

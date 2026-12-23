@@ -6,7 +6,7 @@ test.describe('生圖（Live；本地 ComfyUI）', () => {
 
     await expect(page.locator('h1.page-title')).toContainText('生圖（Live）');
     await expect(statTile(page, 'Checkpoint').locator('.stat-value')).toHaveText('3');
-    await expect(statTile(page, 'LoRA').locator('.stat-value')).toHaveText('3');
+    await expect(statTile(page, 'LoRA').locator('.stat-value')).toHaveText('4');
     await expect(statTile(page, 'Sampler / Scheduler').locator('.stat-value')).toHaveText('3 / 3');
     await expect(statTile(page, 'SeedVR2 / 後期節點').locator('.stat-value')).toHaveText('有 / 有');
 
@@ -15,7 +15,7 @@ test.describe('生圖（Live；本地 ComfyUI）', () => {
       'Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors',
     );
     await expect(page.getByLabel('LoRA（LoraLoaderModelOnly）')).toHaveValue(
-      'KREA2-胸部滑块.safetensors',
+      'krea2\\breast_size_v2_krea2_loraholic.safetensors',
     );
     await expect(page.locator('#image-positive-prompt')).toHaveValue(/雨夜修表铺门口/);
     await expect(page.locator('#image-negative-prompt')).toHaveValue('');
@@ -144,6 +144,44 @@ test.describe('生圖（Live；本地 ComfyUI）', () => {
     await expect(
       api.requests.some((r) => r.method === 'GET' && r.path === '/library/assets/img_e2e_imggen_e2e_1/content'),
     ).toBe(true);
+  });
+
+  test('auto-disables the preset LoRA when /object_info does not list it', async ({ page, api }) => {
+    api.comfyLorasOverride = ['some/other_lora.safetensors'];
+    await gotoRoute(page, 'image');
+    await expect(page.getByLabel('LoRA（LoraLoaderModelOnly）')).toHaveValue('');
+    await expect(
+      page.getByText(/不在 ComfyUI 資源清單中，已自動改為不使用 LoRA/),
+    ).toBeVisible();
+  });
+
+  test('cancels a running job via POST /images/jobs/{id}/cancel', async ({ page, api }) => {
+    api.holdImageJobs = true;
+    await gotoRoute(page, 'image');
+    await expect(page.locator('#image-checkpoint')).toBeVisible();
+
+    await page.getByRole('button', { name: '生成圖片' }).click();
+    const resultPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: '生成結果與狀態' }),
+    });
+    await expect(resultPanel.getByRole('button', { name: '取消生成' })).toBeVisible({
+      timeout: 15_000,
+    });
+    await resultPanel.getByRole('button', { name: '取消生成' }).click();
+
+    await expect(page.getByText(/已取消生圖任務：imggen_e2e_1/)).toBeVisible();
+    await expect(resultPanel).toContainText('已取消');
+    await expect(resultPanel).toContainText('seed');
+    expect(
+      api.requests.some(
+        (r) => r.method === 'POST' && r.path === '/images/jobs/imggen_e2e_1/cancel',
+      ),
+    ).toBe(true);
+    await expect(resultPanel.getByRole('button', { name: '取消生成' })).toHaveCount(0);
+    const historyPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: '生圖歷史（最近結果）' }),
+    });
+    await expect(historyPanel.locator('tr', { hasText: 'imggen_e2e_1' })).toContainText('已取消');
   });
 
   test('supports custom width/height + upscale scale and shows 503 generate errors clearly', async ({

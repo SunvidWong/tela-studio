@@ -33,8 +33,10 @@ CheckpointLoaderSimple（Krea2 FP8）
   負向 `CLIPTextEncode`。
 - 預設值來自 `config/image-presets/krea2-white-marble-t2i.json`：
   checkpoint `Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors`（原 UI 節點是 BF16，主機實際是 FP8）、
-  LoRA `KREA2-胸部滑块.safetensors`（weight 1.0，可選／可關）、1088×1920、steps 8、
+  LoRA 預設 `krea2\breast_size_v2_krea2_loraholic.safetensors`（gpu-host 已安裝，Windows 分隔符；weight 1.0，可選／可關；
+  原工作流的 `KREA2-胸部滑块.safetensors` 主機未安裝，若補上可改選）、1088×1920、steps 8、
   cfg 1.0、sampler `euler`、scheduler `simple`、SeedVR2 關（目標 2160）、後期關。
+  seed 統一範圍 **0..2^32-1**（SeedVR2VideoUpscaler 的 seed 輸入上限；`build_workflow` 另有防禦性 fold `seed % 2**32`）。
 - 後期處理順序：`VAEDecode →（SeedVR2 放大）→ LayerColor → LayerFilter → SaveImage`。
 - `filename_prefix` 預設 `Tela/krea2-white-marble`（禁 `..`／反斜線／控制字元）。
 
@@ -51,6 +53,7 @@ CheckpointLoaderSimple（Krea2 FP8）
 | `TELA_COMFYUI_CLIENT_ID` | `tela-studio` | `/prompt` 的 `client_id` |
 | `TELA_COMFYUI_MAX_IMAGES` | `8` | 單一 job 最多下載幾張輸出圖 |
 | `TELA_IMAGE_PRESETS_DIR` | — | 額外／覆寫的 image preset 目錄（見 presets 搜尋順序） |
+| `TELA_IMAGE_HISTORY_RECONCILE_LIMIT` | `3` | `GET /images/history` 順帶推進未終態 job 的數量上限（0 關閉；最多 20） |
 
 > 遠端 URL 未開 `TELA_COMFYUI_ALLOW_REMOTE=1` 會回 503（`comfyui_egress_blocked`，details 標明 host）。
 
@@ -95,9 +98,10 @@ Set-Location '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI'
 | --- | --- | --- | --- |
 | GET | `/images/comfyui/status` | read\|admin | ComfyUI 可用性（`GET /system_stats`）+ 資源清單（`GET /object_info`：checkpoints／loras／samplers／schedulers／upscale／seedvr2 models／節點可用性）；ComfyUI 不可達時仍回 200，`available=false`、`error` 為結構化錯誤 |
 | GET | `/images/presets` | read\|admin | 列出 preset（id／name／description／defaults／resolutions／upscale_resolutions／notes） |
-| POST | `/images/generate` | produce\|admin（可帶 `Idempotency-Key`） | 驗證參數 → 轉 API workflow → `POST /prompt` → 建立本地 `image_job`，回 **202** job（含 `id`、`comfy_prompt_id`、effective `seed`／params／`workflow_api`） |
-| GET | `/images/jobs/{job_id}` | read\|admin | 輪詢 `GET /history/{prompt_id}`；完成時下載 `/view` 圖片、存成 `library_asset`（kind=`image`）、回 job（`status`／`images`／`duration_ms`／`seed`／`error`）；逾時上限依 `TELA_COMFYUI_POLL_TIMEOUT` |
-| GET | `/images/history?limit=20&status=` | read\|admin | 最近生圖 job（新到舊，limit 1–100，status `submitted`／`running`／`completed`／`failed`） |
+| POST | `/images/generate` | produce\|admin（可帶 `Idempotency-Key`） | 驗證參數 → 轉 API workflow；**短事務**寫入 `image_job(status=queued)` 並佔用冪等鍵 → **事務外**呼叫 ComfyUI `POST /prompt`（不持 SQLite 寫鎖跨網路）→ 第二個短事務回寫 `submitted`＋`comfy_prompt_id`，回 **202** job（含 `id`、`comfy_prompt_id`、effective `seed`／params／`workflow_api`）；提交失敗把 job 標 `failed` 並釋放冪等鍵（同 key 可重試），回 502/503/504 |
+| GET | `/images/jobs/{job_id}` | read\|admin | 輪詢 `GET /history/{prompt_id}`；完成時下載 `/view` 圖片、存成 `library_asset`（kind=`image`）、回 job（`status`／`images`／`duration_ms`／`seed`／`error`）；逾時上限依 `TELA_COMFYUI_POLL_TIMEOUT`（盡力安全取消自己的 prompt） |
+| POST | `/images/jobs/{job_id}/cancel` | produce\|admin（可帶 `Idempotency-Key`） | 取消未終態 job：查 `/queue`；自己的 prompt 在 `queue_pending` → `POST /queue {"delete":[prompt_id]}`；只有自己的 prompt 是 `queue_running[0]` 才 `POST /interrupt`（絕不無條件 interrupt 别人的 prompt）；status 記 `cancelled`、`error.code=cancelled`、details method/prompt_id/cancelled_by；已 `completed`/`failed` 回 409 `job_not_cancellable`；重複取消回 200 cancelled |
+| GET | `/images/history?limit=20&status=` | read\|admin | 最近生圖 job（新到舊，limit 1–100，status `queued`／`submitted`／`running`／`completed`／`failed`／`cancelled`）；**查詢時順帶推進最多 `TELA_IMAGE_HISTORY_RECONCILE_LIMIT`（預設 3）個未終態 job**（拉 history／下載落庫／逾時判定），所以沒人輪詢 GET job 時 history 也不會卡在 running；history item 省略 `workflow_api`（只在 job 詳情回傳） |
 
 ### 4.1 `POST /images/generate` 參數
 
@@ -111,11 +115,11 @@ Set-Location '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI'
 | `prompt`（alias `positive_prompt`） | string | 正向提示詞（1..8000） |
 | `negative_prompt`（alias `negative`） | string | 負向提示詞（≤4000）；空白走 ConditioningZeroOut |
 | `resolution` | string | preset 的 `resolutions[].id`（如 `portrait_9_16`／`landscape_16_9`／`square_1_1`），或 `WxH`／`1080x1920` |
-| `width` / `height` | int | 自訂寬高（64..4096，必須成對）；給了就優先於 `resolution`（回 `resolution: custom`） |
+| `width` / `height` | int | 自訂寬高（64..4096，必須成對）；給了就優先於 `resolution`（回 `resolution: custom`）；會取整到最近 16 的倍數，原值記在 `params.requested_width/height` |
 | `steps` | int | 1..100 |
 | `cfg` | float | 0..30 |
 | `sampler` / `scheduler` | string | KSampler 的 `sampler_name`／`scheduler`（預設 `euler`／`simple`） |
-| `seed` | int | 0..2^63-1；省略 = 後端隨機並在 job 回應實際 seed |
+| `seed` | int | **0..2^32-1**（統一上限＝SeedVR2VideoUpscaler seed 上限）；省略 = 後端隨機（同範圍）並在 job 回應實際 seed；超過回 422（不再讓 ComfyUI 502） |
 | `batch_size` | int | 1..8 |
 | `denoise` | float | 0..1（預設 1.0） |
 | `upscale` | object | `enabled`、`resolution`（目標 2160 等）、`scale`（倍率 >1，**有值時覆蓋 resolution**：`round(max(w,h)*scale)`）、`max_resolution`、`dit_model`、`vae_model`、`device`、`blocks_to_swap`、`swap_io_components`、`offload_device`、`attention_mode`、`color_correction`、`pre_scale_megapixels`、`pre_scale_method` |
@@ -129,13 +133,24 @@ Set-Location '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI'
 | --- | --- | --- |
 | 401／403 | `unauthorized`／`forbidden` | 缺 token／scope 不足 |
 | 404 | `preset_not_found`／`not_found` | 未知 preset／job |
-| 422 | `invalid_input` | Pydantic 驗證失敗或服務層參數檢查（如 resolution 不存在、寬高不成對、seed 超範圍） |
+| 409 | `job_not_cancellable` | 取消已完成／已失敗的 job（details `job_status`） |
+| 422 | `invalid_input` | Pydantic 驗證失敗或服務層參數檢查（如 resolution 不存在、寬高不成對、seed 超 2^32-1） |
 | 503 | `comfyui_unavailable` | ComfyUI 連不上／拒絕連線（`details.upstream_message`、`base_url`） |
 | 503（或 403） | `comfyui_not_configured`／`comfyui_invalid_url`／`comfyui_egress_blocked` | URL 設定錯誤或非 loopback 且未開 allow remote |
 | 504 | `comfyui_timeout` | 單次 HTTP 請求逾時（`TELA_COMFYUI_TIMEOUT`）；job 輪詢過久則 job 變 `failed` + `comfyui_timeout`（HTTP 200 job） |
 | 502 | `comfyui_workflow_error` | `/prompt` 回 node_errors／驗證失敗（details 含 `node_errors`）、ComfyUI 執行報錯（job `error.code=comfyui_workflow_error`，details 只有精簡 `errors[]`：node_id／node_type／exception_type／message／traceback_tail，不存 tensor dump） |
 | 502 | `comfyui_upstream_error` | ComfyUI 回非 200 或 `/view` 下載失敗 |
 | 200 job `failed` | `comfyui_no_output` | prompt 完成但 outputs 沒有圖片 |
+| 200 job `cancelled` | `cancelled` | `POST /images/jobs/{id}/cancel` 成功（`error.code=cancelled`，details 含 `method`／`prompt_id`／`cancelled_by`） |
+
+### 4.1.1 狀態機、鎖與推進
+
+- job status：`queued`（短事務佔位、等 `POST /prompt`）→ `submitted`（已拿到 `comfy_prompt_id`）→ `running`（首次 poll 或 history 推進時尚無 history entry）→ `completed`／`failed`／`cancelled`（終態）。
+- `POST /images/generate` 不會跨網路呼叫持有 SQLite 寫鎖：冪等檢查＋`queued` 占位＋冪等鍵預留是一個短 `BEGIN IMMEDIATE` 事務；ComfyUI `POST /prompt` 在事務外執行；成功／失敗再用第二個短事務回寫。並發重複請求（同 `Idempotency-Key`）在提交期間會拿到同一個 `queued` job id；提交失敗會把占位 job 標 `failed` 並刪除冪等鍵，允許同 key 重試。
+- `GET /images/jobs/{id}` 與 `GET /images/history` 都會推進 job。history 每次最多推進 `TELA_IMAGE_HISTORY_RECONCILE_LIMIT`（預設 3）個未終態 job，遇到 ComfyUI 不可達／逾時即停止本次推進，不讓 history 卡住；未推進的 job 保持原狀態，下次查詢再試。超過 `TELA_COMFYUI_POLL_TIMEOUT` 的 job 會被標 `failed`＋`comfyui_timeout`。
+- 取消只操作自己的 prompt：`POST /queue {"delete":[...]}` 針對 prompt_id；`POST /interrupt` 只在 `GET /queue` 確認 `queue_running[0] == prompt_id` 時送出（若别的 prompt 在跑，回 `method=running_not_current` 且不 interrupt）。
+- 失敗回滾：下載圖片先寫 `<data_root>/library/images/comfyui/`，若寫 DB/更新 job 失敗會刪除本次新寫的檔案（避免孤兒檔）。
+- 前端 `/object_info` 節點可用性：`sage_attention=false` 自動設 off；`layer_color`/`layer_filter=false` 自動關後期；SeedVR2 任一節點 false 自動關放大；LoRA 不在 loras 清單自動改為「不使用 LoRA」並提示。
 
 ### 4.2 Job 回應形狀（節錄）
 
@@ -212,8 +227,10 @@ Set-Location '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI'
 - 生成：按「生成圖片」→ `POST /images/generate`（自動 `Idempotency-Key`）→ 每 0.9 秒輪詢
   `GET /images/jobs/{id}`（最多 `MAX_POLLS=1200`，錯誤時顯示 ErrorBlock 與「重新輪詢」）。
   完成後結果面板顯示狀態／job id／ComfyUI prompt id／seed／尺寸／模型／SeedVR2／後期，
-  結果圖 grid 每張可「放大／參數」（Lightbox：大圖、下載 PNG、seed／尺寸／steps／cfg／sampler／
-  模型／LoRA／SeedVR2／耗時／prompt、完整參數 JSON）與「下載」。
+  進行中可按「取消生成」（`POST /images/jobs/{id}/cancel`）；結果圖 grid 每張可「放大／參數」
+  （Lightbox：大圖、下載 PNG、seed／尺寸／steps／cfg／sampler／模型／LoRA／SeedVR2／耗時／prompt、
+  完整參數 JSON）與「下載」。Seed 輸入上限 4294967295（2^32−1）；LoRA 不在 ComfyUI 清單時自動停用；
+  節點缺失（SageAttention／SeedVR2／LayerColor/AddGrain）時自動關閉並停用對應控制。
 - 歷史面板：`GET /images/history` 表格（時間／狀態／提示詞／seed／尺寸／模型／LoRA／放大／張數／耗時），
   「載入結果」可重新顯示該次結果。
 - mock 模式（`VITE_API_MODE=mock`）由 `MockTelaApi` 提供同樣的 status／presets／generate／job／history
@@ -232,15 +249,21 @@ npm run typecheck && npm run build && npm run smoke
 npx playwright test e2e/image.spec.ts
 ```
 
-- 後端 `test_image_api_comfyui.py`（6 測試）用 `httpx.MockTransport` 假 ComfyUI：
-  status／object_info 資源解析、unreachable 狀態、presets／workflow builder（正負提示詞、
-  LoRA 開關、SageAttention、SeedVR2、後期鏈）、generate→poll→下載→library_asset 驗證
-  （bytes／sha256／PNG 尺寸／metadata）、history 篩選、冪等鍵／scope／422 驗證、
-  502 node_errors／503 unreachable／504 timeout／history 執行錯誤／輪詢逾時／無輸出／
-  `/view` 失敗、URL loopback／remote 策略。
-- 前端 Playwright `e2e/image.spec.ts`（3 tests）用 `e2e/mock-api.ts` fixtures：頁面載入與
-  表單預設、完整生成流程（LoRA 權重／seed／放大／後期／輪詢／Lightbox／歷史）、自訂寬高 +
-  放大倍率、503 錯誤顯示；`fixture-routes.json` 新增 5 條 `/images/*` route 並納入
+- 後端 `test_image_api_comfyui.py`（10 測試）用 `httpx.MockTransport` 假 ComfyUI：
+  status／object_info 資源解析（含新式 COMBO、`system.os`）、unreachable 狀態、presets／workflow builder
+  （正負提示詞、LoRA 開關、SageAttention、SeedVR2、後期鏈）、generate→poll→下載→library_asset 驗證
+  （bytes／sha256／PNG 尺寸／metadata）、history 篩選與 history 順帶推進 pending job（且 history item 省略
+  `workflow_api`）、冪等鍵／scope／422 驗證（含寬高取整 16、seed 上限 2^32−1）、
+  502 node_errors／503 unreachable／504 timeout／history 執行錯誤／輪詢逾時／無輸出／`/view` 失敗、
+  URL loopback／remote 策略；**PR #114 复核新增**：`test_seed_cap_and_upscale_seed`（隨機 seed＋SeedVR2
+  與防禦性 fold）、`test_generate_submit_runs_outside_db_write_lock`（在 mock `/prompt` submit 期間由另一個
+  連線成功寫 DB，證明未持 `BEGIN IMMEDIATE`）、`test_history_reconciles_pending_jobs`、
+  `test_cancel_job_and_safe_interrupt`（pending→queue delete、别人 running 不 interrupt、自家 running 才
+  interrupt、已完成 409、reader 403）。
+- 前端 Playwright `e2e/image.spec.ts`（5 tests）用 `e2e/mock-api.ts` fixtures：頁面載入與
+  表單預設（含新預設 LoRA）、完整生成流程（LoRA 權重／seed／放大／後期／輪詢／Lightbox／歷史）、
+  自訂寬高 + 放大倍率、503 錯誤顯示、預設 LoRA 不在 `/object_info` 自動停用、`POST /images/jobs/{id}/cancel`
+  取消進行中 job；`fixture-routes.json` 新增 6 條 `/images/*` route 並納入
   `test_frontend_e2e_fixture_contract.py` required families。
 
 ### 6.2 gpu-host 真機驗證（2026-12-23）
@@ -295,15 +318,49 @@ seedvr2_vae_models 1（`ema_vae_fp16.safetensors`）、nodes 全部 true
 - 清理：驗證後已停止本次啟動的 ComfyUI 與隔離後端（8188／18591 無 listener），刪除
   `<tela-root>\temp\comfyui-image\`（含 token／暫存 data root／上傳包）；未停其他 worker 的 `tela.exe`／Strata。
 
+### 6.3 PR #114 复核修复后真机重跑（2026-12-23）
+
+针对 Opus 复核的 P0（随机 seed + SeedVR2）与 P1（默认 LoRA、跨网络持锁、history 卡住、取消）修复后，
+在同机同 ComfyUI 0.48.0 重新起服务（背景 SSH 前景、`127.0.0.1:8188`；隔离后端 18591＋新 temp data root），
+用更新后的预设/代码重跑两张，验证完再次停止 ComfyUI／隔离后端并删除 temp（含 token／data root／上传包）：
+
+**重跑 1（随机 seed + SeedVR2 放大；P0-1 路径）**
+- 请求：`POST /api/v1/images/generate` 只给 `prompt`（preset 默认提示词）＋`upscale: {enabled: true, resolution: 2160}`；
+  **不传 seed**（随机）、不传 LoRA/checkpoint/resolution（走 preset 默认）。响应 202，`seed=2899058955`（≤ 2^32−1）、
+  `lora=krea2\breast_size_v2_krea2_loraholic.safetensors @1.0`、1088×1920、upscale resolution 2160。
+- job：`imggen_267dee3d2f074d4e9816f469cb424ac8`、ComfyUI prompt `fd659c6d-6c51-4412-8e00-a47579416347`；
+  `completed`，`duration_ms=67412.6`（约 67.4s）；`upscale.effective_scale=1.125`。
+- artifact：`img_cf0f3d0fce1341fb884c1cce3a33faec`，PNG **2160×3810、10,652,057 bytes**，
+  sha256 `1acea5b3e9933d139e00ea07eec98859f7c549b10fddcf3fc34b50414e6d3a00`；
+  本地副本 `/home/user/.agent-a/bots/bot/evals/tela-comfyui-image-fix-randomseed-upscale-2160x3810.png`
+  （job JSON 同目录 `tela-comfyui-image-fix-randomseed-upscale-job.json`）。
+- 技术检查：PNG 可解码（sips/ffprobe），非空白（YAVG 67.55／YMIN 13／YMAX 237／SATAVG 13.93）；
+  轮询期间 GPU0 峰值 `83,781 / 85,651 MiB`（包含 Strata／其他 worker tela serve／Krea2+SeedVR2）。
+
+**重跑 2（全默认参数）**
+- 请求：`POST /api/v1/images/generate` 只给必填 `prompt`（preset 默认提示词）；不传任何其他字段。
+  响应 202：`seed=2153506823`（随机，≤ 2^32−1）、`lora=krea2\breast_size_v2_krea2_loraholic.safetensors @1.0`、
+  1088×1920、steps 8、cfg 1.0、euler/simple、batch 1、`upscale.enabled=false`、`postprocess.enabled=false`。
+- job：`imggen_7c559d472442468da7121c0542cca7ef`、ComfyUI prompt `5df17124-8b13-45f5-a7aa-203032d75fe4`；
+  `completed`，`duration_ms=15660.3`（约 15.7s）。
+- artifact：`img_0bb3325e0b2d436eaac9dd152fafeb55`，PNG **1088×1920、2,906,100 bytes**，
+  sha256 `eef95d3483c034d85c0a9cd150147aa6ea6a3f9d960e2a3e0f99b9eb09076e20`；
+  本地副本 `/home/user/.agent-a/bots/bot/evals/tela-comfyui-image-fix-defaults-1088x1920.png`
+  （job JSON `tela-comfyui-image-fix-defaults-job.json`）。
+- 技术检查：PNG 可解码，非空白（YAVG 66.58／YMIN 15／YMAX 239／SATAVG 14.44）；
+  轮询期间 GPU0 峰值 `78,135 / 85,651 MiB`。
+- `GET /images/history?limit=10`：2 笔 completed，history item 不含 `workflow_api`（`False`），
+  seed/尺寸/状态正确；两次生成后停 ComfyUI（8188 listener 无）、停隔离后端（18591 无）、temp 删除。
+
 ## 7. 故障排查
 
 | 症狀 | 原因／處理 |
 | --- | --- |
 | `GET /images/comfyui/status` 回 `available=false`／`comfyui_unavailable` | ComfyUI 未起或不在 8188；先 `Get-NetTCPConnection -LocalPort 8188`，確認只起一個實例並等 `/system_stats` 有回應（首次啟動 3–4 分鐘） |
 | status 可用但 resources 全是空、warnings 有 `object_info failed` | `/object_info` 在大量 custom nodes 下很大（~10 MB、可能 >8s）；調高 `TELA_COMFYUI_STATUS_TIMEOUT`（預設 30s）並確認 ComfyUI 已完成啟動 |
-| `POST /images/generate` 回 502 `comfyui_workflow_error` 且 `node_errors` 指到 LoraLoaderModelOnly | LoRA 檔名不在 ComfyUI loras 目錄（本主機 `KREA2-胸部滑块.safetensors` 未安裝；用 status 清單選已安裝的 `krea2/...` 或停用 LoRA，或把 LoRA 放到 `<comfyui-root>\ComfyUI-Shared\models\loras\` 後重啟 ComfyUI） |
+| `POST /images/generate` 回 502 `comfyui_workflow_error` 且 `node_errors` 指到 LoraLoaderModelOnly | LoRA 檔名不在 ComfyUI loras 目錄（預設已改為主機已裝的 `krea2\breast_size_v2_krea2_loraholic.safetensors`；若手動選到不存在的 LoRA，前端 `/object_info` 會自動改成不使用 LoRA；仍可用 status 清單改選，或把 LoRA 放到 `<comfyui-root>\ComfyUI-Shared\models\loras\` 後重啟 ComfyUI） |
 | KSampler 在 gpu-host 失敗 `[Errno 22] Invalid argument`（tqdm flush / `app/logger.py`） | ComfyUI 用 `Start-Process -RedirectStandardOutput` 把 stdout 重定向到檔案導致 `LogInterceptor` flush 失敗；改用 console／背景 SSH session 前景啟動（見 §3） |
-| job 一直 `running`，最後 `failed` `comfyui_timeout` | 生成超過 `TELA_COMFYUI_POLL_TIMEOUT`（預設 1800s）或 ComfyUI 卡住；看 ComfyUI console／`GET /queue`，必要時調整逾時；Tela 會盡力 `POST /queue {"delete":[prompt_id]}` |
+| job 一直 `running`，最後 `failed` `comfyui_timeout` | 生成超過 `TELA_COMFYUI_POLL_TIMEOUT`（預設 1800s）或 ComfyUI 卡住；看 ComfyUI console／`GET /queue`，必要時調整逾時；Tela 會安全取消自己的 prompt（pending queue delete；只有自家 prompt 是 running[0] 才 interrupt）。若只是沒人輪詢，`GET /images/history` 會順帶推進最多 `TELA_IMAGE_HISTORY_RECONCILE_LIMIT`（預設 3）個未終態 job；也可呼叫 `POST /images/jobs/{id}/cancel` |
 | 504 `comfyui_timeout`（送出時） | `/prompt` 單次請求超過 `TELA_COMFYUI_TIMEOUT`（預設 20s）；ComfyUI 忙於載入模型時可調高 |
 | 503 `comfyui_egress_blocked` | `TELA_COMFYUI_BASE_URL` 非 loopback；本機請用 `http://127.0.0.1:8188`，或明確設 `TELA_COMFYUI_ALLOW_REMOTE=1` |
 | 前端沒有圖片 | 確認 `GET /images/jobs/{id}` 的 `images[].asset_id` 與 `/library/assets/{id}/content` 可讀（Bearer token 需 read scope）；`images: []` 檢查 job `error` |
@@ -313,10 +370,12 @@ seedvr2_vae_models 1（`ema_vae_fp16.safetensors`）、nodes 全部 true
 ## 8. 限制與未做
 
 - 真機頁面未部署到 `<tela-root>\app`（本次只驗後端 API + 真 ComfyUI，前端以本機 build／smoke／Playwright E2E 驗證）。
-- 預設 preset LoRA `KREA2-胸部滑块.safetensors` 在 gpu-host 的 loras 目錄不存在；真機驗證改用已安裝的
-  `krea2/breast_size_v2_krea2_loraholic.safetensors`（見真機結果）；把原 LoRA 放到 shared loras 後即可用原名。
+- 原工作流 LoRA `KREA2-胸部滑块.safetensors` 在 gpu-host 的 loras 目錄不存在；PR #114 复核後預設 preset LoRA
+  已改為主機已有的 `krea2\breast_size_v2_krea2_loraholic.safetensors`（前端在清單不含所選 LoRA 時自動改為不使用
+  LoRA）；若日後把原 LoRA 放到 shared loras，可改選原名或改 preset `defaults.lora_name`。
 - UI 工作流的 `Note` 節點（提示詞說明）未帶入 API workflow（僅作說明）；`Image Comparer (rgthree)`、
   `Fast Groups Bypasser (rgthree)`、`PreviewImage` 是 UI 輔助節點，不在 API workflow。
 - 目前一次只提交單一 workflow；SeedVR2 目標解析度語意沿用原節點 `resolution`；`scale` 換算成
   `round(max(width,height)*scale)`，若同時給 `scale` 與 `resolution` 以 `scale` 為準。
-- 沒有 job 取消 API（輪詢逾時會盡力取消 ComfyUI prompt）；沒有把 image job 掛到 episode／series。
+- 有 `POST /images/jobs/{id}/cancel`（安全只操作自己的 prompt；見 §4.1.1）；沒有把 image job 掛到 episode／series。
+- 真機真機重跑未測 batch>1 與空 negative（ConditioningZeroOut）路徑（單元測試已覆蓋 ConditioningZeroOut 分支）；未部署真機頁面。

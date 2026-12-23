@@ -67,6 +67,7 @@ def test_frontend_e2e_fixture_routes_exist_in_backend_openapi(tmp_path):
         ("GET", "/api/v1/images/presets"),
         ("POST", "/api/v1/images/generate"),
         ("GET", "/api/v1/images/jobs/{job_id}"),
+        ("POST", "/api/v1/images/jobs/{job_id}/cancel"),
         ("GET", "/api/v1/images/history"),
         # Webhook 訂閱管理
         ("GET", "/api/v1/webhooks"),
