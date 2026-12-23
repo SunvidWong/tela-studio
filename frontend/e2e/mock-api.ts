@@ -887,6 +887,262 @@ function libraryAsset(id: string, over: Json = {}): Json {
   };
 }
 
+
+function faceSwapStatusFixture(): Json {
+  const nodeKeys = [
+    'vhs_load_video', 'vhs_video_combine', 'h3_face_track_crop', 'h3_face_stitch', 'h3_inject_video_latent',
+    'minimax_h3_reference_to_video', 'load_image', 'image_from_batch', 'vae_loader', 'clip_loader',
+    'unet_loader', 'lora_loader', 'basic_guider', 'basic_scheduler', 'sampler_select', 'random_noise',
+    'sampler_custom_advanced', 'vae_decode', 'preview_any',
+  ];
+  const nodes: Json = {};
+  for (const key of nodeKeys) nodes[key] = true;
+  const defaults: Json = {
+    unet: { name: 'H3\\minimax_h3_ref2va_pruned_int8_convrot.safetensors', available: true },
+    lora: { name: 'H3\\minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors', available: true },
+    clip: { name: 'qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors', available: true },
+    video_vae: { name: 'minimax_h3_video_vae_fp16.safetensors', available: true },
+    audio_vae: { name: 'minimax_h3_audio_vae_fp32.safetensors', available: true },
+    detector: { name: 'face_yolov8m.pt', available: true },
+  };
+  return {
+    available: true,
+    ok: true,
+    base_url: 'http://127.0.0.1:8188',
+    checked_at: T,
+    latency_ms: 18.4,
+    server: { comfyui_version: '0.48.0', python_version: '3.13.12', device_count: 1 },
+    system: { os: 'nt', comfyui_version: '0.48.0', python_version: '3.13.12', ram_free: 64 * 1024 ** 3, devices: [{ name: 'RTX 6000D', vram_total: 85651 }] },
+    resources: {
+      nodes,
+      optional_nodes: { h3_per_frame_denoise: false, director: true, swap_studio_analyze_people: true, swap_studio_composite_person: true },
+      models: {
+        unets: [defaults.unet.name],
+        loras: [defaults.lora.name],
+        clips: [defaults.clip.name],
+        vaes: [defaults.video_vae.name, defaults.audio_vae.name],
+        detectors: ['face_yolov8m.pt'],
+        defaults,
+        missing_defaults: [],
+      },
+      missing_nodes: [],
+    },
+    modes: {
+      refine: { available: true, reasons: [] },
+      swap: { available: true, reasons: [] },
+      replace: { available: false, reserved: true, reason: '換人（person_replace）預留接口：本版回 501 mode_not_implemented' },
+    },
+    prerequisites: {
+      ffmpeg: { available: true, path: 'ffmpeg' },
+      ffprobe: { available: true, path: 'ffprobe' },
+      helper_python: { configured: true, path: 'python', exists: true, env: 'TELA_FACE_SWAP_PYTHON' },
+      face_qa_script: { available: true, path: 'worker/qa_video.py' },
+    },
+    defaults: {
+      denoise: { refine: 0.18, swap: 0.4 },
+      steps: 8,
+      canvas: 512,
+      crop_factor: 2.5,
+      feather: 24,
+      mask_dilation: 24,
+      models: {
+        unet: defaults.unet.name,
+        lora: defaults.lora.name,
+        clip_name: defaults.clip.name,
+        video_vae: defaults.video_vae.name,
+        audio_vae: defaults.audio_vae.name,
+        detector: defaults.detector.name,
+      },
+      modes: ['refine', 'swap', 'replace'],
+    },
+    warnings: [],
+    error: null,
+  };
+}
+
+function faceSwapBounds(job: Json): number[] {
+  const cuts = Array.isArray(job.cuts) ? (job.cuts as number[]).filter((n) => n > 0).sort((a, b) => a - b) : [];
+  if (cuts.length > 0) return [0, ...cuts, 105];
+  const auto = (job.params as Json | undefined)?.auto_shot_split !== false;
+  return auto ? [0, 64, 105] : [0, 105];
+}
+
+function faceSwapShots(job: Json, statusOf: (index: number) => string): Json[] {
+  const bounds = faceSwapBounds(job);
+  const refSource = job.reference_source ?? (job.mode === 'refine' ? 'self' : 'uploaded');
+  const params = (job.params ?? {}) as Json;
+  const denoise = Number(params.denoise ?? (job.mode === 'swap' ? 0.4 : 0.18));
+  const shots: Json[] = [];
+  for (let i = 0; i < bounds.length - 1; i += 1) {
+    const status = statusOf(i);
+    const done = status === 'completed';
+    shots.push({
+      index: i,
+      name: `shot_${String(i + 1).padStart(2, '0')}`,
+      start_frame: bounds[i],
+      end_frame: bounds[i + 1],
+      frame_count: bounds[i + 1] - bounds[i],
+      status,
+      face_count: done ? 1 : null,
+      faces_found_frames: done ? bounds[i + 1] - bounds[i] : null,
+      lost_frames: done ? 0 : null,
+      redrawn: done ? true : null,
+      duration_ms: done ? 61200 + i * 4100 : null,
+      ref_source: refSource,
+      comfy_prompt_id: done ? `e2e-face-pid-${job.id}-${i + 1}` : null,
+      output_filename: done ? `shot_${String(i + 1).padStart(2, '0')}_00001_.mp4` : null,
+      params: {
+        denoise,
+        steps: Number(params.steps ?? 8),
+        seed: Number(params.seed ?? 42) + i,
+        canvas: Number(params.canvas ?? 512),
+        crop_factor: Number(params.crop_factor ?? 2.5),
+        face_select: String(params.face_select ?? 'largest_face'),
+        face_select_index: Number(params.face_select_index ?? 0),
+        ref_source: refSource,
+      },
+      report: done ? 'faces: max 1 in one frame\nframes=64  face=64 (100%)  body-fallback=0  interpolated=0\n' : null,
+      report_parsed: done ? { faces_max: 1, found_frames: bounds[i + 1] - bounds[i] } : null,
+      error: null,
+    });
+  }
+  return shots;
+}
+
+function completeFaceSwapJobFixture(job: Json, libraryAssets: Json[]): void {
+  const shots = faceSwapShots(job, () => 'completed');
+  const videoId = `vid_e2e_${job.id}`;
+  const filename = `face_swap_${job.id}_${job.mode}.mp4`;
+  const output = {
+    asset_id: videoId,
+    artifact_id: videoId,
+    filename,
+    content_url: `/api/v1/library/assets/${videoId}/content`,
+    thumb_url: `/api/v1/library/assets/${videoId}/thumb`,
+    content_type: 'video/mp4',
+    size_bytes: 1330000,
+    sha256: 'd'.repeat(64),
+    width: 1376,
+    height: 768,
+    fps: 24,
+    frame_count: 105,
+    duration_ms: 4375,
+    has_audio: true,
+    path: `library/videos/face_swap/${videoId}.mp4`,
+  };
+  if (!libraryAssets.some((item) => item.id === videoId)) {
+    libraryAssets.unshift(libraryAsset(videoId, {
+      kind: 'video',
+      filename,
+      content_type: 'video/mp4',
+      size_bytes: 1330000,
+      sha256: 'd'.repeat(64),
+      path: `library/videos/face_swap/${videoId}.mp4`,
+      source: 'face_swap',
+      episode_id: null,
+      series_id: null,
+      tags: ['face_swap', job.mode],
+      metadata: { synthetic_face: true, job_id: job.id, mode: job.mode, params: job.params },
+      created_at: T,
+      updated_at: T,
+    }));
+  }
+  const comparisons = [0, 52, 104].map((frame) => {
+    const ids: Record<string, string> = {
+      source: `cmp_e2e_${job.id}_${frame}_source`,
+      output: `cmp_e2e_${job.id}_${frame}_output`,
+      pair: `cmp_e2e_${job.id}_${frame}_pair`,
+    };
+    for (const role of ['source', 'output', 'pair']) {
+      const assetId = ids[role];
+      if (!libraryAssets.some((item) => item.id === assetId)) {
+        libraryAssets.unshift(libraryAsset(assetId, {
+          kind: 'image',
+          filename: `face_swap_${job.id}_f${String(frame).padStart(4, '0')}_${role}.png`,
+          content_type: 'image/png',
+          size_bytes: 20480,
+          sha256: 'e'.repeat(64),
+          path: `library/images/face_swap/${assetId}.png`,
+          source: 'face_swap_compare',
+          episode_id: null,
+          series_id: null,
+          tags: ['face_swap', 'compare', role],
+          metadata: { job_id: job.id, role, frame },
+          created_at: T,
+          updated_at: T,
+        }));
+      }
+    }
+    return {
+      frame,
+      t: Math.round((frame / 24) * 1000) / 1000,
+      source_asset_id: ids.source,
+      source_content_url: `/api/v1/library/assets/${ids.source}/content`,
+      source_filename: `face_swap_${job.id}_f${String(frame).padStart(4, '0')}_source.png`,
+      output_asset_id: ids.output,
+      output_content_url: `/api/v1/library/assets/${ids.output}/content`,
+      output_filename: `face_swap_${job.id}_f${String(frame).padStart(4, '0')}_output.png`,
+      pair_asset_id: ids.pair,
+      pair_content_url: `/api/v1/library/assets/${ids.pair}/content`,
+      pair_filename: `face_swap_${job.id}_f${String(frame).padStart(4, '0')}_pair.png`,
+    };
+  });
+  job.status = 'completed';
+  job.shots = shots;
+  job.output = output;
+  job.comparisons = comparisons;
+  job.artifacts = [
+    { role: 'output_video', asset_id: videoId, content_url: output.content_url, filename },
+    ...comparisons.flatMap((entry) => [
+      { role: 'compare_source', frame: entry.frame, asset_id: entry.source_asset_id, content_url: entry.source_content_url },
+      { role: 'compare_output', frame: entry.frame, asset_id: entry.output_asset_id, content_url: entry.output_content_url },
+      { role: 'compare_pair', frame: entry.frame, asset_id: entry.pair_asset_id, content_url: entry.pair_content_url },
+    ]),
+  ];
+  job.qa = {
+    status: 'ok',
+    verdict: 'pass',
+    checks: {
+      resolution_match: true,
+      fps_match: true,
+      frame_count_match: true,
+      frame_count_delta: 0,
+      audio_preserved: true,
+      inside_changed: true,
+      outside_diff_ok: true,
+      faces_detected_in_output: true,
+    },
+    metrics: {
+      source: { width: 1376, height: 768, fps: 24, frame_count: 105, has_audio: true },
+      output: { width: 1376, height: 768, fps: 24, frame_count: 105, has_audio: true },
+      face: {
+        faces_in_output: [{ frame: 0, faces: 1, box: [10, 10, 60, 60] }],
+        abs_diff_inside_facebox: 12.5,
+        abs_diff_outside_facebox: 1.2,
+        mean_abs_diff_per_frame_avg: 3.1,
+      },
+      psnr_samples: [{ frame: 0, t: 0, psnr: 41.2 }],
+      outside_diff_limit: 8,
+      identity_similarity: { available: false, reason: 'e2e fixture' },
+    },
+    face_check: { available: true, reason: null },
+    warnings: [],
+  };
+  job.progress = {
+    stage: 'completed',
+    percent: 100,
+    shot_index: shots.length,
+    shot_total: shots.length,
+    current_shot: null,
+    message: '完成',
+    updated_at: T,
+  };
+  job.duration_ms = 104000;
+  job.finished_at = T;
+  job.updated_at = T;
+  job.error = null;
+}
+
 function comfyImagePreset(): Json {
   return {
     id: 'krea2-white-marble-t2i',
@@ -1981,6 +2237,9 @@ export class MockTelaApi {
   holdImageJobs = false;
   comfyLorasOverride: string[] | null = null;
   private imageJobCounter = 0;
+  faceSwapJobs: Json[] = [];
+  holdFaceSwapJobs = false;
+  private faceSwapJobCounter = 0;
 
   opsRuns: Json[] = [];
   private opsRunCounter = 0;
@@ -3020,6 +3279,139 @@ export class MockTelaApi {
               : {}),
             event: 'delivery.artifact.deleted',
           });
+        }
+        return null;
+      }
+      case 'face-swap': {
+        if (seg[1] === 'status' && method === 'GET') {
+          return json(faceSwapStatusFixture());
+        }
+        if (seg[1] === 'history' && method === 'GET') {
+          let rows = [...this.faceSwapJobs];
+          if (query.status) rows = rows.filter((item) => item.status === query.status);
+          const limit = Math.max(1, Math.min(100, Number(query.limit ?? 20) || 20));
+          rows = rows.slice(0, limit);
+          return json({ count: rows.length, jobs: rows });
+        }
+        if (seg[1] === 'jobs' && seg.length === 2 && method === 'POST') {
+          const sourceVideo = String(body?.source_video ?? '').trim();
+          const mode = String(body?.mode ?? 'refine');
+          if (!sourceVideo) {
+            return apiError(422, 'invalid_input', 'source_video 必填', { fields: ['source_video'] });
+          }
+          if (mode === 'replace') {
+            return apiError(501, 'mode_not_implemented', '換人（person_replace）為預留接口，本版請用修臉或換臉', {
+              available_modes: ['refine', 'swap'],
+            });
+          }
+          if (mode === 'swap' && !body?.reference_image) {
+            return apiError(422, 'invalid_input', '換臉需要參考臉圖', { fields: ['reference_image'] });
+          }
+          const source = this.libraryAssets.find((item) => item.id === sourceVideo);
+          this.faceSwapJobCounter += 1;
+          const id = `fswap_e2e_${this.faceSwapJobCounter}`;
+          const cuts = Array.isArray(body?.cuts)
+            ? (body.cuts as unknown[]).map(Number).filter((n) => Number.isFinite(n) && n > 0).sort((a, b) => a - b)
+            : [];
+          const denoise = body?.denoise == null ? (mode === 'swap' ? 0.4 : 0.18) : Number(body.denoise);
+          const job: Json = {
+            id,
+            kind: 'face_swap',
+            status: 'queued',
+            mode,
+            source_asset_id: sourceVideo,
+            source_filename: source?.filename ?? 'source.mp4',
+            reference_asset_id: body?.reference_image ?? null,
+            reference_source: body?.reference_image ? 'uploaded' : mode === 'refine' ? 'self' : null,
+            cuts,
+            cuts_method: cuts.length > 0 ? 'manual' : body?.auto_shot_split === false ? 'single_shot' : 'pyscenedetect',
+            params: {
+              mode,
+              denoise,
+              steps: Number(body?.steps ?? 8),
+              seed: Number(body?.seed ?? 42),
+              canvas: Number(body?.canvas ?? 512),
+              crop_factor: Number(body?.crop_factor ?? 2.5),
+              feather: Number(body?.feather ?? 24),
+              mask_dilation: Number(body?.mask_dilation ?? 24),
+              face_select: body?.face_select ?? 'largest_face',
+              face_select_index: Number(body?.face_select_index ?? 0),
+              shot_options: body?.shot_options ?? [],
+              consent_confirmed: Boolean(body?.consent_confirmed),
+              auto_shot_split: body?.auto_shot_split !== false,
+              cuts: cuts.length > 0 ? cuts : null,
+            },
+            request: body ?? {},
+            video: { width: 1376, height: 768, fps: 24, frame_count: 105, duration_ms: 4375, has_audio: true },
+            shots: [],
+            progress: { stage: 'queued', percent: 0, shot_index: 0, shot_total: 0, current_shot: null, message: '排隊中', updated_at: T },
+            output: null,
+            comparisons: [],
+            artifacts: [],
+            qa: null,
+            result: {},
+            comfy_prompt_id: `e2e-face-pid-${this.faceSwapJobCounter}`,
+            cancel_requested: false,
+            created_by: 'e2e',
+            created_at: T,
+            updated_at: T,
+            started_at: null,
+            finished_at: null,
+            duration_ms: null,
+            error: null,
+          };
+          this.faceSwapJobs.unshift(job);
+          return json(job, 202);
+        }
+        if (seg[1] === 'jobs' && seg[2] && seg[3] === 'cancel' && method === 'POST') {
+          const job = this.faceSwapJobs.find((item) => item.id === seg[2]);
+          if (!job) return apiError(404, 'not_found', `找不到換臉任務 ${seg[2]}`);
+          if (job.status === 'cancelled') return json(job);
+          if (job.status === 'completed' || job.status === 'failed') {
+            return apiError(409, 'job_not_cancellable', `換臉任務已結束（${job.status}）`, {
+              job_id: job.id,
+              status: job.status,
+            });
+          }
+          job.status = 'cancelled';
+          job.cancel_requested = true;
+          job.error = {
+            code: 'cancelled',
+            message: 'Cancelled by user',
+            details: { method: 'interrupt', prompt_id: job.comfy_prompt_id, cancelled_by: 'e2e' },
+          };
+          job.finished_at = T;
+          job.updated_at = T;
+          job.duration_ms = 100;
+          return json(job);
+        }
+        if (seg[1] === 'jobs' && seg[2] && method === 'GET') {
+          const job = this.faceSwapJobs.find((item) => item.id === seg[2]);
+          if (!job) return apiError(404, 'not_found', `找不到換臉任務 ${seg[2]}`);
+          if (job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled') {
+            if (this.holdFaceSwapJobs) {
+              const bounds = faceSwapBounds(job);
+              const total = bounds.length - 1;
+              job.status = 'rendering';
+              job.started_at = T;
+              job.shots = faceSwapShots(job, (index) => (index === 0 ? 'running' : 'pending'));
+              job.progress = {
+                stage: 'rendering',
+                percent: Math.round((30 + 60 / Math.max(total, 1)) * 10) / 10,
+                shot_index: 1,
+                shot_total: total,
+                current_shot: 'shot_01',
+                current_shot_index: 0,
+                current_shot_range: `${bounds[0]}-${bounds[1]}`,
+                current_shot_frames: bounds[1] - bounds[0],
+                message: 'shot_01 渲染中（ComfyUI prompt e2e）',
+                updated_at: T,
+              };
+              return json(job);
+            }
+            completeFaceSwapJobFixture(job, this.libraryAssets);
+          }
+          return json(job);
         }
         return null;
       }

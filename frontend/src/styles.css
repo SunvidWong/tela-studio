@@ -3734,3 +3734,103 @@ tr.row-active td {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ── 影片換臉 / 換人（本地 ComfyUI H3 FaceRefine） ─────────────── */
+
+.face-swap-video {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  border-radius: 10px;
+  background: #05080d;
+  border: 1px solid var(--border);
+}
+
+.face-swap-output .kv-grid {
+  margin-top: 8px;
+}
+
+.face-swap-qa {
+  margin-top: 10px;
+}
+
+.face-swap-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.face-compare-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.face-compare-viewer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.face-compare-stage {
+  position: relative;
+  width: 100%;
+  min-height: 220px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #05080d;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.face-compare-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 420px;
+  object-fit: contain;
+}
+
+.face-compare-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.face-compare-tag {
+  position: absolute;
+  top: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(4, 8, 14, 0.72);
+  color: #e5e7eb;
+  border: 1px solid var(--border);
+}
+
+.face-compare-tag-left {
+  left: 8px;
+}
+
+.face-compare-tag-right {
+  right: 8px;
+}
+
+.face-compare-slider-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.face-compare-slider-label input[type='range'] {
+  width: 100%;
+}

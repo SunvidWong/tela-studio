@@ -69,6 +69,12 @@ def test_frontend_e2e_fixture_routes_exist_in_backend_openapi(tmp_path):
         ("GET", "/api/v1/images/jobs/{job_id}"),
         ("POST", "/api/v1/images/jobs/{job_id}/cancel"),
         ("GET", "/api/v1/images/history"),
+        # 影片換臉 / 換人（本地 ComfyUI H3 FaceRefine）
+        ("GET", "/api/v1/face-swap/status"),
+        ("POST", "/api/v1/face-swap/jobs"),
+        ("GET", "/api/v1/face-swap/jobs/{job_id}"),
+        ("POST", "/api/v1/face-swap/jobs/{job_id}/cancel"),
+        ("GET", "/api/v1/face-swap/history"),
         # Webhook 訂閱管理
         ("GET", "/api/v1/webhooks"),
         ("POST", "/api/v1/webhooks"),

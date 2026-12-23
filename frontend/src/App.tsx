@@ -4,6 +4,7 @@ import { isRouteId, type RouteId } from './lib/nav';
 import { AgentApiPage } from './pages/AgentApiPage';
 import { AssetsPage } from './pages/AssetsPage';
 import { EpisodeDetailPage } from './pages/EpisodeDetailPage';
+import { FaceSwapPage } from './pages/FaceSwapPage';
 import { ImagePage } from './pages/ImagePage';
 import { JobsPage } from './pages/JobsPage';
 import { ModelsRoutesPage } from './pages/ModelsRoutesPage';
@@ -98,6 +99,9 @@ export default function App() {
       break;
     case 'image':
       page = <ImagePage onNavigate={navigate} />;
+      break;
+    case 'face-swap':
+      page = <FaceSwapPage onNavigate={navigate} />;
       break;
     case 'assets':
       page = <AssetsPage onNavigate={navigate} />;
