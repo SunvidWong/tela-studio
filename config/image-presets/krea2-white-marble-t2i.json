@@ -1,0 +1,128 @@
+{
+  "id": "krea2-white-marble-t2i",
+  "name": "Krea2 白玉 AIO 文生图",
+  "description": "Krea2-turbo-White_Marble-AIO V1 文生图：KSampler 8 steps / cfg 1 / euler / simple，可选 LoRA、SeedVR2 放大与 LayerColor/LayerFilter 后期。",
+  "workflow": "krea2-white-marble-t2i",
+  "source_workflow": "krea2🌸白玉AIO🌸文生图.json",
+  "defaults": {
+    "checkpoint": "Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors",
+    "lora_name": "krea2\\breast_size_v2_krea2_loraholic.safetensors",
+    "lora_weight": 1.0,
+    "positive_prompt": "一位亚洲女性，雨夜修表铺门口，暖黄灯光，电影感人像，高清细节",
+    "negative_prompt": "",
+    "resolution": "portrait_9_16",
+    "width": 1088,
+    "height": 1920,
+    "steps": 8,
+    "cfg": 1.0,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "denoise": 1.0,
+    "batch_size": 1,
+    "sage_attention": "auto",
+    "filename_prefix": "Tela/krea2-white-marble",
+    "upscale": {
+      "enabled": false,
+      "resolution": 2160,
+      "scale": null,
+      "max_resolution": 6000,
+      "dit_model": "seedvr2_ema_3b_fp8_e4m3fn.safetensors",
+      "vae_model": "ema_vae_fp16.safetensors",
+      "device": "cuda:0",
+      "blocks_to_swap": 32,
+      "swap_io_components": true,
+      "offload_device": "cpu",
+      "attention_mode": "sdpa",
+      "color_correction": "lab",
+      "pre_scale_megapixels": 1.0,
+      "pre_scale_method": "lanczos"
+    },
+    "postprocess": {
+      "enabled": false,
+      "brightness": 1.1,
+      "contrast": 0.95,
+      "saturation": 1.0,
+      "grain_power": 0.2,
+      "grain_scale": 0.2,
+      "grain_sat": 0.0
+    }
+  },
+  "resolutions": [
+    {
+      "id": "portrait_9_16",
+      "label": "1088×1920 (9:16) 竖屏",
+      "width": 1088,
+      "height": 1920
+    },
+    {
+      "id": "landscape_16_9",
+      "label": "1376×768 (16:9) 横屏",
+      "width": 1376,
+      "height": 768
+    },
+    {
+      "id": "portrait_2_3",
+      "label": "1024×1536 (2:3) 竖屏",
+      "width": 1024,
+      "height": 1536
+    },
+    {
+      "id": "landscape_3_2",
+      "label": "1536×1024 (3:2) 横屏",
+      "width": 1536,
+      "height": 1024
+    },
+    {
+      "id": "square_1_1",
+      "label": "1024×1024 (1:1) 方形",
+      "width": 1024,
+      "height": 1024
+    },
+    {
+      "id": "portrait_720_1280",
+      "label": "720×1280 (9:16) 竖屏",
+      "width": 720,
+      "height": 1280
+    },
+    {
+      "id": "landscape_1280_720",
+      "label": "1280×720 (16:9) 横屏",
+      "width": 1280,
+      "height": 720
+    },
+    {
+      "id": "portrait_832_1216",
+      "label": "832×1216 (13:19) 竖屏",
+      "width": 832,
+      "height": 1216
+    },
+    {
+      "id": "landscape_1216_832",
+      "label": "1216×832 (19:13) 横屏",
+      "width": 1216,
+      "height": 832
+    }
+  ],
+  "upscale_resolutions": [
+    1080,
+    1440,
+    2160,
+    2880,
+    3240,
+    4320
+  ],
+  "checkpoint_hints": [
+    "Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors",
+    "Krea2-turbo-White_Marble-AIO_V1_BF16.safetensors",
+    "qwen-image-2.1",
+    "flux"
+  ],
+  "notes": [
+    "原始 UI 工作流：CheckpointLoaderSimple → LoraLoaderModelOnly → PathchSageAttentionKJ → KSampler → VAEDecode →（SeedVR2 放大）→（LayerColor / LayerFilter 后期）→ SaveImage。",
+    "TTResolutionSelector 与 Seed (rgthree) 在 API 工作流中直接展开为 EmptyLatentImage 宽高与 KSampler seed，免去额外自定义节点依赖。",
+    "负面提示词为空时沿用原工作流 ConditioningZeroOut；填写负面提示词时改为 CLIPTextEncode 负向节点。",
+    "SeedVR2 模型来自 shared models SEEDVR2（seedvr2_ema_3b_fp8_e4m3fn.safetensors / ema_vae_fp16.safetensors）。",
+    "默认 LoRA 为 gpu-host 已安装的 krea2\\breast_size_v2_krea2_loraholic.safetensors（Windows 分隔符）；若主机装有原工作流的 KREA2-胸部滑块.safetensors，可改选或修改 defaults.lora_name。",
+    "SeedVR2VideoUpscaler seed 上限 2**32-1；全流程 seed 范围统一为 0..2**32-1。"
+  ]
+}

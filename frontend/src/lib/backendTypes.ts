@@ -3385,3 +3385,252 @@ export interface RenderDeleteResultOut {
   override_alias?: string;
   event: string;
 }
+
+/* ── 生圖（本地 ComfyUI：Krea2 白玉 AIO 文生圖） ─────────────── */
+
+export interface ComfyUINodeAvailability {
+  layer_color?: boolean;
+  layer_filter?: boolean;
+  seedvr2_dit?: boolean;
+  seedvr2_vae?: boolean;
+  seedvr2_upscaler?: boolean;
+  sage_attention?: boolean;
+  tt_resolution?: boolean;
+  rgthree_seed?: boolean;
+  [key: string]: boolean | undefined;
+}
+
+export interface ComfyUIResourcesOut {
+  checkpoints: string[];
+  loras: string[];
+  samplers: string[];
+  schedulers: string[];
+  upscale_models: string[];
+  seedvr2_dit_models: string[];
+  seedvr2_vae_models: string[];
+  nodes: ComfyUINodeAvailability;
+}
+
+export interface ComfyUIErrorInfoOut {
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+export interface ComfyUIStatusOut {
+  available: boolean;
+  ok: boolean;
+  base_url: string;
+  checked_at: string;
+  latency_ms: number | null;
+  server: {
+    comfyui_version?: string | null;
+    python_version?: string | null;
+    device_count?: number | null;
+  } | null;
+  system: {
+    os?: string | null;
+    comfyui_version?: string | null;
+    python_version?: string | null;
+    ram_free?: number | null;
+    devices?: Array<Record<string, unknown>>;
+  } | null;
+  resources: ComfyUIResourcesOut;
+  warnings: Array<{ code?: string; message: string }>;
+  error: ComfyUIErrorInfoOut | null;
+}
+
+export interface ImageResolutionPresetOut {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+}
+
+export interface ImageUpscaleDefaultsOut {
+  enabled?: boolean;
+  resolution?: number | null;
+  scale?: number | null;
+  max_resolution?: number | null;
+  dit_model?: string | null;
+  vae_model?: string | null;
+  device?: string | null;
+  blocks_to_swap?: number | null;
+  swap_io_components?: boolean | null;
+  offload_device?: string | null;
+  attention_mode?: string | null;
+  color_correction?: string | null;
+  pre_scale_megapixels?: number | null;
+  pre_scale_method?: string | null;
+  effective_scale?: number | null;
+  [key: string]: unknown;
+}
+
+export interface ImagePostprocessDefaultsOut {
+  enabled?: boolean;
+  brightness?: number | null;
+  contrast?: number | null;
+  saturation?: number | null;
+  grain_power?: number | null;
+  grain_scale?: number | null;
+  grain_sat?: number | null;
+  [key: string]: unknown;
+}
+
+export interface ImagePresetDefaultsOut {
+  checkpoint?: string;
+  lora_name?: string | null;
+  lora_weight?: number | null;
+  positive_prompt?: string;
+  negative_prompt?: string | null;
+  resolution?: string;
+  width?: number;
+  height?: number;
+  steps?: number;
+  cfg?: number;
+  sampler?: string;
+  scheduler?: string;
+  denoise?: number;
+  batch_size?: number;
+  sage_attention?: string | null;
+  filename_prefix?: string | null;
+  upscale?: ImageUpscaleDefaultsOut;
+  postprocess?: ImagePostprocessDefaultsOut;
+  [key: string]: unknown;
+}
+
+export interface ImagePresetOut {
+  id: string;
+  name: string;
+  description?: string | null;
+  workflow?: string | null;
+  source_workflow?: string | null;
+  defaults: ImagePresetDefaultsOut;
+  resolutions: ImageResolutionPresetOut[];
+  upscale_resolutions?: number[];
+  checkpoint_hints?: string[];
+  notes?: string[];
+}
+
+export interface ImagePresetsOut {
+  count: number;
+  presets: ImagePresetOut[];
+}
+
+export interface ImageUpscaleOptionsIn {
+  enabled?: boolean;
+  resolution?: number | null;
+  scale?: number | null;
+  max_resolution?: number | null;
+  dit_model?: string | null;
+  vae_model?: string | null;
+  device?: string | null;
+  blocks_to_swap?: number | null;
+  swap_io_components?: boolean | null;
+  offload_device?: string | null;
+  attention_mode?: string | null;
+  color_correction?: string | null;
+  pre_scale_megapixels?: number | null;
+  pre_scale_method?: string | null;
+}
+
+export interface ImagePostprocessOptionsIn {
+  enabled?: boolean;
+  brightness?: number | null;
+  contrast?: number | null;
+  saturation?: number | null;
+  grain_power?: number | null;
+  grain_scale?: number | null;
+  grain_sat?: number | null;
+}
+
+export interface ImageGenerateBody {
+  preset?: string;
+  checkpoint?: string | null;
+  lora_name?: string | null;
+  lora_weight?: number | null;
+  prompt: string;
+  negative_prompt?: string | null;
+  resolution?: string | null;
+  width?: number | null;
+  height?: number | null;
+  steps?: number | null;
+  cfg?: number | null;
+  sampler?: string | null;
+  scheduler?: string | null;
+  seed?: number | null;
+  batch_size?: number | null;
+  denoise?: number | null;
+  upscale?: ImageUpscaleOptionsIn | null;
+  postprocess?: ImagePostprocessOptionsIn | null;
+  sage_attention?: string | null;
+  filename_prefix?: string | null;
+}
+
+export interface ImageArtifactOut {
+  index: number;
+  filename: string;
+  comfy_filename?: string | null;
+  subfolder?: string | null;
+  type?: string | null;
+  node_id?: string | null;
+  asset_id: string;
+  artifact_id?: string;
+  content_url: string;
+  thumb_url?: string | null;
+  content_type: string;
+  size_bytes: number;
+  sha256: string;
+  width: number;
+  height: number;
+  path?: string;
+}
+
+export interface ImageJobOut {
+  id: string;
+  kind?: string;
+  status: 'queued' | 'submitted' | 'running' | 'completed' | 'failed' | 'cancelled' | string;
+  preset: string;
+  workflow: string | null;
+  comfy_prompt_id: string | null;
+  model: string | null;
+  checkpoint: string | null;
+  lora: { name: string; weight: number } | null;
+  lora_name: string | null;
+  lora_weight: number | null;
+  prompt: string;
+  positive_prompt?: string;
+  negative_prompt: string | null;
+  width: number;
+  height: number;
+  steps: number;
+  cfg: number;
+  sampler: string;
+  scheduler: string;
+  seed: number;
+  batch_size: number;
+  resolution?: string | null;
+  upscale: Record<string, unknown>;
+  postprocess: Record<string, unknown>;
+  params?: Record<string, unknown>;
+  request?: Record<string, unknown>;
+  workflow_api?: Record<string, unknown>;
+  workflow_node_count?: number;
+  images: ImageArtifactOut[];
+  image_urls: string[];
+  duration_ms: number | null;
+  submit_ms?: number | null;
+  elapsed_ms?: number;
+  created_by?: string | null;
+  created_at: string;
+  started_at?: string | null;
+  updated_at?: string | null;
+  finished_at?: string | null;
+  error: ComfyUIErrorInfoOut | null;
+  result?: Record<string, unknown>;
+}
+
+export interface ImageHistoryOut {
+  count: number;
+  jobs: ImageJobOut[];
+}

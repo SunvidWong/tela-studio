@@ -18,6 +18,7 @@ from .core.guards import build_env
 from .core.logging_config import configure_file_logging
 from .delivery import include_delivery_router
 from .generation import GenerationRuntime, generation_router
+from .image_api import include_image_router
 from .library import include_library_router
 from .library import ops as library_ops
 from .pipeline.router import router as pipeline_router
@@ -263,6 +264,7 @@ def create_app(settings: Settings | None = None):
     # (include_delivery_router only adds the delivery audit route when free).
     include_delivery_router(app)
     include_audio_router(app)
+    include_image_router(app)
     include_training_router(app)
     include_library_router(app)
     include_admin_router(app)

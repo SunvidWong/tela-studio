@@ -11,6 +11,7 @@ export type RouteId =
   | 'timeline'
   | 'music'
   | 'voice'
+  | 'image'
   | 'assets'
   | 'models'
   | 'agent-api'
@@ -40,6 +41,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'timeline', index: 8, label: '剪輯時間線', icon: '▬', group: '生成與審核', hint: '片段列、tracks lanes、trim／淡化／接點試播／ducking' },
   { id: 'music', index: 9, label: '音樂與音效', icon: '♪', group: '音樂與聲音', priority: 'P0-上線', hint: '配樂／音效生成表單、候選試聽、音樂庫授權狀態' },
   { id: 'voice', index: 10, label: '配音與聲音', icon: '◍', group: '音樂與聲音', priority: 'P0-上線', hint: '角色聲音卡同意狀態、逐句時間窗、±8% time-stretch' },
+  { id: 'image', index: 16, label: '生圖', icon: '▣', group: '生成與審核', hint: '本地 ComfyUI：Krea2 白玉 AIO 文生圖、LoRA／seed／SeedVR2 放大／後期' },
   { id: 'assets', index: 11, label: '資產庫', icon: '❖', group: '模型與資源', hint: '角色／場景／LoRA／檢查點／配樂' },
   { id: 'models', index: 12, label: '模型與路由', icon: '⇄', group: '模型與資源', hint: '本地 Ollama、線上 provider、per-task route、local_only、預算' },
   { id: 'agent-api', index: 13, label: 'Agent 與 API', icon: '⚙', group: '平台與治理', hint: 'MCP 7 工具、token/scopes、審批佇列、OpenAPI/SSE' },

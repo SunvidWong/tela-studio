@@ -31,6 +31,7 @@ import { JobsPage } from './pages/JobsPage';
 import { ReviewCenterPage } from './pages/ReviewCenterPage';
 import { TimelinePage } from './pages/TimelinePage';
 import { MusicSfxPage } from './pages/MusicSfxPage';
+import { ImagePage } from './pages/ImagePage';
 import { VoicePage } from './pages/VoicePage';
 import { AssetsPage } from './pages/AssetsPage';
 import { ModelsRoutesPage } from './pages/ModelsRoutesPage';
@@ -47,6 +48,7 @@ import { LiveReviewCenterPage } from './pages/live/LiveReviewCenterPage';
 import { LiveModelsRoutesPage } from './pages/live/LiveModelsRoutesPage';
 import { LiveTimelinePage } from './pages/live/LiveTimelinePage';
 import { LiveMusicSfxPage } from './pages/live/LiveMusicSfxPage';
+import { LiveImagePage } from './pages/live/LiveImagePage';
 import { LiveVoicePage } from './pages/live/LiveVoicePage';
 import { LiveTrainingSkillPage } from './pages/live/LiveTrainingSkillPage';
 import { LiveAssetsPage } from './pages/live/LiveAssetsPage';
@@ -67,6 +69,7 @@ const MOCK_PAGES: SmokePage[] = [
   { name: 'ReviewCenterPage(mock)', Component: ReviewCenterPage },
   { name: 'TimelinePage(mock)', Component: TimelinePage },
   { name: 'MusicSfxPage(mock)', Component: MusicSfxPage },
+  { name: 'ImagePage(mock)', Component: ImagePage },
   { name: 'VoicePage(mock)', Component: VoicePage },
   { name: 'AssetsPage(mock)', Component: AssetsPage },
   { name: 'ModelsRoutesPage(mock)', Component: ModelsRoutesPage },
@@ -86,6 +89,7 @@ const LIVE_PAGES: SmokePage[] = [
   { name: 'LiveModelsRoutesPage', Component: LiveModelsRoutesPage },
   { name: 'LiveTimelinePage', Component: LiveTimelinePage },
   { name: 'LiveMusicSfxPage', Component: LiveMusicSfxPage },
+  { name: 'LiveImagePage', Component: LiveImagePage },
   { name: 'LiveVoicePage', Component: LiveVoicePage },
   { name: 'LiveTrainingSkillPage', Component: LiveTrainingSkillPage },
   { name: 'LiveAssetsPage', Component: LiveAssetsPage },
@@ -273,6 +277,18 @@ export async function runSmoke(): Promise<{
     check(strategyKeep.should_replace === false && strategyKeep.recommended_action === 'keep_native_audio', 'mock dialogue strategy keep native');
     const strategyReplace = await api.getDialogueStrategy({ episode_id: 'EP07', retries: 2, whisper_issues: true });
     check(strategyReplace.should_replace === true && strategyReplace.recommended_action === 'replace_with_tts_or_external_dub', 'mock dialogue strategy replace');
+
+    // 生圖（本地 ComfyUI；mock 不發 HTTP）
+    const comfyStatus = await api.getComfyUIStatus();
+    check(comfyStatus.available === true && comfyStatus.resources.checkpoints.length >= 1, 'mock comfyui status resources');
+    const imagePresets = await api.listImagePresets();
+    check(imagePresets.count >= 1 && imagePresets.presets[0].id === 'krea2-white-marble-t2i', 'mock image presets');
+    const imageJob = await api.generateImage({ prompt: 'mock smoke portrait', seed: 1 });
+    check(imageJob.id.startsWith('imggen_') && imageJob.status === 'submitted', 'mock image generate');
+    const imageJobDone = await api.getImageJob(imageJob.id);
+    check(imageJobDone.status === 'completed' && imageJobDone.images.length === 1, 'mock image job completes');
+    const imageHistory = await api.listImageHistory();
+    check(imageHistory.count >= 1, 'mock image history');
 
     // 配音與聲音 / 審批
     const voices = await api.listVoices();
