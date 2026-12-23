@@ -224,6 +224,14 @@ import type {
   ImageJobOut,
   ImagePresetOut,
   ImagePresetsOut,
+  FaceSwapCompareOut,
+  FaceSwapHistoryOut,
+  FaceSwapJobBody,
+  FaceSwapJobOut,
+  FaceSwapModelCheckOut,
+  FaceSwapOutputOut,
+  FaceSwapShotOut,
+  FaceSwapStatusOut,
 } from './backendTypes';
 
 /**
@@ -1040,6 +1048,13 @@ export interface TelaApiClient {
   getImageJob(jobId: string): Promise<ImageJobOut>;
   cancelImageJob(jobId: string, idempotencyKey?: string): Promise<ImageJobOut>;
   listImageHistory(filters?: { limit?: number; status?: string }): Promise<ImageHistoryOut>;
+
+  /* 影片換臉 / 換人（本地 ComfyUI H3 FaceRefine） */
+  getFaceSwapStatus(): Promise<FaceSwapStatusOut>;
+  createFaceSwapJob(body: FaceSwapJobBody, idempotencyKey?: string): Promise<FaceSwapJobOut>;
+  getFaceSwapJob(jobId: string): Promise<FaceSwapJobOut>;
+  cancelFaceSwapJob(jobId: string, idempotencyKey?: string): Promise<FaceSwapJobOut>;
+  listFaceSwapHistory(filters?: { limit?: number; status?: string }): Promise<FaceSwapHistoryOut>;
   getDialogueStrategy(body: DialogueStrategyBody): Promise<DialogueStrategyOut>;
 
   /* 配音與聲音 / 審批 */
@@ -1983,6 +1998,41 @@ export class HttpTelaApi implements TelaApiClient {
     if (filters.status) params.set('status', filters.status);
     const qs = params.toString();
     return this.get<ImageHistoryOut>(`/images/history${qs ? `?${qs}` : ''}`);
+  }
+
+  /* 影片換臉 / 換人（本地 ComfyUI H3 FaceRefine） */
+
+  getFaceSwapStatus(): Promise<FaceSwapStatusOut> {
+    return this.get<FaceSwapStatusOut>('/face-swap/status', { timeoutMs: 30000 });
+  }
+
+  createFaceSwapJob(body: FaceSwapJobBody, idempotencyKey?: string): Promise<FaceSwapJobOut> {
+    return this.post<FaceSwapJobOut>('/face-swap/jobs', body, {
+      ...this.idem({ idempotencyKey }),
+      timeoutMs: 120000,
+    });
+  }
+
+  getFaceSwapJob(jobId: string): Promise<FaceSwapJobOut> {
+    return this.get<FaceSwapJobOut>(`/face-swap/jobs/${encodeURIComponent(jobId)}`, {
+      timeoutMs: 120000,
+    });
+  }
+
+  cancelFaceSwapJob(jobId: string, idempotencyKey?: string): Promise<FaceSwapJobOut> {
+    return this.post<FaceSwapJobOut>(
+      `/face-swap/jobs/${encodeURIComponent(jobId)}/cancel`,
+      {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  listFaceSwapHistory(filters: { limit?: number; status?: string } = {}): Promise<FaceSwapHistoryOut> {
+    const params = new URLSearchParams();
+    if (filters.limit) params.set('limit', String(filters.limit));
+    if (filters.status) params.set('status', filters.status);
+    const qs = params.toString();
+    return this.get<FaceSwapHistoryOut>(`/face-swap/history${qs ? `?${qs}` : ''}`);
   }
 
   /* 配音與聲音 / 審批 */
@@ -4289,6 +4339,32 @@ function initialMockLibraryAssets(): LibraryAssetOut[] {
       updated_at: MOCK_TS,
       deleted_at: null,
     },
+    {
+      id: 'asset_mock_video_src',
+      kind: 'video',
+      filename: 'twoshot_demo.mp4',
+      content_type: 'video/mp4',
+      size_bytes: 1_330_000,
+      sha256: 'c'.repeat(64),
+      path: 'library/uploads/cc/mock/twoshot_demo.mp4',
+      content_url: '/api/v1/library/assets/asset_mock_video_src/content',
+      thumb_url: '/api/v1/library/assets/asset_mock_video_src/thumb',
+      source: 'upload',
+      license_status: 'unverified',
+      license: mockLicenseInfo('unverified'),
+      episode_id: null,
+      series_id: null,
+      tags: ['face-swap-source', 'mock'],
+      metadata: { width: 1376, height: 768, fps: 24, frame_count: 105, has_audio: true },
+      notes: null,
+      status: 'active',
+      version: 1,
+      created_by: 'mock',
+      updated_by: 'mock',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+      deleted_at: null,
+    },
   ];
 }
 
@@ -4305,6 +4381,249 @@ function mockLibraryAssetBlob(asset: LibraryAssetOut, variant: 'thumb' | 'conten
   if (asset.kind === 'video') return new Blob(['mock-mp4-bytes'], { type: 'video/mp4' });
   if (asset.kind === 'text') return new Blob([`（mock）library asset ${asset.id} 文字內容\n`], { type: 'text/plain; charset=utf-8' });
   return new Blob([`mock library binary ${asset.id}`], { type: 'application/octet-stream' });
+}
+
+function mockFaceSwapStatus(): FaceSwapStatusOut {
+  const nodeNames = [
+    'vhs_load_video', 'vhs_video_combine', 'h3_face_track_crop', 'h3_face_stitch', 'h3_inject_video_latent',
+    'minimax_h3_reference_to_video', 'load_image', 'image_from_batch', 'vae_loader', 'clip_loader',
+    'unet_loader', 'lora_loader', 'basic_guider', 'basic_scheduler', 'sampler_select', 'random_noise',
+    'sampler_custom_advanced', 'vae_decode', 'preview_any',
+  ];
+  const nodes: Record<string, boolean> = {};
+  nodeNames.forEach((key) => { nodes[key] = true; });
+  const defaults: Record<string, FaceSwapModelCheckOut> = {
+    unet: { name: 'H3\\minimax_h3_ref2va_pruned_int8_convrot.safetensors', available: true },
+    lora: { name: 'H3\\minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors', available: true },
+    clip: { name: 'qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors', available: true },
+    video_vae: { name: 'minimax_h3_video_vae_fp16.safetensors', available: true },
+    audio_vae: { name: 'minimax_h3_audio_vae_fp32.safetensors', available: true },
+    detector: { name: 'face_yolov8m.pt', available: true },
+  };
+  return {
+    available: true,
+    ok: true,
+    base_url: 'http://127.0.0.1:8188（mock）',
+    checked_at: MOCK_TS,
+    latency_ms: 18.2,
+    server: { comfyui_version: '0.48.0-mock', python_version: '3.13', device_count: 1 },
+    system: { os: 'nt', comfyui_version: '0.48.0-mock', python_version: '3.13', ram_free: 64 * 1024 ** 3, devices: [{ name: 'RTX 6000D (mock)', vram_total: 85651 }] },
+    resources: {
+      nodes,
+      optional_nodes: { h3_per_frame_denoise: false, director: true, swap_studio_analyze_people: true, swap_studio_composite_person: true },
+      models: {
+        unets: [defaults.unet.name],
+        loras: [defaults.lora.name],
+        clips: [defaults.clip.name],
+        vaes: [defaults.video_vae.name, defaults.audio_vae.name],
+        detectors: ['face_yolov8m.pt'],
+        defaults,
+        missing_defaults: [],
+      },
+      missing_nodes: [],
+    },
+    modes: {
+      refine: { available: true, reasons: [] },
+      swap: { available: true, reasons: [] },
+      replace: { available: false, reserved: true, reason: '換人（person_replace）預留接口：本版回 501 mode_not_implemented' },
+    },
+    prerequisites: {
+      ffmpeg: { available: true, path: 'ffmpeg' },
+      ffprobe: { available: true, path: 'ffprobe' },
+      helper_python: { configured: true, path: 'python', exists: true, env: 'TELA_FACE_SWAP_PYTHON' },
+      face_qa_script: { available: true, path: 'worker/qa_video.py' },
+    },
+    defaults: {
+      denoise: { refine: 0.18, swap: 0.4 },
+      steps: 8,
+      canvas: 512,
+      crop_factor: 2.5,
+      feather: 24,
+      mask_dilation: 24,
+      models: {
+        unet: defaults.unet.name,
+        lora: defaults.lora.name,
+        clip_name: defaults.clip.name,
+        video_vae: defaults.video_vae.name,
+        audio_vae: defaults.audio_vae.name,
+        detector: defaults.detector.name,
+      },
+      modes: ['refine', 'swap', 'replace'],
+    },
+    warnings: [],
+    error: null,
+  };
+}
+
+function mockFaceSwapAsset(
+  assetId: string,
+  job: FaceSwapJobOut,
+  kind: 'video' | 'image',
+  filename: string,
+  role: string,
+  frame?: number,
+): LibraryAssetOut {
+  const sha = (kind === 'video' ? 'd' : 'e').repeat(64);
+  return {
+    id: assetId,
+    kind,
+    filename,
+    content_type: kind === 'video' ? 'video/mp4' : 'image/png',
+    size_bytes: kind === 'video' ? 1_330_000 : 20_480,
+    sha256: sha,
+    path: kind === 'video' ? `library/videos/face_swap/${assetId}.mp4` : `library/images/face_swap/${assetId}.png`,
+    content_url: `/api/v1/library/assets/${assetId}/content`,
+    thumb_url: `/api/v1/library/assets/${assetId}/thumb`,
+    source: kind === 'video' ? 'face_swap' : 'face_swap_compare',
+    license_status: 'unverified',
+    license: mockLicenseInfo('unverified'),
+    episode_id: null,
+    series_id: null,
+    tags: ['face_swap', job.mode, role],
+    metadata: {
+      job_id: job.id,
+      mode: job.mode,
+      role,
+      frame: frame ?? null,
+      synthetic_face: kind === 'video' ? true : undefined,
+      params: job.params,
+    },
+    notes: null,
+    status: 'active',
+    version: 1,
+    created_by: 'mock',
+    updated_by: 'mock',
+    created_at: MOCK_TS,
+    updated_at: MOCK_TS,
+    deleted_at: null,
+  };
+}
+
+function completeMockFaceSwapJob(job: FaceSwapJobOut, libraryAssets: LibraryAssetOut[]): void {
+  const cuts = job.cuts.length ? [...job.cuts].sort((a, b) => a - b) : [];
+  const bounds = [0, ...cuts, 105];
+  const refSource = job.reference_source ?? (job.mode === 'refine' ? 'self' : 'uploaded');
+  const denoise = Number(job.params.denoise ?? (job.mode === 'swap' ? 0.4 : 0.18));
+  const shots: FaceSwapShotOut[] = [];
+  for (let i = 0; i < bounds.length - 1; i += 1) {
+    shots.push({
+      index: i,
+      name: `shot_${String(i + 1).padStart(2, '0')}`,
+      start_frame: bounds[i],
+      end_frame: bounds[i + 1],
+      frame_count: bounds[i + 1] - bounds[i],
+      status: 'completed',
+      face_count: 1,
+      faces_found_frames: bounds[i + 1] - bounds[i],
+      lost_frames: 0,
+      redrawn: true,
+      duration_ms: 61200 + i * 4100,
+      ref_source: refSource,
+      comfy_prompt_id: `mock-face-pid-${job.id}-${i + 1}`,
+      output_filename: `shot_${String(i + 1).padStart(2, '0')}_00001_.mp4`,
+      params: {
+        denoise,
+        steps: Number(job.params.steps ?? 8),
+        seed: Number(job.params.seed ?? 42) + i,
+        canvas: Number(job.params.canvas ?? 512),
+        crop_factor: Number(job.params.crop_factor ?? 2.5),
+        face_select: String(job.params.face_select ?? 'largest_face'),
+        face_select_index: Number(job.params.face_select_index ?? 0),
+        ref_source: refSource,
+      },
+      report: 'faces: max 1 in one frame\nframes=64  face=64 (100%)  body-fallback=0  interpolated=0\n',
+      report_parsed: { faces_max: 1, found_frames: bounds[i + 1] - bounds[i] },
+      error: null,
+    });
+  }
+  const videoAssetId = `vid_mock_${job.id}`;
+  const output: FaceSwapOutputOut = {
+    asset_id: videoAssetId,
+    artifact_id: videoAssetId,
+    filename: `face_swap_${job.id}_${job.mode}.mp4`,
+    content_url: `/api/v1/library/assets/${videoAssetId}/content`,
+    thumb_url: `/api/v1/library/assets/${videoAssetId}/thumb`,
+    content_type: 'video/mp4',
+    size_bytes: 1_330_000,
+    sha256: 'd'.repeat(64),
+    width: 1376,
+    height: 768,
+    fps: 24,
+    frame_count: 105,
+    duration_ms: 4375,
+    has_audio: true,
+    path: `library/videos/face_swap/${videoAssetId}.mp4`,
+  };
+  const comparisons: FaceSwapCompareOut[] = [0, 52, 104].map((frame) => {
+    const srcId = `cmp_mock_${job.id}_${frame}_source`;
+    const outId = `cmp_mock_${job.id}_${frame}_output`;
+    const pairId = `cmp_mock_${job.id}_${frame}_pair`;
+    for (const [id, role] of [[srcId, 'source'], [outId, 'output'], [pairId, 'pair']] as const) {
+      if (!libraryAssets.some((item) => item.id === id)) {
+        libraryAssets.unshift(mockFaceSwapAsset(id, job, 'image', `face_swap_${job.id}_f${String(frame).padStart(4, '0')}_${role}.png`, role, frame));
+      }
+    }
+    return {
+      frame,
+      t: Math.round((frame / 24) * 1000) / 1000,
+      source_asset_id: srcId,
+      source_content_url: `/api/v1/library/assets/${srcId}/content`,
+      output_asset_id: outId,
+      output_content_url: `/api/v1/library/assets/${outId}/content`,
+      pair_asset_id: pairId,
+      pair_content_url: `/api/v1/library/assets/${pairId}/content`,
+    };
+  });
+  if (!libraryAssets.some((item) => item.id === videoAssetId)) {
+    libraryAssets.unshift(mockFaceSwapAsset(videoAssetId, job, 'video', output.filename, 'output_video'));
+  }
+  job.status = 'completed';
+  job.shots = shots;
+  job.output = output;
+  job.comparisons = comparisons;
+  job.artifacts = [
+    { role: 'output_video', asset_id: videoAssetId, content_url: output.content_url, filename: output.filename },
+    ...comparisons.flatMap((entry) => [
+      { role: 'compare_source', frame: entry.frame, asset_id: entry.source_asset_id, content_url: entry.source_content_url },
+      { role: 'compare_output', frame: entry.frame, asset_id: entry.output_asset_id, content_url: entry.output_content_url },
+      { role: 'compare_pair', frame: entry.frame, asset_id: entry.pair_asset_id, content_url: entry.pair_content_url },
+    ]),
+  ];
+  job.qa = {
+    status: 'ok',
+    verdict: 'pass',
+    checks: {
+      resolution_match: true,
+      fps_match: true,
+      frame_count_match: true,
+      audio_preserved: true,
+      inside_changed: true,
+      outside_diff_ok: true,
+      faces_detected_in_output: true,
+    },
+    metrics: {
+      source: { width: 1376, height: 768, fps: 24, frame_count: 105, has_audio: true },
+      output: { width: 1376, height: 768, fps: 24, frame_count: 105, has_audio: true },
+      face: { abs_diff_inside_facebox: 12.5, abs_diff_outside_facebox: 1.2, faces_in_output: [{ frame: 0, faces: 1 }] },
+      psnr_samples: [{ frame: 0, t: 0, psnr: 41.2 }],
+      identity_similarity: { available: false, reason: 'mock' },
+    },
+    face_check: { available: true, reason: null },
+    warnings: [],
+  };
+  job.progress = {
+    stage: 'completed',
+    percent: 100,
+    shot_index: shots.length,
+    shot_total: shots.length,
+    current_shot: null,
+    message: '完成',
+    updated_at: MOCK_TS,
+  };
+  job.duration_ms = 104000;
+  job.finished_at = MOCK_TS;
+  job.updated_at = MOCK_TS;
+  job.error = null;
 }
 
 function mockComfyPreset(): ImagePresetOut {
@@ -4815,6 +5134,8 @@ class MockTelaApi implements TelaApiClient {
   private blindCounter = 1;
   private imageJobs: ImageJobOut[] = [];
   private imageJobCounter = 0;
+  private faceSwapJobs: FaceSwapJobOut[] = [];
+  private faceSwapJobCounter = 0;
 
   private appendMockAudit(
     type: string,
@@ -6031,6 +6352,115 @@ class MockTelaApi implements TelaApiClient {
   async listImageHistory(filters: { limit?: number; status?: string } = {}): Promise<ImageHistoryOut> {
     await delay(20);
     let jobs = this.imageJobs.map((job) => ({ ...job }));
+    if (filters.status) jobs = jobs.filter((job) => job.status === filters.status);
+    if (filters.limit) jobs = jobs.slice(0, filters.limit);
+    return { count: jobs.length, jobs };
+  }
+
+  /* 影片換臉 / 換人（mock） */
+
+  async getFaceSwapStatus(): Promise<FaceSwapStatusOut> {
+    await delay(30);
+    return mockFaceSwapStatus();
+  }
+
+  async createFaceSwapJob(body: FaceSwapJobBody): Promise<FaceSwapJobOut> {
+    await delay(100);
+    if (body.mode === 'replace') {
+      throw new ApiError(501, 'mode_not_implemented', '換人（person_replace）為預留接口，本版請用修臉或換臉');
+    }
+    if (!body.source_video) {
+      throw new ApiError(422, 'invalid_input', 'source_video 必填', { details: { fields: ['source_video'] } });
+    }
+    if (body.mode === 'swap' && !body.reference_image) {
+      throw new ApiError(422, 'invalid_input', '換臉需要上傳參考臉圖', { details: { fields: ['reference_image'] } });
+    }
+    this.faceSwapJobCounter += 1;
+    const source = this.libraryAssets.find((item) => item.id === body.source_video);
+    const mode = body.mode;
+    const denoise = body.denoise ?? (mode === 'swap' ? 0.4 : 0.18);
+    const cuts = Array.isArray(body.cuts) ? body.cuts.filter((item) => Number.isFinite(item) && item > 0).sort((a, b) => a - b) : [];
+    const job: FaceSwapJobOut = {
+      id: `fswap_mock_${this.faceSwapJobCounter}`,
+      kind: 'face_swap',
+      status: 'queued',
+      mode,
+      source_asset_id: body.source_video,
+      source_filename: source?.filename ?? 'source.mp4',
+      reference_asset_id: body.reference_image ?? null,
+      reference_source: body.reference_image ? 'uploaded' : mode === 'refine' ? 'self' : null,
+      cuts,
+      cuts_method: cuts.length ? 'manual' : body.auto_shot_split === false ? 'single_shot' : 'pyscenedetect',
+      params: {
+        mode,
+        denoise,
+        steps: body.steps ?? 8,
+        seed: body.seed ?? 42,
+        canvas: body.canvas ?? 512,
+        crop_factor: body.crop_factor ?? 2.5,
+        feather: body.feather ?? 24,
+        mask_dilation: body.mask_dilation ?? 24,
+        face_select: body.face_select ?? 'largest_face',
+        face_select_index: body.face_select_index ?? 0,
+        shot_options: body.shot_options ?? [],
+        consent_confirmed: Boolean(body.consent_confirmed),
+        auto_shot_split: body.auto_shot_split !== false,
+        cuts: cuts.length ? cuts : null,
+      },
+      request: body as unknown as Record<string, unknown>,
+      video: { width: 1376, height: 768, fps: 24, frame_count: 105, duration_ms: 4375, has_audio: true },
+      shots: [],
+      progress: { stage: 'queued', percent: 0, shot_index: 0, shot_total: 0, current_shot: null, message: '排隊中', updated_at: MOCK_TS },
+      output: null,
+      comparisons: [],
+      artifacts: [],
+      qa: null,
+      result: {},
+      comfy_prompt_id: `mock-face-pid-${this.faceSwapJobCounter}`,
+      cancel_requested: false,
+      created_by: 'mock',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+      started_at: null,
+      finished_at: null,
+      duration_ms: null,
+      error: null,
+    };
+    this.faceSwapJobs.unshift(job);
+    return { ...job };
+  }
+
+  async getFaceSwapJob(jobId: string): Promise<FaceSwapJobOut> {
+    await delay(50);
+    const job = this.faceSwapJobs.find((item) => item.id === jobId);
+    if (!job) throw new ApiError(404, 'not_found', `找不到換臉任務 ${jobId}`);
+    if (['queued', 'analyzing', 'rendering', 'composing', 'qa'].includes(job.status)) {
+      completeMockFaceSwapJob(job, this.libraryAssets);
+    }
+    return { ...job };
+  }
+
+  async cancelFaceSwapJob(jobId: string): Promise<FaceSwapJobOut> {
+    await delay(40);
+    const job = this.faceSwapJobs.find((item) => item.id === jobId);
+    if (!job) throw new ApiError(404, 'not_found', `找不到換臉任務 ${jobId}`);
+    if (job.status === 'cancelled') return { ...job };
+    if (['completed', 'failed'].includes(job.status)) {
+      throw new ApiError(409, 'job_not_cancellable', `換臉任務已結束（${job.status}）`, {
+        details: { job_id: jobId, status: job.status },
+      });
+    }
+    job.status = 'cancelled';
+    job.cancel_requested = true;
+    job.error = { code: 'cancelled', message: 'Cancelled by user', details: { cancelled_by: 'mock' } };
+    job.finished_at = MOCK_TS;
+    job.updated_at = MOCK_TS;
+    return { ...job };
+  }
+
+  async listFaceSwapHistory(filters: { limit?: number; status?: string } = {}): Promise<FaceSwapHistoryOut> {
+    await delay(20);
+    let jobs = this.faceSwapJobs.map((job) => ({ ...job }));
     if (filters.status) jobs = jobs.filter((job) => job.status === filters.status);
     if (filters.limit) jobs = jobs.slice(0, filters.limit);
     return { count: jobs.length, jobs };

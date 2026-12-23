@@ -17,6 +17,7 @@ from .core.frontend import install_frontend
 from .core.guards import build_env
 from .core.logging_config import configure_file_logging
 from .delivery import include_delivery_router
+from .face_api import include_face_router
 from .generation import GenerationRuntime, generation_router
 from .image_api import include_image_router
 from .library import include_library_router
@@ -265,6 +266,7 @@ def create_app(settings: Settings | None = None):
     include_delivery_router(app)
     include_audio_router(app)
     include_image_router(app)
+    include_face_router(app)
     include_training_router(app)
     include_library_router(app)
     include_admin_router(app)

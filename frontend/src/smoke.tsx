@@ -32,6 +32,7 @@ import { ReviewCenterPage } from './pages/ReviewCenterPage';
 import { TimelinePage } from './pages/TimelinePage';
 import { MusicSfxPage } from './pages/MusicSfxPage';
 import { ImagePage } from './pages/ImagePage';
+import { FaceSwapPage } from './pages/FaceSwapPage';
 import { VoicePage } from './pages/VoicePage';
 import { AssetsPage } from './pages/AssetsPage';
 import { ModelsRoutesPage } from './pages/ModelsRoutesPage';
@@ -49,6 +50,7 @@ import { LiveModelsRoutesPage } from './pages/live/LiveModelsRoutesPage';
 import { LiveTimelinePage } from './pages/live/LiveTimelinePage';
 import { LiveMusicSfxPage } from './pages/live/LiveMusicSfxPage';
 import { LiveImagePage } from './pages/live/LiveImagePage';
+import { LiveFaceSwapPage } from './pages/live/LiveFaceSwapPage';
 import { LiveVoicePage } from './pages/live/LiveVoicePage';
 import { LiveTrainingSkillPage } from './pages/live/LiveTrainingSkillPage';
 import { LiveAssetsPage } from './pages/live/LiveAssetsPage';
@@ -70,6 +72,7 @@ const MOCK_PAGES: SmokePage[] = [
   { name: 'TimelinePage(mock)', Component: TimelinePage },
   { name: 'MusicSfxPage(mock)', Component: MusicSfxPage },
   { name: 'ImagePage(mock)', Component: ImagePage },
+  { name: 'FaceSwapPage(mock)', Component: FaceSwapPage },
   { name: 'VoicePage(mock)', Component: VoicePage },
   { name: 'AssetsPage(mock)', Component: AssetsPage },
   { name: 'ModelsRoutesPage(mock)', Component: ModelsRoutesPage },
@@ -90,6 +93,7 @@ const LIVE_PAGES: SmokePage[] = [
   { name: 'LiveTimelinePage', Component: LiveTimelinePage },
   { name: 'LiveMusicSfxPage', Component: LiveMusicSfxPage },
   { name: 'LiveImagePage', Component: LiveImagePage },
+  { name: 'LiveFaceSwapPage', Component: LiveFaceSwapPage },
   { name: 'LiveVoicePage', Component: LiveVoicePage },
   { name: 'LiveTrainingSkillPage', Component: LiveTrainingSkillPage },
   { name: 'LiveAssetsPage', Component: LiveAssetsPage },
@@ -289,6 +293,14 @@ export async function runSmoke(): Promise<{
     check(imageJobDone.status === 'completed' && imageJobDone.images.length === 1, 'mock image job completes');
     const imageHistory = await api.listImageHistory();
     check(imageHistory.count >= 1, 'mock image history');
+    const faceStatus = await api.getFaceSwapStatus();
+    check(faceStatus.available && faceStatus.modes.refine.available, 'mock face swap status');
+    const faceJob = await api.createFaceSwapJob({ source_video: 'asset_mock_video_src', mode: 'refine', auto_shot_split: false });
+    check(faceJob.id.startsWith('fswap_') && faceJob.status === 'queued', 'mock face swap create');
+    const faceJobDone = await api.getFaceSwapJob(faceJob.id);
+    check(faceJobDone.status === 'completed' && faceJobDone.shots.length === 1 && faceJobDone.output !== null, 'mock face swap completes');
+    const faceHistory = await api.listFaceSwapHistory();
+    check(faceHistory.count >= 1, 'mock face swap history');
 
     // 配音與聲音 / 審批
     const voices = await api.listVoices();

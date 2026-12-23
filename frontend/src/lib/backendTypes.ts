@@ -3634,3 +3634,200 @@ export interface ImageHistoryOut {
   count: number;
   jobs: ImageJobOut[];
 }
+
+/* ── 影片換臉 / 換人（本地 ComfyUI H3 FaceRefine） ─────────────── */
+
+export interface FaceSwapErrorOut {
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+export interface FaceSwapShotOut {
+  index: number;
+  name: string;
+  start_frame: number;
+  end_frame: number;
+  frame_count: number;
+  status: string;
+  face_count?: number | null;
+  faces_found_frames?: number | null;
+  lost_frames?: number | null;
+  redrawn?: boolean | null;
+  duration_ms?: number | null;
+  ref_source?: string | null;
+  comfy_prompt_id?: string | null;
+  output_filename?: string | null;
+  params?: Record<string, unknown> | null;
+  report?: string | null;
+  report_parsed?: Record<string, unknown> | null;
+  error?: FaceSwapErrorOut | null;
+}
+
+export interface FaceSwapOutputOut {
+  asset_id: string;
+  artifact_id?: string;
+  filename: string;
+  content_url: string;
+  thumb_url?: string;
+  content_type: string;
+  size_bytes: number;
+  sha256: string;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+  frame_count?: number | null;
+  duration_ms?: number | null;
+  has_audio?: boolean | null;
+  path?: string;
+}
+
+export interface FaceSwapCompareOut {
+  frame: number;
+  t: number;
+  source_asset_id: string;
+  source_content_url: string;
+  source_filename?: string;
+  output_asset_id: string;
+  output_content_url: string;
+  output_filename?: string;
+  pair_asset_id: string;
+  pair_content_url: string;
+  pair_filename?: string;
+}
+
+export interface FaceSwapQaOut {
+  status: string;
+  verdict: string;
+  checks: Record<string, unknown>;
+  metrics: Record<string, unknown>;
+  face_check?: { available: boolean; reason?: string | null };
+  warnings: string[];
+}
+
+export interface FaceSwapProgressOut {
+  stage: string;
+  percent: number;
+  shot_index?: number;
+  shot_total?: number;
+  current_shot?: string | null;
+  current_shot_index?: number | null;
+  current_shot_range?: string | null;
+  current_shot_frames?: number | null;
+  message?: string | null;
+  warnings?: string[];
+  updated_at?: string;
+}
+
+export interface FaceSwapJobOut {
+  id: string;
+  kind?: string;
+  status: string;
+  mode: string;
+  source_asset_id: string | null;
+  source_filename?: string | null;
+  reference_asset_id?: string | null;
+  reference_source?: string | null;
+  cuts: number[];
+  cuts_method?: string | null;
+  params: Record<string, unknown>;
+  request?: Record<string, unknown>;
+  video: Record<string, unknown>;
+  shots: FaceSwapShotOut[];
+  progress: FaceSwapProgressOut;
+  output: FaceSwapOutputOut | null;
+  comparisons: FaceSwapCompareOut[];
+  artifacts: Array<Record<string, unknown>>;
+  qa: FaceSwapQaOut | null;
+  result?: Record<string, unknown>;
+  comfy_prompt_id?: string | null;
+  cancel_requested?: boolean;
+  created_by?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+  error: FaceSwapErrorOut | null;
+}
+
+export interface FaceSwapHistoryOut {
+  count: number;
+  jobs: FaceSwapJobOut[];
+}
+
+export interface FaceSwapJobBody {
+  source_video: string;
+  mode: 'refine' | 'swap' | 'replace';
+  reference_image?: string | null;
+  auto_shot_split?: boolean;
+  cuts?: number[] | null;
+  cut_threshold?: number | null;
+  denoise?: number | null;
+  steps?: number | null;
+  seed?: number | null;
+  canvas?: number | null;
+  crop_factor?: number | null;
+  feather?: number | null;
+  mask_dilation?: number | null;
+  face_select?: string | null;
+  face_select_index?: number | null;
+  shot_options?: Array<Record<string, unknown>>;
+  consent_confirmed?: boolean;
+  prompt?: string | null;
+}
+
+export interface FaceSwapModeStatusOut {
+  available: boolean;
+  reasons?: string[];
+  reserved?: boolean;
+  reason?: string;
+}
+
+export interface FaceSwapModelCheckOut {
+  name: string;
+  available: boolean;
+}
+
+export interface FaceSwapStatusOut {
+  available: boolean;
+  ok: boolean;
+  base_url: string;
+  checked_at?: string | null;
+  latency_ms?: number | null;
+  server?: Record<string, unknown> | null;
+  system?: Record<string, unknown> | null;
+  resources: {
+    nodes: Record<string, boolean>;
+    optional_nodes: Record<string, boolean>;
+    models: {
+      unets: string[];
+      loras: string[];
+      clips: string[];
+      vaes: string[];
+      detectors: string[];
+      defaults: Record<string, FaceSwapModelCheckOut>;
+      missing_defaults: Array<{ key: string; name: string }>;
+    };
+    missing_nodes: string[];
+  };
+  modes: {
+    refine: FaceSwapModeStatusOut;
+    swap: FaceSwapModeStatusOut;
+    replace: FaceSwapModeStatusOut;
+  };
+  prerequisites: Record<string, Record<string, unknown>>;
+  defaults: {
+    denoise?: Record<string, number>;
+    steps?: number;
+    canvas?: number;
+    crop_factor?: number;
+    feather?: number;
+    mask_dilation?: number;
+    models?: Record<string, string>;
+    modes?: string[];
+    [key: string]: unknown;
+  };
+  warnings: Array<{ code: string; message: string }>;
+  error: FaceSwapErrorOut | null;
+}
