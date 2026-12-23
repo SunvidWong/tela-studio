@@ -59,6 +59,8 @@ JOB_STATUSES = ("queued", "analyzing", "rendering", "composing", "qa", "complete
 OUTSIDE_DIFF_MAX_DEFAULT = 8.0
 DEFAULT_POLL_INTERVAL = 2.0
 DEFAULT_POLL_TIMEOUT = 3600.0
+DEFAULT_HISTORY_RETRIES = 5
+RETRYABLE_HISTORY_CODES = ("comfyui_unavailable", "comfyui_timeout", "comfyui_upstream_error")
 
 _JOB_SELECT = (
     "SELECT id,status,mode,source_asset_id,source_filename,reference_asset_id,reference_source,"
@@ -113,6 +115,7 @@ class JobContext:
     qa: dict[str, Any] | None = None
     output_probe: dict[str, Any] = field(default_factory=dict)
     cleanup_workdir: bool = True
+    created_assets: list[dict[str, Any]] = field(default_factory=list)
 
 
 def now_iso() -> str:
@@ -400,14 +403,60 @@ def _prepare_context(app_state: Any, row: dict[str, Any], cancel_event: threadin
         media=media,
         runner=runner,
         progress=loads(row.get("progress_json"), {}) or {},
-        cleanup_workdir=not bool(getattr(app_state, "face_swap_keep_workdir", False))
-        and not _env_flag("TELA_FACE_SWAP_KEEP_WORKDIR"),
+        cleanup_workdir=not keep_workdir(app_state),
     )
     return ctx
 
 
 def _env_flag(name: str) -> bool:
     return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def keep_workdir(app_state: Any) -> bool:
+    """Whether temp work directories should be preserved for debugging."""
+
+    return bool(getattr(app_state, "face_swap_keep_workdir", False)) or _env_flag(
+        "TELA_FACE_SWAP_KEEP_WORKDIR"
+    )
+
+
+def cleanup_job_workdir(app_state: Any, job_id: str) -> None:
+    """Remove ``<data_root>/temp/face-swap/<job_id>`` (best effort)."""
+
+    if keep_workdir(app_state):
+        return
+    try:
+        data_root = Path(app_state.settings.data_root).resolve()
+        workdir = (data_root / "temp" / "face-swap" / str(job_id)).resolve()
+        if workdir.is_relative_to(data_root):
+            shutil.rmtree(workdir, ignore_errors=True)
+    except OSError:  # pragma: no cover - defensive
+        pass
+
+
+def _history_retry_limit(app_state: Any) -> int:
+    override = getattr(app_state, "face_swap_history_retries", None)
+    raw = override if override is not None else os.getenv("TELA_FACE_SWAP_HISTORY_RETRIES")
+    try:
+        value = int(str(raw).strip()) if raw is not None and str(raw).strip() else DEFAULT_HISTORY_RETRIES
+    except (TypeError, ValueError):
+        value = DEFAULT_HISTORY_RETRIES
+    return max(1, min(20, value))
+
+
+def _cancel_prompt_quiet(client: Any, prompt_id: str | None) -> None:
+    """Best-effort cancel of our own ComfyUI prompt (never raises)."""
+
+    if not prompt_id:
+        return
+    try:
+        cancel_prompt = getattr(client, "cancel_prompt", None)
+        if callable(cancel_prompt):
+            cancel_prompt(str(prompt_id))
+    except ComfyUIError:
+        pass
+    except Exception:  # pragma: no cover - defensive (never mask the real error)
+        logger.debug("cancel_prompt failed for %s", prompt_id, exc_info=True)
 
 
 def _load_asset_rows(ctx: JobContext) -> None:
@@ -630,21 +679,60 @@ def _comfy_error_dict(exc: ComfyUIError, **extra: Any) -> dict[str, Any]:
 def _wait_for_prompt(ctx: JobContext, client: Any, prompt_id: str, shot: dict[str, Any]) -> dict[str, Any]:
     timeout = _poll_timeout(ctx.app_state, client)
     interval = _poll_interval(ctx.app_state)
+    retry_limit = _history_retry_limit(ctx.app_state)
     started = time.monotonic()
     history_timeout = 30.0
     config_timeout = getattr(getattr(client, "config", None), "request_timeout", None)
     if config_timeout:
         history_timeout = min(history_timeout, float(config_timeout))
+    consecutive_failures = 0
     while True:
         try:
             _check_cancelled(ctx)
         except JobCancelled:
-            try:
-                client.cancel_prompt(prompt_id)
-            except ComfyUIError:
-                pass
+            _cancel_prompt_quiet(client, prompt_id)
             raise
-        history = client.history(prompt_id, timeout=history_timeout)
+        elapsed = time.monotonic() - started
+        if elapsed >= timeout:
+            _cancel_prompt_quiet(client, prompt_id)
+            raise ComfyUIError(
+                f"ComfyUI shot did not finish within {timeout:g}s",
+                code="comfyui_timeout",
+                status=504,
+                details={
+                    "job_id": ctx.job_id,
+                    "shot": shot.get("index"),
+                    "prompt_id": prompt_id,
+                    "poll_timeout": timeout,
+                    "elapsed_ms": round(elapsed * 1000, 1),
+                },
+            )
+        try:
+            history = client.history(prompt_id, timeout=history_timeout)
+            consecutive_failures = 0
+        except ComfyUIError as exc:
+            if exc.code in RETRYABLE_HISTORY_CODES:
+                consecutive_failures += 1
+                if consecutive_failures < retry_limit and (time.monotonic() - started) < timeout:
+                    delay = min(interval * (2 ** min(consecutive_failures - 1, 3)), 30.0)
+                    ctx.cancel_event.wait(delay)
+                    continue
+                _cancel_prompt_quiet(client, prompt_id)
+                raise ComfyUIError(
+                    f"ComfyUI /history failed {consecutive_failures} time(s): {exc.message}",
+                    code=exc.code,
+                    status=exc.status,
+                    details={
+                        **exc.details,
+                        "job_id": ctx.job_id,
+                        "shot": shot.get("index"),
+                        "prompt_id": prompt_id,
+                        "history_attempts": consecutive_failures,
+                        "history_retry_exhausted": True,
+                    },
+                ) from exc
+            _cancel_prompt_quiet(client, prompt_id)
+            raise
         entry = history.get(prompt_id) if isinstance(history, Mapping) else None
         if isinstance(entry, Mapping):
             failure = _history_error(entry)
@@ -659,10 +747,7 @@ def _wait_for_prompt(ctx: JobContext, client: Any, prompt_id: str, shot: dict[st
             return dict(entry)
         elapsed = time.monotonic() - started
         if elapsed >= timeout:
-            try:
-                client.cancel_prompt(prompt_id)
-            except ComfyUIError:
-                pass
+            _cancel_prompt_quiet(client, prompt_id)
             raise ComfyUIError(
                 f"ComfyUI shot did not finish within {timeout:g}s",
                 code="comfyui_timeout",
@@ -676,7 +761,6 @@ def _wait_for_prompt(ctx: JobContext, client: Any, prompt_id: str, shot: dict[st
                 },
             )
         ctx.cancel_event.wait(interval)
-
 
 def _render_shots(ctx: JobContext) -> None:
     total = len(ctx.shots)
@@ -748,7 +832,7 @@ def _render_shots(ctx: JobContext) -> None:
                 submit = client.submit(workflow)
                 prompt_id = str(submit["prompt_id"])
                 shot["comfy_prompt_id"] = prompt_id
-                _update_job(ctx.app_state, ctx.job_id, {"comfy_prompt_id": prompt_id})
+                _update_job(ctx.app_state, ctx.job_id, {"comfy_prompt_id": prompt_id}, only_active=False)
                 _save_shots(ctx)
                 _set_progress(
                     ctx,
@@ -804,6 +888,7 @@ def _render_shots(ctx: JobContext) -> None:
                     message=f"{shot['name']} 完成（{elapsed_ms / 1000:.1f}s）",
                 )
             except JobCancelled:
+                _cancel_prompt_quiet(client, shot.get("comfy_prompt_id"))
                 shot["status"] = "cancelled"
                 shot["finished_at"] = now_iso()
                 try:
@@ -812,8 +897,10 @@ def _render_shots(ctx: JobContext) -> None:
                     pass
                 raise
             except JobFailure:
+                _cancel_prompt_quiet(client, shot.get("comfy_prompt_id"))
                 raise
             except ComfyUIError as exc:
+                _cancel_prompt_quiet(client, shot.get("comfy_prompt_id"))
                 mapped = _comfy_error_dict(
                     exc,
                     job_id=ctx.job_id,
@@ -832,6 +919,9 @@ def _render_shots(ctx: JobContext) -> None:
                     _save_shots(ctx, allow_cancelled=True)
                 except JobCancelled:
                     pass
+                raise
+            except Exception:
+                _cancel_prompt_quiet(client, shot.get("comfy_prompt_id"))
                 raise
 
 
@@ -1016,23 +1106,31 @@ def _store_output_video(ctx: JobContext, out_probe: dict[str, Any]) -> dict[str,
         "video": out_probe,
         "duration_ms": None,
     }
-    with ctx.app_state.db.write() as db:
-        stored = _store_library_asset(
-            db,
-            ctx.data_root,
-            asset_id=asset_id,
-            kind="video",
-            filename=f"face_swap_{ctx.job_id}_{mode}.mp4",
-            content_type="video/mp4",
-            size_bytes=size_bytes,
-            sha256=sha256,
-            relative=relative,
-            source="face_swap",
-            tags=["face_swap", mode],
-            metadata=metadata,
-            user_agent=ctx.row.get("created_by"),
-            stamp=stamp,
-        )
+    try:
+        with ctx.app_state.db.write() as db:
+            stored = _store_library_asset(
+                db,
+                ctx.data_root,
+                asset_id=asset_id,
+                kind="video",
+                filename=f"face_swap_{ctx.job_id}_{mode}.mp4",
+                content_type="video/mp4",
+                size_bytes=size_bytes,
+                sha256=sha256,
+                relative=relative,
+                source="face_swap",
+                tags=["face_swap", mode],
+                metadata=metadata,
+                user_agent=ctx.row.get("created_by"),
+                stamp=stamp,
+            )
+    except Exception:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    ctx.created_assets.append({"asset_id": asset_id, "path": relative, "kind": "video"})
     stored.update(
         {
             "width": out_probe.get("width"),
@@ -1068,23 +1166,33 @@ def _store_compare_frame(
         "job_id": ctx.job_id,
         "mode": ctx.params.get("mode"),
     }
-    with ctx.app_state.db.write() as db:
-        stored = _store_library_asset(
-            db,
-            ctx.data_root,
-            asset_id=asset_id,
-            kind="image",
-            filename=f"face_swap_{ctx.job_id}_f{frame:04d}_{role}{suffix}",
-            content_type=content_type,
-            size_bytes=len(data),
-            sha256=sha256,
-            relative=relative,
-            source="face_swap_compare",
-            tags=["face_swap", "compare"],
-            metadata=metadata,
-            user_agent=ctx.row.get("created_by"),
-            stamp=stamp,
-        )
+    try:
+        with ctx.app_state.db.write() as db:
+            stored = _store_library_asset(
+                db,
+                ctx.data_root,
+                asset_id=asset_id,
+                kind="image",
+                filename=f"face_swap_{ctx.job_id}_f{frame:04d}_{role}{suffix}",
+                content_type=content_type,
+                size_bytes=len(data),
+                sha256=sha256,
+                relative=relative,
+                source="face_swap_compare",
+                tags=["face_swap", "compare"],
+                metadata=metadata,
+                user_agent=ctx.row.get("created_by"),
+                stamp=stamp,
+            )
+    except Exception:
+        try:
+            target = (ctx.data_root.resolve() / relative).resolve()
+            if target.is_relative_to(ctx.data_root.resolve()):
+                target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    ctx.created_assets.append({"asset_id": asset_id, "path": relative, "kind": "image"})
     return stored
 
 
@@ -1271,7 +1379,7 @@ def _qa(ctx: JobContext) -> None:
     )
 
 
-def _finalize(ctx: JobContext, started: float) -> None:
+def _finalize(ctx: JobContext, started: float) -> bool:
     if ctx.output is None or ctx.qa is None:
         raise JobFailure("face_swap_failed", "job finished without output or QA")
     duration_ms = round((time.perf_counter() - started) * 1000, 1)
@@ -1304,17 +1412,45 @@ def _finalize(ctx: JobContext, started: float) -> None:
             },
         },
     )
-    if row is not None and row["status"] in ("completed",):
+    if row is not None and row["status"] == "completed":
         _cleanup_workdir(ctx)
+        return True
+    # Cancelled between QA and finalize: do not leave orphan library assets.
+    _cleanup_ctx_assets(ctx)
+    _cleanup_workdir(ctx)
+    return False
 
 
 def _cleanup_workdir(ctx: JobContext) -> None:
     if not ctx.cleanup_workdir:
         return
+    cleanup_job_workdir(ctx.app_state, ctx.job_id)
+
+
+def _cleanup_ctx_assets(ctx: JobContext | None) -> None:
+    """Delete library assets created during a job that ended cancelled/failed."""
+
+    if ctx is None or not ctx.created_assets:
+        return
+    assets = list(ctx.created_assets)
     try:
-        shutil.rmtree(ctx.workdir, ignore_errors=True)
-    except OSError:  # pragma: no cover - defensive
-        pass
+        with ctx.app_state.db.write() as db:
+            for item in assets:
+                db.execute("DELETE FROM library_asset WHERE id=?", (item.get("asset_id"),))
+    except Exception:  # pragma: no cover - defensive cleanup
+        logger.exception("failed to delete orphan library assets for job %s", ctx.job_id)
+    root = ctx.data_root.resolve()
+    for item in assets:
+        relative = item.get("path")
+        if not relative:
+            continue
+        try:
+            target = (root / str(relative)).resolve()
+            if target.is_relative_to(root):
+                target.unlink(missing_ok=True)
+        except OSError:  # pragma: no cover - defensive cleanup
+            pass
+    ctx.created_assets.clear()
 
 
 def _finish_cancelled(app_state: Any, job_id: str, started: float) -> None:
@@ -1369,13 +1505,19 @@ def run_job(app_state: Any, job_id: str, cancel_event: threading.Event | None = 
     """Run one face swap job to a terminal state (safe to call in a worker thread)."""
 
     row = fetch_job(app_state, job_id)
-    if row is None or row["status"] in TERMINAL_STATUSES:
+    if row is None:
+        return
+    if row["status"] in TERMINAL_STATUSES:
+        if row["status"] == "cancelled":
+            cleanup_job_workdir(app_state, job_id)
         return
     event = cancel_event or threading.Event()
     started = time.perf_counter()
+    ctx: JobContext | None = None
     try:
         if row.get("cancel_requested") or event.is_set():
             _finish_cancelled(app_state, job_id, started)
+            cleanup_job_workdir(app_state, job_id)
             return
         _update_job(app_state, job_id, {"status": "analyzing", "started_at": now_iso()})
         ctx = _prepare_context(app_state, row, event)
@@ -1385,25 +1527,34 @@ def run_job(app_state: Any, job_id: str, cancel_event: threading.Event | None = 
         _qa(ctx)
         _finalize(ctx, started)
     except JobCancelled:
+        _cleanup_ctx_assets(ctx)
         _finish_cancelled(app_state, job_id, started)
+        cleanup_job_workdir(app_state, job_id)
     except JobFailure as exc:
+        _cleanup_ctx_assets(ctx)
         _fail_job(
             app_state,
             job_id,
             {"code": exc.code, "message": exc.message, "details": exc.details},
             started,
         )
+        cleanup_job_workdir(app_state, job_id)
     except ComfyUIError as exc:
+        _cleanup_ctx_assets(ctx)
         _fail_job(app_state, job_id, _comfy_error_dict(exc, job_id=job_id), started)
+        cleanup_job_workdir(app_state, job_id)
     except MediaCommandError as exc:
+        _cleanup_ctx_assets(ctx)
         _fail_job(
             app_state,
             job_id,
             {"code": "media_error", "message": str(exc), "details": {"job_id": job_id}},
             started,
         )
+        cleanup_job_workdir(app_state, job_id)
     except Exception as exc:  # pragma: no cover - defensive boundary
         logger.exception("face swap job %s crashed", job_id)
+        _cleanup_ctx_assets(ctx)
         _fail_job(
             app_state,
             job_id,
@@ -1414,7 +1565,7 @@ def run_job(app_state: Any, job_id: str, cancel_event: threading.Event | None = 
             },
             started,
         )
-
+        cleanup_job_workdir(app_state, job_id)
 
 __all__ = [
     "JOB_STATUSES",

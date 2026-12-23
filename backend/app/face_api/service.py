@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import queue
 import random
+import shutil
 import threading
 import uuid
 from datetime import UTC, datetime
@@ -40,8 +43,6 @@ from .workflow import (
 
 logger = logging.getLogger("tela.face_swap")
 
-MAX_ACTIVE_JOBS_DEFAULT = 3
-
 
 def now_iso() -> str:
     return datetime.now(UTC).isoformat()
@@ -58,6 +59,115 @@ def ensure_ready(request: Request) -> None:
         library_migrations.apply(db)
     state.face_schema_ready = True
     state.library_schema_ready = True
+
+
+def _table_exists(db, name: str) -> bool:
+    row = db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def _loads_json(raw: Any, default: Any = None) -> Any:
+    if raw is None:
+        return default
+    if isinstance(raw, (dict, list, int, float, bool)):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _cleanup_orphan_assets(db, data_root: Path, job_id: str) -> None:
+    """Delete library assets created by an interrupted job (best effort)."""
+
+    if not _table_exists(db, "library_asset"):
+        return
+    rows = db.execute(
+        "SELECT id,path,metadata_json FROM library_asset WHERE source IN ('face_swap','face_swap_compare')"
+    ).fetchall()
+    root = data_root.resolve()
+    for row in rows:
+        metadata = _loads_json(row["metadata_json"], {})
+        if not isinstance(metadata, dict) or metadata.get("job_id") != job_id:
+            continue
+        db.execute("DELETE FROM library_asset WHERE id=?", (row["id"],))
+        relative = row["path"]
+        if not relative:
+            continue
+        try:
+            target = (root / str(relative)).resolve()
+            if target.is_relative_to(root):
+                target.unlink(missing_ok=True)
+        except OSError:  # pragma: no cover - defensive cleanup
+            pass
+
+
+def recover_interrupted_jobs(db, *, data_root: Path | str | None = None) -> int:
+    """Mark non-terminal face swap jobs from a previous process as failed.
+
+    Called from the app lifespan right after ``db.init()`` (like the lip-sync
+    and Resolve bridge orphan recovery helpers).  Each orphaned job becomes
+    ``failed`` with ``error.code="interrupted_by_restart"`` (resubmittable),
+    its partial library assets are removed and its temp workdir is cleaned.
+    """
+
+    if not _table_exists(db, "face_swap_job"):
+        return 0
+    rows = [
+        dict(row)
+        for row in db.execute(
+            "SELECT * FROM face_swap_job WHERE status NOT IN ('completed','failed','cancelled')"
+        ).fetchall()
+    ]
+    if not rows:
+        return 0
+    stamp = now_iso()
+    root = Path(data_root).resolve() if data_root is not None else None
+    for row in rows:
+        progress = _loads_json(row.get("progress_json"), {})
+        if not isinstance(progress, dict):
+            progress = {}
+        progress.update(
+            {
+                "stage": "failed",
+                "message": f"interrupted_by_restart: previous status {row.get('status')}",
+                "updated_at": stamp,
+            }
+        )
+        error = {
+            "code": "interrupted_by_restart",
+            "message": "Face swap job was interrupted by a backend restart; submit a new job to retry",
+            "details": {
+                "job_id": row.get("id"),
+                "previous_status": row.get("status"),
+                "recoverable": True,
+            },
+        }
+        db.execute(
+            "UPDATE face_swap_job SET status='failed', error_json=?, progress_json=?, "
+            "finished_at=?, updated_at=? WHERE id=? AND status NOT IN ('completed','failed','cancelled')",
+            (_dumps(error), _dumps(progress), stamp, stamp, row.get("id")),
+        )
+        if root is not None:
+            _cleanup_orphan_assets(db, root, str(row.get("id")))
+            if not keep_workdir_for_data_root(root):
+                workdir = (root / "temp" / "face-swap" / str(row.get("id"))).resolve()
+                if workdir.is_relative_to(root):
+                    shutil.rmtree(workdir, ignore_errors=True)
+    return len(rows)
+
+
+def keep_workdir_for_data_root(data_root: Path) -> bool:
+    """Keep temp workdirs when TELA_FACE_SWAP_KEEP_WORKDIR is set (startup recovery)."""
+
+    return (os.getenv("TELA_FACE_SWAP_KEEP_WORKDIR") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 class FaceSwapRuntime:
@@ -428,5 +538,6 @@ __all__ = [
     "ensure_ready",
     "get_job",
     "list_history",
+    "recover_interrupted_jobs",
     "resolve_params",
 ]

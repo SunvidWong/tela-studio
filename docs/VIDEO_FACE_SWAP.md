@@ -55,7 +55,11 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
               寫 qa_json（status=ok|partial、verdict=pass|warn、checks、metrics、warnings）
   finalize  : 成片存 <data_root>/library/videos/face_swap/<vid>.mp4 + library_asset(kind=video,
               source=face_swap, synthetic_face=true, metadata 含 params/cuts/shots/QA/consent_confirmed)
-              → status=completed；成功後清理 <data_root>/temp/face-swap/<job_id>（失敗保留供排查）
+              → status=completed；成功後清理 <data_root>/temp/face-swap/<job_id>
+  cleanup   : 取消／失敗／finalize 前被取消時會刪除本次已寫入的 library_asset（成片＋對比幀）與檔案，
+              並清理 temp workdir（TELA_FACE_SWAP_KEEP_WORKDIR=1 可保留排查）
+  startup   : app lifespan 啟動時 recover_interrupted_jobs：上次 process 留下的非終態 job 一律標
+              failed / error.code=interrupted_by_restart（可重提），刪除其部分 library_asset 與 temp workdir
 ```
 
 ### 2.1 每鏡 ComfyUI 工作流（`workflow.py`）
@@ -89,10 +93,10 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 
 | Method | Path | Scope | 說明 |
 | --- | --- | --- | --- |
-| GET | `/face-swap/status` | read\|admin | ComfyUI 可用性＋節點／模型檢查＋模式可用性＋本地前置；ComfyUI 不可達仍回 200 `available=false`＋`error{code,message,details}` |
-| POST | `/face-swap/jobs` | produce\|admin（可帶 `Idempotency-Key`） | 驗證 → 建 `face_swap_job(queued)`（202）→ 背景單工佇列處理；同 key 同 body 回同一 job（不重複入隊），同 key 不同 body 409 `idempotency_conflict`；`replace` 回 **501 `mode_not_implemented`**；源視頻 404/422；換臉缺參考圖 422 |
+| GET | `/face-swap/status` | read\|admin | ComfyUI 可用性＋節點／模型檢查＋模式可用性＋本地前置；ComfyUI 不可達仍回 200 `available=false`＋`error{code,message,details}`；非 loopback `base_url` 會加 `comfyui_remote_source_path` warning |
+| POST | `/face-swap/jobs` | produce\|admin（可帶 `Idempotency-Key`） | 驗證 → 建 `face_swap_job(queued)`（202）→ 背景單工佇列處理；同 key 同 body 回同一 job（不重複入隊），同 key 不同 body 409 `idempotency_conflict`；`replace` 回 **501 `mode_not_implemented`**；源視頻 404/422；換臉缺參考圖 422；`identity_track=true`／`identity_model≠clip_vision` 回 422 |
 | GET | `/face-swap/jobs/{job_id}` | read\|admin | job 狀態、`progress{stage,percent,shot_index,shot_total,current_shot,current_shot_range,message}`、`shots[]`、`output`、`comparisons[]`、`qa`、`error` |
-| POST | `/face-swap/jobs/{job_id}/cancel` | produce\|admin | 取消未終態 job：只取消**自己的** ComfyUI prompt（pending→`POST /queue {"delete":[id]}`；只有自己的 prompt 是 `queue_running[0]` 才 `POST /interrupt`）；DB 立即標 `cancelled`、`cancel_requested=1`，worker 在下一個檢查點（輪詢間隔／鏡頭邊界）停止；已完成／失敗回 409 `job_not_cancellable`；重複取消回 200 |
+| POST | `/face-swap/jobs/{job_id}/cancel` | produce\|admin | 取消未終態 job：只取消**自己的** ComfyUI prompt（pending→`POST /queue {"delete":[id]}`；只有自己的 prompt 是 `queue_running[0]` 才 `POST /interrupt`）；DB 立即標 `cancelled`、`cancel_requested=1`，worker 在下一個檢查點（輪詢間隔／鏡頭邊界）停止；若取消落在 submit 回傳與記錄 prompt_id 之間，worker 在 `except JobCancelled` 仍會取消該 prompt；取消/失敗後清 workdir 與未完成的 library_asset；已完成／失敗回 409 `job_not_cancellable`；重複取消回 200 |
 | GET | `/face-swap/history?limit=20&status=` | read\|admin | 最近 job（新到舊；limit 1–100；status 需在 `JOB_STATUSES` 內，否則 422） |
 
 ### 3.1 `POST /face-swap/jobs` 參數（`FaceSwapJobRequest`，`extra=forbid`）
@@ -116,7 +120,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 | `confidence` | 0.05–0.95 | 0.35 | 人臉偵測分數下限 |
 | `smooth_window`／`size_smooth_window` | 1–201 | 21／51 | 追蹤平滑視窗 |
 | `face_select` | `largest_face`…`detector_score`（8 種） | `largest_face` | 多臉選擇規則；`face_select_index` 0–15 取第 N 張 |
-| `identity_track`／`identity_model` | bool／`insightface`／`clip_vision`／`ccip` | false／`clip_vision` | 預設關閉（不使用 insightface，避免非商用模型）；需要跨遮擋認人時再接 clip_vision |
+| `identity_track`／`identity_model` | `false`／`clip_vision`（只接受此值） | false／`clip_vision` | 本版**未接** `identity_reference`／`CLIPVisionLoader`：`identity_track=true` 或 `identity_model` 非 `clip_vision`（如 `insightface` 非商用）→ **422** |
 | `detector` | string | `face_yolov8m.pt` | H3FaceTrackCrop 的 detector |
 | `prompt` | string ≤8000 | null | 留空用內建 H3 FaceRefine 提示詞 |
 | `unet`／`lora`／`clip_name`／`video_vae`／`audio_vae` | string | proto 已驗證模型 | `lora` 傳 `""`／`off`／`none` 可關 LoRA |
@@ -197,7 +201,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 
 | HTTP／job error.code | 情境 |
 | --- | --- |
-| 422 `invalid_input` | Pydantic 驗證失敗（canvas 非 32 倍數、cuts≤0、denoise 越界等）、`source_video` 非 video、`reference_image` 非 image、換臉缺參考圖 |
+| 422 `invalid_input` | Pydantic 驗證失敗（canvas 非 32 倍數、cuts≤0、denoise 越界、`identity_track=true`、`identity_model=insightface` 等）、`source_video` 非 video、`reference_image` 非 image、換臉缺參考圖 |
 | 404 `source_not_found`／`source_content_missing`／`reference_not_found`／`reference_content_missing` | asset 不存在／檔案不在 `data_root` |
 | 501 `mode_not_implemented` | `mode=replace`（預留） |
 | 409 `job_not_cancellable` | 取消已完成／已失敗 job |
@@ -210,6 +214,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 | job `comfyui_no_output` | prompt 完成但 outputs 沒有影片檔（VHS_VideoCombine 的 `gifs`） |
 | job `media_error` | ffmpeg／ffprobe 失敗（探測、補音軌、拼接、抽幀） |
 | job `cancelled` | `POST .../cancel`（details 記 method／prompt_id／cancelled_by） |
+| job `interrupted_by_restart` | 後端重啟時該 job 尚未終態；啟動 recovery 標 failed（details 記 previous_status／recoverable），部分資產與 workdir 已清，可直接重提 |
 | job `face_swap_failed` | 未預期例外（防禦性 boundary，記 exception_type） |
 
 ## 4. ComfyUI 節點與模型（gpu-host）
@@ -285,6 +290,7 @@ $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
 | `TELA_COMFYUI_TIMEOUT`／`STATUS_TIMEOUT`／`DOWNLOAD_TIMEOUT`／`POLL_TIMEOUT` | 20／30／120／1800s | 單次 HTTP／探索／下載／單鏡輪詢逾時 |
 | `TELA_FACE_SWAP_POLL_TIMEOUT` | 未設（用 `TELA_COMFYUI_POLL_TIMEOUT`） | 覆寫單鏡輪詢逾時（秒） |
 | `TELA_FACE_SWAP_POLL_INTERVAL` | `2` | `/history` 輪詢間隔（秒，0.01–） |
+| `TELA_FACE_SWAP_HISTORY_RETRIES` | `5` | 單鏡 `/history` 連續瞬時失敗（`comfyui_unavailable`／`comfyui_timeout`／`comfyui_upstream_error`）容忍次數；指數退避（interval×2^n，上限 30s），耗盡則 job failed 並 best-effort 取消該 prompt |
 | `TELA_FACE_SWAP_PYTHON` | 未設 | 跑 PySceneDetect 分鏡與臉部 QA helper 的 Python（gpu-host 指 ComfyUI `.venv`）；未設 → 分鏡退化單鏡、QA 只做幾何／PSNR |
 | `TELA_FACE_SWAP_SCENEDETECT_PYTHON`／`TELA_FACE_SWAP_QA_PYTHON` | 未設 | 可分別覆寫分鏡／QA 用的 Python |
 | `TELA_FACE_SWAP_DETECTOR_PATH` | 未設（QA script 需 `--detector` 或此 env） | QA helper 的 YOLO 人臉模型檔（`face_yolov8m.pt`） |
@@ -307,9 +313,21 @@ $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
   stage／shot 邊界檢查 `cancel_requested`／event，發現即停止並呼叫 `cancel_prompt`，不再提交下一鏡。
   已在下載／ffmpeg 拼接中的短暫步驟會完成該步後才停（合作式取消）；`analyzing` 的 ffprobe／PySceneDetect 子行程最長到
   `TELA_FACE_SWAP_CUT_TIMEOUT`（預設 120s）才返回。
-- **進程重啟**：worker 是 process 內 daemon 執行緒；重啟時未終態 job 不會自動續跑（`queued/analyzing/…` 會停在原狀態），
-  需要重提；`GET /face-swap/jobs/{id}` 不會像 `image_api` 那樣在輪詢時推進 ComfyUI（背景 worker 已推進）。
+- **進程重啟**：worker 是 process 內 daemon 執行緒；app lifespan 啟動時 `recover_interrupted_jobs` 會把上次
+  process 留下的非終態 job（`queued/analyzing/rendering/composing/qa`）標為 `failed` +
+  `error.code=interrupted_by_restart`（可重提），並刪除其部分 library_asset 與 `<data_root>/temp/face-swap/<job_id>`
+  workdir；`GET /face-swap/jobs/{id}` 不會像 `image_api` 那樣在輪詢時推進 ComfyUI（背景 worker 已推進）。
   目前設計為單 uvicorn process（多 worker 部署會有多條 GPU 佇列，不建議）。
+- **輪詢容錯**：`_wait_for_prompt` 對 `/history` 的瞬時 `comfyui_unavailable`／`comfyui_timeout`／`comfyui_upstream_error`
+  最多連續容忍 `TELA_FACE_SWAP_HISTORY_RETRIES`（預設 5）次（指數退避、仍受單鏡總逾時約束），成功一次即清零；
+  連續失敗耗盡、總逾時、或非瞬時錯誤 → `_fail_job` 前會 best-effort `cancel_prompt` 自己的 prompt，避免 ComfyUI 空跑。
+- **提交後瞬間取消**：`client.submit()` 成功後即使 job 已被取消（`comfy_prompt_id` 尚未由 cancel 端點看到），
+  worker 仍會以 `only_active=False` 記錄 prompt_id，於 `except JobCancelled`／`except ComfyUIError` 中呼叫
+  `cancel_prompt`（pending→queue delete；running 且為隊首→interrupt），不會讓該鏡在 GPU 上跑完。
+- **失敗／取消清理**：取消或失敗時刪除本次已寫入的 `library_asset`（成片／對比幀）與檔案，並刪除 temp workdir
+  （`TELA_FACE_SWAP_KEEP_WORKDIR=1` 可保留排查）；成功完成才保留成片/對比幀資產。
+- **子行程中途取消限制**：ffmpeg／QA／PySceneDetect 用 `subprocess.run(timeout=…)`，取消需等當前命令返回
+  （最長 `TELA_FACE_SWAP_QA_TIMEOUT` 600s／`TELA_FACE_SWAP_CUT_TIMEOUT` 120s）；worker 在下一檢查點停止。
 
 ## 6. 前端頁（「影片換臉 / 換人」）
 
@@ -317,7 +335,7 @@ $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
 - **狀態面板**：ComfyUI 可用／版本／延遲；修臉／換臉／換人（即將上線 501）徽章；4 個 stat tile（ComfyUI、19 個
   H3 FaceRefine 節點、6 個預設模型、ffmpeg／Python）；缺節點／缺模型／警告；細節 JSON 可展開。
 - **表單**：
-  - 源視頻 select（`GET /library/assets?kind=video`）＋本地上傳（FileReader → `POST /library/uploads` → 自動選取）。
+  - 源視頻 select（`GET /library/assets?kind=video`）＋本地上傳（FileReader → `POST /library/uploads` → 自動選取；前端先檢查 ≤25 MB，過大直接提示，不讀完才 413）。
   - 模式 select：`refine`／`swap`／`replace`（disabled，即將上線）。
   - 參考臉圖 select（現有 image 資產）＋上傳；換臉未選時顯示提示且禁止提交；修臉可留空（本人臉 crop）。
   - `自動分鏡` checkbox；關閉後可填手動切點（逗號／空白分隔），下方即時顯示「切點 幀 N」列表／「整段視為 1 鏡」，
@@ -360,14 +378,18 @@ $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
 2. 一次 job 只追一個主體（一個鏡頭一次 FaceRefine）；多人逐一替換需串行多次（前次輸出當 `base_images`，本版未做 chain／pick UI）。
 3. `H3PerFrameDenoise`、`H3FaceMaskSAM`、`MiniMaxH3NativeAudioLock`（口型鎖）未接；denoise 太高（>0.45）可能換頭／漂移。
 4. 沒有逐鏡重跑／換 seed／重選臉 API（`shot_options` 可在提交時設定）；沒有 `needs_review` 狀態，QA warn 只在 `qa.verdict`。
-5. `identity_track` 預設 false；如要跨遮擋認人，需啟用並提供 `identity_model=clip_vision`（本版 builder 未接 `CLIPVisionLoader`／`identity_clip_vision`，只直通參數；insightface 非商用不建議）。
-6. 遠端 ComfyUI（非 loopback）目前不支援源視頻路徑對映（只上傳參考臉圖）；需 Tela 與 ComfyUI 同機／共享檔案系統。
-7. 進程內單工佇列；重啟不回收未終態 job；未整合 Tela GPU lease／排程器；未自動停 ComfyUI；ComfyUI `output/Tela/faceswap/` 累積的每鏡檔案不會自動清除。
+5. `identity_track` 本版**只接受 false**（`identity_track=true` 或 `identity_model≠clip_vision` 回 422）：workflow 未接 `CLIPVisionLoader`／`identity_clip_vision`；不使用非商用 insightface；身份認人／跨遮擋追蹤留待後續真正接線。
+6. 遠端 ComfyUI（非 loopback）只上傳參考臉圖，源視頻走 `VHS_LoadVideoPath` 絕對路徑 → 需 Tela 與 ComfyUI 同機／共享檔案系統；`GET /face-swap/status` 會對此加 `comfyui_remote_source_path` warning。
+7. 進程內單工佇列；**重啟孤兒 job 已由啟動 recovery 處理**（標 `failed`／`interrupted_by_restart` 並清 workdir／部分資產，可重提）；**Tela GPU lease 仍未整合**（未做，不假裝；生產啟用前需接 `gpu lease acquire/release` 或由調度端保證 GPU 空閒）；未自動停 ComfyUI；ComfyUI `output/Tela/faceswap/` 與 `input/tela_faceswap/` 累積檔不會自動清除。
 8. 源片無音軌時 pipeline 會複製一份補靜音軌的 `source_with_silence.mp4` 給 VHS；成片仍保持原片無音軌。來源音軌非 aac/mp3 時會轉 AAC 192k。
-9. 成功後清理 temp 工作目錄；失敗時保留 `<data_root>/temp/face-swap/<job_id>` 供排查（需手動清）。
+9. 成功／失敗／取消都會清 temp 工作目錄並刪除未完成的 library_asset；`TELA_FACE_SWAP_KEEP_WORKDIR=1` 才保留 workdir 供排查；啟動 recovery 也會清 orphan workdir／部分資產。
 10. `VHS_LoadVideoPath` 以 `skip_first_frames`／`frame_load_cap` 載入整片再切幀；超長片每鏡仍需解碼前段，長片建議先在外部切段或等後續最佳化。
 11. QA 臉部 helper 需要主機 Python 環境（cv2／numpy／ultralytics）；未配置時 QA 為 partial（只量幾何／PSNR）。
 12. 多人臉的 `face_select_index` 只是提交時參數；無法先預覽每鏡候選臉再 pick（需用 ComfyUI 的 Pick faces UI 手動選）。
+13. subprocess（ffmpeg／QA helper／PySceneDetect）用 `subprocess.run(timeout)`，取消／失敗要等當前命令返回，不能中途 kill。
+14. 與 `image_api` 一致：未有 job 歸屬／ownership，任何 `produce` token 可取消任何 job、history 回全部 job，未使用 `series_scope`（單/多用戶隔離留待全域設計）。
+15. `frame_rate` 傳 `round(fps,3)`：29.97／30000/1001 等分數幀率有極小捨入；VFR 以 `avg_frame_rate`＋`nb_frames` 估算，真機需看 QA `frame_count_delta`。
+16. 前端上傳經 FileReader→base64 JSON（上限 25 MB，前端已預檢提示），大視頻需先切段／壓縮；刷新頁面後不自動接續當前 job 輪詢（可由歷史「載入結果」）；`LiveFaceSwapPage.tsx` 仍為單一大檔（未拆分），後續可拆 status/form/result 子元件。
 
 ## 9. 許可與合規提醒
 
@@ -396,15 +418,17 @@ npm run typecheck && npm run build && npm run smoke
 npx playwright test e2e/face-swap.spec.ts
 ```
 
-- 後端 **19 tests passed**：
+- 後端 **27 tests passed**：
   - `test_face_swap_units.py`（8）：shots/cuts 數學、PySceneDetect 子行程與 fallback、ffprobe／PSNR 解析、
     `parse_face_report`、workflow builder（refine self=ImageFromBatch/swap=LoadImage、shot_options、seed+i、LoRA 關閉、缺參考錯誤）、
     resources/model 檢查與 history 輸出解析、MediaTools（補靜音軌、mkv concat＋remux、AAC 轉碼、無音軌、PSNR、QA helper 子行程）。
-  - `test_face_swap_api.py`（11）：status（正常／缺節點／缺模型／不可達／401）、
-    建 job 驗證與 scope／501 replace／422 換臉缺參考／`Idempotency-Key` 重播與衝突／取消與冪等／409、完整 swap 流水線（mock ComfyUI HTTP：
+  - `test_face_swap_api.py`（19）：status（正常／缺節點／缺模型／不可達／401／remote warning）、
+    建 job 驗證與 scope／501 replace／422 換臉缺參考／`identity_track=true`／`identity_model=insightface` 422／`Idempotency-Key` 重播與衝突／取消與冪等／409、完整 swap 流水線（mock ComfyUI HTTP：
     upload、2 鏡 prompt 切片、history 輪詢、view 下載、report 解析、2 鏡拼接呼叫、3 組對比幀、成片 library_asset 與 bytes、
     QA pass、workdir 清理）、refine self＋手動切點／非法切點、錯誤映射（workflow submit 400、OOM、unavailable、timeout、
-    no_output）、取消執行中 prompt（`/interrupt` 只打自己的 prompt、shot 標 cancelled）、QA partial／warn（無臉部 helper＋
+    no_output）、取消執行中 prompt（`/interrupt` 只打自己的 prompt、shot 標 cancelled、workdir 清理）、**submit 後瞬間取消仍取消 prompt**、
+    **`/history` 瞬時失敗 2 次後成功**、**持續失敗 4 次耗盡 → failed＋取消 prompt**、**QA 失敗／QA 中取消／QA 後 finalize 前取消 → 孤兒
+    library_asset 與 workdir 清理**、**啟動 recovery 把 orphan job 標 `interrupted_by_restart`＋刪部分資產/workdir**、QA partial／warn（無臉部 helper＋
     fps／幀數不符）、無音軌來源、背景 `FaceSwapRuntime` 實際非同步完成、workflow/report roundtrip。
 - 前端：`npm run typecheck` 0 errors、`npm run build` OK、`npm run smoke` OK（含 `FaceSwapPage`／`LiveFaceSwapPage` SSR 與
   `MockTelaApi` face swap 檢查）；Playwright `e2e/face-swap.spec.ts` **5 passed**（狀態／表單預設與 cuts 切換、上傳＋換臉＋

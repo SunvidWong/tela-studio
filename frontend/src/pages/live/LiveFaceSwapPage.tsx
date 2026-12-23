@@ -30,6 +30,7 @@ import { NoticeBar, useNotice } from '../../lib/useNotice';
 const MAX_POLLS = 2400;
 const POLL_INTERVAL_MS = 1200;
 const DEFAULT_DENOISE = { refine: '0.18', swap: '0.4' };
+const UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
 
 function isTerminalStatus(status: string): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled';
@@ -344,6 +345,10 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
   /* ── 上傳 ─────────────────────────────────────────── */
   const uploadVideoFile = async (file: File | null) => {
     if (!file) return;
+    if (file.size > UPLOAD_MAX_BYTES) {
+      pushNotice(`檔案過大（${(file.size / 1024 / 1024).toFixed(1)} MB），超過 /library/uploads 預設 25 MB 上限；請先壓縮或切段`);
+      return;
+    }
     const dataUrl = await readFileAsDataUrl(file);
     const result = await uploadVideoAction.run(() =>
       api.uploadLibraryAsset({
@@ -362,6 +367,10 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
 
   const uploadReferenceFile = async (file: File | null) => {
     if (!file) return;
+    if (file.size > UPLOAD_MAX_BYTES) {
+      pushNotice(`檔案過大（${(file.size / 1024 / 1024).toFixed(1)} MB），超過 /library/uploads 預設 25 MB 上限`);
+      return;
+    }
     const dataUrl = await readFileAsDataUrl(file);
     const result = await uploadRefAction.run(() =>
       api.uploadLibraryAsset({
@@ -787,7 +796,7 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
               </select>
             </label>
             <label className="live-form-field" htmlFor="face-swap-video-upload">
-              <span>上傳本地視頻（FileReader → /library/uploads）</span>
+              <span>上傳本地視頻（FileReader → /library/uploads；≤25 MB）</span>
               <input
                 id="face-swap-video-upload"
                 className="input"

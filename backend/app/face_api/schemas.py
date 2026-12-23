@@ -18,7 +18,7 @@ FaceSelectMode = Literal[
     "detector_score",
 ]
 CanvasMode = Literal["manual", "auto_no_downscale", "auto_capped_768"]
-IdentityModel = Literal["insightface", "clip_vision", "ccip"]
+IdentityModel = Literal["clip_vision"]
 
 FaceSwapMaxSeed = 2**32 - 1
 MAX_CUTS = 500
@@ -83,6 +83,16 @@ class FaceSwapJobRequest(BaseModel):
 
     shot_options: list[FaceSwapShotOption] = Field(default_factory=list, max_length=MAX_SHOT_OPTIONS)
     consent_confirmed: bool = False
+
+    @field_validator("identity_track")
+    @classmethod
+    def _identity_track_unsupported(cls, value: bool) -> bool:
+        if value:
+            raise ValueError(
+                "identity_track=true is not supported in this version: the workflow does not wire "
+                "H3FaceTrackCrop identity_reference / CLIPVisionLoader; leave identity_track=false"
+            )
+        return value
 
     @field_validator("canvas")
     @classmethod

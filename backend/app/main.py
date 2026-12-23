@@ -154,6 +154,20 @@ def create_app(settings: Settings | None = None):
         except Exception:
             logger.exception("lipsync orphan recovery failed")
         try:
+            from .face_api.service import recover_interrupted_jobs as recover_face_swap_jobs
+
+            with app.state.db.write() as db:
+                recovered_face_swap = recover_face_swap_jobs(
+                    db, data_root=settings.data_root
+                )
+            if recovered_face_swap:
+                logger.info(
+                    "marked %s interrupted face swap job(s) from a previous process",
+                    recovered_face_swap,
+                )
+        except Exception:
+            logger.exception("face swap orphan recovery failed")
+        try:
             recovered = library_ops.recover_interrupted_runs(settings.data_root)
             if recovered:
                 logger.info(

@@ -23,10 +23,12 @@ from app.face_api import (
     parse_face_report,
     run_job,
 )
+from app.face_api import migrations as face_migrations
 from app.face_api.comfyui import REQUIRED_NODES
 from app.face_api.media import parse_probe
 from app.face_api.workflow import REPORT_NODE_ID
 from app.image_api.comfyui import ComfyUIConfig
+from app.library import migrations as library_migrations
 from app.main import create_app
 
 BASE = "/api/v1"
@@ -90,6 +92,10 @@ class FakeFaceComfy:
         self.fail_connect = False
         self.submit_error: dict | None = None
         self.skip_video_output = False
+        self.history_fail_remaining = 0
+        self.history_fail_mode = "connect"
+        self.history_fail_calls = 0
+        self.on_prompt = None
         self.report_text = (
             "subject: largest_face, locked on at frame 0 of 64\n"
             "faces: max 1 in one frame\n"
@@ -159,8 +165,16 @@ class FakeFaceComfy:
                 self.complete(prompt_id)
             else:
                 self.queue_running.append(prompt_id)
+            if self.on_prompt is not None:
+                self.on_prompt(prompt_id)
             return httpx.Response(200, json={"prompt_id": prompt_id, "number": self.prompt_counter, "node_errors": {}})
         if path.startswith("/history/"):
+            if self.history_fail_remaining > 0:
+                self.history_fail_remaining -= 1
+                self.history_fail_calls += 1
+                if self.history_fail_mode == "timeout":
+                    raise httpx.ReadTimeout("history timeout", request=request)
+                raise httpx.ConnectError("history connect refused", request=request)
             prompt_id = path.rsplit("/", 1)[-1]
             entry = self.history.get(prompt_id)
             return httpx.Response(200, json={prompt_id: entry} if entry else {})
@@ -216,10 +230,17 @@ class FakeFaceMedia:
         self.face_qa_reason: str | None = None
         self.assemble_calls: list[dict] = []
         self.hstack_calls = 0
+        self.on_final_probe = None
+        self.on_face_qa = None
+        self.extract_frame_error: Exception | None = None
 
     def probe(self, path):
         name = str(path)
         if "final" in name:
+            hook = self.on_final_probe
+            self.on_final_probe = None
+            if hook is not None:
+                hook()
             return dict(self.output_probe)
         return dict(self.source_probe)
 
@@ -245,9 +266,15 @@ class FakeFaceMedia:
         return 41.2
 
     def run_face_qa(self, source_path, output_path, *, picks):
+        hook = self.on_face_qa
+        self.on_face_qa = None
+        if hook is not None:
+            hook()
         return (copy.deepcopy(self.face_qa) if self.face_qa is not None else None), self.face_qa_reason
 
     def extract_frame_png(self, path, t_seconds, out_png, *, height=360):
+        if self.extract_frame_error is not None:
+            raise self.extract_frame_error
         target = Path(out_png)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"\x89PNG\r\n\x1a\nfake-" + Path(path).name.encode() + f"-{t_seconds:.2f}".encode())
@@ -405,6 +432,11 @@ def test_create_job_validation_scopes_and_cancel(ctx):
     assert create_job(ctx, {"source_video": source_id, "mode": "refine", "canvas": 500}).status_code == 422
     assert create_job(ctx, {"source_video": source_id, "mode": "refine", "cuts": [0]}).status_code == 422
     assert create_job(ctx, {"source_video": source_id, "mode": "refine", "denoise": 0.99}).status_code == 422
+    assert create_job(ctx, {"source_video": source_id, "mode": "refine", "identity_track": True}).status_code == 422
+    assert (
+        create_job(ctx, {"source_video": source_id, "mode": "refine", "identity_model": "insightface"}).status_code
+        == 422
+    )
     assert create_job(ctx, {"source_video": "asset_missing", "mode": "refine"}).status_code == 404
     wrong_kind = create_job(ctx, {"source_video": image_id, "mode": "refine"})
     assert wrong_kind.status_code == 422
@@ -703,6 +735,7 @@ def test_pipeline_error_mapping(ctx):
     assert failed2["error"]["code"] == "comfyui_out_of_memory"
     assert "显存不足" in failed2["error"]["message"]
     assert failed2["shots"][0]["status"] == "failed"
+    assert not (ctx.tmp_path / "temp" / "face-swap" / job2["id"]).exists()
     ctx.fake.auto_complete = True
 
     # ComfyUI unreachable
@@ -770,6 +803,7 @@ def test_cancel_running_job_interrupts_own_prompt(ctx):
     assert final["status"] == "cancelled"
     assert final["shots"][0]["status"] == "cancelled"
     assert final["output"] is None
+    assert not (ctx.tmp_path / "temp" / "face-swap" / job_id).exists()
 
 
 def test_qa_warn_without_face_helper_and_geometry_mismatch(ctx):
@@ -837,6 +871,219 @@ def test_default_runtime_processes_job_in_background(ctx):
         assert final["output"]["asset_id"].startswith("vid_")
     finally:
         runtime.shutdown()
+
+
+def test_status_warns_for_remote_comfyui(ctx):
+    ctx.fake.fail_connect = False
+    remote = FaceComfyClient(
+        ComfyUIConfig(base_url="http://10.20.30.40:8188", poll_timeout=5.0),
+        transport=httpx.MockTransport(ctx.fake.handler),
+    )
+    ctx.app.state.face_swap_comfy_client = remote
+    response = ctx.client.get(BASE + "/face-swap/status", headers=auth(ctx, "reader"))
+    assert response.status_code == 200, response.text
+    warnings = response.json()["warnings"]
+    assert any(warning["code"] == "comfyui_remote_source_path" for warning in warnings)
+
+
+def test_submit_then_immediate_cancel_cancels_prompt(ctx):
+    source_id = upload(ctx, "race.mp4", "video/mp4", b"fake-race-source")
+    created = create_job(
+        ctx, {"source_video": source_id, "mode": "refine", "auto_shot_split": False}
+    ).json()
+    job_id = created["id"]
+    ctx.fake.auto_complete = False
+
+    def cancel_in_submit(prompt_id: str) -> None:
+        with ctx.app.state.db.write() as db:
+            db.execute(
+                "UPDATE face_swap_job SET status='cancelled', cancel_requested=1 WHERE id=?",
+                (job_id,),
+            )
+
+    ctx.fake.on_prompt = cancel_in_submit
+    run_job(ctx.app.state, job_id)
+
+    # The cancel landed before the worker persisted comfy_prompt_id; the worker
+    # must still cancel the prompt it just submitted.
+    assert len(ctx.fake.prompts) == 1
+    submitted_prompt = ctx.fake.prompts[0]["prompt_id"]
+    assert submitted_prompt in ctx.fake.cancelled
+    assert ctx.fake.interrupts == 1
+    final = ctx.client.get(BASE + f"/face-swap/jobs/{job_id}", headers=auth(ctx, "reader")).json()
+    assert final["status"] == "cancelled"
+    assert final["comfy_prompt_id"] == submitted_prompt
+    assert final["shots"][0]["status"] == "cancelled"
+    assert final["output"] is None
+    assert not (ctx.tmp_path / "temp" / "face-swap" / job_id).exists()
+
+
+def test_history_poll_transient_failure_retries_then_completes(ctx):
+    source_id = upload(ctx, "retry.mp4", "video/mp4", b"fake-retry-source")
+    ctx.app.state.face_swap_cut_detector = lambda video, threshold: ([], "single_shot", None)
+    ctx.fake.history_fail_remaining = 2
+    ctx.fake.history_fail_mode = "connect"
+    created = create_job(ctx, {"source_video": source_id, "mode": "refine"}).json()
+    run_job(ctx.app.state, created["id"])
+    job = ctx.client.get(BASE + f"/face-swap/jobs/{created['id']}", headers=auth(ctx, "reader")).json()
+    assert job["status"] == "completed", job
+    assert ctx.fake.history_fail_calls == 2
+    assert ctx.fake.interrupts == 0
+    assert job["shots"][0]["status"] == "completed"
+    assert job["output"]["asset_id"].startswith("vid_")
+
+
+def test_history_poll_persistent_failure_fails_and_cancels_prompt(ctx):
+    source_id = upload(ctx, "pollfail.mp4", "video/mp4", b"fake-pollfail-source")
+    ctx.app.state.face_swap_cut_detector = lambda video, threshold: ([], "single_shot", None)
+    ctx.app.state.face_swap_history_retries = 4
+    ctx.fake.auto_complete = False
+    ctx.fake.history_fail_remaining = 4
+    ctx.fake.history_fail_mode = "timeout"
+    created = create_job(ctx, {"source_video": source_id, "mode": "refine"}).json()
+    job_id = created["id"]
+    run_job(ctx.app.state, job_id)
+    job = ctx.client.get(BASE + f"/face-swap/jobs/{job_id}", headers=auth(ctx, "reader")).json()
+    assert job["status"] == "failed"
+    assert job["error"]["code"] == "comfyui_timeout"
+    assert job["error"]["details"]["history_retry_exhausted"] is True
+    assert job["error"]["details"]["history_attempts"] == 4
+    assert ctx.fake.history_fail_calls == 4
+    submitted_prompt = ctx.fake.prompts[0]["prompt_id"]
+    assert submitted_prompt in ctx.fake.cancelled
+    assert ctx.fake.interrupts == 1
+    assert not (ctx.tmp_path / "temp" / "face-swap" / job_id).exists()
+
+
+def test_qa_failure_cleans_orphan_assets_and_workdir(ctx):
+    source_id = upload(ctx, "qafail.mp4", "video/mp4", b"fake-qafail-source")
+    ctx.app.state.face_swap_cut_detector = lambda video, threshold: ([], "single_shot", None)
+    created = create_job(ctx, {"source_video": source_id, "mode": "refine"}).json()
+    job_id = created["id"]
+    ctx.media.extract_frame_error = OSError("disk full while writing compare frame")
+    run_job(ctx.app.state, job_id)
+    job = ctx.client.get(BASE + f"/face-swap/jobs/{job_id}", headers=auth(ctx, "reader")).json()
+    assert job["status"] == "failed"
+    assert job["error"]["code"] == "face_swap_failed"
+    with ctx.app.state.db.connect() as db:
+        rows = db.execute(
+            "SELECT id FROM library_asset WHERE source IN ('face_swap','face_swap_compare')"
+        ).fetchall()
+    assert rows == []
+    assert not (ctx.tmp_path / "temp" / "face-swap" / job_id).exists()
+    video_dir = ctx.tmp_path / "library" / "videos" / "face_swap"
+    assert not video_dir.exists() or not any(video_dir.iterdir())
+
+
+def test_cancel_during_qa_cleans_orphan_assets_and_workdir(ctx):
+    source_id = upload(ctx, "qacancel.mp4", "video/mp4", b"fake-qacancel-source")
+    ctx.app.state.face_swap_cut_detector = lambda video, threshold: ([], "single_shot", None)
+    created = create_job(ctx, {"source_video": source_id, "mode": "refine"}).json()
+    job_id = created["id"]
+
+    def cancel_when_probing_final() -> None:
+        with ctx.app.state.db.write() as db:
+            db.execute(
+                "UPDATE face_swap_job SET status='cancelled', cancel_requested=1 WHERE id=?",
+                (job_id,),
+            )
+
+    ctx.media.on_final_probe = cancel_when_probing_final
+    run_job(ctx.app.state, job_id)
+    job = ctx.client.get(BASE + f"/face-swap/jobs/{job_id}", headers=auth(ctx, "reader")).json()
+    assert job["status"] == "cancelled"
+    assert job["output"] is None
+    with ctx.app.state.db.connect() as db:
+        rows = db.execute(
+            "SELECT id FROM library_asset WHERE source IN ('face_swap','face_swap_compare')"
+        ).fetchall()
+    assert rows == []
+    assert not (ctx.tmp_path / "temp" / "face-swap" / job_id).exists()
+
+
+def test_cancel_after_qa_before_finalize_cleans_assets_and_workdir(ctx):
+    source_id = upload(ctx, "latecancel.mp4", "video/mp4", b"fake-latecancel-source")
+    ctx.app.state.face_swap_cut_detector = lambda video, threshold: ([], "single_shot", None)
+    created = create_job(ctx, {"source_video": source_id, "mode": "refine"}).json()
+    job_id = created["id"]
+
+    def cancel_after_qa() -> None:
+        with ctx.app.state.db.write() as db:
+            db.execute(
+                "UPDATE face_swap_job SET status='cancelled', cancel_requested=1 WHERE id=?",
+                (job_id,),
+            )
+
+    ctx.media.on_face_qa = cancel_after_qa
+    run_job(ctx.app.state, job_id)
+    job = ctx.client.get(BASE + f"/face-swap/jobs/{job_id}", headers=auth(ctx, "reader")).json()
+    assert job["status"] == "cancelled"
+    assert job["output"] is None
+    with ctx.app.state.db.connect() as db:
+        rows = db.execute(
+            "SELECT id FROM library_asset WHERE source IN ('face_swap','face_swap_compare')"
+        ).fetchall()
+    assert rows == []
+    assert not (ctx.tmp_path / "temp" / "face-swap" / job_id).exists()
+
+
+def test_startup_recovery_marks_orphan_jobs_failed(tmp_path):
+    settings = Settings(data_root=tmp_path)
+    orphan_id = "fswap_orphan_restart"
+    workdir = tmp_path / "temp" / "face-swap" / orphan_id
+    workdir.mkdir(parents=True)
+    (workdir / "shot_01.mp4").write_bytes(b"partial")
+    video_file = tmp_path / "library" / "videos" / "face_swap" / "vid_orphan.mp4"
+    video_file.parent.mkdir(parents=True)
+    video_file.write_bytes(b"partial-video")
+    app1 = create_app(settings)
+    with TestClient(app1, client=("127.0.0.1", 50000)):
+        with app1.state.db.write() as db:
+            face_migrations.apply(db)
+            library_migrations.apply(db)
+            db.execute(
+                "INSERT INTO face_swap_job(id,status,mode,progress_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (orphan_id, "rendering", "refine", json.dumps({"stage": "rendering", "percent": 46}), "2026-12-23T00:00:00+00:00", "2026-12-23T00:00:00+00:00"),
+            )
+            db.execute(
+                "INSERT INTO library_asset(id,kind,filename,content_type,size_bytes,sha256,path,source,"
+                "license_status,tags_json,metadata_json,status,version,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "vid_orphan",
+                    "video",
+                    "face_swap_orphan.mp4",
+                    "video/mp4",
+                    13,
+                    "d" * 64,
+                    "library/videos/face_swap/vid_orphan.mp4",
+                    "face_swap",
+                    "unverified",
+                    "[]",
+                    json.dumps({"job_id": orphan_id, "synthetic_face": True}),
+                    "active",
+                    1,
+                    "2026-12-23T00:00:00+00:00",
+                    "2026-12-23T00:00:00+00:00",
+                ),
+            )
+
+    # Second app startup runs lifespan orphan recovery.
+    app2 = create_app(settings)
+    with TestClient(app2, client=("127.0.0.1", 50000)):
+        with app2.state.db.connect() as db:
+            row = dict(db.execute("SELECT * FROM face_swap_job WHERE id=?", (orphan_id,)).fetchone())
+            asset = db.execute("SELECT id FROM library_asset WHERE id=?", ("vid_orphan",)).fetchone()
+        assert row["status"] == "failed"
+        error = json.loads(row["error_json"])
+        assert error["code"] == "interrupted_by_restart"
+        assert error["details"]["previous_status"] == "rendering"
+        progress = json.loads(row["progress_json"])
+        assert progress["stage"] == "failed"
+        assert asset is None
+        assert not workdir.exists()
+        assert not video_file.exists()
 
 
 def test_workflow_builder_matches_parse_roundtrip():

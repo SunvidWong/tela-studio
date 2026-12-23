@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 from ..image_api.comfyui import (
+    LOOPBACK_HOSTS,
     ComfyUIClient,
     ComfyUIConfig,
     ComfyUIError,
@@ -272,6 +273,18 @@ def status_payload(
                 "message": (
                     "TELA_FACE_SWAP_PYTHON is not set; auto shot detection falls back to a single shot and "
                     "face QA is geometry-only (point it at a Python with scenedetect/ultralytics/cv2)"
+                ),
+            }
+        )
+    host = (urllib.parse.urlsplit(config.base_url).hostname or "").lower()
+    if host and host not in LOOPBACK_HOSTS:
+        result["warnings"].append(
+            {
+                "code": "comfyui_remote_source_path",
+                "message": (
+                    "ComfyUI base_url is not loopback: VHS_LoadVideoPath reads source videos by absolute "
+                    "path on the ComfyUI host, so Tela and ComfyUI must share the same filesystem; only "
+                    "the reference face image is uploaded via /upload/image"
                 ),
             }
         )
