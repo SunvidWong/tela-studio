@@ -24,6 +24,7 @@ from .library import include_library_router
 from .library import ops as library_ops
 from .pipeline.router import router as pipeline_router
 from .production import include_production_router
+from .qa.router import router as qa_router
 from .reviews.routes import router as reviews_router
 from .reviews.vlm_runner import LazyVlmRunner
 from .training import include_training_router
@@ -275,6 +276,7 @@ def create_app(settings: Settings | None = None):
     app.include_router(router)
     app.include_router(pipeline_router)
     app.include_router(reviews_router)
+    app.include_router(qa_router)
     # Reviews owns GET /episodes/{ep}/audit-report, so mount delivery after it
     # (include_delivery_router only adds the delivery audit route when free).
     include_delivery_router(app)

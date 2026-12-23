@@ -168,6 +168,8 @@
 | GET | `/jobs/{job_id}` | read | job＋render＋事件紀錄；`last_error_detail` 為 `last_error` 對照報錯目錄後的 `code/detail/hints/original`（去敏後） |
 | POST | `/jobs/{job_id}/cancel` | produce | 取消（queued/parked→cancelled；running→cancel_requested 並等待至多 `cancel_grace` 讓引擎合作停止：回應最終 `cancelled`，若尚未停止則回 `running`＋`cancel_requested=true`）；可帶 `expected_version`；409 `job_not_cancellable`／`stale_version` |
 | PATCH | `/jobs/{job_id}` | produce | 調整 `priority`（可帶 `expected_version`） |
+| GET | `/jobs/{job_id}/diagnosis` | read | 配置級診斷（`config_suspicion`＋`stop_retrying`／`next_step`）；讀 render sidecar、同 shot 最近 8 個 render 的 QA 報告/失敗記錄作嘗試歷史，見 [`CONFIG_DIAGNOSIS.md`](CONFIG_DIAGNOSIS.md) |
+| POST | `/qa/diagnose` | read | 以傳入的 QA 報告／sidecar／preset／request／prompt／first_frame／attempts 計算 `config_suspicion` 與 2 次失敗停止策略（純計算，不落 DB） |
 | GET | `/providers` | read | provider 摘要（每個 provider 欄位維持 `id`／`kind`／`local`／`enabled`／`models`／`ok`／`error`；不回傳秘密）；另有 `registration`：開機自動註冊狀態（`enabled`／`ran`／`reason`／`started_at`／`finished_at`／`duration_ms`／`entries[]`，每筆 `id`／`kind`／`source`／`configured`／`registered`／`ok`／`models`／`vision_models`／`error`／`duration_ms`／`checked_at`，跳過時有 `skipped`／`reason`）；無設定 env 時 `ran=false`、`entries=[]` |
 | GET | `/providers/{provider_id}/models` | read | provider 模型 allowlist（失敗回 `ok:false`、錯誤去敏） |
 | POST | `/providers/{provider_id}/test` | models\|admin | 測試連線（不 500、秘密去敏） |

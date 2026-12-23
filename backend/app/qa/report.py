@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config
+from .config_diagnosis import diagnose_config
 from .models import CheckResult, QAStatus
 from .retry import outcome_signature
 
@@ -325,6 +326,18 @@ def build_report_dict(run: Any, *, artifacts: dict[str, str] | None = None) -> d
         "limitations": list(config.QA_LIMITATIONS),
         "artifacts": artifacts or {"json": None, "html": None},
     }
+    # Configuration-level diagnosis embedded in every QA report.  When the
+    # caller supplied render sidecar/preset/request/attempt history through
+    # ``run.config_context`` this points at concrete config problems (LoRA,
+    # sampling, frames/resolution, first frame, audio, prompt lint); after two
+    # consecutive failed attempts it also sets ``stop_retrying``.
+    diagnosis = diagnose_config(
+        qa_report=report,
+        config_context=getattr(run, "config_context", None) or {},
+    )
+    report["config_diagnosis"] = diagnosis
+    report["config_suspicion"] = diagnosis.get("config_suspicion") or []
+    report["stop_retrying"] = bool(diagnosis.get("stop_retrying"))
     return json_safe(report)
 
 
@@ -401,6 +414,24 @@ def render_text_summary(report: dict[str, Any]) -> str:
     if vlm.get("requested"):
         lines.append("")
         lines.append(f"VLM shadow review: {vlm.get('status')} {vlm.get('reason') or ''}".rstrip())
+    suspicion = report.get("config_suspicion") or []
+    diagnosis = report.get("config_diagnosis") or {}
+    if suspicion or diagnosis.get("stop_retrying"):
+        lines.append("")
+        lines.append(
+            f"Configuration diagnosis: {len(suspicion)} suspicion(s) · "
+            f"stop_retrying={bool(diagnosis.get('stop_retrying'))} · "
+            f"next_step={diagnosis.get('next_step') or 'none'}"
+        )
+        if diagnosis.get("summary"):
+            lines.append(f"  {diagnosis.get('summary')}")
+        for item in suspicion:
+            lines.append(
+                f"  - [{str(item.get('severity')).upper()}] {item.get('area')}/{item.get('code')}: "
+                f"{item.get('message')}"
+            )
+            if item.get("suggested_fix"):
+                lines.append(f"      fix: {item.get('suggested_fix')}")
     artifacts = report.get("artifacts") or {}
     if artifacts.get("json") or artifacts.get("html"):
         lines.append("")
@@ -780,6 +811,36 @@ def render_html_report(report: dict[str, Any], thumbnails: list[dict[str, Any]] 
         if issue_items
         else '<p class="muted">No issues.</p>'
     )
+    suspicion = report.get("config_suspicion") or []
+    diagnosis = report.get("config_diagnosis") or {}
+    suspicion_items = []
+    for item in suspicion:
+        evidence = json.dumps(item.get("evidence") or {}, ensure_ascii=False, sort_keys=True)
+        suspicion_items.append(
+            "<li>"
+            + _badge(item.get("severity"))
+            + f" <code>{_esc(item.get('area'))}/{_esc(item.get('code'))}</code> — "
+            + _esc(item.get("message"))
+            + (
+                f'<div class="muted">fix: {_esc(item.get("suggested_fix"))}</div>'
+                if item.get("suggested_fix")
+                else ""
+            )
+            + f'<div class="muted"><code class="json">{_esc(evidence)}</code></div>'
+            + "</li>"
+        )
+    suspicion_html = (
+        (
+            f'<p class="muted">stop_retrying={_esc(bool(diagnosis.get("stop_retrying")))} · '
+            f'next_step={_esc(diagnosis.get("next_step") or "none")} · '
+            f'{_esc(diagnosis.get("summary") or "")}</p>'
+            + '<ul class="issues">'
+            + "".join(suspicion_items)
+            + "</ul>"
+        )
+        if suspicion_items
+        else '<p class="muted">No configuration suspicion detected.</p>'
+    )
     events = report.get("events") or {}
     video = report.get("video") or {}
     media = video.get("media") or {}
@@ -881,6 +942,9 @@ footer {{ color:var(--muted); font-size:12px; margin-top:32px; border-top:1px so
 
   <h2>Issues</h2>
   {issues_html}
+
+  <h2>Configuration diagnosis (config_suspicion)</h2>
+  {suspicion_html}
 
   <h2>Layer 1 · Technical checks</h2>
   {_check_table((report.get("layers") or {}).get(config.LAYER_TECHNICAL, {}).get("checks") or [])}

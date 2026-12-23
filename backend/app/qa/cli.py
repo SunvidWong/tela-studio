@@ -60,6 +60,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--baseline", help="baseline manifest JSON to compare against")
     parser.add_argument("--save-baseline", help="write a baseline manifest JSON for this run")
     parser.add_argument("--reference", help="reference video for per-segment VMAF/PSNR (baseline/regression)")
+    parser.add_argument(
+        "--sidecar",
+        help="render sidecar JSON (tela.render.sidecar/1) used for config-level diagnosis",
+    )
+    parser.add_argument(
+        "--preset-config",
+        help="tela preset file used for config-level diagnosis (LoRA/steps/spark checks)",
+    )
+    parser.add_argument(
+        "--prompt-file",
+        help="prompt text file used for config-level diagnosis (trigger/stable phrases/audio cues)",
+    )
     parser.add_argument("--vlm-review", action="store_true", help="run optional VLM shadow review (needs API key)")
     parser.add_argument("--skip-asr", action="store_true", help="skip optional ASR dialogue alignment")
     parser.add_argument("--fail-on-warn", action="store_true", help="treat warnings as CI failures")
@@ -198,6 +210,21 @@ def main(argv: list[str] | None = None) -> int:
         ffprobe=args.ffprobe,
         timeout_sec=args.timeout if args.timeout is not None else config.DEFAULT_TIMEOUT_SEC,
     )
+    config_context: dict[str, Any] = {}
+    if args.sidecar:
+        try:
+            config_context["sidecar"] = json.loads(Path(args.sidecar).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"error: cannot read --sidecar {args.sidecar}: {exc}", file=sys.stderr)
+            return config.EXIT_ERROR
+    if args.preset_config:
+        config_context["preset"] = args.preset_config
+    if args.prompt_file:
+        try:
+            config_context["prompt"] = Path(args.prompt_file).read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"error: cannot read --prompt-file {args.prompt_file}: {exc}", file=sys.stderr)
+            return config.EXIT_ERROR
     try:
         run = run_qa(
             video_path,
@@ -215,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
             baseline_path=args.baseline,
             save_baseline_path=args.save_baseline,
             reference_path=args.reference,
+            config_context=config_context or None,
         )
     except QAError as exc:
         print(f"error: {exc}", file=sys.stderr)

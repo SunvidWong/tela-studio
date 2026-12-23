@@ -41,6 +41,9 @@ class QARun:
     vlm: dict[str, Any] = field(default_factory=dict)
     baseline: dict[str, Any] = field(default_factory=dict)
     generated_at: str = ""
+    # Optional render sidecar / preset / prompt metadata used by the
+    # configuration diagnosis embedded in the report (see config_diagnosis).
+    config_context: dict[str, Any] = field(default_factory=dict)
 
     @property
     def summary(self) -> dict[str, Any]:
@@ -115,6 +118,7 @@ def run_qa(
     baseline_path: str | None = None,
     save_baseline_path: str | None = None,
     reference_path: str | None = None,
+    config_context: dict[str, Any] | None = None,
 ) -> QARun:
     video = Path(video_path).expanduser()
     if not video.is_file():
@@ -257,6 +261,7 @@ def run_qa(
         vlm=vlm_info,
         baseline=baseline_info,
         generated_at=generated_at,
+        config_context=dict(config_context or {}),
     )
 
     if save_baseline_path:
