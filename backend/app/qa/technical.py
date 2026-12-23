@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import config, ffmpeg
 from .models import (
@@ -259,22 +259,110 @@ def _evaluate_container(expected: str, media: ffmpeg.MediaInfo) -> dict[str, Any
     }
 
 
+class AllowedRangeResult(NamedTuple):
+    """Outcome of subtracting ``allowed_*_ranges`` from detected segments."""
+
+    segments: list[dict[str, Any]]
+    skipped: int
+    trimmed: int
+
+    def as_actual(self) -> dict[str, int]:
+        return {"allowed_skipped": self.skipped, "allowed_trimmed": self.trimmed}
+
+    def note(self) -> str:
+        parts: list[str] = []
+        if self.skipped:
+            parts.append(f"{self.skipped} allowed skipped")
+        if self.trimmed:
+            parts.append(f"{self.trimmed} allowed trimmed")
+        return f" ({', '.join(parts)})" if parts else ""
+
+
+def _merge_allowed_ranges(allowed: list[Any]) -> list[tuple[float, float]]:
+    """Normalise spec time ranges into sorted, non-overlapping windows."""
+    windows: list[tuple[float, float]] = []
+    for entry in allowed:
+        start = float(entry.start_sec)
+        end = float(entry.end_sec)
+        if end <= start:
+            continue
+        windows.append((start, end))
+    windows.sort()
+    merged: list[tuple[float, float]] = []
+    for start, end in windows:
+        if merged and start <= merged[-1][1] + 1e-6:
+            previous_start, previous_end = merged[-1]
+            merged[-1] = (previous_start, max(previous_end, end))
+            continue
+        merged.append((start, end))
+    return merged
+
+
+def _subtract_allowed(
+    segment: dict[str, Any], windows: list[tuple[float, float]]
+) -> list[dict[str, Any]]:
+    """Return the parts of ``segment`` that no allowed window covers."""
+    pieces = [(float(segment["start_sec"]), float(segment["end_sec"]))]
+    for window_start, window_end in windows:
+        next_pieces: list[tuple[float, float]] = []
+        for start, end in pieces:
+            if window_end <= start + 1e-6 or window_start >= end - 1e-6:
+                next_pieces.append((start, end))
+                continue
+            if start < window_start - 1e-6:
+                next_pieces.append((start, min(end, window_start)))
+            if end > window_end + 1e-6:
+                next_pieces.append((max(start, window_end), end))
+        pieces = next_pieces
+        if not pieces:
+            break
+    residual: list[dict[str, Any]] = []
+    for start, end in pieces:
+        if end - start <= 1e-6:
+            continue
+        piece = dict(segment)
+        piece["start_sec"] = round(start, 6)
+        piece["end_sec"] = round(end, 6)
+        piece["duration_sec"] = round(end - start, 6)
+        residual.append(piece)
+    return residual
+
+
 def _apply_allowed_ranges(
-    segments: list[dict[str, Any]], allowed: list[Any]
-) -> tuple[list[dict[str, Any]], int]:
+    segments: list[dict[str, Any]],
+    allowed: list[Any],
+    *,
+    min_duration_sec: float | None = None,
+) -> AllowedRangeResult:
+    """Exempt detected segments that a spec declares acceptable.
+
+    A segment fully inside an allowed window is dropped.  A segment that only
+    partially overlaps one is *trimmed* to the parts outside the window, and
+    each remaining part is re-tested against ``min_duration_sec`` — a tail
+    silence that reaches 0.1 s past a declared window is no longer reported as
+    a 1.1 s silent segment.  Without declared ranges nothing changes.
+    """
     if not allowed:
-        return list(segments), 0
+        return AllowedRangeResult(list(segments), 0, 0)
+    windows = _merge_allowed_ranges(allowed)
+    if not windows:
+        return AllowedRangeResult(list(segments), 0, 0)
+    floor = float(min_duration_sec) if min_duration_sec is not None else None
     remaining: list[dict[str, Any]] = []
     skipped = 0
+    trimmed = 0
     for segment in segments:
-        if any(
-            segment["start_sec"] >= float(r.start_sec) - 1e-6 and segment["end_sec"] <= float(r.end_sec) + 1e-6
-            for r in allowed
-        ):
+        residual = _subtract_allowed(segment, windows)
+        if floor is not None:
+            residual = [piece for piece in residual if piece["duration_sec"] >= floor - 1e-6]
+        if not residual:
             skipped += 1
             continue
-        remaining.append(segment)
-    return remaining, skipped
+        if len(residual) != 1 or abs(residual[0]["duration_sec"] - float(segment["duration_sec"])) > 1e-6:
+            trimmed += 1
+        remaining.extend(residual)
+    remaining.sort(key=lambda item: item["start_sec"])
+    return AllowedRangeResult(remaining, skipped, trimmed)
 
 
 def _analyze_frame_timing(
@@ -875,9 +963,12 @@ def run_technical(
                 )
             )
         else:
-            kept, allowed_count = _apply_allowed_ranges(black_segments, spec.allowed_black_ranges)
-            if allowed_count:
-                black_segments = kept
+            allowed_black = _apply_allowed_ranges(
+                black_segments,
+                spec.allowed_black_ranges,
+                min_duration_sec=thresholds.black_min_duration_sec,
+            )
+            black_segments = allowed_black.segments
             measurements.black_segments = black_segments
             if not black_segments:
                 checks.append(
@@ -887,10 +978,9 @@ def run_technical(
                         "Black frames",
                         QAStatus.PASS,
                         expected={"max_segments": 0, "min_duration_sec": thresholds.black_min_duration_sec},
-                        actual={"segments": [], "allowed_skipped": allowed_count},
+                        actual={"segments": [], **allowed_black.as_actual()},
                         tolerance={"min_duration_sec": thresholds.black_min_duration_sec},
-                        message="no black segments detected"
-                        + (f" ({allowed_count} allowed skipped)" if allowed_count else ""),
+                        message="no black segments detected" + allowed_black.note(),
                     )
                 )
             else:
@@ -906,10 +996,11 @@ def run_technical(
                         actual={
                             "segments": black_segments,
                             "total_duration_sec": round(sum(seg["duration_sec"] for seg in black_segments), 3),
+                            **allowed_black.as_actual(),
                         },
                         tolerance={"min_duration_sec": thresholds.black_min_duration_sec},
                         message=f"{len(black_segments)} black segment(s) detected (total "
-                        f"{sum(seg['duration_sec'] for seg in black_segments):.2f}s)",
+                        f"{sum(seg['duration_sec'] for seg in black_segments):.2f}s)" + allowed_black.note(),
                         start_sec=first["start_sec"],
                         end_sec=first["end_sec"],
                         hard_fail=status is QAStatus.FAIL,
@@ -1134,7 +1225,12 @@ def run_technical(
                 )
             )
         else:
-            kept, allowed_count = _apply_allowed_ranges(silence_segments, spec.allowed_silence_ranges)
+            allowed_silence = _apply_allowed_ranges(
+                silence_segments,
+                spec.allowed_silence_ranges,
+                min_duration_sec=thresholds.silence_min_duration_sec,
+            )
+            kept = allowed_silence.segments
             measurements.silence_segments = kept
             if not kept:
                 checks.append(
@@ -1144,10 +1240,9 @@ def run_technical(
                         "Silent segments",
                         QAStatus.PASS,
                         expected={"max_segments": 0, "min_duration_sec": thresholds.silence_min_duration_sec},
-                        actual={"segments": [], "allowed_skipped": allowed_count},
+                        actual={"segments": [], **allowed_silence.as_actual()},
                         tolerance={"noise_db": thresholds.silence_noise_db},
-                        message="no silent segments detected"
-                        + (f" ({allowed_count} allowed skipped)" if allowed_count else ""),
+                        message="no silent segments detected" + allowed_silence.note(),
                     )
                 )
             else:
@@ -1163,9 +1258,10 @@ def run_technical(
                         actual={
                             "segments": kept,
                             "total_duration_sec": round(sum(seg["duration_sec"] for seg in kept), 3),
+                            **allowed_silence.as_actual(),
                         },
                         tolerance={"noise_db": thresholds.silence_noise_db},
-                        message=f"{len(kept)} silent segment(s) detected",
+                        message=f"{len(kept)} silent segment(s) detected" + allowed_silence.note(),
                         start_sec=first["start_sec"],
                         end_sec=first["end_sec"],
                         hard_fail=status is QAStatus.FAIL,

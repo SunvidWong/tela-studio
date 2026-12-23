@@ -23,6 +23,16 @@ Implementation notes
   re-runs loudnorm with the target shifted by the measured delta; the final
   attempt falls back to dynamic normalization when needed.  Every pass is
   recorded in ``attempt_history`` alongside the final value.
+* Optional **upward compression** (``upward_compression``, default off): one
+  ``compand`` stage in front of the loudnorm measurement/apply chain that lifts
+  the inter-sentence / tail noise floor without touching the loud parts.  H3
+  renders whose bed sits 2-5 dB under the QA ``silencedetect`` gate
+  (-40 dBFS) report ``L1/silence`` warnings even though audio is present; the
+  EP003 s3 diagnosis measured 7/7 seeds going from 1-4 silent segments to 0
+  with this stage, staying at -16 +/- 1 LUFS and <= -3.4 dBTP.  Because the
+  stage sits *before* the pass-1 analysis, the existing measure -> linear gain
+  -> true-peak ceiling logic still computes the per-clip gain.  Keep it off for
+  material that already passes: boosting the floor also boosts hiss.
 * Near-silent inputs (≤ ``near_silence_lufs``, default -60 LUFS) and very short
   clips (< ``min_duration_sec``, default 0.5 s) are left untouched so the
   noise floor is never boosted.  ``audio=none`` renders never reach this
@@ -44,10 +54,12 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "DEFAULT_UPWARD_COMPRESSION_POINTS",
     "AudioMasteringResult",
     "AudioMasteringSettings",
     "LoudnessMetrics",
@@ -56,6 +68,7 @@ __all__ = [
     "build_loudnorm_apply_command",
     "build_loudnorm_measure_command",
     "master_media_loudness",
+    "parse_compand_points",
     "parse_ebur128_summary",
     "parse_loudnorm_json",
     "parse_loudnorm_normalization_type",
@@ -77,6 +90,16 @@ ENV_TIMEOUT_SEC = "TELA_AUDIO_MASTER_TIMEOUT_SEC"
 ENV_TOTAL_TIMEOUT_SEC = "TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC"
 ENV_TARGET_LOCK_LU = "TELA_AUDIO_TARGET_LOCK_LU"
 ENV_DYNAMIC_FALLBACK = "TELA_AUDIO_DYNAMIC_FALLBACK"
+ENV_UPWARD_COMPRESSION = "TELA_AUDIO_UPWARD_COMPRESSION"
+ENV_UPWARD_COMPRESSION_POINTS = "TELA_AUDIO_UPWARD_COMPRESSION_POINTS"
+ENV_UPWARD_COMPRESSION_ATTACK_SEC = "TELA_AUDIO_UPWARD_COMPRESSION_ATTACK_SEC"
+ENV_UPWARD_COMPRESSION_DECAY_SEC = "TELA_AUDIO_UPWARD_COMPRESSION_DECAY_SEC"
+ENV_UPWARD_COMPRESSION_SOFT_KNEE_DB = "TELA_AUDIO_UPWARD_COMPRESSION_SOFT_KNEE_DB"
+
+# Transfer curve validated on the EP003 s3 seeds (see
+# evals/daily-english-pipe/EP003-S03-SILENCE.md 5.2): inter-sentence beds around
+# -55..-40 dBFS are lifted by 15/8 dB, -20 dBFS and above are left alone.
+DEFAULT_UPWARD_COMPRESSION_POINTS = "-90/-74|-55/-40|-40/-32|-20/-18|0/0"
 
 _NUM = r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|-?(?:inf|infinity)"
 _LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
@@ -84,6 +107,7 @@ _EBU_I_RE = re.compile(rf"Integrated loudness:\s*\n\s*I:\s*({_NUM})\s+LUFS")
 _EBU_LRA_RE = re.compile(rf"Loudness range:\s*\n\s*LRA:\s*({_NUM})\s+LU")
 _EBU_TP_RE = re.compile(rf"True peak:\s*\n\s*Peak:\s*({_NUM})\s+dBFS")
 _LOUDNORM_TYPE_RE = re.compile(r"Normalization Type:\s*([A-Za-z]+)")
+_COMPAND_POINTS_RE = re.compile(r"-?\d+(?:\.\d+)?/-?\d+(?:\.\d+)?(?:\|-?\d+(?:\.\d+)?/-?\d+(?:\.\d+)?)+")
 
 
 class MasteringError(ValueError):
@@ -179,6 +203,51 @@ def _env_float(
     return value
 
 
+def parse_compand_points(value: Any) -> tuple[tuple[float, float], ...]:
+    """Validate a ``compand`` transfer curve and return its ``(in_db, out_db)`` points.
+
+    The string is interpolated into an ffmpeg filter argument, so only the exact
+    ``<in>/<out>|<in>/<out>|...`` grammar is accepted: no filter separators
+    (``,`` / ``:`` / ``[``), no shell metacharacters, no whitespace tricks.
+    Input levels must be strictly increasing and every level must be a finite
+    dBFS value within ``[-120, 0]``.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise MasteringError("compand points must be a non-empty string")
+    text = value.strip()
+    if not _COMPAND_POINTS_RE.fullmatch(text):
+        raise MasteringError(
+            "compand points must look like '-90/-74|-55/-40|0/0' (dB pairs separated by '|')"
+        )
+    points: list[tuple[float, float]] = []
+    for pair in text.split("|"):
+        raw_in, raw_out = pair.split("/", 1)
+        level_in = _finite_float(raw_in)
+        level_out = _finite_float(raw_out)
+        if level_in is None or level_out is None:
+            raise MasteringError(f"compand point {pair!r} is not a finite dB pair")
+        if not (-120.0 <= level_in <= 0.0) or not (-120.0 <= level_out <= 0.0):
+            raise MasteringError(f"compand point {pair!r} is outside [-120, 0] dB")
+        points.append((level_in, level_out))
+    if len(points) < 2:
+        raise MasteringError("compand points need at least two levels")
+    for previous, current in pairwise(points):
+        if current[0] <= previous[0]:
+            raise MasteringError("compand point input levels must strictly increase")
+    return tuple(points)
+
+
+def _env_points(env: Mapping[str, str], name: str, default: str) -> str:
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parse_compand_points(raw)
+    except MasteringError:
+        return default
+    return raw.strip()
+
+
 # ---------------------------------------------------------------------------
 # Settings / results
 # ---------------------------------------------------------------------------
@@ -203,6 +272,12 @@ class AudioMasteringSettings:
     max_attempts: int = 3
     target_lock_lu: float = 0.5
     dynamic_fallback: bool = True
+    # Optional anti-silence stage: upward compression in front of loudnorm.
+    upward_compression: bool = False
+    upward_compression_points: str = DEFAULT_UPWARD_COMPRESSION_POINTS
+    upward_compression_attack_sec: float = 0.01
+    upward_compression_decay_sec: float = 0.2
+    upward_compression_soft_knee_db: float = 6.0
     audio_codec: str = "aac"
     audio_bitrate: str = "192k"
     ffmpeg: str | None = None
@@ -252,6 +327,18 @@ class AudioMasteringSettings:
             raise MasteringError("target_lock_lu must be between 0 and 10 LU")
         if not isinstance(self.dynamic_fallback, bool):
             raise MasteringError("dynamic_fallback must be a bool")
+        if not isinstance(self.upward_compression, bool):
+            raise MasteringError("upward_compression must be a bool")
+        parse_compand_points(self.upward_compression_points)
+        attack = _finite_float(self.upward_compression_attack_sec)
+        if attack is None or not (0.0 <= attack <= 5.0):
+            raise MasteringError("upward_compression_attack_sec must be between 0 and 5 s")
+        decay = _finite_float(self.upward_compression_decay_sec)
+        if decay is None or not (0.0 <= decay <= 5.0):
+            raise MasteringError("upward_compression_decay_sec must be between 0 and 5 s")
+        knee = _finite_float(self.upward_compression_soft_knee_db)
+        if knee is None or not (0.0 <= knee <= 30.0):
+            raise MasteringError("upward_compression_soft_knee_db must be between 0 and 30 dB")
         if isinstance(self.max_attempts, bool) or not isinstance(self.max_attempts, int):
             raise MasteringError("max_attempts must be an integer")
         if not (1 <= self.max_attempts <= 5):
@@ -265,6 +352,31 @@ class AudioMasteringSettings:
     def effective_true_peak_db(self) -> float:
         """loudnorm TP target including encoder headroom margin."""
         return max(-20.0, float(self.true_peak_db) - float(self.true_peak_margin_db))
+
+    @property
+    def upward_compression_filter(self) -> str | None:
+        """Return the ``compand=...`` pre-stage, or ``None`` when disabled."""
+        if not self.upward_compression:
+            return None
+        return (
+            f"compand=attacks={_fmt(self.upward_compression_attack_sec)}"
+            f":decays={_fmt(self.upward_compression_decay_sec)}"
+            f":points={self.upward_compression_points}"
+            f":soft-knee={_fmt(self.upward_compression_soft_knee_db)}"
+        )
+
+    def upward_compression_info(self) -> dict[str, Any] | None:
+        """Structured description of the pre-stage for sidecars/reports."""
+        if not self.upward_compression:
+            return None
+        return {
+            "enabled": True,
+            "filter": self.upward_compression_filter,
+            "points": self.upward_compression_points,
+            "attack_sec": float(self.upward_compression_attack_sec),
+            "decay_sec": float(self.upward_compression_decay_sec),
+            "soft_knee_db": float(self.upward_compression_soft_knee_db),
+        }
 
     def loudnorm_filter(
         self,
@@ -298,6 +410,28 @@ class AudioMasteringSettings:
             parts.append(f"print_format={print_format}")
         return ":".join(parts)
 
+    def audio_filter_chain(
+        self,
+        *,
+        measured: LoudnessMetrics | Mapping[str, Any] | None = None,
+        print_format: str | None = None,
+        linear: bool = True,
+    ) -> str:
+        """Full ``-af`` chain: optional upward compression, then loudnorm.
+
+        The pre-stage deliberately sits *before* loudnorm in both the pass-1
+        analysis and the pass-2 apply command, so the measured values describe
+        the signal loudnorm actually receives and the existing true-peak
+        ceiling keeps computing the per-clip gain.
+        """
+        loudnorm = self.loudnorm_filter(
+            measured=measured, print_format=print_format, linear=linear
+        )
+        pre_stage = self.upward_compression_filter
+        if pre_stage is None:
+            return loudnorm
+        return f"{pre_stage},{loudnorm}"
+
     @classmethod
     def from_env(cls, *, data_root: str | os.PathLike[str] | None = None) -> AudioMasteringSettings:
         """Build settings from ``TELA_AUDIO_*`` env vars (invalid values fall back)."""
@@ -328,12 +462,35 @@ class AudioMasteringSettings:
                     env, ENV_TARGET_LOCK_LU, 0.5, minimum=0.0, maximum=10.0
                 ),
                 dynamic_fallback=_env_bool(env, ENV_DYNAMIC_FALLBACK, True),
+                upward_compression=_env_bool(env, ENV_UPWARD_COMPRESSION, False),
+                upward_compression_points=_env_points(
+                    env, ENV_UPWARD_COMPRESSION_POINTS, DEFAULT_UPWARD_COMPRESSION_POINTS
+                ),
+                upward_compression_attack_sec=_env_float(
+                    env, ENV_UPWARD_COMPRESSION_ATTACK_SEC, 0.01, minimum=0.0, maximum=5.0
+                ),
+                upward_compression_decay_sec=_env_float(
+                    env, ENV_UPWARD_COMPRESSION_DECAY_SEC, 0.2, minimum=0.0, maximum=5.0
+                ),
+                upward_compression_soft_knee_db=_env_float(
+                    env, ENV_UPWARD_COMPRESSION_SOFT_KNEE_DB, 6.0, minimum=0.0, maximum=30.0
+                ),
                 data_root=resolved_root,
             )
         except MasteringError:
             # Conflicting individual values (e.g. target -19 with silence -20)
-            # must not break render completion: fall back to project defaults.
-            return cls(data_root=resolved_root)
+            # must not break render completion: fall back to project defaults
+            # while keeping the explicitly requested anti-silence pre-stage.
+            try:
+                return cls(
+                    data_root=resolved_root,
+                    upward_compression=_env_bool(env, ENV_UPWARD_COMPRESSION, False),
+                    upward_compression_points=_env_points(
+                        env, ENV_UPWARD_COMPRESSION_POINTS, DEFAULT_UPWARD_COMPRESSION_POINTS
+                    ),
+                )
+            except MasteringError:
+                return cls(data_root=resolved_root)
 
 
 @dataclass(frozen=True)
@@ -448,6 +605,7 @@ class AudioMasteringResult:
     attempts: int = 0
     accepted_attempt: int | None = None
     candidate_fallback: bool = False
+    upward_compression: Mapping[str, Any] | None = None
     attempt_history: tuple[Mapping[str, Any], ...] = ()
     method: str = "ebur128+loudnorm"
     duration_before_sec: float | None = None
@@ -507,6 +665,8 @@ class AudioMasteringResult:
             doc["accepted_attempt"] = self.accepted_attempt
         if self.candidate_fallback:
             doc["candidate_fallback"] = True
+        if self.upward_compression is not None:
+            doc["upward_compression"] = dict(self.upward_compression)
         if self.attempt_history:
             doc["attempt_history"] = [dict(entry) for entry in self.attempt_history]
         if self.commands:
@@ -582,7 +742,7 @@ def build_loudnorm_measure_command(
     audio_stream: str = "0:a:0",
 ) -> list[str]:
     """Build the pass-1 analysis command (prints loudnorm JSON to stderr)."""
-    filter_str = settings.loudnorm_filter(print_format="json")
+    filter_str = settings.audio_filter_chain(print_format="json")
     return [
         ffmpeg,
         "-hide_banner",
@@ -654,7 +814,7 @@ def build_loudnorm_apply_command(
     argv.extend(
         [
             "-af",
-            settings.loudnorm_filter(
+            settings.audio_filter_chain(
                 measured=measured if linear else None,
                 print_format="summary",
                 linear=linear,
@@ -1089,6 +1249,7 @@ def _base_result(settings: AudioMasteringSettings, path: str) -> AudioMasteringR
         true_peak_db=settings.true_peak_db,
         effective_true_peak_db=settings.effective_true_peak_db,
         tolerance_lu=settings.tolerance_lu,
+        upward_compression=settings.upward_compression_info(),
     )
 
 
@@ -1317,7 +1478,10 @@ def master_media_loudness(
                 f"near-silence threshold {resolved_settings.near_silence_lufs:.1f} LUFS"
             ),
         )
-    if _compliant(before_metrics, resolved_settings):
+    # An already-compliant input normally needs no work.  With the
+    # anti-silence pre-stage requested the clip still has to be processed: the
+    # point of that pass is the noise floor, not the integrated loudness.
+    if _compliant(before_metrics, resolved_settings) and not resolved_settings.upward_compression:
         return replace(
             base,
             reason="already_compliant",

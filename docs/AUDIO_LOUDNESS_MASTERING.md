@@ -151,6 +151,11 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
   | `TELA_AUDIO_MIN_DURATION_SEC` | `0.5` | 短於此長度不做 EBU R128 正規化 |
   | `TELA_AUDIO_MASTER_TIMEOUT_SEC` | `120` | 每個 ffmpeg/ffprobe 子程序逾時（秒） |
   | `TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC` | `300` | 整次母帶（含重試）總時限（秒） |
+  | `TELA_AUDIO_UPWARD_COMPRESSION` | **off** | 在 loudnorm 之前加一級 upward compression（防靜音兜底，見 §3.4）；預設關閉，開啟前請先讀該節 |
+  | `TELA_AUDIO_UPWARD_COMPRESSION_POINTS` | `-90/-74\|-55/-40\|-40/-32\|-20/-18\|0/0` | compand 轉移曲線（`<in>/<out>` dB 對，以 `\|` 分隔）；格式／範圍不合法會退回預設值，不會注入濾鏡圖 |
+  | `TELA_AUDIO_UPWARD_COMPRESSION_ATTACK_SEC` | `0.01` | compand `attacks`（0..5 s） |
+  | `TELA_AUDIO_UPWARD_COMPRESSION_DECAY_SEC` | `0.2` | compand `decays`（0..5 s） |
+  | `TELA_AUDIO_UPWARD_COMPRESSION_SOFT_KNEE_DB` | `6` | compand `soft-knee`（0..30 dB） |
 
   每次 pass 的 `requested_normalization_type`、實際 `normalization_type`、套用目標、
   true-peak margin、實測 LUFS／TP、`delta_lu`、`within_tolerance`、`target_locked`、
@@ -212,6 +217,76 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
   維持 `-14.0` 以向後兼容既有通用 QA 用例；`docs/VIDEO_QA_PIPELINE.md` 已註明 Tela
   專案口徑為 -16 LUFS ±1（spec thresholds 或 CLI `--loudness-target -16` 覆蓋）。
 
+### 3.4 防靜音兜底：loudnorm 前的 upward compression（預設關閉）
+
+> 依據：`evals/daily-english-pipe/EP003-S03-SILENCE.md` §2、§5.2（EP003 第 3 段，
+> run `EP003-s03-20261223-065940`，七個 seed 全部 `qa_exit=0 / warn / score 95 /
+> 14 PASS / 1 WARN`，唯一非 pass 項都是 `L1/silence`）。
+
+**問題不是「沒有聲音」，是「差幾 dB」。** 該段的實測：句間（3.5–7.5 s，6/7 seed）與
+片尾（11.1–12.25 s，6/7 seed）的底聲落在 **-41 ~ -45 dBFS**，QA 判據是
+`silencedetect=noise=-40dB:d=0.5`，只差 2–5 dB。把判據放到 -42 dB 只剩 1 段、
+-45 dB 就 0 段。而且**現有的線性響度歸一不改變動態關係**，所以這條 WARN 在母帶後依然在
+（§2.3 已獨立複核：增益檔位無系統差異；現成的 `dynamic` loudnorm 模式也不是解
+——實測靜音段只從 2/3 段變成 3/2 段，而且單遍會把響度帶到 -14.1 LUFS，超出 -16±1 容差）。
+
+**做法**：在既有「量測 → 線性增益到 -16 LUFS」之前，插一級 `compand`，抬低電平、不動響部：
+
+```
+compand=attacks=0.01:decays=0.2:points=-90/-74|-55/-40|-40/-32|-20/-18|0/0:soft-knee=6
+```
+
+這一級由 `AudioMasteringSettings.audio_filter_chain()` 組進 **pass 1 分析與 pass 2 套用兩條鏈**
+（`compand,loudnorm=...`）。順序是重點：pass 1 必須分析**已經過 compand 的訊號**，
+`measured_I/TP/LRA/thresh/offset` 才描述 loudnorm 真正收到的東西，
+既有的 true-peak 上限（`TP=-1.5`）與 closed-loop 目標鎖定也才會替每一片各自算增益
+（這就是 §5.2 註記的「不要寫死固定微調，讓既有的 true_peak 限制那一步去算」）。
+`ebur128` 驗證那一遍量的是成品檔，不帶 compand。
+
+**EP003 s3 七個 seed 的實測（母帶層，隨後照現有流程歸一到 -16 LUFS）**：
+
+| seed | 靜音段 改前 | 改後 | 歸一後 LUFS | 真峰 |
+| --- | --- | --- | --- | --- |
+| 42 | 2 | **0** | -16.1 | -3.5 |
+| 43 | 4 | **0** | -15.9 | -4.4 |
+| 44 | 1 | **0** | -16.1 | -5.1 |
+| 45 | 4 | **0** | -15.9 | -4.5 |
+| 46 | 1 | **0** | -15.9 | -4.9 |
+| 47 | 2 | **0** | -15.8 | -3.5 |
+| 48 | 3 | **0** | -16.0 | -3.4 |
+
+7/7 清零，響度全部落在 -16±1 LUFS，真峰全部 ≤ -1.0 dBTP。回歸檢查（EP003 s1/s2、
+EP002 s2/s6 等已綠片）套同一條鏈後**靜音仍為 0 段**、響度 -15.8 ~ -16.2 LUFS。
+
+**開關與預設行為**：
+
+- 預設 **off**。關閉時 `audio_filter_chain()` 回傳的字串與改動前的 `loudnorm_filter()`
+  **完全相同**，兩條指令、sidecar 與既有綠片行為一個位元都不變
+  （`test_upward_compression_is_off_by_default_and_configurable`）。
+- 開啟方式：`TELA_AUDIO_UPWARD_COMPRESSION=1`（或直接傳
+  `AudioMasteringSettings(upward_compression=True)`）。建議用法是**由 QA 報告驅動**：
+  只在某一集／某一段實際吃到 `L1/silence` WARN 時才開，不要設成全域預設。
+- 開啟時 **`already_compliant` 不再提前返回**：那是「響度達標」的判斷，而這一 pass 要處理的是
+  噪底，不是整合響度（`test_upward_compression_still_processes_an_already_compliant_clip`）。
+- **`near_silence`（≤ -60 LUFS）、`gain_limit_exceeded`、`too_short`、`audio=none` 的跳過規則完全不變**：
+  真正近靜音的素材不會被硬拉噪底（`test_upward_compression_never_boosts_a_near_silent_clip`）。
+- 曲線字串會被 `parse_compand_points()` 嚴格驗證後才進濾鏡圖：只接受
+  `<in>/<out>|<in>/<out>|...`，輸入電平必須嚴格遞增、全部落在 `[-120, 0]` dB，
+  不允許 `,`／`:`／`;` 等濾鏡或殼層分隔字元；環境變數給了不合法值就退回預設曲線。
+- 啟用時結果與 sidecar 的 `audio_mastering` 多一個 `upward_compression`
+  （`enabled`／`filter`／`points`／`attack_sec`／`decay_sec`／`soft_knee_db`），
+  方便事後追查某支成片到底有沒有走這一級。
+
+**代價（請在上線前確認）**：抬低電平會把底噪／嘶聲一起抬起來。EP003 s3 實測抬完後空檔電平約
+-40 dBFS RMS，仍然很輕，但**第一次對新素材開啟時應該人耳過一遍**（或讓 VLM／回聽 QA 聽一段）。
+另外真峰會變薄一些（§5.2 回歸中 EP003 s2 變成 -1.2 dBTP，仍 PASS）；若遇到更尖的素材，
+現有 closed-loop 會自動加大 `true_peak_margin_db` 重跑，必要時再評估串一級
+`alimiter=limit=-1.5dB`（本次未實作）。
+
+**這不是唯一的修法，也不該是第一個修法**：§5.1 的提示詞層修法（聲音床明寫「全程不斷」、
+片尾給可聞落點、句間空檔用實體聲源填滿）才是根治；母帶兜底是「提示詞已經寫對、H3 仍偶發掉下去」
+時的保險。兩者可以同時上。
+
 ## 4. 測試
 
 新增 `backend/tests/test_audio_mastering.py`（lavfi 合成素材、無外部檔案；缺 ffmpeg 自動 skip）：
@@ -223,6 +298,13 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
 - 真實 ffmpeg 測試（3 s 低電平立體聲、48 kHz 高峰值素材、mono 32 kHz、自訂目標 -20 LUFS）：
   響度命中目標 ±1 LU、true peak ≤ -1 dBTP、視訊串流 MD5 不變、時長與幀數不變、
   無暫存殘留。
+- **upward compression（§3.4）**：預設關閉且濾鏡字串與改前完全相同；env 覆蓋與非法曲線退回預設；
+  `parse_compand_points()` 拒絕濾鏡圖／殼層注入與非遞增曲線；compand 同時出現在 pass 1 與 pass 2
+  且排在 loudnorm 之前、`ebur128` 驗證不帶 compand。真實 ffmpeg 素材（句間底聲壓在 -40 dB 判據下方
+  的 6 s 合成片，重現 EP003 s3 型態）：關閉時線性歸一後**靜音 WARN 依然在**、開啟後 `silencedetect`
+  **0 段**，響度仍 -16±1 LUFS／真峰 ≤ -1 dBTP、視訊串流 MD5 與幀數不變；已綠片不回歸；
+  `already_compliant` 在開啟時仍會處理；`near_silence` 仍然跳過不動檔
+  （`test_upward_compression_*`、`test_compand_points_reject_filter_graph_injection`）。
 - issue #58 closed-loop：linear 首 pass 落 -16.7（±1 內但低 0.7）→ 第二次以修正目標
   -15.3 重跑並鎖定 -16.0；連續兩次 linear 仍 -16.8 → 第 3 次自動回落 dynamic
   （過濾字串 `linear=false`、無 `measured_*`）；`attempt_history`／`final_lufs` 等欄位
@@ -304,6 +386,19 @@ python -m pytest -q
    - 若模型輸出近靜音（`silencedetect` 或 ebur128 ≤ -60 LUFS）：sidecar 應記
      `status=skipped, reason=near_silence`，成片不得被硬拉噪底。
    - 若要暫時停用母帶：`TELA_AUDIO_MASTERING=off` 重啟後 sidecar 記 `reason=disabled`。
+8. **upward compression 防靜音兜底複測（§3.4，預設關閉，須在主機另外驗）**：
+   1. 先確認「不開也沒事」：不設 `TELA_AUDIO_UPWARD_COMPRESSION` 重啟後台，渲一段既有綠片，
+      sidecar 的 `audio_mastering` **不應該**出現 `upward_compression` 欄位，
+      `python -m app.qa` 的 `silence`／`loudness_lufs`／`true_peak` 全部維持 PASS。
+   2. 再開：`TELA_AUDIO_UPWARD_COMPRESSION=1` 重啟後台（`setx` / 服務環境變數都可，
+      記得重啟才生效），重渲**同一段已綠片**做回歸：
+      sidecar 應出現 `audio_mastering.upward_compression.enabled=true` 與曲線字串；
+      QA 仍須 `silence` PASS、響度 -16±1 LUFS、真峰 ≤ -1 dBTP（§5.2 回歸中 EP003 s2
+      曾變成 -1.2 dBTP，仍 PASS 但很薄，請記錄實測值）。
+   3. 真正的目標案例：用 EP003 seg03 的提示詞重渲（或拿已存的 7 個 seed 成片重跑母帶），
+      期望 `silencedetect=noise=-40.0dB:d=0.5` **0 段**、響度 -15.8 ~ -16.1 LUFS、真峰 ≤ -3.4 dBTP。
+   4. 人耳（或 VLM／回聽 QA）過一段：確認抬完底噪後沒有明顯嘶聲／呼吸噪音被頂出來。
+   5. 驗完若不打算常開，把 `TELA_AUDIO_UPWARD_COMPRESSION` 移除並重啟，恢復預設關閉。
 
 ## 6. 已知限制
 
@@ -322,4 +417,9 @@ python -m pytest -q
 - 若 render 母帶後再進入 delivery `assemble`，其原生音軌會再經一次 lane loudnorm 與總混
   loudnorm（目標同為 -16 LUFS/-1 dBTP，不會增益疊加超標），但動態處理與 AAC 重編碼會多做
   一次；屬可接受的重複處理，未來可在 assemble 偵測已母帶素材時跳過。
-- 127.0.0.1 真機複測仍需在部署後執行（本次未直接修改主機）。
+- **upward compression 是兜底不是根治**：它抬的是整體低電平區，連底噪／嘶聲一起抬；真正的修法在提示詞層
+  （聲音床明寫「全程不斷」、片尾給可聞落點、句間空檔填實體聲源）。預設關閉，建議由 QA 報告驅動按段啟用，
+  不要設成全域預設——否則會把「模板本來就貼著 -40 dB 線在過」這個信號一起屏蔽掉。
+- **upward compression 的真峰餘量會變薄**：實測已綠片回歸中出現過 -1.2 dBTP（仍 PASS）；更尖的素材靠現有
+  closed-loop 自動加大 `true_peak_margin_db` 重跑，尚未串 `alimiter`。
+- 127.0.0.1 真機複測仍需在部署後執行（本次未直接修改主機；upward compression 的真機複測步驟見 §5 第 8 項）。

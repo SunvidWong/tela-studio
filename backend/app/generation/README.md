@@ -168,8 +168,19 @@ keeping core `require()` semantics (admin tokens remain loopback-only).
   touching the file; tool/target failures are recorded as `status=error` with
   a warning log, leave the original file untouched and never fail the render
   job. During the completion barrier the scheduler keeps heartbeating the job
-  and GPU leases and honours cancellation. See
-  `docs/AUDIO_LOUDNESS_MASTERING.md`.
+  and GPU leases and honours cancellation.
+  **Anti-silence fallback (off by default)** — `TELA_AUDIO_UPWARD_COMPRESSION=1`
+  inserts one `compand` upward-compression stage in front of loudnorm in *both*
+  the pass-1 analysis and the pass-2 apply chain, lifting an
+  inter-sentence / tail bed that sits 2-5 dB under the QA `silencedetect` gate
+  (-40 dBFS) while leaving the loud parts alone; measured values therefore
+  still describe what loudnorm receives, so the existing true-peak ceiling
+  keeps computing the per-clip gain.  With it on, `already_compliant` no longer
+  short-circuits (that verdict is about loudness, not the noise floor) while
+  `near_silence` / `gain_limit_exceeded` / `too_short` still skip untouched,
+  and the result/sidecar gains an `upward_compression` block.  With it off the
+  filter chain is byte-identical to before.  See
+  `docs/AUDIO_LOUDNESS_MASTERING.md` §3.4.
 
 ## Worker / environment variables
 
@@ -196,6 +207,9 @@ The scheduler runner is **off by default** (no infinite loop in tests).
 | `TELA_AUDIO_SILENCE_SKIP_LUFS` / `TELA_AUDIO_MIN_DURATION_SEC` | `-60` / `0.5` | Skip near-silent / too-short clips so noise floors are not boosted |
 | `TELA_AUDIO_MAX_GAIN_DB` | `30` | Skip with `gain_limit_exceeded` when the required gain exceeds this ceiling |
 | `TELA_AUDIO_MASTER_TIMEOUT_SEC` / `TELA_AUDIO_MASTER_TOTAL_TIMEOUT_SEC` | `120` / `300` | Per-ffmpeg/ffprobe and total mastering timeout (seconds) |
+| `TELA_AUDIO_UPWARD_COMPRESSION` | **off** | Add one `compand` upward-compression stage in front of loudnorm (anti-silence fallback). Off by default; see `docs/AUDIO_LOUDNESS_MASTERING.md` §3.4 |
+| `TELA_AUDIO_UPWARD_COMPRESSION_POINTS` | `-90/-74\|-55/-40\|-40/-32\|-20/-18\|0/0` | compand transfer curve (`<in>/<out>` dB pairs). Strictly validated; an unusable value falls back to the default instead of entering the filter graph |
+| `TELA_AUDIO_UPWARD_COMPRESSION_ATTACK_SEC` / `_DECAY_SEC` / `_SOFT_KNEE_DB` | `0.01` / `0.2` / `6` | compand `attacks` / `decays` / `soft-knee` |
 
 Precedence for the `tela` adapter: explicit constructor argument → environment
 variable → `TELA_CONFIG` YAML / Settings → the defaults above

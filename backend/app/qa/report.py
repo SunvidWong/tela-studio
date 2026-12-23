@@ -10,6 +10,7 @@ from typing import Any
 
 from . import config
 from .models import CheckResult, QAStatus
+from .retry import outcome_signature
 
 _STATUS_LABELS = {
     QAStatus.PASS.value: "PASS",
@@ -285,6 +286,10 @@ def build_report_dict(run: Any, *, artifacts: dict[str, str] | None = None) -> d
         "warning_count": summary["warning_count"],
         "skip_count": summary["skip_count"],
         "pass_count": summary["pass_count"],
+        # Stable fingerprint of the non-PASS checks.  Multi-seed runners
+        # compare it across attempts to tell a random miss from a systematic
+        # one instead of burning GPU time on more seeds (see app.qa.retry).
+        "outcome_signature": outcome_signature({"checks": [check.to_dict() for check in checks]}),
         "video": {
             "path": run.video_path,
             "sha256": run.video_sha256,
@@ -351,6 +356,12 @@ def render_text_summary(report: dict[str, Any]) -> str:
         f"Spec  : {expected.get('source_format')} {expected.get('source_path') or '(none)'}  "
         f"duration={expected.get('duration_sec')}"
     )
+    signature = report.get("outcome_signature") or {}
+    if isinstance(signature, dict) and not signature.get("green", True):
+        tokens = signature.get("tokens") or []
+        lines.append(
+            f"Outcome: {signature.get('digest')}  [{', '.join(str(token) for token in tokens)}]"
+        )
     for layer in (config.LAYER_TECHNICAL, config.LAYER_STRUCTURE, config.LAYER_REVIEW, config.LAYER_BASELINE):
         layer_info = (report.get("layers") or {}).get(layer) or {}
         lines.append("")

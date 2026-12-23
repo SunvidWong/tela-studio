@@ -128,7 +128,7 @@ tela-video-qa ../path/to/EP01_full_subs.mp4 --expected expected.yaml --json --ou
 | `subtitles_mode` | 先按 mode 決定實測來源：`auto`（預設；有 `observed_subtitles_file` 用它、否則有內嵌字幕軌抽軌、否則 WARN 待人工）；`embedded`（**強制**內嵌字幕軌；無內嵌軌或缺檔即 FAIL，忽略 sidecar）；`sidecar`（**強制** `observed_subtitles_file`；未提供或缺失即 FAIL，不回退內嵌軌）；`burned_in`（燒錄字幕，無法自動 OCR → WARN 人工）；`none`（跳過）。沒有獨立期望 cues 時，只回報指定來源的存在性／解析 cue 數，不做時間對帳；同一檔案同時當期望與實測時不做自比，改為 WARN／僅報告存在性。 |
 | `audio_events[]` | 音效／配樂／配音入出點：`id`、`kind`（`dialogue`/`voice`/`music`/`sfx`/`ambient`/`other`）、`start_sec`、`end_sec`、可選 `text`、可選 `onset_sec`（配音起始校準點，預設 `start_sec`） |
 | `dialogue[]` | 台詞表（ASR 對齊用；省略時會退回有 `text` 的 `dialogue`/`voice` 音訊事件，再退回 `subtitles` 文字） |
-| `allowed_black_ranges[]`／`allowed_silence_ranges[]` | 允許的黑場／靜音區段（例如片頭片尾），落在範圍內者不列警示 |
+| `allowed_black_ranges[]`／`allowed_silence_ranges[]` | 允許的黑場／靜音區段（例如片頭片尾），落在範圍內者不列警示。完全落在白名單內的區段直接剔除（`actual.allowed_skipped`）；只有部分重疊的區段會被**裁掉重疊部分**，剩下的片段再用 `silence_min_duration_sec`／`black_min_duration_sec` 重新判一次，不足門檻就一併剔除（`actual.allowed_trimmed`）。多個互相重疊或首尾相接的區間會先合併，所以跨兩個白名單窗的一段靜音也能被完整豁免。未宣告任何區間時行為完全不變。詳見 §5 L1 的 `silence` 說明 |
 | `thresholds` | 覆蓋 §4 任一閾值（只列要改的欄位即可） |
 
 ### 3.2 直接支援既有 Tela Studio 匯出結構
@@ -224,6 +224,8 @@ VLM rubric（`config.VLM_RUBRIC`，1–5 分，每個項目）：
 - 所有 ffmpeg／ffprobe 媒體子程序都固定使用探針選中的 stream index（`-map 0:{index}`／ffprobe `-select_streams {index}`）：黑場、凍結、切點偵測、縮圖、逐幀查詢都取首個 video 軌；靜音、響度、音訊事件與 A/V sync 都取首個 audio 軌，不會被預設軌選擇（例如第二軌標記 default 或更多聲道）換掉。例外：可選的 PySceneDetect 與 faster-whisper 套件沒有 stream index 參數，會用其自身解碼的預設軌。長片可用 `--timeout` 調高逾時。
 
 - 黑場／凍結／靜音各自列出偵測到的區段（起止秒數與長度），`timecode` 取第一個區段。
+- **`silence` 的官方逃生口**：spec 的 `allowed_silence_ranges[]` 讓每段自己宣告可接受的靜音窗（例如片尾最後 1.5 s、換氣的句間空檔），命中的區段在判定前就被剔除，**其餘靜音照樣 WARN**，不是把整項關掉。裁切語意見 §3.1；PASS 與 WARN 兩種結果的 `actual` 都會帶 `allowed_skipped`／`allowed_trimmed` 計數，`message` 也會註明，方便審計到底豁免了幾段。
+- 逐 seed 重試的 runner 另見 §7.1 的 `outcome_signature`：靜音這類非硬失敗 WARN 若在每個 seed 上都一模一樣，換 seed 不會變綠，應該改提示詞或開母帶兜底（`TELA_AUDIO_UPWARD_COMPRESSION`，見 `docs/AUDIO_LOUDNESS_MASTERING.md` §3.4）。
 - 無音軌時相關檢查為 `FAIL`（若 spec 期望有音軌）或 `SKIP`；spec 可設 `video.has_audio: false` 反過來驗證「不應有音軌」。
 - 若 ffmpeg 缺少某些 filter（舊版），該項以 `WARN` 標示工具不可用，不中斷其他檢查；若濾鏡程序已啟動但逾時／非零退出（含只印出部分結果），則丟棄部分輸出並判 `FAIL` 硬失敗。
 - 逐幀時間戳查詢（ffprobe `frame=best_effort_timestamp_time`／`pts_time`）逾時或非零退出時，同樣丟棄部分輸出並判 `frame_count`、`frame_timing` 硬 `FAIL`；此時不會拿容器聲明的 `nb_frames` 當成實測幀數（只在 `actual.declared_nb_frames` 作診斷）。無音軌影片在基線比較時，響度／true peak 因無值而為 `SKIP`（不會崩潰）。
@@ -297,6 +299,60 @@ VLM 外送政策：預設不連網；只有使用者明確加 `--vlm-review` 且
 - 建議在 CI 設 `--skip-asr`（避免下載模型）；若 runner 未安裝 ffmpeg，該 job 需先安裝（既有 CI 的 backend job 已安裝 ffmpeg，內含 libvmaf）。
 - 若要對 Tela 交付 manifest 驗收，可直接把 manifest 路徑給 `--expected`，省略影片位置。
 
+### 7.1 多 seed runner：相同 WARN 就提前停止（`outcome_signature`）
+
+逐 seed 重跑同一段、取第一個 QA 全綠的 runner，沒辦法分辨「這次是隨機沒中」與
+「這條提示詞／系統根本過不了」。實測代價見
+`evals/daily-english-pipe/EP003-S03-SILENCE.md` §5.3：七個 seed、**41.5 分鐘 GPU**，
+每一個都卡在**同一條** `L1/silence` WARN。
+
+QA 報告因此固定帶一個 `outcome_signature`，是所有非 PASS 檢查的穩定指紋
+（只看 `status`＋`layer/check_id`，**不含時間碼、分數與量測值**，所以靜音段落在不同
+時間點的兩個 seed 仍算「同一種失敗」）：
+
+```json
+"outcome_signature": {
+  "digest": "sha256:aa0170d8c890f7c0",
+  "tokens": ["warn:L1/silence"],
+  "fail_count": 0,
+  "warn_count": 1,
+  "green": false
+}
+```
+
+- 全綠的報告 `digest` 是字串 `"green"`、`tokens` 為空。
+- 報告讀不到／完全沒有檢查列時 token 是 `error:qa_error`，**不會**被誤判成綠。
+- 非綠時 `render_text_summary()`／CLI 文字摘要會多印一行 `Outcome: <digest> [tokens]`。
+
+runner 端用 `app.qa.retry.should_stop_seed_retry()` 決策，不必自己實作比對：
+
+```python
+from app.qa.retry import outcome_signature, should_stop_seed_retry
+
+history = []  # 依序存放每個 seed 的 QA 報告（或只存 outcome_signature / digest）
+for seed in seeds:
+    report = render_and_qa(seed)
+    history.append(outcome_signature(report))
+    decision = should_stop_seed_retry(history)   # 預設 repeat_threshold=2
+    if decision.stop:
+        print(decision.message())
+        break                                     # 綠了，或換 seed 已無意義
+```
+
+| 回傳欄位 | 意義 |
+| --- | --- |
+| `stop` | 是否停止重試（綠了，或連續重複） |
+| `reason` | `green`／`identical_outcome_repeated`／`outcome_changed`／`no_results` |
+| `repeats` | 最新這個指紋連續出現幾次 |
+| `systematic` | `stop and reason == "identical_outcome_repeated"`，代表是提示詞／系統問題 |
+| `digest`／`tokens` | 最新指紋；`message()` 給人看的一句話，`to_dict()` 可直接寫進 attempts 摘要 |
+
+- `repeat_threshold` 預設 `2`（第二個一模一樣的 seed 就是證據），可調高；小於 2 會 `ValueError`。
+- 綠的 seed 永遠回 `reason="green"`、`systematic=False`，所以 runner 可以無條件把每次結果餵進去。
+- **這不是「接受 WARN」**：判定本身沒放寬。要豁免特定靜音窗請用 spec 的
+  `allowed_silence_ranges`（§3.1）；要抬整體噪底請開母帶兜底
+  （`TELA_AUDIO_UPWARD_COMPRESSION`，見 `docs/AUDIO_LOUDNESS_MASTERING.md` §3.4）。
+
 ## 8. 測試
 
 ```bash
@@ -306,7 +362,7 @@ python -m pytest -q tests/test_qa_*.py
 python -m pytest -q
 ```
 
-- 測試檔案：`test_qa_support.py`（lavfi 合成影片輔助）、`test_qa_technical.py`、`test_qa_structure.py`、`test_qa_spec.py`、`test_qa_report_baseline.py`、`test_qa_cli.py`、`test_qa_robustness.py`（PR #51 複核 P1 迴歸：切點幀容差、強制字幕來源、基線參考摘要、部分輸出失敗）、`test_qa_round2.py`（第二輪 N1 無音軌基線／空基線、N2 顯式參考自比拒絕、N3 逐幀查詢失敗硬 FAIL）、`test_qa_p2.py`（N4 逾時可配置、N5 manifest SRT 缺失／損壞、N6 空字幕、N7 cut_count None、N8 重複台詞、N9 非 UTF-8 spec、多音軌固定 stream、0 時長／單幀／非零 PTS、交付包相對路徑、MOV/MP4 與 WebM/MKV 細分、VLM WARN 與 `--fail-on-warn`）、`test_qa_round3.py`（第三輪 R1 manifest SRT 同源、R2 宣告 SRT 無可用路徑、R3 近似重複台詞、R4 雙視頻軌＋雙音軌全項流映射、R5 timeout 非法值與 VMAF/PSNR 180 秒下限、R6 無時間戳裸流、R7 manifest 非有限數值）、`test_qa_round4.py`（第四輪 S1 整段提前且相鄰句相似的單調對齊、S2 manifest 報告 `expected.subtitles` 計數、S3 manifest 超大 `expected_frames` 上界與 CLI 退出碼 2，以及 PR #56 複核 P2-1 多一段＋漏一句、P2-2 重疊對白反序、P2-5 export timeline 超大整數與 YAML 超大整數、P2-6 正規化次數／預篩）、`test_qa_issue59.py`（issue #59：柔切點近門檻 SSIM 二次確認不再誤報 missing、真缺切點仍 FAIL、近門檻未確認降 WARN、偵測門檻 CLI 可配置、expected spec／baseline UTF-8 BOM 可讀且壞 JSON 仍退 2）。
+- 測試檔案：`test_qa_support.py`（lavfi 合成影片輔助）、`test_qa_technical.py`、`test_qa_structure.py`、`test_qa_spec.py`、`test_qa_report_baseline.py`、`test_qa_cli.py`、`test_qa_robustness.py`（PR #51 複核 P1 迴歸：切點幀容差、強制字幕來源、基線參考摘要、部分輸出失敗）、`test_qa_round2.py`（第二輪 N1 無音軌基線／空基線、N2 顯式參考自比拒絕、N3 逐幀查詢失敗硬 FAIL）、`test_qa_p2.py`（N4 逾時可配置、N5 manifest SRT 缺失／損壞、N6 空字幕、N7 cut_count None、N8 重複台詞、N9 非 UTF-8 spec、多音軌固定 stream、0 時長／單幀／非零 PTS、交付包相對路徑、MOV/MP4 與 WebM/MKV 細分、VLM WARN 與 `--fail-on-warn`）、`test_qa_round3.py`（第三輪 R1 manifest SRT 同源、R2 宣告 SRT 無可用路徑、R3 近似重複台詞、R4 雙視頻軌＋雙音軌全項流映射、R5 timeout 非法值與 VMAF/PSNR 180 秒下限、R6 無時間戳裸流、R7 manifest 非有限數值）、`test_qa_round4.py`（第四輪 S1 整段提前且相鄰句相似的單調對齊、S2 manifest 報告 `expected.subtitles` 計數、S3 manifest 超大 `expected_frames` 上界與 CLI 退出碼 2，以及 PR #56 複核 P2-1 多一段＋漏一句、P2-2 重疊對白反序、P2-5 export timeline 超大整數與 YAML 超大整數、P2-6 正規化次數／預篩）、`test_qa_issue59.py`（issue #59：柔切點近門檻 SSIM 二次確認不再誤報 missing、真缺切點仍 FAIL、近門檻未確認降 WARN、偵測門檻 CLI 可配置、expected spec／baseline UTF-8 BOM 可讀且壞 JSON 仍退 2）、`test_qa_retry.py`（EP003 s3：`outcome_signature` 指紋穩定性、壞報告不誤判為綠、相同 WARN 第二個 seed 即停、不同結果重置計數、綠不算系統性失敗、`repeat_threshold` 驗證、報告內嵌指紋）。
 - 全部媒體素材由 `ffmpeg -f lavfi`（`testsrc2`／`testsrc`／`mandelbrot`／`sine`／`anullsrc` 等）現場合成，**不依賴外部素材**；每段 2–6 秒、`ultrafast` 編碼，整套約 15–20 秒。
 - 沒有 ffmpeg／ffprobe 的環境，所有需要真實媒體的測試以 `@real_ffmpeg`（`pytest.mark.skipif`）跳過；純邏輯測試（schema 驗證、文字相似度／WER、SRT／ASS 解析、spec adapter、CLI 錯誤路徑）仍會執行。
 - 測試不需要 `scenedetect`、`faster-whisper`、VLM API key 或網路；VLM 以注入 fake reviewer 測試，ASR 以注入 fake transcriber 測試。
@@ -320,6 +376,8 @@ python -m pytest -q
 - **VLM 複核**：僅影子建議，永不作為硬門檻（WARN，不是 FAIL）；預設模式不影響退出碼，`--fail-on-warn` 嚴格模式會讓任何 WARN（含 VLM）回傳非 0；外送需明確 `--vlm-review` 與 API key；沒有實作 provider 白名單／預算控制（與 backend `app/providers` 的正式路由分開，屬 CLI 審片輔助）。
 - **轉場**：自動偵測只驗證硬切；fade／dissolve／wipe 等柔轉場列 `WARN` 待人工。
 - **基線 VMAF／PSNR 與參考片**：需要參考影片與 ffmpeg `libvmaf`／`psnr` filter；VMAF 計算對長片較慢，每段最多 `max_metric_segments`（預設 8）段，超出時改等分取樣；解析度不同時參考影片會縮放到當前影片尺寸再比對。基線/參考影片請保存為不可變檔案（每次渲染用新路徑），否則內容一變就會被 SHA-256 檢查判為基線失效；`libvmaf`／`psnr` 已啟動但程序失敗（逾時／非零退出）時不接受部分分數，該段記為指標失敗而非 PASS。
+- **`allowed_silence_ranges` 要人工宣告**：白名單是 spec 作者的責任，QA 不會自己推斷哪段靜音「本來就該有」；宣告過寬就等於把該窗的靜音檢查關掉（報告會記 `allowed_skipped`／`allowed_trimmed` 供審計）。
+- **`outcome_signature` 只看檢查集合**：同一條 WARN 在不同時間點視為同一種失敗（這正是用來判系統性問題的前提），所以它不能用來偵測「同一項檢查但嚴重程度逐漸惡化」；需要量化趨勢請用 L4 基線。
 - **程序失敗與部分輸出**：ffmpeg 濾鏡或 ffprobe 逐幀查詢程序一旦啟動但逾時／非零退出，即使已印出部分切點、黑場、靜音、分數或時間戳，也會丟棄部分結果並回報錯誤；可選濾鏡本身不存在才算 `unavailable`（可降級 WARN），已啟動的必檢任務（含逐幀查詢的 `frame_count`／`frame_timing`）在回退耗盡後為硬失敗（非 0 退出碼）。
 - **逾時與長片**：所有子程序逾時預設 120 秒，可用 CLI `--timeout SEC` 調高（需為有限正數且 ≤ 3600，逾時屬硬失敗）；VMAF／PSNR 比較預設不少於 180 秒；4K 長片的 `freezedetect`／逐幀查詢可能較慢，正式長片驗收請提高逾時或分段驗收。
 - **串流選擇例外**：PySceneDetect 與 faster-whisper 沒有 stream index 參數，會用其自身解碼的預設軌；其餘 ffmpeg／ffprobe 路徑（黑場、凍結、scdet、幀差、縮圖、逐幀查詢、靜音、響度、音訊事件、A/V sync、字幕抽軌）都固定用探針首軌。
