@@ -13,9 +13,15 @@ from test_qa_support import (
 )
 
 from app.qa import ffmpeg
-from app.qa.models import ExpectedSpec, QAError, QAStatus, Thresholds, format_timecode
+from app.qa.models import ExpectedSpec, QAError, QAStatus, Thresholds, TimeRange, format_timecode
 from app.qa.pipeline import run_qa
-from app.qa.technical import _analyze_frame_timing, _codec_matches, _container_matches
+from app.qa.technical import (
+    _analyze_frame_timing,
+    _apply_allowed_ranges,
+    _codec_matches,
+    _container_matches,
+    _merge_allowed_ranges,
+)
 
 
 def _by_id(run):
@@ -223,3 +229,137 @@ def test_missing_ffmpeg_raises_structured_error(tmp_path):
     tooling = ffmpeg.Tooling(ffmpeg="/nonexistent/ffmpeg-for-qa-test", ffprobe=sys.executable)
     with pytest.raises(QAError, match="ffmpeg not found"):
         run_qa(str(video), ExpectedSpec(), tooling=tooling, thumbnail_count=0, run_asr=False)
+
+
+# ---------------------------------------------------------------------------
+# spec.allowed_silence_ranges / allowed_black_ranges
+# ---------------------------------------------------------------------------
+
+
+def _segment(start: float, end: float) -> dict:
+    return {"start_sec": start, "end_sec": end, "duration_sec": round(end - start, 6)}
+
+
+def _ranges(*pairs: tuple[float, float]):
+    return [TimeRange(start_sec=start, end_sec=end) for start, end in pairs]
+
+
+def test_allowed_ranges_without_declaration_change_nothing():
+    segments = [_segment(1.0, 2.0), _segment(3.0, 3.8)]
+    result = _apply_allowed_ranges(segments, [], min_duration_sec=0.5)
+    assert result.segments == segments
+    assert (result.skipped, result.trimmed) == (0, 0)
+    assert result.note() == ""
+    assert result.as_actual() == {"allowed_skipped": 0, "allowed_trimmed": 0}
+
+
+def test_allowed_ranges_merge_overlapping_and_adjacent_windows():
+    assert _merge_allowed_ranges(_ranges((1.0, 2.0), (1.5, 3.0), (5.0, 6.0))) == [(1.0, 3.0), (5.0, 6.0)]
+    # Back-to-back windows become one so a silence spanning both is exempt.
+    assert _merge_allowed_ranges(_ranges((2.0, 3.0), (3.0, 4.0))) == [(2.0, 4.0)]
+    assert _merge_allowed_ranges(_ranges((1.0, 2.0))) == [(1.0, 2.0)]
+
+
+def test_allowed_ranges_skip_fully_contained_segments():
+    result = _apply_allowed_ranges(
+        [_segment(11.1, 12.25), _segment(4.6, 7.1)],
+        _ranges((11.0, 12.3)),
+        min_duration_sec=0.5,
+    )
+    assert [seg["start_sec"] for seg in result.segments] == [4.6]
+    assert (result.skipped, result.trimmed) == (1, 0)
+    assert result.note() == " (1 allowed skipped)"
+
+
+def test_allowed_ranges_trim_partial_overlap_and_requalify_the_remainder():
+    """A tail silence reaching past the declared window keeps only the excess."""
+    # 11.1-12.25 vs allowed 11.0-11.6: 0.65 s remains, still over the 0.5 s floor.
+    trimmed = _apply_allowed_ranges([_segment(11.1, 12.25)], _ranges((11.0, 11.6)), min_duration_sec=0.5)
+    assert len(trimmed.segments) == 1
+    assert trimmed.segments[0]["start_sec"] == pytest.approx(11.6)
+    assert trimmed.segments[0]["end_sec"] == pytest.approx(12.25)
+    assert trimmed.segments[0]["duration_sec"] == pytest.approx(0.65)
+    assert (trimmed.skipped, trimmed.trimmed) == (0, 1)
+    assert trimmed.note() == " (1 allowed trimmed)"
+
+    # 11.1-12.25 vs allowed 11.0-12.0: only 0.25 s remains -> under the floor.
+    absorbed = _apply_allowed_ranges([_segment(11.1, 12.25)], _ranges((11.0, 12.0)), min_duration_sec=0.5)
+    assert absorbed.segments == []
+    assert (absorbed.skipped, absorbed.trimmed) == (1, 0)
+
+    # Without a floor the leftover is reported as-is.
+    no_floor = _apply_allowed_ranges([_segment(11.1, 12.25)], _ranges((11.0, 12.0)))
+    assert len(no_floor.segments) == 1
+    assert no_floor.segments[0]["duration_sec"] == pytest.approx(0.25)
+
+
+def test_allowed_ranges_split_a_segment_around_an_interior_window():
+    result = _apply_allowed_ranges([_segment(3.0, 8.0)], _ranges((4.0, 5.0)), min_duration_sec=0.5)
+    assert [(seg["start_sec"], seg["end_sec"]) for seg in result.segments] == [(3.0, 4.0), (5.0, 8.0)]
+    assert (result.skipped, result.trimmed) == (0, 1)
+    assert result.note() == " (1 allowed trimmed)"
+
+
+@real_ffmpeg
+def test_allowed_silence_range_exempts_the_declared_window(black_video):
+    """The official escape hatch: declared silence windows do not warn."""
+    thresholds = {
+        "loudness_target_lufs": -22.5,
+        "loudness_tolerance_lu": 1.5,
+        "true_peak_max_db": -1.0,
+        "hard_fail_black": False,
+        "hard_fail_silence": False,
+    }
+
+    warned = run_qa(
+        str(black_video),
+        ExpectedSpec.model_validate(clean_spec_dict(name="silence-warn", thresholds=thresholds)),
+        thumbnail_count=0,
+        run_asr=False,
+    )
+    assert _by_id(warned)["silence"].status is QAStatus.WARN
+
+    spec_payload = clean_spec_dict(name="silence-allowed", thresholds=thresholds)
+    spec_payload["allowed_silence_ranges"] = [{"start_sec": 0.9, "end_sec": 2.1}]
+    allowed = run_qa(
+        str(black_video),
+        ExpectedSpec.model_validate(spec_payload),
+        thumbnail_count=0,
+        run_asr=False,
+    )
+    silence = _by_id(allowed)["silence"]
+    assert silence.status is QAStatus.PASS
+    assert silence.actual["allowed_skipped"] == 1
+    assert silence.actual["segments"] == []
+    assert "allowed skipped" in (silence.message or "")
+    assert allowed.measurements.silence_segments == []
+    # Other checks are untouched by the exemption.
+    assert _by_id(allowed)["black_frames"].status is QAStatus.WARN
+
+
+@real_ffmpeg
+def test_allowed_silence_range_only_absorbs_its_own_window(black_video):
+    """A window that covers part of the silence leaves the excess reported."""
+    spec_payload = clean_spec_dict(
+        name="silence-partial",
+        thresholds={
+            "loudness_target_lufs": -22.5,
+            "loudness_tolerance_lu": 1.5,
+            "true_peak_max_db": -1.0,
+            "hard_fail_black": False,
+            "hard_fail_silence": False,
+        },
+    )
+    spec_payload["allowed_silence_ranges"] = [{"start_sec": 0.9, "end_sec": 1.3}]
+    run = run_qa(
+        str(black_video),
+        ExpectedSpec.model_validate(spec_payload),
+        thumbnail_count=0,
+        run_asr=False,
+    )
+    silence = _by_id(run)["silence"]
+    assert silence.status is QAStatus.WARN
+    assert silence.actual["allowed_trimmed"] == 1
+    assert len(silence.actual["segments"]) == 1
+    assert silence.actual["segments"][0]["start_sec"] == pytest.approx(1.3, abs=0.05)
+    assert "allowed trimmed" in (silence.message or "")

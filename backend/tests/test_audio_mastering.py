@@ -16,6 +16,7 @@ from test_qa_support import FFMPEG_BIN, FFPROBE_BIN, real_ffmpeg, run_ffmpeg
 
 import app.audio.mastering as mastering
 from app.audio.mastering import (
+    DEFAULT_UPWARD_COMPRESSION_POINTS,
     AudioMasteringResult,
     AudioMasteringSettings,
     LoudnessMetrics,
@@ -24,6 +25,7 @@ from app.audio.mastering import (
     build_loudnorm_apply_command,
     build_loudnorm_measure_command,
     master_media_loudness,
+    parse_compand_points,
     parse_ebur128_summary,
     parse_loudnorm_json,
     parse_loudnorm_normalization_type,
@@ -99,6 +101,85 @@ def _assert_meets_target(path: Path, target: float = -16.0, tolerance: float = 1
     assert abs(data["integrated_lufs"] - target) <= tolerance, data
     assert data["true_peak_db"] <= true_peak_max, data
     return data
+
+
+def _make_gapped_clip(
+    path: Path,
+    *,
+    duration: float = 6.0,
+    gap_start: float = 3.0,
+    gap_end: float = 4.5,
+    bed_db: float = -40.0,
+    sample_rate: int = 32000,
+) -> Path:
+    """A clip whose inter-sentence gap keeps a bed just under the QA gate.
+
+    Reproduces the EP003 s3 pattern from
+    ``evals/daily-english-pipe/EP003-S03-SILENCE.md``: the bed never stops, it
+    just sits 2-5 dB below ``silencedetect=noise=-40dB``, so QA reports
+    ``L1/silence`` even though audio is present.
+    """
+    run_ffmpeg(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size=160x90:rate=24:duration={duration}",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:sample_rate={sample_rate}:duration={duration}",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=120:sample_rate={sample_rate}:duration={duration}",
+            "-filter_complex",
+            (
+                "[1:a]volume=-13dB,"
+                f"volume=enable='between(t,{gap_start},{gap_end})':volume=0[spoken];"
+                f"[2:a]volume={bed_db}dB[bed];"
+                "[spoken][bed]amix=inputs=2:duration=first:normalize=0,"
+                "pan=stereo|c0=c0|c1=c0[aout]"
+            ),
+            "-map",
+            "0:v",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            "2",
+            "-t",
+            f"{duration:.3f}",
+            str(path),
+        ]
+    )
+    return path
+
+
+def _silent_segments(path: Path, *, noise_db: float = -40.0, min_duration_sec: float = 0.5) -> list[dict]:
+    """Silence segments exactly as QA L1 measures them (same ffmpeg call)."""
+    assert QA_TOOLING is not None
+    segments, error = qa_ffmpeg.detect_silence(
+        QA_TOOLING,
+        str(path),
+        noise_db=noise_db,
+        min_duration_sec=min_duration_sec,
+    )
+    assert error is None, error
+    return segments
 
 
 # ---------------------------------------------------------------------------
@@ -1755,3 +1836,217 @@ def test_late_barrier_after_cancel_grace_does_not_write_succeeded_sidecar(
     sidecar_path = env.runtime.output_dir / f"{render_id}.sidecar.json"
     assert not sidecar_path.exists()
     assert env.db_rows("SELECT status FROM job WHERE id=?", (job_id,))[0]["status"] == "failed"
+
+
+# ---------------------------------------------------------------------------
+# Upward compression (anti-silence pre-stage, default off)
+# ---------------------------------------------------------------------------
+
+
+def test_upward_compression_is_off_by_default_and_configurable(monkeypatch):
+    default = AudioMasteringSettings()
+    assert default.upward_compression is False
+    assert default.upward_compression_filter is None
+    assert default.upward_compression_info() is None
+    # Default behaviour is byte-identical to the pre-change filter chain.
+    assert default.audio_filter_chain(print_format="json") == default.loudnorm_filter(print_format="json")
+
+    enabled = AudioMasteringSettings(upward_compression=True)
+    assert enabled.upward_compression_points == DEFAULT_UPWARD_COMPRESSION_POINTS
+    assert enabled.upward_compression_filter == (
+        "compand=attacks=0.01:decays=0.2:"
+        "points=-90/-74|-55/-40|-40/-32|-20/-18|0/0:soft-knee=6"
+    )
+    info = enabled.upward_compression_info()
+    assert info == {
+        "enabled": True,
+        "filter": enabled.upward_compression_filter,
+        "points": DEFAULT_UPWARD_COMPRESSION_POINTS,
+        "attack_sec": 0.01,
+        "decay_sec": 0.2,
+        "soft_knee_db": 6.0,
+    }
+
+    monkeypatch.setenv("TELA_AUDIO_UPWARD_COMPRESSION", "1")
+    monkeypatch.setenv("TELA_AUDIO_UPWARD_COMPRESSION_POINTS", "-80/-60|-40/-30|0/0")
+    monkeypatch.setenv("TELA_AUDIO_UPWARD_COMPRESSION_ATTACK_SEC", "0.02")
+    monkeypatch.setenv("TELA_AUDIO_UPWARD_COMPRESSION_DECAY_SEC", "0.3")
+    monkeypatch.setenv("TELA_AUDIO_UPWARD_COMPRESSION_SOFT_KNEE_DB", "4")
+    from_env = AudioMasteringSettings.from_env()
+    assert from_env.upward_compression is True
+    assert from_env.upward_compression_points == "-80/-60|-40/-30|0/0"
+    assert from_env.upward_compression_attack_sec == 0.02
+    assert from_env.upward_compression_decay_sec == 0.3
+    assert from_env.upward_compression_soft_knee_db == 4.0
+
+    # An unusable curve falls back to the validated default instead of
+    # silently injecting it into the filter graph.
+    monkeypatch.setenv("TELA_AUDIO_UPWARD_COMPRESSION_POINTS", "-90/-74,volume=20dB")
+    assert AudioMasteringSettings.from_env().upward_compression_points == DEFAULT_UPWARD_COMPRESSION_POINTS
+
+    # Conflicting loudness env values still keep the requested pre-stage.
+    monkeypatch.setenv("TELA_AUDIO_TARGET_LUFS", "-20")
+    monkeypatch.setenv("TELA_AUDIO_SILENCE_SKIP_LUFS", "-20")
+    degraded = AudioMasteringSettings.from_env()
+    assert degraded.target_lufs == -16.0  # conflicting pair -> project defaults
+    assert degraded.upward_compression is True
+    assert degraded.upward_compression_points == DEFAULT_UPWARD_COMPRESSION_POINTS
+
+
+def test_compand_points_reject_filter_graph_injection():
+    assert parse_compand_points("-90/-74|-55/-40|0/0") == (
+        (-90.0, -74.0),
+        (-55.0, -40.0),
+        (0.0, 0.0),
+    )
+    for bad in (
+        "",
+        "   ",
+        "-90/-74",  # single point
+        "a/b",
+        "-90/-74,volume=20dB",  # filter separator
+        "-90/-74:soft-knee=0",  # option separator
+        "-90/-74|0/0;rm -rf /",
+        "0/0|-90/-74",  # input levels not increasing
+        "-90/-74|-90/-40|0/0",  # duplicate input level
+        "-130/-74|0/0",  # outside [-120, 0]
+        "-90/-74|10/10",  # positive dB
+        None,
+        5,
+    ):
+        with pytest.raises(MasteringError):
+            parse_compand_points(bad)
+
+    with pytest.raises(MasteringError):
+        AudioMasteringSettings(upward_compression_points="-90/-74,volume=20dB")
+    with pytest.raises(MasteringError):
+        AudioMasteringSettings(upward_compression="yes")  # type: ignore[arg-type]
+    with pytest.raises(MasteringError):
+        AudioMasteringSettings(upward_compression_attack_sec=-0.1)
+    with pytest.raises(MasteringError):
+        AudioMasteringSettings(upward_compression_decay_sec=6.0)
+    with pytest.raises(MasteringError):
+        AudioMasteringSettings(upward_compression_soft_knee_db=31.0)
+
+
+def test_upward_compression_runs_before_loudnorm_in_both_passes(tmp_path):
+    settings = AudioMasteringSettings(upward_compression=True, data_root=str(tmp_path))
+    metrics = LoudnessMetrics(
+        integrated_lufs=-24.6,
+        true_peak_db=-9.1,
+        loudness_range_lu=6.6,
+        threshold_lufs=-34.9,
+        target_offset_lu=0.3,
+    )
+    src = tmp_path / "in.mp4"
+    dst = tmp_path / "out.mp4"
+
+    measure = " ".join(build_loudnorm_measure_command(src, settings, ffmpeg="ffmpeg"))
+    # Pass 1 must analyse the companded signal, otherwise the measured_* values
+    # handed to the linear pass describe a different signal than loudnorm sees.
+    assert "compand=attacks=0.01:decays=0.2:points=-90/-74" in measure
+    assert measure.index("compand=") < measure.index("loudnorm=")
+
+    applied = " ".join(
+        build_loudnorm_apply_command(
+            src, dst, settings, metrics, sample_rate=32000, duration_sec=12.25, ffmpeg="ffmpeg"
+        )
+    )
+    assert "compand=attacks=0.01:decays=0.2:points=-90/-74|-55/-40|-40/-32|-20/-18|0/0:soft-knee=6,loudnorm=I=-16" in applied
+    assert "measured_I=-24.6" in applied and "linear=true" in applied
+    # The true-peak ceiling still comes from the existing loudnorm target.
+    assert "TP=-1.5" in applied
+
+    # Verification keeps measuring the finished file, never the pre-stage.
+    verify = " ".join(build_ebur128_measure_command(dst, ffmpeg="ffmpeg"))
+    assert "compand" not in verify
+
+
+@real_ffmpeg
+def test_upward_compression_clears_sub_threshold_silence_and_keeps_loudness(tmp_path):
+    """EP003 s3 case: a bed 2-5 dB under the gate becomes 0 silent segments."""
+    source = _make_gapped_clip(tmp_path / "source.mp4")
+    assert len(_silent_segments(source)) == 1
+
+    baseline = tmp_path / "baseline.mp4"
+    shutil.copyfile(source, baseline)
+    plain = master_media_loudness(baseline, settings=AudioMasteringSettings())
+    assert plain.status == "normalized", plain
+    assert plain.upward_compression is None
+    assert plain.to_dict().get("upward_compression") is None
+    # Linear loudness normalisation does not change the dynamic relationship,
+    # so the WARN survives: this is the 5.2 "root cause is not mastering" check.
+    assert len(_silent_segments(baseline)) == 1
+    _assert_meets_target(baseline)
+
+    lifted = tmp_path / "lifted.mp4"
+    shutil.copyfile(source, lifted)
+    before_md5 = _video_md5(source)
+    outcome = master_media_loudness(
+        lifted, settings=AudioMasteringSettings(upward_compression=True)
+    )
+    assert outcome.status == "normalized", outcome
+    assert outcome.upward_compression is not None
+    assert outcome.to_dict()["upward_compression"]["points"] == DEFAULT_UPWARD_COMPRESSION_POINTS
+    assert _silent_segments(lifted) == []
+    # Loudness/true-peak acceptance and the video stream are untouched.
+    _assert_meets_target(lifted)
+    assert _video_md5(lifted) == before_md5
+    assert outcome.frames_after == outcome.frames_before
+
+
+@real_ffmpeg
+def test_upward_compression_does_not_regress_an_already_green_clip(tmp_path):
+    """Regression guard from 5.2: clips that already pass stay passing."""
+    source = _make_gapped_clip(tmp_path / "green-source.mp4", bed_db=-30.0)
+
+    baseline = tmp_path / "green-baseline.mp4"
+    shutil.copyfile(source, baseline)
+    assert master_media_loudness(baseline, settings=AudioMasteringSettings()).status == "normalized"
+    assert _silent_segments(baseline) == []
+
+    lifted = tmp_path / "green-lifted.mp4"
+    shutil.copyfile(source, lifted)
+    outcome = master_media_loudness(
+        lifted, settings=AudioMasteringSettings(upward_compression=True)
+    )
+    assert outcome.status == "normalized", outcome
+    assert _silent_segments(lifted) == []
+    _assert_meets_target(lifted)
+
+
+@real_ffmpeg
+def test_upward_compression_still_processes_an_already_compliant_clip(tmp_path):
+    """``already_compliant`` is a loudness verdict; the pre-stage must still run."""
+    plain = AudioMasteringSettings(data_root=str(tmp_path))
+    clip = _make_clip(tmp_path / "compliant.mp4", duration=2.0)
+    assert master_media_loudness(clip, settings=plain, allowed_roots=[tmp_path]).status == "normalized"
+    mastered_bytes = clip.read_bytes()
+    assert master_media_loudness(clip, settings=plain, allowed_roots=[tmp_path]).reason == "already_compliant"
+    assert clip.read_bytes() == mastered_bytes
+
+    outcome = master_media_loudness(
+        clip,
+        settings=replace(plain, upward_compression=True),
+        allowed_roots=[tmp_path],
+    )
+    assert outcome.reason != "already_compliant"
+    assert outcome.status == "normalized", outcome
+    assert clip.read_bytes() != mastered_bytes
+    _assert_meets_target(clip)
+
+
+@real_ffmpeg
+def test_upward_compression_never_boosts_a_near_silent_clip(tmp_path):
+    """Near-silence stays skipped: the pre-stage must not lift pure noise floor."""
+    clip = _make_clip(
+        tmp_path / "silent.mp4",
+        duration=2.0,
+        audio_source="anullsrc=sample_rate=32000:channel_layout=stereo",
+    )
+    digest_before = clip.read_bytes()
+    outcome = master_media_loudness(
+        clip, settings=AudioMasteringSettings(upward_compression=True)
+    )
+    assert outcome.status == "skipped" and outcome.reason == "near_silence"
+    assert clip.read_bytes() == digest_before
