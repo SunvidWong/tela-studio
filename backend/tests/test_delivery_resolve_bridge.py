@@ -841,6 +841,13 @@ def test_external_scripting_macos_preference_candidates(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(os, "name", "posix")
     monkeypatch.setattr(sys, "platform", "darwin")
+    # ``pathlib.Path()`` dispatches on ``os.name``, so the patch above would make
+    # it build a ``PosixPath`` -- which cannot be instantiated on Windows
+    # (``UnsupportedOperation``).  Pin the bridge's ``Path`` to the native
+    # concrete class (``WindowsPath`` on Windows, ``PosixPath`` elsewhere) so the
+    # darwin branch stays reachable on every platform and the candidates stay
+    # comparable with the ``prefs`` paths built from ``tmp_path``.
+    monkeypatch.setattr(bridge, "Path", type(tmp_path))
     candidates = bridge.external_scripting_config_candidates({"HOME": str(home)})
     assert prefs / "config.dat" in candidates
     detected = bridge.detect_external_scripting({"HOME": str(home)})
