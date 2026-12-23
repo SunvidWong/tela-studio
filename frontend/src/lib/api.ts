@@ -213,10 +213,17 @@ import type {
   BlindReviewVoteResultOut,
   CharacterSimilarityOut,
   CharacterSimilarityRequestBody,
+  ComfyUIStatusOut,
   ArtifactDeleteOptions,
   ArtifactDeleteResultOut,
   RenderDeleteOptions,
   RenderDeleteResultOut,
+  ImageArtifactOut,
+  ImageGenerateBody,
+  ImageHistoryOut,
+  ImageJobOut,
+  ImagePresetOut,
+  ImagePresetsOut,
 } from './backendTypes';
 
 /**
@@ -1025,6 +1032,13 @@ export interface TelaApiClient {
     asset_id?: string[];
     informative?: boolean;
   }): Promise<AudioDeliveryGateOut>;
+
+  /* 生圖（本地 ComfyUI：Krea2 白玉 AIO 文生圖） */
+  getComfyUIStatus(): Promise<ComfyUIStatusOut>;
+  listImagePresets(): Promise<ImagePresetsOut>;
+  generateImage(body: ImageGenerateBody, idempotencyKey?: string): Promise<ImageJobOut>;
+  getImageJob(jobId: string): Promise<ImageJobOut>;
+  listImageHistory(filters?: { limit?: number; status?: string }): Promise<ImageHistoryOut>;
   getDialogueStrategy(body: DialogueStrategyBody): Promise<DialogueStrategyOut>;
 
   /* 配音與聲音 / 審批 */
@@ -1929,6 +1943,37 @@ export class HttpTelaApi implements TelaApiClient {
 
   getDialogueStrategy(body: DialogueStrategyBody): Promise<DialogueStrategyOut> {
     return this.post<DialogueStrategyOut>('/audio/dialogue-strategy', body);
+  }
+
+  /* 生圖（本地 ComfyUI） */
+
+  getComfyUIStatus(): Promise<ComfyUIStatusOut> {
+    return this.get<ComfyUIStatusOut>('/images/comfyui/status', { timeoutMs: 30000 });
+  }
+
+  listImagePresets(): Promise<ImagePresetsOut> {
+    return this.get<ImagePresetsOut>('/images/presets');
+  }
+
+  generateImage(body: ImageGenerateBody, idempotencyKey?: string): Promise<ImageJobOut> {
+    return this.post<ImageJobOut>('/images/generate', body, {
+      ...this.idem({ idempotencyKey }),
+      timeoutMs: 120000,
+    });
+  }
+
+  getImageJob(jobId: string): Promise<ImageJobOut> {
+    return this.get<ImageJobOut>(`/images/jobs/${encodeURIComponent(jobId)}`, {
+      timeoutMs: 120000,
+    });
+  }
+
+  listImageHistory(filters: { limit?: number; status?: string } = {}): Promise<ImageHistoryOut> {
+    const params = new URLSearchParams();
+    if (filters.limit) params.set('limit', String(filters.limit));
+    if (filters.status) params.set('status', filters.status);
+    const qs = params.toString();
+    return this.get<ImageHistoryOut>(`/images/history${qs ? `?${qs}` : ''}`);
   }
 
   /* 配音與聲音 / 審批 */
@@ -4253,6 +4298,159 @@ function mockLibraryAssetBlob(asset: LibraryAssetOut, variant: 'thumb' | 'conten
   return new Blob([`mock library binary ${asset.id}`], { type: 'application/octet-stream' });
 }
 
+function mockComfyPreset(): ImagePresetOut {
+  return {
+    id: 'krea2-white-marble-t2i',
+    name: 'Krea2 白玉 AIO 文生图',
+    description:
+      'Krea2-turbo-White_Marble-AIO V1 文生图：KSampler 8 steps / cfg 1 / euler / simple，可选 LoRA、SeedVR2 放大与 LayerColor/LayerFilter 后期。',
+    workflow: 'krea2-white-marble-t2i',
+    source_workflow: 'krea2🌸白玉AIO🌸文生图.json',
+    defaults: {
+      checkpoint: 'Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors',
+      lora_name: 'KREA2-胸部滑块.safetensors',
+      lora_weight: 1.0,
+      positive_prompt: '一位亚洲女性，雨夜修表铺门口，暖黄灯光，电影感人像，高清细节',
+      negative_prompt: '',
+      resolution: 'portrait_9_16',
+      width: 1088,
+      height: 1920,
+      steps: 8,
+      cfg: 1.0,
+      sampler: 'euler',
+      scheduler: 'simple',
+      denoise: 1.0,
+      batch_size: 1,
+      sage_attention: 'auto',
+      filename_prefix: 'Tela/krea2-white-marble',
+      upscale: {
+        enabled: false,
+        resolution: 2160,
+        scale: null,
+        max_resolution: 6000,
+        dit_model: 'seedvr2_ema_3b_fp8_e4m3fn.safetensors',
+        vae_model: 'ema_vae_fp16.safetensors',
+        device: 'cuda:0',
+        blocks_to_swap: 32,
+        swap_io_components: true,
+        offload_device: 'cpu',
+        attention_mode: 'sdpa',
+        color_correction: 'lab',
+        pre_scale_megapixels: 1.0,
+        pre_scale_method: 'lanczos',
+      },
+      postprocess: {
+        enabled: false,
+        brightness: 1.1,
+        contrast: 0.95,
+        saturation: 1.0,
+        grain_power: 0.2,
+        grain_scale: 0.2,
+        grain_sat: 0.0,
+      },
+    },
+    resolutions: [
+      { id: 'portrait_9_16', label: '1088×1920 (9:16) 竖屏', width: 1088, height: 1920 },
+      { id: 'landscape_16_9', label: '1376×768 (16:9) 横屏', width: 1376, height: 768 },
+      { id: 'portrait_2_3', label: '1024×1536 (2:3) 竖屏', width: 1024, height: 1536 },
+      { id: 'landscape_3_2', label: '1536×1024 (3:2) 横屏', width: 1536, height: 1024 },
+      { id: 'square_1_1', label: '1024×1024 (1:1) 方形', width: 1024, height: 1024 },
+    ],
+    upscale_resolutions: [1080, 1440, 2160, 2880, 3240, 4320],
+    checkpoint_hints: [
+      'Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors',
+      'Krea2-turbo-White_Marble-AIO_V1_BF16.safetensors',
+    ],
+    notes: ['mock 模式：不連真 ComfyUI；切換 VITE_API_MODE=live 後改走 /api/v1/images/*。'],
+  };
+}
+
+function mockComfyStatus(): ComfyUIStatusOut {
+  return {
+    available: true,
+    ok: true,
+    base_url: 'http://127.0.0.1:8188（mock）',
+    checked_at: MOCK_TS,
+    latency_ms: 12.5,
+    server: { comfyui_version: '0.3.78-mock', python_version: '3.13', device_count: 1 },
+    system: {
+      os: 'nt',
+      comfyui_version: '0.3.78-mock',
+      python_version: '3.13',
+      ram_free: 64 * 1024 ** 3,
+      devices: [{ name: 'RTX 6000D (mock)', vram_total: 85651 }],
+    },
+    resources: {
+      checkpoints: [
+        'Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors',
+        'Krea2-turbo-White_Marble-AIO_V1_BF16.safetensors',
+        'qwen-image-2.1.safetensors',
+      ],
+      loras: [
+        'KREA2-胸部滑块.safetensors',
+        'krea2/breast_size_v2_krea2_loraholic.safetensors',
+        'krea2/krea2_Enhancer.safetensors',
+      ],
+      samplers: ['euler', 'dpmpp_2m', 'euler_ancestral'],
+      schedulers: ['simple', 'beta', 'normal'],
+      upscale_models: [],
+      seedvr2_dit_models: ['seedvr2_ema_3b_fp8_e4m3fn.safetensors'],
+      seedvr2_vae_models: ['ema_vae_fp16.safetensors'],
+      nodes: {
+        layer_color: true,
+        layer_filter: true,
+        seedvr2_dit: true,
+        seedvr2_vae: true,
+        seedvr2_upscaler: true,
+        sage_attention: true,
+        rgthree_seed: true,
+        tt_resolution: true,
+      },
+    },
+    warnings: [],
+    error: null,
+  };
+}
+
+function mockComfyImageAsset(assetId: string, job: ImageJobOut): LibraryAssetOut {
+  const sha = 'b'.repeat(64);
+  return {
+    id: assetId,
+    kind: 'image',
+    filename: `${job.id}_00001_.png`,
+    content_type: 'image/png',
+    size_bytes: 20480,
+    sha256: sha,
+    path: `library/images/comfyui/${assetId}.png`,
+    content_url: `/api/v1/library/assets/${assetId}/content`,
+    thumb_url: `/api/v1/library/assets/${assetId}/thumb`,
+    source: 'comfyui',
+    license_status: 'unverified',
+    license: mockLicenseInfo('unverified'),
+    episode_id: null,
+    series_id: null,
+    tags: ['comfyui', job.preset],
+    metadata: {
+      seed: job.seed,
+      workflow: job.workflow,
+      checkpoint: job.checkpoint,
+      prompt: job.prompt,
+      steps: job.steps,
+      cfg: job.cfg,
+      duration_ms: job.duration_ms,
+      job_id: job.id,
+    },
+    notes: null,
+    status: 'active',
+    version: 1,
+    created_by: 'mock',
+    updated_by: 'mock',
+    created_at: MOCK_TS,
+    updated_at: MOCK_TS,
+    deleted_at: null,
+  };
+}
+
 function mockDiskUsage(): SystemDiskOut {
   const total = 2_000_000_000_000;
   const used = 1_480_000_000_000;
@@ -4605,6 +4803,8 @@ class MockTelaApi implements TelaApiClient {
   private deletedRenders = new Set<string>();
   private blindSessions: Record<string, Record<string, unknown>> = this.seedBlindReviews();
   private blindCounter = 1;
+  private imageJobs: ImageJobOut[] = [];
+  private imageJobCounter = 0;
 
   private appendMockAudit(
     type: string,
@@ -5653,6 +5853,153 @@ class MockTelaApi implements TelaApiClient {
       tela_audio_args: ['--audio', 'generate'],
       reason: 'native audio preferred; replacement only after >=2 retries and a Whisper dialogue-check failure',
     };
+  }
+
+  /* 生圖（本地 ComfyUI：Krea2 白玉 AIO 文生圖） */
+
+  async getComfyUIStatus(): Promise<ComfyUIStatusOut> {
+    await delay(30);
+    return mockComfyStatus();
+  }
+
+  async listImagePresets(): Promise<ImagePresetsOut> {
+    await delay(20);
+    return { count: 1, presets: [mockComfyPreset()] };
+  }
+
+  async generateImage(body: ImageGenerateBody): Promise<ImageJobOut> {
+    await delay(120);
+    this.imageJobCounter += 1;
+    const preset = mockComfyPreset();
+    const defaults = preset.defaults;
+    const width = body.width ?? defaults.width ?? 1088;
+    const height = body.height ?? defaults.height ?? 1920;
+    const resolutionId = body.width && body.height ? 'custom' : (body.resolution ?? defaults.resolution ?? 'portrait_9_16');
+    const resolution = preset.resolutions.find((item) => item.id === resolutionId);
+    const effectiveWidth = body.width ?? resolution?.width ?? width;
+    const effectiveHeight = body.height ?? resolution?.height ?? height;
+    const upscaleDefaults = (defaults.upscale ?? {}) as Record<string, unknown>;
+    const upscaleOverride = (body.upscale ?? {}) as Record<string, unknown>;
+    const upscale: Record<string, unknown> = {
+      ...upscaleDefaults,
+      ...upscaleOverride,
+      enabled: Boolean(upscaleOverride.enabled ?? upscaleDefaults.enabled ?? false),
+    };
+    if (upscale.enabled) {
+      const explicitResolution = body.upscale?.resolution ?? null;
+      const scale = body.upscale?.scale ?? null;
+      const target =
+        scale != null
+          ? Math.round(Math.max(effectiveWidth, effectiveHeight) * scale)
+          : (explicitResolution ?? Number(upscale.resolution ?? 2160));
+      upscale.resolution = target;
+      upscale.effective_scale = Math.round((target / Math.max(effectiveWidth, effectiveHeight)) * 1000) / 1000;
+    }
+    const postDefaults = (defaults.postprocess ?? {}) as Record<string, unknown>;
+    const postOverride = (body.postprocess ?? {}) as Record<string, unknown>;
+    const postprocess: Record<string, unknown> = {
+      ...postDefaults,
+      ...postOverride,
+      enabled: Boolean(postOverride.enabled ?? postDefaults.enabled ?? false),
+    };
+    const seed = body.seed ?? Math.floor(Math.random() * 2_147_483_647);
+    const loraName = body.lora_name === undefined ? (defaults.lora_name ?? null) : (body.lora_name || null);
+    const loraWeight = body.lora_weight ?? defaults.lora_weight ?? 1.0;
+    const job: ImageJobOut = {
+      id: `imggen_mock_${this.imageJobCounter}`,
+      kind: 'image',
+      status: 'submitted',
+      preset: body.preset ?? preset.id,
+      workflow: preset.workflow ?? preset.id,
+      comfy_prompt_id: `mock-pid-${this.imageJobCounter}`,
+      model: body.checkpoint ?? defaults.checkpoint ?? null,
+      checkpoint: body.checkpoint ?? defaults.checkpoint ?? null,
+      lora: loraName ? { name: loraName, weight: loraWeight } : null,
+      lora_name: loraName,
+      lora_weight: loraName ? loraWeight : null,
+      prompt: body.prompt,
+      positive_prompt: body.prompt,
+      negative_prompt: body.negative_prompt ?? defaults.negative_prompt ?? '',
+      width: effectiveWidth,
+      height: effectiveHeight,
+      steps: body.steps ?? defaults.steps ?? 8,
+      cfg: body.cfg ?? defaults.cfg ?? 1,
+      sampler: body.sampler ?? defaults.sampler ?? 'euler',
+      scheduler: body.scheduler ?? defaults.scheduler ?? 'simple',
+      seed,
+      batch_size: body.batch_size ?? defaults.batch_size ?? 1,
+      resolution: resolutionId,
+      upscale,
+      postprocess,
+      params: {
+        resolution: resolutionId,
+        upscale,
+        postprocess,
+      },
+      request: body as unknown as Record<string, unknown>,
+      workflow_api: {},
+      workflow_node_count: 0,
+      images: [],
+      image_urls: [],
+      duration_ms: null,
+      submit_ms: 12,
+      created_by: 'mock',
+      created_at: MOCK_TS,
+      started_at: MOCK_TS,
+      updated_at: MOCK_TS,
+      finished_at: null,
+      error: null,
+      result: {},
+    };
+    this.imageJobs.unshift(job);
+    return { ...job };
+  }
+
+  async getImageJob(jobId: string): Promise<ImageJobOut> {
+    await delay(50);
+    const job = this.imageJobs.find((item) => item.id === jobId);
+    if (!job) {
+      throw new ApiError(404, 'not_found', `找不到生圖任務 ${jobId}`);
+    }
+    if (job.status !== 'completed' && job.status !== 'failed') {
+      const assetId = `img_mock_${job.id}`;
+      job.status = 'completed';
+      job.duration_ms = 1234;
+      job.finished_at = MOCK_TS;
+      job.updated_at = MOCK_TS;
+      const artifact: ImageArtifactOut = {
+        index: 0,
+        filename: `${job.id}_00001_.png`,
+        comfy_filename: `${job.id}_00001_.png`,
+        subfolder: 'Tela/mock',
+        type: 'output',
+        node_id: '85',
+        asset_id: assetId,
+        artifact_id: assetId,
+        content_url: `/api/v1/library/assets/${assetId}/content`,
+        thumb_url: `/api/v1/library/assets/${assetId}/thumb`,
+        content_type: 'image/png',
+        size_bytes: 20480,
+        sha256: 'b'.repeat(64),
+        width: job.width,
+        height: job.height,
+        path: `library/images/comfyui/${assetId}.png`,
+      };
+      job.images = [artifact];
+      job.image_urls = [artifact.content_url];
+      if (!this.libraryAssets.some((item) => item.id === assetId)) {
+        this.libraryAssets.unshift(mockComfyImageAsset(assetId, job));
+      }
+    }
+    return { ...job };
+  }
+
+  async listImageHistory(filters: { limit?: number; status?: string } = {}): Promise<ImageHistoryOut> {
+    await delay(20);
+    let jobs = this.imageJobs.map((job) => ({ ...job }));
+    if (filters.status) jobs = jobs.filter((job) => job.status === filters.status);
+    if (filters.limit) jobs = jobs.slice(0, filters.limit);
+    return { count: jobs.length, jobs };
   }
 
   /* 配音與聲音 / 審批 */

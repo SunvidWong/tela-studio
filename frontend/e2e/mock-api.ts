@@ -887,6 +887,117 @@ function libraryAsset(id: string, over: Json = {}): Json {
   };
 }
 
+function comfyImagePreset(): Json {
+  return {
+    id: 'krea2-white-marble-t2i',
+    name: 'Krea2 白玉 AIO 文生图',
+    description:
+      'Krea2-turbo-White_Marble-AIO V1 文生图：KSampler 8 steps / cfg 1 / euler / simple，可选 LoRA、SeedVR2 放大与 LayerColor/LayerFilter 后期。',
+    workflow: 'krea2-white-marble-t2i',
+    source_workflow: 'krea2🌸白玉AIO🌸文生图.json',
+    defaults: {
+      checkpoint: 'Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors',
+      lora_name: 'KREA2-胸部滑块.safetensors',
+      lora_weight: 1.0,
+      positive_prompt: '一位亚洲女性，雨夜修表铺门口，暖黄灯光，电影感人像，高清细节',
+      negative_prompt: '',
+      resolution: 'portrait_9_16',
+      width: 1088,
+      height: 1920,
+      steps: 8,
+      cfg: 1.0,
+      sampler: 'euler',
+      scheduler: 'simple',
+      denoise: 1.0,
+      batch_size: 1,
+      sage_attention: 'auto',
+      filename_prefix: 'Tela/krea2-white-marble',
+      upscale: {
+        enabled: false,
+        resolution: 2160,
+        scale: null,
+        max_resolution: 6000,
+        dit_model: 'seedvr2_ema_3b_fp8_e4m3fn.safetensors',
+        vae_model: 'ema_vae_fp16.safetensors',
+        device: 'cuda:0',
+        blocks_to_swap: 32,
+        swap_io_components: true,
+        offload_device: 'cpu',
+        attention_mode: 'sdpa',
+        color_correction: 'lab',
+        pre_scale_megapixels: 1.0,
+        pre_scale_method: 'lanczos',
+      },
+      postprocess: {
+        enabled: false,
+        brightness: 1.1,
+        contrast: 0.95,
+        saturation: 1.0,
+        grain_power: 0.2,
+        grain_scale: 0.2,
+        grain_sat: 0.0,
+      },
+    },
+    resolutions: [
+      { id: 'portrait_9_16', label: '1088×1920 (9:16) 竖屏', width: 1088, height: 1920 },
+      { id: 'landscape_16_9', label: '1376×768 (16:9) 横屏', width: 1376, height: 768 },
+      { id: 'portrait_2_3', label: '1024×1536 (2:3) 竖屏', width: 1024, height: 1536 },
+      { id: 'landscape_3_2', label: '1536×1024 (3:2) 横屏', width: 1536, height: 1024 },
+      { id: 'square_1_1', label: '1024×1024 (1:1) 方形', width: 1024, height: 1024 },
+    ],
+    upscale_resolutions: [1080, 1440, 2160, 2880, 3240, 4320],
+    checkpoint_hints: ['Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors'],
+    notes: ['E2E fixture：不連真 ComfyUI。'],
+  };
+}
+
+function comfyImageStatus(): Json {
+  return {
+    available: true,
+    ok: true,
+    base_url: 'http://127.0.0.1:8188',
+    checked_at: T,
+    latency_ms: 12.3,
+    server: { comfyui_version: '0.3.78', python_version: '3.13.12', device_count: 1 },
+    system: {
+      os: 'nt',
+      comfyui_version: '0.3.78',
+      python_version: '3.13.12',
+      ram_free: 64 * 1024 ** 3,
+      devices: [{ name: 'cuda:0 NVIDIA RTX 6000D', vram_total: 85651 }],
+    },
+    resources: {
+      checkpoints: [
+        'Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors',
+        'Krea2-turbo-White_Marble-AIO_V1_BF16.safetensors',
+        'qwen-image-2.1.safetensors',
+      ],
+      loras: [
+        'KREA2-胸部滑块.safetensors',
+        'krea2/breast_size_v2_krea2_loraholic.safetensors',
+        'krea2/krea2_Enhancer.safetensors',
+      ],
+      samplers: ['euler', 'dpmpp_2m', 'euler_ancestral'],
+      schedulers: ['simple', 'beta', 'normal'],
+      upscale_models: [],
+      seedvr2_dit_models: ['seedvr2_ema_3b_fp8_e4m3fn.safetensors'],
+      seedvr2_vae_models: ['ema_vae_fp16.safetensors'],
+      nodes: {
+        layer_color: true,
+        layer_filter: true,
+        seedvr2_dit: true,
+        seedvr2_vae: true,
+        seedvr2_upscaler: true,
+        sage_attention: true,
+        rgthree_seed: true,
+        tt_resolution: true,
+      },
+    },
+    warnings: [],
+    error: null,
+  };
+}
+
 export class MockTelaApi {
   requests: RecordedRequest[] = [];
   unhandled: string[] = [];
@@ -1864,6 +1975,9 @@ export class MockTelaApi {
     },
   };
   private blindCounter = 1;
+
+  imageJobs: Json[] = [];
+  private imageJobCounter = 0;
 
   opsRuns: Json[] = [];
   private opsRunCounter = 0;
@@ -2903,6 +3017,160 @@ export class MockTelaApi {
               : {}),
             event: 'delivery.artifact.deleted',
           });
+        }
+        return null;
+      }
+      case 'images': {
+        if (seg[1] === 'comfyui' && seg[2] === 'status' && method === 'GET') {
+          return json(comfyImageStatus());
+        }
+        if (seg[1] === 'presets' && method === 'GET') {
+          return json({ count: 1, presets: [comfyImagePreset()] });
+        }
+        if (seg[1] === 'history' && method === 'GET') {
+          let rows = [...this.imageJobs];
+          if (query.status) rows = rows.filter((item) => item.status === query.status);
+          const limit = Math.max(1, Math.min(100, Number(query.limit ?? 20) || 20));
+          rows = rows.slice(0, limit);
+          return json({ count: rows.length, jobs: rows });
+        }
+        if (seg[1] === 'generate' && method === 'POST') {
+          const prompt = String(body?.prompt ?? '').trim();
+          if (!prompt) {
+            return apiError(422, 'invalid_input', 'prompt 必填', {
+              fields: [['body', 'prompt']],
+            });
+          }
+          const preset = comfyImagePreset();
+          const defaults = preset.defaults;
+          this.imageJobCounter += 1;
+          const id = `imggen_e2e_${this.imageJobCounter}`;
+          const resolutionId = body?.width && body?.height ? 'custom' : (body?.resolution ?? defaults.resolution);
+          const resolution = (preset.resolutions as Json[]).find((item) => item.id === resolutionId);
+          const width = Number(body?.width ?? resolution?.width ?? defaults.width);
+          const height = Number(body?.height ?? resolution?.height ?? defaults.height);
+          const seed = body?.seed == null ? 987654321 : Number(body.seed);
+          const loraName = body?.lora_name === undefined ? defaults.lora_name : body.lora_name;
+          const loraWeight = Number(body?.lora_weight ?? defaults.lora_weight ?? 1);
+          const upscaleIn = (body?.upscale ?? {}) as Json;
+          const upscaleDefaults = (defaults.upscale ?? {}) as Json;
+          const upscale: Json = { ...upscaleDefaults, ...upscaleIn, enabled: Boolean(upscaleIn.enabled ?? upscaleDefaults.enabled) };
+          if (upscale.enabled) {
+            const explicit = upscaleIn.resolution ?? null;
+            const scale = upscaleIn.scale ?? null;
+            upscale.resolution = scale != null ? Math.round(Math.max(width, height) * Number(scale)) : Number(explicit ?? upscale.resolution ?? 2160);
+            upscale.effective_scale = Math.round((Number(upscale.resolution) / Math.max(width, height)) * 1000) / 1000;
+          }
+          const postIn = (body?.postprocess ?? {}) as Json;
+          const postDefaults = (defaults.postprocess ?? {}) as Json;
+          const postprocess: Json = { ...postDefaults, ...postIn, enabled: Boolean(postIn.enabled ?? postDefaults.enabled) };
+          const job: Json = {
+            id,
+            kind: 'image',
+            status: 'submitted',
+            preset: body?.preset ?? preset.id,
+            workflow: preset.workflow,
+            comfy_prompt_id: `e2e-pid-${this.imageJobCounter}`,
+            model: body?.checkpoint ?? defaults.checkpoint,
+            checkpoint: body?.checkpoint ?? defaults.checkpoint,
+            lora: loraName ? { name: loraName, weight: loraWeight } : null,
+            lora_name: loraName || null,
+            lora_weight: loraName ? loraWeight : null,
+            prompt,
+            positive_prompt: prompt,
+            negative_prompt: body?.negative_prompt ?? defaults.negative_prompt ?? '',
+            width,
+            height,
+            steps: Number(body?.steps ?? defaults.steps),
+            cfg: Number(body?.cfg ?? defaults.cfg),
+            sampler: body?.sampler ?? defaults.sampler,
+            scheduler: body?.scheduler ?? defaults.scheduler,
+            seed,
+            batch_size: Number(body?.batch_size ?? defaults.batch_size),
+            resolution: resolutionId,
+            upscale,
+            postprocess,
+            params: { resolution: resolutionId, upscale, postprocess },
+            request: body ?? {},
+            workflow_api: { '73': { class_type: 'CheckpointLoaderSimple' }, '70': { class_type: 'KSampler' }, '85': { class_type: 'SaveImage' } },
+            workflow_node_count: 3,
+            images: [],
+            image_urls: [],
+            duration_ms: null,
+            submit_ms: 12,
+            created_by: 'e2e',
+            created_at: T,
+            started_at: T,
+            updated_at: T,
+            finished_at: null,
+            error: null,
+            result: {},
+          };
+          this.imageJobs.unshift(job);
+          return json(job, 202);
+        }
+        if (seg[1] === 'jobs' && seg[2] && method === 'GET') {
+          const job = this.imageJobs.find((item) => item.id === seg[2]);
+          if (!job) return apiError(404, 'not_found', `找不到生圖任務 ${seg[2]}`);
+          if (job.status !== 'completed' && job.status !== 'failed') {
+            const assetId = `img_e2e_${job.id}`;
+            const artifact = {
+              index: 0,
+              filename: `${job.id}_00001_.png`,
+              comfy_filename: `${job.id}_00001_.png`,
+              subfolder: 'Tela/e2e',
+              type: 'output',
+              node_id: '85',
+              asset_id: assetId,
+              artifact_id: assetId,
+              content_url: `/api/v1/library/assets/${assetId}/content`,
+              thumb_url: `/api/v1/library/assets/${assetId}/thumb`,
+              content_type: 'image/png',
+              size_bytes: 20480,
+              sha256: 'b'.repeat(64),
+              width: job.width,
+              height: job.height,
+              path: `library/images/comfyui/${assetId}.png`,
+            };
+            job.status = 'completed';
+            job.duration_ms = 1234;
+            job.elapsed_ms = 1234;
+            job.finished_at = T;
+            job.updated_at = T;
+            job.images = [artifact];
+            job.image_urls = [artifact.content_url];
+            const asset = libraryAsset(assetId, {
+              kind: 'image',
+              filename: `${job.id}_00001_.png`,
+              content_type: 'image/png',
+              size_bytes: 20480,
+              sha256: 'b'.repeat(64),
+              path: `library/images/comfyui/${assetId}.png`,
+              source: 'comfyui',
+              episode_id: null,
+              series_id: null,
+              tags: ['comfyui', job.preset],
+              metadata: {
+                seed: job.seed,
+                workflow: job.workflow,
+                checkpoint: job.checkpoint,
+                prompt: job.prompt,
+                steps: job.steps,
+                cfg: job.cfg,
+                duration_ms: job.duration_ms,
+                job_id: job.id,
+                comfy_prompt_id: job.comfy_prompt_id,
+              },
+              created_by: 'e2e',
+              updated_by: 'e2e',
+              created_at: T,
+              updated_at: T,
+            });
+            if (!this.libraryAssets.some((item) => item.id === assetId)) {
+              this.libraryAssets.unshift(asset);
+            }
+          }
+          return json(job);
         }
         return null;
       }

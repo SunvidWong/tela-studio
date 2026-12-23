@@ -55,6 +55,7 @@ const STATE_LABEL: Record<string, string> = {
   expired: '已過期',
   todo: '未檢查',
   running: '執行中',
+  completed: '完成',
   queued: '排隊中',
   done: '完成',
   failed: '失敗',
@@ -130,6 +131,7 @@ export function stateTone(state: string): BadgeTone {
     case 'exported':
     case 'decided':
     case 'succeeded':
+    case 'completed':
       return 'ok';
     case 'running':
     case 'leased':
@@ -140,6 +142,7 @@ export function stateTone(state: string): BadgeTone {
     case 'rendering':
     case 'draining':
     case 'claimed':
+    case 'submitted':
       return 'info';
     case 'shadow':
       return 'shadow';

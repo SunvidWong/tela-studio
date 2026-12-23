@@ -4,6 +4,7 @@ import { isRouteId, type RouteId } from './lib/nav';
 import { AgentApiPage } from './pages/AgentApiPage';
 import { AssetsPage } from './pages/AssetsPage';
 import { EpisodeDetailPage } from './pages/EpisodeDetailPage';
+import { ImagePage } from './pages/ImagePage';
 import { JobsPage } from './pages/JobsPage';
 import { ModelsRoutesPage } from './pages/ModelsRoutesPage';
 import { MusicSfxPage } from './pages/MusicSfxPage';
@@ -94,6 +95,9 @@ export default function App() {
       break;
     case 'voice':
       page = <VoicePage onNavigate={navigate} />;
+      break;
+    case 'image':
+      page = <ImagePage onNavigate={navigate} />;
       break;
     case 'assets':
       page = <AssetsPage onNavigate={navigate} />;
