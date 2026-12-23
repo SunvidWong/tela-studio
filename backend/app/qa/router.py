@@ -10,6 +10,7 @@ Both endpoints are read-only computations and require the ``read`` scope.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Annotated, Any
@@ -38,7 +39,7 @@ class QADiagnoseRequest(BaseModel):
     request: dict[str, Any] | None = None
     prompt: str | None = None
     first_frame: str | dict[str, Any] | None = None
-    attempts: list[Any] = Field(default_factory=list)
+    attempts: list[Any] = Field(default_factory=list, max_length=50)
     prompt_config: dict[str, Any] = Field(default_factory=dict)
     expected: dict[str, Any] | None = None
     config_context: dict[str, Any] = Field(default_factory=dict)
@@ -122,8 +123,100 @@ def _qa_report_for_render(render: dict[str, Any] | None, sidecar: dict[str, Any]
         report = _read_json_file(str(candidate))
         if report is not None and ("checks" in report or "layers" in report):
             return report
-    report = _read_json_file(str(candidates[0])) if candidates else None
-    return report
+    return None
+
+
+def _canonical_json(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _first_nonempty(*values: Any) -> Any:
+    for value in values:
+        if value not in (None, "", [], {}):
+            return value
+    return None
+
+
+def _canonical_lora(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        items = [value]
+    elif isinstance(value, list):
+        items = value
+    else:
+        return _canonical_json(value)
+    out = []
+    for item in items:
+        if isinstance(item, dict):
+            out.append(
+                {
+                    "name": item.get("name") or item.get("file") or item.get("path"),
+                    "weight": item.get("weight", item.get("strength", 1.0)),
+                }
+            )
+        elif isinstance(item, str):
+            out.append(item)
+    return sorted(out, key=lambda entry: _canonical_json(entry))
+
+
+def _render_request_signature(render: dict[str, Any]) -> str:
+    """Config fingerprint of the submitted render request (ignores seed/time)."""
+
+    prompt = str(render.get("prompt") or "")
+    payload = {
+        "engine": render.get("engine"),
+        "checkpoint": render.get("checkpoint"),
+        "preset": render.get("preset"),
+        "lora": _canonical_lora(render.get("lora"))
+        if render.get("lora_specified") or render.get("lora")
+        else [],
+        "sampling": render.get("sampling") if isinstance(render.get("sampling"), dict) else {},
+        "prompt_sha256": hashlib.sha256(prompt.encode("utf8")).hexdigest() if prompt else "",
+        "frames": render.get("frames"),
+        "fps": render.get("fps"),
+        "refs": render.get("refs") if isinstance(render.get("refs"), list) else [],
+        "audio_mode": render.get("audio_mode"),
+        "audio_path": render.get("audio_path"),
+    }
+    return _canonical_json(payload)
+
+
+def _observed_config(sidecar: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(sidecar, dict):
+        return {}
+    return {
+        "preset": _first_nonempty(sidecar.get("preset"), sidecar.get("observed_preset")),
+        "checkpoint": _first_nonempty(
+            sidecar.get("checkpoint"), sidecar.get("observed_checkpoint")
+        ),
+        "lora": _canonical_lora(
+            sidecar.get("observed_lora")
+            if sidecar.get("observed_lora") is not None
+            else sidecar.get("lora")
+        ),
+    }
+
+
+def _same_render_config(
+    current_render: dict[str, Any],
+    current_sidecar: dict[str, Any] | None,
+    sibling_render: dict[str, Any],
+    sibling_sidecar: dict[str, Any] | None,
+) -> bool:
+    if _render_request_signature(current_render) != _render_request_signature(sibling_render):
+        return False
+    current_observed = _observed_config(current_sidecar)
+    sibling_observed = _observed_config(sibling_sidecar)
+    for key in ("preset", "checkpoint", "lora"):
+        left = current_observed.get(key)
+        right = sibling_observed.get(key)
+        if left is not None and right is not None and _canonical_json(left) != _canonical_json(right):
+            return False
+    return True
 
 
 def _request_from_render(render: dict[str, Any], sidecar: dict[str, Any] | None) -> dict[str, Any]:
@@ -195,13 +288,21 @@ def job_diagnosis(
     siblings: list[dict[str, Any]] = []
     if render and render.get("shot_id"):
         database = request.app.state.db
+        current_series = render.get("series_id") or detail.get("series_id")
         try:
             with database.connect() as db:
-                rows = db.execute(
-                    "SELECT * FROM gen_render WHERE shot_id=? AND deleted_at IS NULL "
-                    "ORDER BY rowid DESC LIMIT 8",
-                    (render["shot_id"],),
-                ).fetchall()
+                if current_series is not None:
+                    rows = db.execute(
+                        "SELECT * FROM gen_render WHERE shot_id=? AND deleted_at IS NULL "
+                        "AND series_id=? ORDER BY rowid DESC LIMIT 8",
+                        (render["shot_id"], current_series),
+                    ).fetchall()
+                else:
+                    rows = db.execute(
+                        "SELECT * FROM gen_render WHERE shot_id=? AND deleted_at IS NULL "
+                        "AND series_id IS NULL ORDER BY rowid DESC LIMIT 8",
+                        (render["shot_id"],),
+                    ).fetchall()
         except Exception:
             rows = []
         siblings = [
@@ -209,10 +310,26 @@ def job_diagnosis(
             for item in (render_dict(row) for row in reversed(rows))
             if isinstance(item, dict)
         ]
-    if siblings:
-        for sibling in siblings:
-            is_current = render is not None and sibling.get("id") == render.get("id")
+    # Keep only the consecutive same-configuration suffix ending at the current
+    # render: changing preset/sampling/lora/prompt starts a fresh failure count.
+    if siblings and render:
+        sibling_ids = [sibling.get("id") for sibling in siblings]
+        try:
+            current_index = sibling_ids.index(render.get("id"))
+        except ValueError:
+            current_index = len(siblings) - 1
+        matching: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+        # Walk backwards from the current render (newer siblings after it do not
+        # affect this job's failure count) while the configuration is identical.
+        for sibling in reversed(siblings[: current_index + 1]):
+            is_current = sibling.get("id") == render.get("id")
             sibling_sidecar = sidecar if is_current else _read_json_file(sibling.get("sidecar_path"))
+            if not _same_render_config(render, sidecar, sibling, sibling_sidecar):
+                break
+            matching.append((sibling, sibling_sidecar))
+        matching.reverse()
+        for sibling, sibling_sidecar in matching:
+            is_current = sibling.get("id") == render.get("id")
             qa_report = (
                 current_report
                 if is_current and current_report is not None

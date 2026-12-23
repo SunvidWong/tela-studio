@@ -355,7 +355,7 @@ for seed in seeds:
 
 ### 7.2 連續 2 次失敗 → 配置級診斷（`config_diagnosis`）
 
-主人規則（2026-12-24）：同一鏡/段重試兩次（換 seed 等）仍不過時，不要繼續盲試，要指向上游配置。`app.qa.config_diagnosis.diagnose_config()` 接收 QA 報告＋render sidecar／preset／request／prompt／首幀／嘗試歷史，輸出固定形狀的 `config_suspicion: [{code, severity, area, message, evidence, suggested_fix}]`，並在連續 2 次失敗後標記 `stop_retrying: true` 與 `next_step`（檢查 LoRA／改採樣或換 preset／修幀數解析度／查首幀／查音訊提示詞）。檢查涵蓋 LoRA（檔案/載入/觸發詞/權重/家族）、加速與採樣（steps/sampler/scheduler/shift/cfg/spark/spectral/step_cache/DMAD LoRA+renoise）、幀數 17k+5／寬高 32 倍數／24fps、首幀 data URI/舊圖/人設/refs、音訊靜音/靜音段/提示詞音訊欄位、提示詞 lint（欄位/觸發詞/穩定句/禁詞/`<d>`/多鏡/時間軸）。ratio 類非硬指標（檢查 id 含 `ratio`）不當硬失敗，只記在 `soft_nonpass`。
+主人規則（2026-12-24）：同一鏡/段重試兩次（換 seed 等）仍不過時，不要繼續盲試，要指向上游配置。`app.qa.config_diagnosis.diagnose_config()` 接收 QA 報告＋render sidecar／preset／request／prompt／首幀／嘗試歷史，輸出固定形狀的 `config_suspicion: [{code, severity, area, message, evidence, suggested_fix}]`，並在連續 2 次失敗後標記 `stop_retrying: true` 與 `next_step`（檢查 LoRA／改採樣或換 preset／修幀數解析度／查首幀／查音訊提示詞）。檢查涵蓋 LoRA（檔案/載入/觸發詞/權重/家族）、加速與採樣（steps/sampler/scheduler/shift/cfg/spark/spectral/step_cache/DMAD LoRA+renoise）、幀數 17k+5／寬高 32 倍數／24fps、首幀 data URI/舊圖/人設/refs、音訊靜音/靜音段/提示詞音訊欄位、提示詞 lint（欄位/觸發詞/穩定句/禁詞/`<d>`/多鏡/時間軸）。失敗只算非 ratio 的 QA FAIL：WARN-only 不觸發停止（`stop_reason: warn_only_soft_metric`），ratio 類非硬指標只記在 `soft_nonpass`，unknown/殘缺 attempt 不計失敗；`GET /jobs/{id}/diagnosis` 只累計同 series、同配置指紋的連續失敗（配置改了重新計數）。
 
 - QA 報告固定內嵌 `config_diagnosis`／`config_suspicion`／`stop_retrying`；CLI 可用 `--sidecar`、`--preset-config`、`--prompt-file` 帶入生成端上下文。
 - API：`POST /api/v1/qa/diagnose`、`GET /api/v1/jobs/{job_id}/diagnosis`（read scope）。

@@ -32,6 +32,7 @@
   "stop_retrying": true,
   "stop_reason": "consecutive_failures",
   "next_step": "fix_audio_or_prompt",
+  "warn_only": false,
   "next_step_message": "检查音频与提示词：...",
   "attempts_evaluated": 2,
   "consecutive_failures": 2,
@@ -51,6 +52,7 @@
   "hard_failure_count": 1,
   "hard_failures": ["L1/loudness_lufs"],
   "soft_nonpass": [],
+  "warn_nonpass": [],
   "trigger_ids": ["loudness_lufs"],
   "qa_outcome": {"digest": "sha256:...", "tokens": ["fail:L1/loudness_lufs"], "green": false},
   "suggested_next_steps": ["..."],
@@ -126,17 +128,20 @@
 
 ## 4. 2 次失败策略与 ratio 非硬指标
 
-- `attempts` 按顺序评估，最新在最后。一个 attempt「失败」= 非绿且含非 ratio 的非 PASS 检查（或 render 失败/不可解析报告）。
+- `attempts` 按顺序评估，最新在最后（POST 最多 50 条，超出 422）。一个 attempt「失败」= 含非 ratio 的 **QA FAIL**（或 render 失败/显式 error）；**WARN-only 不算失败**（runner 仍会继续换 seed 直到 0 FAIL 0 WARN 或扫完 seed）。空 dict/无法识别的残缺结构是 `unknown`，既不算失败也不打断统计（最新是 unknown 时 `stop_reason: "unknown_attempt"`）。
 - 连续 **2** 次失败（`repeat_threshold=2`）→ `stop_retrying: true`、`stop_reason: "consecutive_failures"`，并自动带上当前 `config_suspicion` 与按主要 area 映射的 `next_step`。
 - 只有 1 次失败 → `stop_retrying: false`、`next_step: "retry_once_then_diagnose"`，但仍会列出配置疑点。
 - 最新一次全绿 → `stop_retrying: false`、`stop_reason: "green"`、`next_step: "none"`。
+- 最新一次只有 WARN（无 FAIL）→ `stop_retrying: false`、`stop_reason: "warn_only_soft_metric"`、`next_step: "ignore_warn_only_soft_metric"`，`warn_only: true`，WARN 项列在 `warn_nonpass`；WARN seed 也会打断连续 FAIL 计数。
 - **ratio 类非硬指标**（检查 id 含 `ratio`，或 `details.metric_kind == "ratio"`）按之前约定不当硬失败：仅 ratio 指标未过时 `stop_retrying: false`、`stop_reason: "ratio_only_soft_metric"`、`next_step: "ignore_ratio_soft_metric"`，并记在 `soft_nonpass`，不进入 `hard_failures`。
+- **同一配置才算连续**：`GET /api/v1/jobs/{id}/diagnosis` 只统计与当前 render 配置指纹（engine/checkpoint/preset/lora/sampling/prompt sha256/frames/fps/refs/audio；sidecar 的 observed preset/checkpoint/lora 在两侧都存在时也比对）一致的连续 sibling；配置变了（改 preset/sampling/prompt 等）重新计数。sibling 查询按当前 job 的 `series_id` 过滤 owner，只返回同一 series 的记录。
 
 ## 5. API 与 QA report 内嵌
 
 - `POST /api/v1/qa/diagnose`（read scope）：请求体字段 `qa_report/sidecar/preset/request/prompt/first_frame/attempts/prompt_config/expected/config_context/repeat_threshold`，返回诊断 JSON。
-- `GET /api/v1/jobs/{job_id}/diagnosis?repeat_threshold=2`（read scope）：读取该 job 的 render 行、sidecar 文件（`<render_id>.sidecar.json`）及同 shot 最近 8 个 render 的 QA 报告/失败记录作为 `attempts`；返回诊断 JSON，并附加 `job_id/job_status/render_id/sidecar_path/sidecar_found/qa_report_found/reported_attempts`。sidecar 支持内嵌 `qa_report`（对象或 JSON 字符串），或放在 render 输出旁的 `*.qa_report.json` / `qa/<render_id>/qa_report.json` / `<render_id>_qa/qa_report.json`。
-- QA report 内嵌：`build_report_dict` 始终写入 `config_diagnosis`（嵌套完整诊断）、`config_suspicion`（列表）、`stop_retrying`；CLI 文本与 HTML report 在有问题时显示「Configuration diagnosis」段落（全绿且无配置上下文时输出不变）。
+- `GET /api/v1/jobs/{job_id}/diagnosis?repeat_threshold=2`（read scope）：读取该 job 的 render 行、sidecar 文件（`<render_id>.sidecar.json`）及**同 series、同 shot、同配置的连续** sibling（最多取最近 8 个 render 查询，再按配置指纹截断）的 QA 报告/失败记录作为 `attempts`；返回诊断 JSON，并附加 `job_id/job_status/render_id/sidecar_path/sidecar_found/qa_report_found/reported_attempts`。sidecar 支持内嵌 `qa_report`（对象或 JSON 字符串），或放在 render 输出旁且带 `checks`/`layers` 的 `*.qa_report.json` / `qa/<render_id>/qa_report.json` / `<render_id>_qa/qa_report.json`（不读取无关 JSON）。
+- `POST /api/v1/qa/diagnose`：`attempts` 上限 50 条（`max_length=50`）。`GET` 端点 sibling 查询带 series/owner 过滤，不会读取其他 series 的 render。
+- QA report 内嵌：`build_report_dict` 始终写入 `config_diagnosis`（嵌套完整诊断）、`config_suspicion`（列表）、`stop_retrying`；诊断内部异常不会影响 QA 报告生成，失败时 `config_diagnosis` 写 `error` 且 `config_suspicion=[]`/`stop_retrying=false`。CLI 文本与 HTML report 在有问题时显示「Configuration diagnosis」段落（全绿且无配置上下文时输出不变）。
 - CLI 新增可选参数，便于把生成端上下文带入 QA：`--sidecar <sidecar.json>`、`--preset-config <preset.txt>`、`--prompt-file <prompt.txt>`。
 
 示例：
@@ -164,7 +169,8 @@ curl -sS -X POST http://127.0.0.1:17860/api/v1/qa/diagnose \
 - 未提供 sidecar/preset/request 时只能基于 QA 结果做有限诊断（音频/静音等）；tela 专有几何检查在 engine 明确非 tela 时跳过。
 - tela 0.5.20 preset 的 `steps=` 是否被 serve 解析取决于引擎版本；sidecar/请求不回显 steps 时，诊断只能给出「默认 6 步风险」提示（非绿 QA 下为 warning）。
 - 首帧文件存在性检查默认只在提供 `available_loras`/`lora_dirs`/`filesystem_checks` 时执行（避免跨平台路径误报）；data URI 只做格式/长度近似校验，不做图像内容识别。
-- VLM shadow review 不参与硬失败；比例/ratio 指标不作为硬失败（`soft_nonpass` 单列）。
+- VLM shadow review 不参与硬失败；比例/ratio 指标与 WARN-only 不作为硬失败（`soft_nonpass`/`warn_nonpass` 分列，不触发 2 次失败停止）。
+- 配置指纹基于提交请求字段与 sidecar 可见归因；若 sidecar 缺失且请求字段相同，仍视为同一配置。
 
 ## 8. 测试
 

@@ -152,6 +152,7 @@ _NEXT_STEP_LABELS = {
     "none": "配置未见明显问题，无需处理。",
     "retry_once_then_diagnose": "已失败 1 次：可换 seed 再试 1 次；若第 2 次仍不过，按下面的配置疑点先改配置而不是继续盲试。",
     "ignore_ratio_soft_metric": "最新一次只有 ratio 类非硬指标未过（按约定不算硬失败），先不要停止重试或改配置。",
+    "ignore_warn_only_soft_metric": "最新一次只有 WARN（没有 FAIL）：按约定 WARN 不算硬失败、不触发停止重试；继续换 seed/后续尝试或按提示修软指标。",
     "check_lora": "检查 LoRA：文件是否存在并被加载、preset 与请求是否一致、触发词/权重/与 checkpoint 家族是否匹配。",
     "fix_sampling_or_change_preset": "检查加速/采样配置：preset 的 steps/sampler/shift/cfg/spark/spectral 是否真正生效，必要时换 preset（如正确的 8-step/DMAD LoRA+renoise 配方）。",
     "fix_frames_resolution_fps": "修正帧数/分辨率/fps 到 tela 合法值：17k+5 帧（如 294）、宽高 32 倍数、24 fps。",
@@ -524,14 +525,32 @@ def _qa_summary(checks: list[dict[str, Any]]) -> dict[str, Any]:
     nonpass = [check for check in checks if check.get("status") in ("fail", "warn")]
     hard = [check for check in checks if _is_hard_failure(check)]
     ratio_soft = [check for check in nonpass if _is_ratio_metric(check)]
-    nonpass_non_ratio = [check for check in nonpass if not _is_ratio_metric(check)]
+    # Only FAIL (excluding ratio-style soft metrics) counts as a failed attempt.
+    # WARN-only results stay "not green" for reporting, but they never trigger
+    # the two-failures stop gate (the runner may still find a 0 FAIL 0 WARN seed).
+    fail_non_ratio = [
+        check
+        for check in nonpass
+        if check.get("status") == "fail" and not _is_ratio_metric(check)
+    ]
+    warn_non_ratio = [
+        check
+        for check in nonpass
+        if check.get("status") == "warn" and not _is_ratio_metric(check)
+    ]
+    failure = bool(fail_non_ratio)
+    ratio_only = bool(nonpass) and not failure and not warn_non_ratio
+    warn_only = bool(nonpass) and not failure and bool(warn_non_ratio)
     return {
         "green": not nonpass,
         "nonpass": nonpass,
         "hard_failures": [f"{c.get('layer')}/{c.get('id')}" for c in hard],
         "ratio_soft": [f"{c.get('layer')}/{c.get('id')}" for c in ratio_soft],
-        "failure": bool(nonpass_non_ratio),
-        "ratio_only": bool(nonpass) and not nonpass_non_ratio,
+        "warn_nonpass": [f"{c.get('layer')}/{c.get('id')}" for c in warn_non_ratio],
+        "failure": failure,
+        "ratio_only": ratio_only,
+        "warn_only": warn_only,
+        "fail_ids": sorted({str(check.get("id")) for check in fail_non_ratio}),
         "trigger_ids": sorted(
             {
                 str(check.get("id"))
@@ -600,74 +619,160 @@ def _extract_measurements(qa_report: Any, checks: list[dict[str, Any]]) -> dict[
     }
 
 
+def _status_dict(
+    *,
+    green: bool,
+    failure: bool,
+    source: str,
+    ratio_only: bool = False,
+    warn_only: bool = False,
+    hard_failure: bool = False,
+    unknown: bool = False,
+    nonpass_count: int = 0,
+) -> dict[str, Any]:
+    return {
+        "green": green,
+        "failure": failure,
+        "ratio_only": ratio_only,
+        "warn_only": warn_only,
+        "hard_failure": hard_failure,
+        "unknown": unknown,
+        "nonpass_count": nonpass_count,
+        "source": source,
+    }
+
+
 def _attempt_status(entry: Any) -> dict[str, Any]:
-    """Classify one attempt as green / failure / ratio-only soft non-green."""
+    """Classify one attempt as green / FAIL / warn-only / ratio-only / unknown.
+
+    Only a real FAIL (excluding ratio soft metrics) sets ``failure=True``.
+    WARN-only attempts remain ``green=False`` but do not count toward the
+    stop-after-N-failures gate.  Empty/unrecognised structures are ``unknown``
+    and likewise never count as a failure.
+    """
 
     if entry is None:
-        return {"green": False, "failure": True, "ratio_only": False, "hard_failure": True, "source": "missing"}
+        return _status_dict(green=False, failure=False, unknown=True, source="missing")
     if isinstance(entry, str):
         text = entry.strip().lower()
         if text == "green":
-            return {"green": True, "failure": False, "ratio_only": False, "hard_failure": False, "source": "green"}
-        return {"green": False, "failure": True, "ratio_only": False, "hard_failure": True, "source": "digest"}
+            return _status_dict(green=True, failure=False, source="green")
+        return _status_dict(green=False, failure=True, hard_failure=True, source="digest")
     if not isinstance(entry, Mapping):
-        return {"green": False, "failure": True, "ratio_only": False, "hard_failure": True, "source": "unknown"}
+        return _status_dict(green=False, failure=False, unknown=True, source="unknown")
 
     checks = _extract_checks(entry)
     if checks or "checks" in entry or "layers" in entry:
         summary = _qa_summary(checks)
-        return {
-            "green": summary["green"],
-            "failure": summary["failure"],
-            "ratio_only": summary["ratio_only"],
-            "hard_failure": bool(summary["hard_failures"]),
-            "nonpass_count": len(summary["nonpass"]),
-            "source": "qa_report",
-        }
+        explicit_green = entry.get("green")
+        if explicit_green is True:
+            return _status_dict(green=True, failure=False, source="qa_report")
+        if explicit_green is False and summary["green"] and (entry.get("error") or entry.get("ok") is False):
+            return _status_dict(green=False, failure=True, hard_failure=True, source="qa_report")
+        return _status_dict(
+            green=summary["green"],
+            failure=summary["failure"],
+            ratio_only=summary["ratio_only"],
+            warn_only=summary["warn_only"],
+            hard_failure=bool(summary["hard_failures"]),
+            nonpass_count=len(summary["nonpass"]),
+            source="qa_report",
+        )
+
     if isinstance(entry.get("nonpass"), (list, tuple)):
         summary = _qa_summary(_extract_checks(entry))
         explicit_green = entry.get("green")
-        if explicit_green is None:
-            failure_count = _as_int(entry.get("failure_count"))
-            warning_count = _as_int(entry.get("warning_count"))
-            if failure_count is not None and warning_count is not None:
-                explicit_green = failure_count == 0 and warning_count == 0 and entry.get("ok") is not False
-        if explicit_green is not None:
-            summary["green"] = bool(explicit_green)
-            if summary["green"]:
-                summary["failure"] = False
-                summary["ratio_only"] = False
-        return {
-            "green": summary["green"],
-            "failure": summary["failure"],
-            "ratio_only": summary["ratio_only"],
-            "hard_failure": bool(summary["hard_failures"]),
-            "nonpass_count": len(summary["nonpass"]),
-            "source": "runner_attempt",
-        }
+        failure_count = _as_int(entry.get("failure_count"))
+        warning_count = _as_int(entry.get("warning_count"))
+        if explicit_green is None and failure_count is not None and warning_count is not None:
+            explicit_green = failure_count == 0 and warning_count == 0 and entry.get("ok") is not False
+        if explicit_green is True:
+            return _status_dict(green=True, failure=False, source="runner_attempt")
+        if explicit_green is False and summary["green"]:
+            if entry.get("ok") is False or entry.get("error"):
+                return _status_dict(green=False, failure=True, hard_failure=True, source="runner_attempt")
+            if failure_count and failure_count > 0:
+                return _status_dict(green=False, failure=True, hard_failure=True, source="runner_attempt")
+            if warning_count and warning_count > 0:
+                return _status_dict(green=False, failure=False, warn_only=True, source="runner_attempt")
+            return _status_dict(green=False, failure=False, unknown=True, source="runner_attempt")
+        return _status_dict(
+            green=summary["green"],
+            failure=summary["failure"],
+            ratio_only=summary["ratio_only"],
+            warn_only=summary["warn_only"],
+            hard_failure=bool(summary["hard_failures"]),
+            nonpass_count=len(summary["nonpass"]),
+            source="runner_attempt",
+        )
+
+    if "tokens" in entry and isinstance(entry.get("tokens"), (list, tuple)):
+        tokens = [str(token) for token in entry["tokens"] if token is not None]
+        if entry.get("green") is True or not tokens:
+            return _status_dict(green=True, failure=False, source="signature")
+        fail_tokens = [
+            token
+            for token in tokens
+            if token.lower().startswith("fail:") and "ratio" not in token.lower()
+        ]
+        ratio_tokens = [token for token in tokens if "ratio" in token.lower()]
+        warn_only = not fail_tokens and any(token.lower().startswith("warn:") for token in tokens)
+        ratio_only = bool(tokens) and not fail_tokens and not warn_only and len(ratio_tokens) == len(tokens)
+        return _status_dict(
+            green=False,
+            failure=bool(fail_tokens),
+            ratio_only=ratio_only,
+            warn_only=warn_only,
+            hard_failure=bool(fail_tokens),
+            nonpass_count=len(tokens),
+            source="signature",
+        )
+
+    recognizable = any(
+        key in entry
+        for key in (
+            "green",
+            "ok",
+            "error",
+            "failure_count",
+            "warning_count",
+            "qa_status",
+            "digest",
+            "status",
+        )
+    )
+    if not recognizable:
+        return _status_dict(green=False, failure=False, unknown=True, source="unknown")
 
     explicit_green = entry.get("green")
     failure_count = _as_int(entry.get("failure_count"))
     warning_count = _as_int(entry.get("warning_count"))
+    qa_status = str(entry.get("qa_status") or entry.get("status") or "").strip().lower()
     if explicit_green is None and failure_count is not None and warning_count is not None:
         explicit_green = failure_count == 0 and warning_count == 0 and entry.get("ok") is not False
     if explicit_green is None:
         if entry.get("ok") is False or entry.get("error"):
             explicit_green = False
-        else:
-            explicit_green = None if not entry else False
-    if explicit_green is None:
-        return {"green": False, "failure": True, "ratio_only": False, "hard_failure": False, "source": "unknown"}
-    if explicit_green:
-        return {"green": True, "failure": False, "ratio_only": False, "hard_failure": False, "source": "summary"}
-    hard_failure = bool(failure_count and failure_count > 0)
-    return {
-        "green": False,
-        "failure": True,
-        "ratio_only": False,
-        "hard_failure": hard_failure,
-        "source": "summary",
-    }
+        elif qa_status == "pass":
+            explicit_green = True
+        elif qa_status in ("fail", "warn"):
+            explicit_green = False
+        elif entry.get("digest") == "green":
+            explicit_green = True
+    if explicit_green is True:
+        return _status_dict(green=True, failure=False, source="summary")
+    if explicit_green is False:
+        if entry.get("ok") is False or entry.get("error"):
+            return _status_dict(green=False, failure=True, hard_failure=True, source="summary")
+        if failure_count is not None and failure_count > 0:
+            return _status_dict(green=False, failure=True, hard_failure=True, source="summary")
+        if qa_status == "fail":
+            return _status_dict(green=False, failure=True, hard_failure=True, source="summary")
+        if (warning_count is not None and warning_count > 0) or qa_status == "warn":
+            return _status_dict(green=False, failure=False, warn_only=True, source="summary")
+        if entry.get("digest") and str(entry.get("digest")).lower() != "green":
+            return _status_dict(green=False, failure=True, hard_failure=True, source="digest")
+    return _status_dict(green=False, failure=False, unknown=True, source="unknown")
 
 
 def diagnose_attempts(
@@ -687,6 +792,8 @@ def diagnose_attempts(
             "stop_reason": "no_attempts",
             "consecutive_failures": 0,
             "attempts_evaluated": 0,
+            "warn_only": False,
+            "ratio_only": False,
             "repeat_threshold": repeat_threshold,
             "attempts": [],
         }
@@ -704,6 +811,12 @@ def diagnose_attempts(
     elif latest.get("ratio_only"):
         stop = False
         reason = "ratio_only_soft_metric"
+    elif latest.get("warn_only"):
+        stop = False
+        reason = "warn_only_soft_metric"
+    elif latest.get("unknown"):
+        stop = False
+        reason = "unknown_attempt"
     elif consecutive >= repeat_threshold:
         stop = True
         reason = "consecutive_failures"
@@ -715,6 +828,8 @@ def diagnose_attempts(
         "stop_reason": reason,
         "consecutive_failures": consecutive,
         "attempts_evaluated": len(statuses),
+        "warn_only": bool(latest.get("warn_only")),
+        "ratio_only": bool(latest.get("ratio_only")),
         "repeat_threshold": repeat_threshold,
         "attempts": statuses,
     }
@@ -2077,6 +2192,8 @@ def diagnose_config(
         next_step = "none"
     elif retry_info["stop_reason"] == "ratio_only_soft_metric":
         next_step = "ignore_ratio_soft_metric"
+    elif retry_info["stop_reason"] == "warn_only_soft_metric":
+        next_step = "ignore_warn_only_soft_metric"
     elif stop_retrying:
         next_step = _AREA_NEXT_STEP.get(top["area"], "review_config") if top else "review_config"
     elif retry_info["attempts_evaluated"] > 0:
@@ -2092,6 +2209,8 @@ def diagnose_config(
             f"{retry_info['consecutive_failures']} consecutive attempts failed on the same configuration; "
             f"stop retrying and inspect config first ({codes})."
         )
+    elif retry_info["stop_reason"] == "warn_only_soft_metric":
+        summary = "Latest attempt is WARN-only (no FAIL): warn-only results do not count as failures for stop_retrying."
     elif top is not None:
         summary = f"config suspicion ({len(ordered)} item(s)); top: {top['code']} — {top['message']}"
     else:
@@ -2108,6 +2227,8 @@ def diagnose_config(
         "next_step_message": _NEXT_STEP_LABELS.get(next_step, next_step),
         "attempts_evaluated": retry_info["attempts_evaluated"],
         "consecutive_failures": retry_info["consecutive_failures"],
+        "warn_only": bool(retry_info.get("warn_only")),
+        "warn_nonpass": qa_summary["warn_nonpass"],
         "repeat_threshold": retry_info["repeat_threshold"],
         "attempt_statuses": retry_info["attempts"],
         "config_suspicion": ordered,

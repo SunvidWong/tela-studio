@@ -545,10 +545,33 @@ def test_two_consecutive_failures_stop_and_attach_suspicion():
     assert recovered["stop_retrying"] is False
     assert recovered["stop_reason"] == "green"
     assert recovered["next_step"] == "none"
-    # different failures still count as two consecutive failed attempts
-    other = _qa(_check("silence", "warn", hard_fail=False))
-    mixed = diagnose_config(other, attempts=[failed, other])
+    # different FAIL checks still count as two consecutive failed attempts
+    other_fail = _qa(_check("silence"))  # FAIL (not warn)
+    mixed = diagnose_config(other_fail, attempts=[failed, other_fail])
     assert mixed["stop_retrying"] is True and mixed["consecutive_failures"] == 2
+    # WARN-only attempts never trigger the stop gate (only QA FAIL counts)
+    warn_only = _qa(_check("silence", "warn", hard_fail=False))
+    assert diagnose_config(warn_only, attempts=[warn_only, warn_only])["stop_retrying"] is False
+    warned = diagnose_config(warn_only, attempts=[failed, warn_only])
+    assert warned["stop_retrying"] is False
+    assert warned["stop_reason"] == "warn_only_soft_metric"
+    assert warned["next_step"] == "ignore_warn_only_soft_metric"
+    assert warned["warn_only"] is True
+    assert warned["warn_nonpass"] == ["L1/silence"]
+    # reason string tokens: two FAIL signatures still stop, two WARN signatures do not
+    assert diagnose_attempts(
+        [
+            {"tokens": ["fail:L1/loudness_lufs"], "green": False},
+            {"tokens": ["fail:L1/loudness_lufs"], "green": False},
+        ]
+    )["stop_retrying"] is True
+    warn_sig = diagnose_attempts(
+        [
+            {"tokens": ["warn:L1/silence"], "green": False},
+            {"tokens": ["warn:L1/silence"], "green": False},
+        ]
+    )
+    assert warn_sig["stop_retrying"] is False and warn_sig["stop_reason"] == "warn_only_soft_metric"
 
 
 def test_ratio_soft_metric_does_not_trigger_hard_failure_stop():
@@ -565,11 +588,18 @@ def test_ratio_soft_metric_does_not_trigger_hard_failure_stop():
 
 
 def test_attempt_policy_accepts_signatures_and_validates_threshold():
-    sig = {"digest": "sha256:deadbeef00000000", "tokens": ["warn:L1/silence"], "green": False}
+    sig = {"digest": "sha256:deadbeef00000000", "tokens": ["fail:L1/loudness_lufs"], "green": False}
     decision = diagnose_attempts([sig, sig])
     assert decision["stop_retrying"] is True and decision["consecutive_failures"] == 2
     assert diagnose_attempts([sig, "green"])["stop_retrying"] is False
     assert diagnose_attempts([])["stop_reason"] == "no_attempts"
+    # unknown/empty attempt structures never count as failures
+    unknown = diagnose_attempts([{}, {}, None])
+    assert unknown["stop_retrying"] is False
+    assert unknown["consecutive_failures"] == 0
+    assert unknown["stop_reason"] == "unknown_attempt"
+    assert unknown["attempts"][-1]["unknown"] is True
+    assert diagnose_attempts([sig, {}])["stop_retrying"] is False
     for bad in (1, 0, -3):
         with pytest.raises(ValueError):
             diagnose_attempts(["x"], repeat_threshold=bad)
@@ -795,3 +825,138 @@ def test_green_report_without_config_context_stays_quiet():
     assert report["config_diagnosis"]["next_step"] == "none"
     assert "Configuration diagnosis:" not in render_text_summary(report)
 
+def test_qa_report_survives_diagnosis_exception(monkeypatch):
+    import app.qa.report as report_mod
+
+    run = QARun(
+        video_path="/tmp/fake.mp4",
+        video_sha256="0" * 64,
+        video_size_bytes=10,
+        media=None,
+        spec=ExpectedSpec(duration_sec=2.0),
+        spec_info={},
+        thresholds=Thresholds(),
+        checks=[
+            CheckResult(
+                id="duration",
+                layer="L1",
+                name="Duration",
+                status=QAStatus.PASS,
+                message="ok",
+            )
+        ],
+        generated_at="2026-12-24T00:00:00+00:00",
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("diagnosis exploded")
+
+    monkeypatch.setattr(report_mod, "diagnose_config", boom)
+    report = build_report_dict(run)
+    assert report["status"] == "pass"
+    assert report["config_diagnosis"]["error"].startswith("RuntimeError: diagnosis exploded")
+    assert report["config_suspicion"] == [] and report["stop_retrying"] is False
+    assert render_html_report(report)
+
+
+def test_post_qa_diagnose_rejects_too_many_attempts(client):
+    payload = {"qa_report": _failed_report(), "attempts": [{"green": False}] * 51}
+    response = client.post(f"{BASE_URL}/qa/diagnose", json=payload)
+    assert response.status_code == 422
+
+
+def test_get_job_diagnosis_resets_on_config_change_and_filters_series(env):
+    video_a = {
+        "type": "video",
+        "prompt": "Della counts coins by the window",
+        "seed": 44,
+        "frames": 294,
+        "fps": 24,
+        "checkpoint": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "sampling": {"size": "1632x928"},
+        "audio": "generate",
+        "engine": "mock",
+    }
+    video_b = {**video_a, "prompt": "Della opens the door slowly"}
+
+    def write_sidecar(body, video, filename=None):
+        render_id = body["render_id"]
+        sidecar = {
+            "schema": "tela.render.sidecar/1",
+            "render_id": render_id,
+            "job_id": body["job_id"],
+            "status": "succeeded",
+            "engine": {"id": "tela", "type": "tela"},
+            "preset": "qfix-fl2va-s6.txt",
+            "checkpoint": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+            "lora": [],
+            "sampling": {"size": "1632x928"},
+            "frames": 294,
+            "fps": 24,
+            "audio_mode": "generate",
+            "audio_present": True,
+            "qa_report": _failed_report(),
+        }
+        path = env.runtime.output_dir / (filename or f"{render_id}.sidecar.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(sidecar), encoding="utf8")
+        return path
+
+    first = env.post("writer", "/shots/s/render", key="cfg-1", json=video_a)
+    second = env.post("writer", "/shots/s/render", key="cfg-2", json={**video_a, "seed": 45})
+    for response in (first, second):
+        assert response.status_code == 202, response.text
+        write_sidecar(response.json(), video_a)
+
+    # Another series' older render on the same shot and config B must never be
+    # read when diagnosing a series-a config-B render.
+    other_sidecar = write_sidecar(
+        {"render_id": "r_other_series", "job_id": "job_other"},
+        video_b,
+        filename="r_other_series.sidecar.json",
+    )
+    with env.app.state.db.write() as db:
+        db.execute(
+            """INSERT INTO gen_render(id,shot_id,series_id,type,version,job_id,prompt,seed,frames,fps,
+                   engine,checkpoint,preset,sampling_json,refs_json,status,sidecar_path,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "r_other_series",
+                "s",
+                "b",
+                "video",
+                1,
+                None,
+                video_b["prompt"],
+                47,
+                294,
+                24,
+                "mock",
+                video_b["checkpoint"],
+                None,
+                json.dumps({"size": "1632x928"}),
+                "[]",
+                "succeeded",
+                str(other_sidecar),
+                "2026-12-24T00:00:00+00:00",
+                "2026-12-24T00:00:00+00:00",
+            ),
+        )
+
+    third = env.post("writer", "/shots/s/render", key="cfg-3", json={**video_b, "seed": 46})
+    assert third.status_code == 202, third.text
+    write_sidecar(third.json(), video_b)
+
+    same_config = env.get("reader", f"/jobs/{second.json()['job_id']}/diagnosis")
+    assert same_config.status_code == 200, same_config.text
+    same_body = same_config.json()
+    assert same_body["stop_retrying"] is True
+    assert same_body["consecutive_failures"] == 2
+    assert same_body["reported_attempts"] == 2
+
+    changed = env.get("reader", f"/jobs/{third.json()['job_id']}/diagnosis")
+    assert changed.status_code == 200, changed.text
+    changed_body = changed.json()
+    assert changed_body["stop_retrying"] is False
+    assert changed_body["consecutive_failures"] == 1
+    assert changed_body["reported_attempts"] == 1

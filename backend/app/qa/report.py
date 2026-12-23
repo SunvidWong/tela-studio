@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import config
-from .config_diagnosis import diagnose_config
+from .config_diagnosis import DIAGNOSIS_SCHEMA, diagnose_config
 from .models import CheckResult, QAStatus
 from .retry import outcome_signature
 
@@ -331,10 +331,29 @@ def build_report_dict(run: Any, *, artifacts: dict[str, str] | None = None) -> d
     # ``run.config_context`` this points at concrete config problems (LoRA,
     # sampling, frames/resolution, first frame, audio, prompt lint); after two
     # consecutive failed attempts it also sets ``stop_retrying``.
-    diagnosis = diagnose_config(
-        qa_report=report,
-        config_context=getattr(run, "config_context", None) or {},
-    )
+    try:
+        diagnosis = diagnose_config(
+            qa_report=report,
+            config_context=getattr(run, "config_context", None) or {},
+        )
+    except Exception as exc:  # diagnosis must never break report generation
+        diagnosis = {
+            "schema": DIAGNOSIS_SCHEMA,
+            "error": f"{type(exc).__name__}: {exc}",
+            "green": bool(report.get("status") == config.STATUS_PASS),
+            "stop_retrying": False,
+            "stop_reason": "diagnosis_error",
+            "next_step": "none",
+            "attempts_evaluated": 0,
+            "consecutive_failures": 0,
+            "warn_only": False,
+            "repeat_threshold": 2,
+            "attempt_statuses": [],
+            "config_suspicion": [],
+            "suspicion_count": 0,
+            "suggested_next_steps": [],
+            "summary": f"config diagnosis failed: {type(exc).__name__}: {exc}",
+        }
     report["config_diagnosis"] = diagnosis
     report["config_suspicion"] = diagnosis.get("config_suspicion") or []
     report["stop_retrying"] = bool(diagnosis.get("stop_retrying"))
