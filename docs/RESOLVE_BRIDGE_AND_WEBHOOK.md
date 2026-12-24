@@ -173,7 +173,21 @@ Resolve 21.2 scripting 的 SRT 行為（實測）：
 * **真機 GUI 實測（Windows 主機，SSH session 啟動 `Resolve.exe` 無 `-nogui`）**：
   * Resolve GUI 可啟動並在約 21–32s 後監聽 127.0.0.1:1144；同機 `scriptapp("Resolve")` 可連接、`GetVersionString()` 回 21.2.0.5、`resolve_bridge.py --probe` 回 `probe_ok`（`current_project=Untitled Project`）——代表此安裝（Resolve Studio）的 external scripting 至少允許 Local 連線。
   * 但在此**非互動 SSH session 的 GUI process** 中，`ProjectManager.CreateProject()` 回 `None`、`LoadProject()` 回 `None`、`DeleteProject()` 回 `false`（重試多次、等待 12s 亦同；headless 完全相同程式碼則正常）。因此 GUI 模式在此環境只驗到「連線／probe」，未能完成專案建立→匯入→存檔流程；推測與非互動 desktop session 的 Project Manager 未就緒有關（未在互動桌面驗證）。`project_create_failed` 錯誤細節已加 hint 導向 headless 或確認 Local 設定。
-  * 操作建議：自動化／伺服器請用 `launch_nogui=true`（headless 已完整驗證渲染／字幕／匯入）；若要用編輯者已開的 GUI 實例，請在互動桌面確認 Preferences → System → General → External scripting using = Local，再呼叫 `POST /episodes/{ep}/resolve-bridge`（不帶 launch 旗標）或 `launch_gui=true`（會先重用既有實例）。GUI 專案庫變更流程（建立／匯入／刪除）在互動桌面尚未真機驗證，列為殘留。
+  * 操作建議：自動化／伺服器請用 `launch_nogui=true`（headless 已完整驗證渲染／字幕／匯入）；若要用編輯者已開的 GUI 實例，請在互動桌面確認 Preferences → System → General → External scripting using = Local，再呼叫 `POST /episodes/{ep}/resolve-bridge`（不帶 launch 旗標）或 `launch_gui=true`（會先重用既有實例）。GUI 專案庫變更流程（建立／匯入／匯出／刪除）在非互動 SSH session 仍未成功；**互動桌面 GUI 已於 2026-12-25 在 macOS 開發機實測通過**，見 §A.10。
+
+### A.10 互動桌面 GUI 端到端實測（macOS 開發機，2026-12-25，Resolve 21.2.0.5 GUI）
+
+* **範圍**：本專案剪輯／交付只用 DaVinci Resolve（Windows 主機 headless 與 macOS 開發機 GUI）；**Final Cut Pro 不適用、不列入支援**（FCPXML 只是交換格式名稱）。
+* **環境**：macOS 開發機已登入的互動桌面，DaVinci Resolve 21.2.0.5 以 GUI 常駐（External scripting = Local）。腳本以 `DaVinciResolveScript.scriptapp("Resolve")` 直接連上既有 GUI 實例，**未啟動／未重啟／未關閉 Resolve、未改偏好、未動使用者既有專案**。FCPXML 由 repo 的 `resolve-export` 產生器（`backend/app/delivery/resolve_export.py`，in-process TestClient＋隔離 data root＋ffmpeg 產生的真實 1376×768／24fps／48 幀樣本片段）輸出。
+* **流程與結果（全部 PASS）**：
+  1. **CreateProject**：`ProjectManager.CreateProject("tela-gui-test-…")` 回傳非 `None` 的 `Project`；`GetCurrentProject().GetName()` 等於該名稱；`GetCurrentDatabase()` = `{"DbType":"Disk","DbName":"Local Database"}`；GUI 視窗標題即時變成該專案名。
+  2. **ImportTimelineFromFile（FCPXML ×2）**：A（3 clips×48 幀＋fade 12＋dissolve 6）→ timeline 0–126 幀、video 1 軌 5 items（`r1.mp4` 0–36／`交叉叠化` Cross Dissolve 36–48 dur 12／`r2.mp4` 36–78／`交叉叠化` 78–84 dur 6／`r3.mp4` 78–126）、audio 1 軌 3 items，全部有 media pool item，設定 1376×768／24fps——與 Windows headless 逐類驗證結果一致；B（2 clips×48 幀）→ timeline 0–96 幀、video/audio 各 2 items。`importOptions` 的 `timelineName`、`importSourceClips: True`、`sourceClipsPath` 都生效；`GetTimelineByIndex` 見兩條 timeline。
+  3. **匯出專案**：`ExportProject(projectName, filePath, withStillsAndLUTs=True)` 回 `true`（**pyi 第三個參數是 `withStillsAndLUTs`，不是 `isArchive`**）→ `.drp` 為 ZIP 容器（`PK` 開頭）。`ArchiveProject(projectName, filePath, isArchiveSrcMedia=True, isArchiveRenderCache=True, isArchiveProxyMedia=False)` 回 `true` → 產生 `.dra` **目錄**（`project.drp` ＋ `MediaFiles/` 內含來源媒體複本）；同一 project 以 `(False, False, False)` 呼叫 `ArchiveProject` 回 `false`（本版只支援帶來源媒體的封存）。
+  4. **CloseProject／DeleteProject**：`CloseProject(project)` 回 `true`，目前專案變成新的 `Untitled Project`；`DeleteProject(projectName)` 回 `true`，`GetProjectListInCurrentFolder()` 由 `[projectName]` 變 `[]`，專案庫磁碟目錄亦無殘留（delete_verification 以 API 回傳＋資料夾列表確認）。
+* **GUI/API 觀察（給 bridge 使用者）**：
+  * `GetProjectListInCurrentFolder()` 在**專案仍開著且尚未 `SaveProject()`** 時看不到剛 `CreateProject()` 的專案，回傳空清單（專案庫磁碟亦尚無資料夾）；`SaveProject()` 之後列表與磁碟都出現該專案。因此「CreateProject 成功」以回傳非 `None` ＋ `GetCurrentProject().GetName()` 為準，列表檢查放在 `SaveProject()` 之後（bridge 現行流程本就會存檔）。
+  * 未存檔的 untitled 專案（GUI 啟動時的預設空白專案）只存在記憶體：`CreateProject()` 會直接切換離它，不留磁碟紀錄。
+  * `SaveProject()` 在 `ProjectManager`（不是 `Project`）。GUI 視窗在非前景的 Stage Manager 階段時一般視窗截圖取不到像素；本輪以 `orca computer get-app-state --restore-window`（screenCaptureKit）逐階段截圖＋無障礙樹文字作為 GUI 證據。
 
 ## B. Webhook 交付通知
 

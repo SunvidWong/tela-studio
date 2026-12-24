@@ -2,6 +2,8 @@
 
 本報告記錄 2026-12-22 在 `Windows 主機`（`<host>`）以 **真實 DaVinci Resolve Studio 21.2.0.5 headless** 匯入 Tela Studio 匯出的每一類轉場 FCPXML 與 CMX 3600 EDL dissolve 的結果。所有結果都是實際匯入後從 Resolve scripting API 讀出的 timeline items（名稱／位置／時長／TransitionType），並回寫到 `backend/app/delivery/resolve_export.py` 的映射表與 `transition_export` 回應欄位。
 
+> **NLE 範圍**：本專案（含 Tela Studio 的交付、`resolve-export`、`resolve_bridge`）的剪輯與交付目標 **只有 DaVinci Resolve**（Windows 主機 headless 與 macOS 開發機互動桌面 GUI，21.2.0.5）；**Final Cut Pro 不適用、不列入支援**——FCPXML 只是交換格式的名稱由來，FCP 的 FxPlug UID 取自公開 `Filters.bundle` 清單，FCP 本身未實測、也不在驗收範圍。`nle_import_verified_*` 一律以 Resolve 為準。
+
 > 對應程式碼：`backend/app/delivery/resolve_export.py`（`FCPXML_EFFECTS`、`FCPXML_TRANSITION_MAP`、`EDL_DISSOLVE_VERIFICATION`、`_transition_mapping_entry`、`build_export_context`）。
 > 對應測試：`backend/tests/test_delivery_resolve_export.py`（`test_transition_mapping_table_matches_resolve_verification` 及轉場／EDL 匯出測試）。
 > 相關文件：[`EDITING_EFFECTS_AND_TEMPLATES.md`](EDITING_EFFECTS_AND_TEMPLATES.md) §2.7、[`RESOLVE_BRIDGE_AND_WEBHOOK.md`](RESOLVE_BRIDGE_AND_WEBHOOK.md) §A。
@@ -125,7 +127,7 @@
 - EDL `fadeblack`／`fadewhite`（`mapping="approximate_dissolve"`）：**維持 `verified_in_nle=false`**（`parameter_fidelity="dip_colour_not_represented"`）；Resolve 實際得到 `交叉叠化`／`Cross Dissolve`，`DIP TO BLACK/WHITE` 註解無效。
 - EDL wipe／slide／混合／>999 幀：維持近似 hard-cut 回退（無 `D` 行）。
 - 混合 EDL（同時有 fade＋fadeblack）整體 `nle_import_verified=false`、`nle_import_verified_effects=["CROSS DISSOLVE"]`、`nle_unverified_effects=["DIP TO BLACK"]`；純 fade／dissolve 的 EDL 整體 `nle_import_verified=true` 並帶 EDL caveats。
-- 先前文件寫「EDL 尚未在 Resolve 真機匯入」已更新；**Final Cut Pro 仍未實測**。EDL 的額外限制（置中、離線 clip、預設 1920×1080、無音軌事件）使 FCPXML 仍是 Resolve 的首選交換格式。
+- 先前文件寫「EDL 尚未在 Resolve 真機匯入」已更新；**Final Cut Pro 不適用（未列入支援、未實測）**，本專案剪輯用 DaVinci Resolve。EDL 的額外限制（置中、離線 clip、預設 1920×1080、無音軌事件）使 FCPXML 仍是 Resolve 的首選交換格式。
 
 ## 4. 對程式碼與 API 的影響
 
@@ -145,9 +147,10 @@
 
 ## 6. 限制
 
-1. **Final Cut Pro 未實測**：`nle_import_verified_*` 只代表 DaVinci Resolve Studio 21.2.0.5 headless；FCP 的 FxPlug UID 來自公開 `Filters.bundle` 清單，但 Slide 在 Resolve 已被證實被替換成 Edge Wipe，FCP 本身行為仍未知。
+1. **Final Cut Pro 不適用**：本專案的剪輯／交付以 DaVinci Resolve 為唯一目標 NLE（見開頭「NLE 範圍」）；`nle_import_verified_*` 只代表 DaVinci Resolve Studio 21.2.0.5（Windows 主機 headless 與 macOS 開發機互動桌面 GUI 均已實測，見 [`RESOLVE_BRIDGE_AND_WEBHOOK.md`](RESOLVE_BRIDGE_AND_WEBHOOK.md) §A.9–§A.10）。FCP 的 FxPlug UID 來自公開 `Filters.bundle` 清單，Slide 在 Resolve 已被證實被替換成 Edge Wipe，FCP 本身未測、不列入支援。
 2. **本文件當時只驗證 timeline item 結構**（名稱／類型／位置／時長／alignment／media pool 連結），沒有在 Resolve 內 render 或逐幀比對過場畫面；方向／顏色等參數未做視覺驗證（且 FCPXML 未編碼，已標在 `parameter_fidelity`）。後續 `tela-resolve-more` 已在同一台 Resolve 21.2.0.5 headless 真機用 Project Render API 渲染 Ollie 294 幀 FCPXML 成 MP4 H.264（1376×768／24fps／294 幀，ffprobe 驗證）並驗 SRT cues 置入與 burn-in（見 [`RESOLVE_BRIDGE_AND_WEBHOOK.md`](RESOLVE_BRIDGE_AND_WEBHOOK.md) §A.6–§A.7）；轉場本身的逐幀影像比對仍未做。
 3. **Resolve 顯示名為中文 UI 字串**（`交叉叠化`／`浸入颜色叠化`／`边缘划像`）；正規英文名來自 `GetProperties()["TransitionType"]`（`Cross Dissolve`／`Dip To Color Dissolve`／`Edge Wipe`），不同 UI 語言版本的 `GetName()` 可能不同。
 4. **EDL caveats**：Resolve 將 dissolve 置中（clip 邊界移動半個 dissolve）、clip 離線（`* SOURCE FILE` 註解無效）、timeline 預設 1920×1080、沒有音軌事件；`DIP TO BLACK/WHITE` 註解被忽略。
 5. 本次只測 24fps／1376×768／12 與 6 幀轉場的樣本，未測其他 fps、解析度、超長 dissolve 或逐片段多軌情境。
 6. 後續 `tela-resolve-more` 已補：headless Resolve 21.2.0.5 真渲染 Ollie FCPXML（MP4/H.264）與 `ExportProject` `.drp`、SRT cues 以 `Timeline.MoveItems` 校正、`--launch-gui` 與 External scripting 診斷（GUI 在非互動 SSH session 只驗連線／probe，專案庫寫入未驗）；詳見 [`RESOLVE_BRIDGE_AND_WEBHOOK.md`](RESOLVE_BRIDGE_AND_WEBHOOK.md) §A.6–§A.9。
+7. macOS 開發機互動桌面 GUI（Resolve 21.2.0.5，非 headless）已於 2026-12-25 真機驗證 `CreateProject` → 兩個 FCPXML 匯入（126 幀含兩種轉場／96 幀硬切）→ `ExportProject` `.drp`＋`ArchiveProject` `.dra` → `CloseProject` → `DeleteProject`，timeline items 與 headless 逐類結果一致；詳見 [`RESOLVE_BRIDGE_AND_WEBHOOK.md`](RESOLVE_BRIDGE_AND_WEBHOOK.md) §A.10。
