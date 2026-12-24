@@ -3,6 +3,11 @@
   "note": "Endpoints mocked by e2e/mock-api.ts. Paths use the backend OpenAPI template names; backend/tests/test_frontend_e2e_fixture_contract.py checks every route exists in app.openapi(), and e2e/test.ts checks every recorded browser request matches a route here.",
   "routes": [
     { "method": "GET", "path": "/api/v1/health" },
+    { "method": "GET", "path": "/api/v1/health/project" },
+    { "method": "GET", "path": "/api/v1/providers/setup" },
+    { "method": "POST", "path": "/api/v1/providers/setup:draft" },
+    { "method": "POST", "path": "/api/v1/providers/setup:test" },
+    { "method": "POST", "path": "/api/v1/providers/setup:save" },
     { "method": "GET", "path": "/api/v1/system/host" },
     { "method": "GET", "path": "/api/v1/system/disk" },
     { "method": "GET", "path": "/api/v1/system/c-scan" },

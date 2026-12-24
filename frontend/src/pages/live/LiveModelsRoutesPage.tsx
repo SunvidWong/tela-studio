@@ -17,6 +17,8 @@ import { api } from '../../lib/api';
 import type {
   ProviderInfo,
   ProviderModelsResponse,
+  ProviderSetupDraftOut,
+  ProviderSetupTestOut,
   ProviderTestResponse,
   RouteBudgetOut,
   RouteOut,
@@ -29,7 +31,7 @@ import type { PageProps } from '../../lib/nav';
 import { useAction, useLiveResource } from '../../lib/useLive';
 import { NoticeBar, useNotice } from '../../lib/useNotice';
 
-type TabId = 'routes' | 'providers' | 'usage';
+type TabId = 'routes' | 'providers' | 'setup' | 'usage';
 
 function parseRouteEditor(text: string): { ok: true; value: Record<string, unknown> } | { ok: false; message: string } {
   try {
@@ -58,7 +60,29 @@ export function LiveModelsRoutesPage({ onNavigate }: PageProps) {
   const [usageForm, setUsageForm] = useState<UsageFilters>({ provider: '', task: '', episode: '', status: '' });
   const [usageFilters, setUsageFilters] = useState<UsageFilters>({});
 
+  const [setupDocs, setSetupDocs] = useState('');
+  const [setupKind, setSetupKind] = useState('');
+  const [setupTask, setSetupTask] = useState('');
+  const [setupDraft, setSetupDraft] = useState<ProviderSetupDraftOut | null>(null);
+  const [setupProviderId, setSetupProviderId] = useState('');
+  const [setupName, setSetupName] = useState('');
+  const [setupBaseUrl, setSetupBaseUrl] = useState('');
+  const [setupModels, setSetupModels] = useState('');
+  const [setupDefaultModel, setSetupDefaultModel] = useState('');
+  const [setupAdapterType, setSetupAdapterType] = useState('');
+  const [setupPath, setSetupPath] = useState('');
+  const [setupPollUrl, setSetupPollUrl] = useState('');
+  const [setupResultPath, setSetupResultPath] = useState('');
+  const [setupModelsPath, setSetupModelsPath] = useState('/models');
+  const [setupAuthHeader, setSetupAuthHeader] = useState('Authorization');
+  const [setupAuthPrefix, setSetupAuthPrefix] = useState('Bearer');
+  const [setupApiKey, setSetupApiKey] = useState('');
+  const [setupAllowPrivate, setSetupAllowPrivate] = useState(false);
+  const [setupTestResult, setSetupTestResult] = useState<ProviderSetupTestOut | null>(null);
+  const [setupSaveResult, setSetupSaveResult] = useState<string[] | null>(null);
+
   const providersRes = useLiveResource(() => api.listProviders(), []);
+  const setupsRes = useLiveResource(() => api.listProviderSetups(), [tab], tab === 'setup');
   const routesRes = useLiveResource(() => api.listModelRoutes(), []);
   const routeDetailRes = useLiveResource(
     () => (selectedRouteTask ? api.getModelRoute(selectedRouteTask) : Promise.resolve(null)),
@@ -72,6 +96,7 @@ export function LiveModelsRoutesPage({ onNavigate }: PageProps) {
 
   const routeAction = useAction();
   const providerAction = useAction();
+  const setupAction = useAction();
 
   useEffect(() => {
     const detail = routeDetailRes.data;
@@ -183,6 +208,122 @@ export function LiveModelsRoutesPage({ onNavigate }: PageProps) {
     if (result) {
       setProviderTests((prev) => ({ ...prev, [provider.id]: result }));
       pushNotice(`POST /providers/${provider.id}/test：${result.ok ? 'OK' : '失敗'}（${result.latency_ms} ms）`);
+    }
+  };
+
+  const applySetupDraft = (draft: ProviderSetupDraftOut) => {
+    setSetupDraft(draft);
+    setSetupProviderId(draft.provider_id);
+    setSetupName(draft.name);
+    setSetupBaseUrl(draft.base_url ?? '');
+    setSetupModels(draft.models.join(', '));
+    setSetupDefaultModel(draft.default_model ?? '');
+    setSetupAdapterType(String(draft.adapter.type ?? 'openai-compatible'));
+    setSetupPath(String(draft.adapter.path ?? ''));
+    setSetupPollUrl(String(draft.adapter.poll_url ?? ''));
+    setSetupResultPath(String(draft.adapter.result_json_path ?? ''));
+    setSetupModelsPath(String(draft.adapter.models_path ?? '/models'));
+    setSetupAuthHeader(String(draft.adapter.auth_header ?? 'Authorization'));
+    setSetupAuthPrefix(String(draft.adapter.auth_prefix ?? 'Bearer'));
+    setSetupTestResult(null);
+    setSetupSaveResult(null);
+  };
+
+  const runSetupDraft = async () => {
+    if (!setupDocs.trim()) {
+      pushNotice('請先貼上 API 文件文字');
+      return;
+    }
+    const result = await setupAction.run(() =>
+      api.draftProviderSetup({
+        docs: setupDocs,
+        kind: setupKind || undefined,
+        task: setupTask.trim() || undefined,
+      }),
+    );
+    if (result) {
+      applySetupDraft(result);
+      pushNotice(
+        `已產生接入草稿：${result.provider_id}（來源：${result.source === 'llm' ? `LLM ${result.llm.provider ?? ''}/${result.llm.model ?? ''}` : `靜態模板 ${result.llm.reason ?? ''}`}）`,
+      );
+    }
+  };
+
+  const runSetupTest = async () => {
+    if (!setupBaseUrl.trim()) {
+      pushNotice('請先填 base_url 再測試連線');
+      return;
+    }
+    const result = await setupAction.run(() =>
+      api.testProviderSetup({
+        base_url: setupBaseUrl.trim(),
+        models_path: setupModelsPath.trim() || '/models',
+        auth_header: setupAuthHeader.trim() || 'Authorization',
+        auth_prefix: setupAuthPrefix,
+        api_key: setupApiKey.trim() || undefined,
+        allow_private: setupAllowPrivate,
+      }),
+    );
+    if (result) {
+      setSetupTestResult(result);
+      if (result.ok) {
+        pushNotice(`測試連線 OK：${result.model_count} 個模型（key 只用於本次測試，不會保存）`);
+        if (result.models.length > 0 && !setupModels.trim()) setSetupModels(result.models.join(', '));
+      } else {
+        pushNotice(`測試連線失敗：${result.error?.message ?? 'unknown'}`);
+      }
+    }
+  };
+
+  const runSetupSave = async () => {
+    if (!setupProviderId.trim() || !setupName.trim() || !setupBaseUrl.trim()) {
+      pushNotice('保存需要 provider_id、名稱與 base_url');
+      return;
+    }
+    const models = setupModels
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const existing = (setupsRes.data?.setups ?? []).find((item) => item.provider_id === setupProviderId.trim());
+    const adapter = {
+      ...(setupDraft?.adapter ?? {}),
+      type: setupAdapterType.trim() || 'openai-compatible',
+      path: setupPath.trim(),
+      poll_url: setupPollUrl.trim() || null,
+      result_json_path: setupResultPath.trim() || null,
+      models_path: setupModelsPath.trim() || '/models',
+      auth_header: setupAuthHeader.trim() || 'Authorization',
+      auth_prefix: setupAuthPrefix,
+    };
+    const result = await setupAction.run(() =>
+      api.saveProviderSetup({
+        provider_id: setupProviderId.trim(),
+        name: setupName.trim(),
+        kind: setupDraft?.kind ?? (setupKind || 'custom'),
+        base_url: setupBaseUrl.trim(),
+        models,
+        default_model: setupDefaultModel.trim() || models[0] || null,
+        adapter,
+        env: setupDraft?.env ?? {},
+        route: {
+          ...(setupDraft?.route ?? {}),
+          task: setupTask.trim() || String((setupDraft?.route as Record<string, unknown> | null)?.task ?? 'provider.setup'),
+          target: { provider: setupProviderId.trim(), model: setupDefaultModel.trim() || models[0] || null },
+        },
+        notes: setupDraft?.notes ?? null,
+        source: setupDraft?.source ?? 'manual',
+        expected_version: existing ? existing.version : undefined,
+      }),
+    );
+    if (result) {
+      setSetupSaveResult([
+        `已保存 ${result.setup.provider_id} v${result.setup.version}（persisted_key=${String(result.persisted_key)}）`,
+        ...result.env_snippet.export_lines,
+        result.env_snippet.note,
+      ]);
+      pushNotice(`已保存接入配置 ${result.setup.provider_id} v${result.setup.version}（不含 API key）`);
+      setupsRes.reload();
+      providersRes.reload();
     }
   };
 
@@ -313,6 +454,7 @@ export function LiveModelsRoutesPage({ onNavigate }: PageProps) {
       {routesRes.error && <ErrorBlock error={routesRes.error} onRetry={routesRes.reload} title="讀取 model-routes 失敗" />}
       {routeAction.error && <ErrorBlock error={routeAction.error} title="路由操作失敗（PATCH／POST 需 admin scope）" />}
       {providerAction.error && <ErrorBlock error={providerAction.error} title="供應商操作失敗（test 需 models／admin scope）" />}
+      {setupAction.error && <ErrorBlock error={setupAction.error} title="接入助手操作失敗（draft／test／save 需 models／admin scope）" />}
 
       <div className="stat-grid stat-grid-4">
         <StatTile
@@ -349,6 +491,7 @@ export function LiveModelsRoutesPage({ onNavigate }: PageProps) {
         items={[
           { id: 'routes', label: 'per-task 路由表', count: routes.length },
           { id: 'providers', label: '供應商與模型', count: providers.length },
+          { id: 'setup', label: '接入助手', count: setupsRes.data?.count ?? 0 },
           { id: 'usage', label: '用量帳本 provider_call', count: usage ? usage.count : 0 },
         ]}
         active={tab}
@@ -565,6 +708,191 @@ export function LiveModelsRoutesPage({ onNavigate }: PageProps) {
             <InfoNote tone="info">
               POST /providers、金鑰設定／遮罩管理與線上模型外送白名單尚未提供後端端點；相關設定保留在 mock 頁面說明，live 模式請以部署設定檔／環境變數配置。
             </InfoNote>
+          </Panel>
+        </>
+      )}
+
+      {tab === 'setup' && (
+        <>
+          <Panel
+            title="模型接入助手：貼上 API 文件 → 草稿 → 測試 → 保存"
+            subtitle="POST /providers/setup:draft 用已註冊的 LLM 解析（沒有 LLM 時回傳靜態模板）；草稿不會包含或保存 API key。"
+          >
+            <div className="live-form-grid live-form-4">
+              <label className="live-form-field">
+                <span>能力類型（可留空自動判斷）</span>
+                <select className="input" value={setupKind} onChange={(e) => setSetupKind(e.target.value)}>
+                  <option value="">自動判斷</option>
+                  <option value="llm">llm</option>
+                  <option value="vision">vision</option>
+                  <option value="image">image</option>
+                  <option value="video">video</option>
+                  <option value="tts">tts</option>
+                  <option value="comfyui">comfyui</option>
+                  <option value="custom">custom</option>
+                </select>
+              </label>
+              <label className="live-form-field">
+                <span>目標路由 task（選填）</span>
+                <input className="input" value={setupTask} onChange={(e) => setSetupTask(e.target.value)} placeholder="script.generate" />
+              </label>
+            </div>
+            <label className="live-form-field">
+              <span>API 文件文字（不要貼真實 API key）</span>
+              <textarea
+                className="editor-area mono"
+                rows={8}
+                value={setupDocs}
+                onChange={(e) => setSetupDocs(e.target.value)}
+                placeholder={'貼上 API 文件，例如：\nBase URL: https://api.example.com/v1/chat/completions\nModels: model-a, model-b\nPOST /chat/completions'}
+                aria-label="API 文件文字"
+              />
+            </label>
+            <ActionRow>
+              <button type="button" className="btn btn-primary" onClick={runSetupDraft} disabled={setupAction.pending || !setupDocs.trim()}>
+                {setupAction.pending ? '解析中…' : '產生草稿（POST /providers/setup:draft）'}
+              </button>
+              <button type="button" className="btn" onClick={() => { setSetupDocs(''); setSetupDraft(null); setSetupTestResult(null); setSetupSaveResult(null); }}>
+                清除
+              </button>
+            </ActionRow>
+          </Panel>
+
+          {setupDraft && (
+            <Panel
+              title={`草稿檢查：${setupDraft.provider_id}（${setupDraft.kind}）`}
+              subtitle={`來源：${setupDraft.source === 'llm' ? `LLM ${setupDraft.llm.provider ?? ''}/${setupDraft.llm.model ?? ''}` : `靜態模板（${setupDraft.llm.reason ?? 'fallback'}）`} · local=${String(setupDraft.local)}`}
+            >
+              <div className="inline-tags">
+                <Badge tone={setupDraft.source === 'llm' ? 'ok' : 'warn'}>{setupDraft.source === 'llm' ? 'LLM 解析' : '靜態模板'}</Badge>
+                {setupDraft.missing.map((item) => <Badge key={item} tone="danger">缺 {item}</Badge>)}
+                {setupDraft.warnings.map((item) => <Badge key={item} tone="warn">{item}</Badge>)}
+              </div>
+              <div className="live-form-grid live-form-4">
+                <label className="live-form-field">
+                  <span>provider_id</span>
+                  <input className="input mono" value={setupProviderId} onChange={(e) => setSetupProviderId(e.target.value)} />
+                </label>
+                <label className="live-form-field">
+                  <span>顯示名稱</span>
+                  <input className="input" value={setupName} onChange={(e) => setSetupName(e.target.value)} />
+                </label>
+                <label className="live-form-field">
+                  <span>base_url</span>
+                  <input className="input mono" value={setupBaseUrl} onChange={(e) => setSetupBaseUrl(e.target.value)} />
+                </label>
+                <label className="live-form-field">
+                  <span>models（逗號分隔）</span>
+                  <input className="input mono" value={setupModels} onChange={(e) => setSetupModels(e.target.value)} />
+                </label>
+                <label className="live-form-field">
+                  <span>default_model</span>
+                  <input className="input mono" value={setupDefaultModel} onChange={(e) => setSetupDefaultModel(e.target.value)} />
+                </label>
+                <label className="live-form-field">
+                  <span>adapter.type</span>
+                  <input className="input mono" value={setupAdapterType} onChange={(e) => setSetupAdapterType(e.target.value)} />
+                </label>
+                <label className="live-form-field">
+                  <span>adapter.path</span>
+                  <input className="input mono" value={setupPath} onChange={(e) => setSetupPath(e.target.value)} />
+                </label>
+                <label className="live-form-field">
+                  <span>poll_url</span>
+                  <input className="input mono" value={setupPollUrl} onChange={(e) => setSetupPollUrl(e.target.value)} />
+                </label>
+                <label className="live-form-field">
+                  <span>result_json_path</span>
+                  <input className="input mono" value={setupResultPath} onChange={(e) => setSetupResultPath(e.target.value)} />
+                </label>
+                <label className="live-form-field">
+                  <span>models_path</span>
+                  <input className="input mono" value={setupModelsPath} onChange={(e) => setSetupModelsPath(e.target.value)} />
+                </label>
+                <label className="live-form-field">
+                  <span>auth_header</span>
+                  <input className="input mono" value={setupAuthHeader} onChange={(e) => setSetupAuthHeader(e.target.value)} />
+                </label>
+                <label className="live-form-field">
+                  <span>auth_prefix</span>
+                  <input className="input mono" value={setupAuthPrefix} onChange={(e) => setSetupAuthPrefix(e.target.value)} />
+                </label>
+              </div>
+              <label className="live-form-field" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={setupAllowPrivate}
+                  onChange={(e) => setSetupAllowPrivate(e.target.checked)}
+                  aria-label="允許本機與內網位址"
+                />
+                <span>允許本機／內網位址（admin，SSRF 防護；預設封鎖 loopback／私有網段／metadata）</span>
+              </label>
+              <label className="live-form-field">
+                <span>API key（只用於本次測試；不保存、不寫 log、不出現在回應）</span>
+                <input
+                  className="input mono"
+                  type="password"
+                  autoComplete="off"
+                  value={setupApiKey}
+                  onChange={(e) => setSetupApiKey(e.target.value)}
+                  placeholder="只在記憶體中，重新整理即消失"
+                  aria-label="接入測試 API key"
+                />
+              </label>
+              <ActionRow>
+                <button type="button" className="btn" onClick={runSetupTest} disabled={setupAction.pending || !setupBaseUrl.trim()}>
+                  {setupAction.pending ? '測試中…' : '測試連線（POST /providers/setup:test）'}
+                </button>
+                <button type="button" className="btn btn-primary" onClick={runSetupSave} disabled={setupAction.pending || !setupProviderId.trim()}>
+                  {setupAction.pending ? '保存中…' : '保存接入配置（不含 key）'}
+                </button>
+              </ActionRow>
+              {setupTestResult && (
+                <InfoNote tone={setupTestResult.ok ? 'info' : 'danger'}>
+                  {setupTestResult.ok
+                    ? `連線成功：HTTP ${setupTestResult.status_code} · ${setupTestResult.latency_ms} ms · ${setupTestResult.model_count} 個模型（${setupTestResult.models.slice(0, 8).join('、') || '—'}）· key_persisted=${String(setupTestResult.key_persisted)}`
+                    : `連線失敗：${setupTestResult.error?.code ?? 'unknown'} — ${setupTestResult.error?.message ?? ''}`}
+                </InfoNote>
+              )}
+              {setupSaveResult && (
+                <pre className="code-block">{setupSaveResult.join('\n')}</pre>
+              )}
+              <details>
+                <summary>草稿 JSON（唯讀）</summary>
+                <pre className="code-block">{prettyJson(setupDraft)}</pre>
+              </details>
+            </Panel>
+          )}
+
+          <Panel
+            title="已保存的接入配置（GET /providers/setup）"
+            subtitle="只保存 provider/adapter/模型與 env 設定，不保存 API key；key 請在主機環境變數或 secrets 目錄設定。"
+            actions={
+              <button type="button" className="btn btn-sm" onClick={setupsRes.reload} disabled={setupsRes.loading}>
+                重新整理
+              </button>
+            }
+          >
+            {setupsRes.loading && !setupsRes.data && <LoadingBlock label="讀取接入配置中…" />}
+            {setupsRes.error && <ErrorBlock error={setupsRes.error} onRetry={setupsRes.reload} title="讀取接入配置失敗" />}
+            {setupsRes.data && setupsRes.data.setups.length === 0 ? (
+              <EmptyState icon="＋" title="尚未保存任何接入配置" description="貼上 API 文件產生草稿，填入 key 測試連線後按「保存接入配置」。" />
+            ) : (
+              setupsRes.data && (
+                <Table
+                  columns={[
+                    { key: 'id', header: 'provider', render: (row) => <div><div className="cell-strong mono">{row.provider_id}</div><div className="cell-sub">{row.name} · v{row.version}</div></div> },
+                    { key: 'kind', header: 'kind', render: (row) => <Badge tone="info">{row.kind}</Badge> },
+                    { key: 'base', header: 'base_url / models', render: (row) => <div><div className="mono small">{row.base_url}</div><div className="cell-sub mono">{row.models.join('、') || '—'}</div></div> },
+                    { key: 'adapter', header: 'adapter', render: (row) => <span className="mono small">{String(row.adapter.type ?? '—')} · {String(row.adapter.path ?? '—')}</span> },
+                    { key: 'at', header: 'updated_at', render: (row) => <span className="mono small">{formatTimestamp(row.updated_at)}</span> },
+                  ]}
+                  rows={setupsRes.data.setups}
+                  rowKey={(row) => row.provider_id}
+                  dense
+                />
+              )
+            )}
           </Panel>
         </>
       )}

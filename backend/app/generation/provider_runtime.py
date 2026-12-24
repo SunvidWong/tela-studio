@@ -24,6 +24,8 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import datetime
 from typing import Any
 
@@ -268,6 +270,65 @@ class ProviderRuntime:
 
     def list_providers(self) -> list[dict[str, Any]]:
         return [self._describe(self._providers[pid]) for pid in self.ids()]
+
+    def describe_many(
+        self,
+        *,
+        timeout: float = 2.0,
+        workers: int = 4,
+    ) -> list[dict[str, Any]]:
+        """Describe providers with a total probe budget (health endpoint).
+
+        Each provider's ``list_models()`` may perform a network probe with its
+        own timeout.  This runs probes concurrently and returns once the total
+        ``timeout`` budget expires; timed-out providers are reported with
+        ``ok=False``, ``error="probe_timeout"`` and ``probe_timed_out=True``
+        (the underlying probe thread is left to finish on its own).
+        """
+
+        ids = self.ids()
+        if not ids:
+            return []
+        budget = max(0.05, float(timeout))
+        deadline = time.monotonic() + budget
+        executor = ThreadPoolExecutor(
+            max_workers=max(1, min(int(workers), len(ids))),
+            thread_name_prefix="tela-provider-health",
+        )
+        futures = {
+            executor.submit(self._describe, self._providers[pid]): pid for pid in ids
+        }
+        results: dict[str, dict[str, Any]] = {}
+        try:
+            for future, pid in futures.items():
+                remaining = max(0.0, deadline - time.monotonic())
+                provider = self._providers[pid]
+                try:
+                    results[pid] = future.result(timeout=remaining)
+                except FuturesTimeoutError:
+                    results[pid] = {
+                        "id": pid,
+                        "kind": type(provider).__name__,
+                        "local": bool(getattr(provider, "local", False)),
+                        "enabled": True,
+                        "models": list(getattr(provider, "models", []) or []),
+                        "ok": False,
+                        "error": "probe_timeout",
+                        "probe_timed_out": True,
+                    }
+                except Exception as exc:  # pragma: no cover - _describe is defensive
+                    results[pid] = {
+                        "id": pid,
+                        "kind": type(provider).__name__,
+                        "local": bool(getattr(provider, "local", False)),
+                        "enabled": True,
+                        "models": list(getattr(provider, "models", []) or []),
+                        "ok": False,
+                        "error": safe_error(exc),
+                    }
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+        return [results[pid] for pid in ids if pid in results]
 
     def list_models(self, provider_id: str) -> dict[str, Any]:
         provider = self.provider(provider_id)

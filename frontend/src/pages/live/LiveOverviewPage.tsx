@@ -27,7 +27,7 @@ import type {
   RouteOut,
   UsageResponse,
 } from '../../lib/backendTypes';
-import { formatMicroUsd, formatTimestamp, truncateText } from '../../lib/format';
+import { formatMicroUsd, formatTimestamp, prettyJson, truncateText } from '../../lib/format';
 import type { PageProps } from '../../lib/nav';
 import { useAction, useApiTokenSummary, useLiveResource } from '../../lib/useLive';
 import { NoticeBar, useNotice } from '../../lib/useNotice';
@@ -63,6 +63,7 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
   const connectionsRes = useLiveResource<AgentConnectionOut[]>(() => api.listAgentConnections(), []);
   const auditRes = useLiveResource(() => api.listAuditEvents({ limit: 5 }), []);
   const assetsRes = useLiveResource<AssetListPage>(() => api.listAssets({ limit: 1, offset: 0 }), []);
+  const healthRes = useLiveResource(() => api.projectHealth(), []);
 
   const resource = useLiveResource<OverviewData>(async () => {
     const [health, host, engines, jobs, reviews, approvals, routes, usage] = await Promise.all([
@@ -87,6 +88,7 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
     connectionsRes.reload();
     auditRes.reload();
     assetsRes.reload();
+    healthRes.reload();
   };
 
   const probeEngine = async (engineId: string) => {
@@ -526,6 +528,70 @@ export function LiveOverviewPage({ onNavigate }: PageProps) {
               <EmptyState icon="⇄" title="後端尚未建立 model route" description="可用 PATCH /model-routes 或 POST /model-routes/{task} 建立路由。" />
             ) : (
               <Table columns={routeColumns} rows={data.routes} rowKey={(r) => r.task} dense />
+            )}
+          </Panel>
+
+          <Panel
+            title="項目體檢（GET /health/project）"
+            subtitle="模型服務（引擎／tela serve／provider／ComfyUI）、資產缺圖、分鏡缺首幀/影片、未驗收、佇列、上次失敗與 config_diagnosis 疑點；完整 JSON 可展開查看。"
+            actions={
+              <button type="button" className="btn btn-sm" onClick={healthRes.reload} disabled={healthRes.loading}>
+                重新整理
+              </button>
+            }
+          >
+            {healthRes.loading && !healthRes.data && (
+              <div className="panel-body">
+                <LoadingBlock label="讀取項目體檢中…" />
+              </div>
+            )}
+            {healthRes.error && (
+              <div className="panel-body">
+                <ErrorBlock error={healthRes.error} onRetry={healthRes.reload} title="讀取項目體檢失敗" />
+              </div>
+            )}
+            {healthRes.data && (
+              <div className="stack">
+                <div className="inline-tags">
+                  <Badge tone={healthRes.data.ok ? 'ok' : 'danger'}>{healthRes.data.status}</Badge>
+                  <Badge tone={healthRes.data.blocking.length > 0 ? 'danger' : 'ok'}>
+                    blocking {healthRes.data.blocking.length}
+                  </Badge>
+                  <Badge tone={healthRes.data.warnings.length > 0 ? 'warn' : 'ok'}>
+                    warnings {healthRes.data.warnings.length}
+                  </Badge>
+                  <span className="cell-sub">{healthRes.data.summary}</span>
+                </div>
+                {healthRes.data.blocking.map((item) => (
+                  <InfoNote key={`blocking-${item.code}-${item.message}`} tone="danger">
+                    <strong>卡住 · {item.code}</strong>：{item.message}
+                    {item.suggestion ? <div className="cell-sub">→ {item.suggestion}</div> : null}
+                  </InfoNote>
+                ))}
+                {healthRes.data.warnings.slice(0, 6).map((item) => (
+                  <InfoNote key={`warning-${item.code}-${item.message}`} tone="warn">
+                    <strong>待處理 · {item.code}</strong>：{item.message}
+                    {item.suggestion ? <div className="cell-sub">→ {item.suggestion}</div> : null}
+                  </InfoNote>
+                ))}
+                {healthRes.data.warnings.length > 6 && (
+                  <div className="cell-sub">其餘 {healthRes.data.warnings.length - 6} 項待處理請展開 JSON 查看。</div>
+                )}
+                {healthRes.data.next_steps.length > 0 && (
+                  <div className="kv-grid kv-single">
+                    {healthRes.data.next_steps.slice(0, 5).map((step) => (
+                      <div className="kv" key={`${step.priority}-${step.code}-${step.message}`}>
+                        <span className="kv-key">{step.priority} · {step.code}</span>
+                        <span className="kv-val small">{step.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <details>
+                  <summary>完整 JSON（ready / blocking / warnings / next_steps / services）</summary>
+                  <pre className="code-block">{prettyJson(healthRes.data)}</pre>
+                </details>
+              </div>
             )}
           </Panel>
 

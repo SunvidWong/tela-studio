@@ -169,6 +169,15 @@ import type {
   ProviderInfo,
   ProviderModelsResponse,
   ProviderTestResponse,
+  ProviderSetupAdapterOut,
+  ProviderSetupDraftBody,
+  ProviderSetupDraftOut,
+  ProviderSetupListOut,
+  ProviderSetupSaveBody,
+  ProviderSetupSaveOut,
+  ProviderSetupTestBody,
+  ProviderSetupTestOut,
+  ProjectHealthOut,
   RenderOut,
   RenderResponse,
   RetakeBody,
@@ -710,7 +719,10 @@ export function describeApiError(err: unknown): ApiErrorInfo {
     return {
       title: '403 權限不足',
       message: 'Token scope 不足、系列受限，或 admin token 嘗試從非本機呼叫。',
-      hint: '請確認 token 具備所需 scope（read／produce／review／models／train／voice／admin）與系列限制：聲音卡／同意管理需 voice、訓練與外部匯出需 train、審批決定需 admin（且只允許本機 REST）。',
+      hint:
+        err.code === 'allow_private_requires_admin'
+          ? 'allow_private 需要本機 admin token（SSRF 防護）；請改用 admin token 或關閉 allow_private。'
+          : '請確認 token 具備所需 scope（read／produce／review／models／train／voice／admin）與系列限制：聲音卡／同意管理需 voice、訓練與外部匯出需 train、審批決定需 admin（且只允許本機 REST）。',
       status: 403,
       code: err.code,
       auth: true,
@@ -760,7 +772,10 @@ export function describeApiError(err: unknown): ApiErrorInfo {
     return {
       title: `422 校驗失敗（${err.code}）`,
       message: err.message || '輸入資料或校驗未通過。',
-      hint: '請修正下列問題後重送；422 不會建立任務。',
+      hint:
+        err.code === 'ssrf_blocked'
+          ? 'SSRF 防護拒絕此連線目標：link-local／cloud metadata 位址永遠封鎖；loopback／私有網段需 admin token 明確勾選 allow_private。'
+          : '請修正下列問題後重送；422 不會建立任務。',
       status: 422,
       code: err.code,
       auth: false,
@@ -947,6 +962,7 @@ export interface TelaApiClient {
 
   /* 系統 */
   health(): Promise<HealthResponse>;
+  projectHealth(options?: { series_id?: string; episode_id?: string; probe_services?: boolean }): Promise<ProjectHealthOut>;
   systemHost(): Promise<HostResponse>;
   listEngines(): Promise<EngineInfo[]>;
   probeEngine(engineId: string): Promise<EngineInfo>;
@@ -1001,6 +1017,10 @@ export interface TelaApiClient {
   listProviders(): Promise<ProviderInfo[]>;
   listProviderModels(providerId: string): Promise<ProviderModelsResponse>;
   testProvider(providerId: string): Promise<ProviderTestResponse>;
+  draftProviderSetup(body: ProviderSetupDraftBody): Promise<ProviderSetupDraftOut>;
+  testProviderSetup(body: ProviderSetupTestBody): Promise<ProviderSetupTestOut>;
+  saveProviderSetup(body: ProviderSetupSaveBody): Promise<ProviderSetupSaveOut>;
+  listProviderSetups(): Promise<ProviderSetupListOut>;
   listModelRoutes(): Promise<RouteOut[]>;
   getModelRoute(task: string): Promise<RouteOut>;
   saveModelRoute(task: string, body: RouteBodyIn): Promise<RouteOut>;
@@ -1387,6 +1407,15 @@ export class HttpTelaApi implements TelaApiClient {
     return this.get<HealthResponse>('/health', { auth: false });
   }
 
+  projectHealth(options: { series_id?: string; episode_id?: string; probe_services?: boolean } = {}): Promise<ProjectHealthOut> {
+    const params = new URLSearchParams();
+    if (options.series_id) params.set('series_id', options.series_id);
+    if (options.episode_id) params.set('episode_id', options.episode_id);
+    if (options.probe_services === false) params.set('probe_services', 'false');
+    const qs = params.toString();
+    return this.get<ProjectHealthOut>(`/health/project${qs ? `?${qs}` : ''}`);
+  }
+
   systemHost(): Promise<HostResponse> {
     return this.get<HostResponse>('/system/host');
   }
@@ -1724,6 +1753,22 @@ export class HttpTelaApi implements TelaApiClient {
     return this.post<ProviderTestResponse>(
       `/providers/${encodeURIComponent(providerId)}/test`,
     );
+  }
+
+  draftProviderSetup(body: ProviderSetupDraftBody): Promise<ProviderSetupDraftOut> {
+    return this.post<ProviderSetupDraftOut>('/providers/setup:draft', body);
+  }
+
+  testProviderSetup(body: ProviderSetupTestBody): Promise<ProviderSetupTestOut> {
+    return this.post<ProviderSetupTestOut>('/providers/setup:test', body);
+  }
+
+  saveProviderSetup(body: ProviderSetupSaveBody): Promise<ProviderSetupSaveOut> {
+    return this.post<ProviderSetupSaveOut>('/providers/setup:save', body);
+  }
+
+  listProviderSetups(): Promise<ProviderSetupListOut> {
+    return this.get<ProviderSetupListOut>('/providers/setup');
   }
 
   async listModelRoutes(): Promise<RouteOut[]> {
@@ -5083,6 +5128,23 @@ class MockTelaApi implements TelaApiClient {
   private libraryScenes: LibrarySceneOut[] = initialMockScenes();
   private libraryModels: LibraryModelOut[] = initialMockModels();
   private libraryAssets: LibraryAssetOut[] = initialMockLibraryAssets();
+  private providerSetups: Array<{
+    provider_id: string;
+    name: string;
+    kind: string;
+    base_url: string;
+    models: string[];
+    default_model: string | null;
+    adapter: Record<string, unknown>;
+    env: Record<string, unknown>;
+    route: Record<string, unknown> | null;
+    notes: string | null;
+    source: string | null;
+    created_by: string | null;
+    created_at: string | null;
+    updated_at: string | null;
+    version: number;
+  }> = [];
   private libraryDeleted = new Map<string, string>();
   private voiceOverrides = new Map<string, Partial<VoiceOut>>();
   private skillOverrides = new Map<string, Partial<TrainingSkillOut>>();
@@ -5162,6 +5224,40 @@ class MockTelaApi implements TelaApiClient {
   async health(): Promise<HealthResponse> {
     await delay(24);
     return { status: 'ok' };
+  }
+
+  async projectHealth(options: { series_id?: string; episode_id?: string; probe_services?: boolean } = {}): Promise<ProjectHealthOut> {
+    await delay(30);
+    return {
+      schema: 'tela.health.project/1',
+      checked_at: new Date().toISOString(),
+      status: 'warning',
+      ok: true,
+      ready: [
+        { code: 'engine_available', area: 'service', message: '可用生成引擎：mock' },
+        { code: 'model_provider_available', area: 'service', message: '可用模型 provider：fake' },
+      ],
+      blocking: [],
+      warnings: [
+        { code: 'mock_engine_only', area: 'service', message: '目前只有 mock 引擎可用（適合本機測試，不會產生真實影片）' },
+        { code: 'no_model_routes', area: 'service', message: '尚未設定 model-routes（per-task 模型路由表為空）' },
+      ],
+      next_steps: [
+        { code: 'mock_engine_only', priority: 'warning', area: 'service', message: '真實生成需要啟動 tela serve 或設定其他引擎' },
+      ],
+      summary: '沒有卡住項，有 2 項待處理',
+      scope: {
+        series_id: options.series_id ?? null,
+        episode_id: options.episode_id ?? null,
+        series: ['ollie'],
+        episodes: ['EP07'],
+        shot_count: 2,
+      },
+      counts: { series: 1, episodes: 1, shots: 2, characters: 2, scenes: 1 },
+      last_failure: null,
+      config_diagnosis: [],
+      services: { tela_serve: { state: 'stopped', ready: false, last_error: null }, comfyui: { ok: false, status: 'unreachable' } },
+    };
   }
 
   async systemHost(): Promise<HostResponse> {
@@ -5643,6 +5739,145 @@ class MockTelaApi implements TelaApiClient {
     const provider = (await this.listProviders()).find((p) => p.id === providerId);
     if (!provider) this.fail(404, 'not_found', `找不到供應商 ${providerId}`);
     return { provider: providerId, ok: provider.ok, latency_ms: 12.3, error: provider.error, tested_at: Date.now() / 1000 };
+  }
+
+  async draftProviderSetup(body: ProviderSetupDraftBody): Promise<ProviderSetupDraftOut> {
+    await delay(120);
+    const docs = body.docs ?? '';
+    if (!docs.trim()) this.fail(422, 'invalid_input', 'docs 必填');
+    const urlMatch = docs.match(/https?:\/\/[^\s"'<>`]+/i);
+    const baseUrl = urlMatch ? urlMatch[0].replace(/\/(?:chat\/completions|images\/generations|models)\/?$/i, '') : null;
+    const isImage = /images\/generations|生圖|生图/i.test(docs);
+    const isComfy = /comfyui|class_type/i.test(docs);
+    const kind = body.kind ?? (isComfy ? 'comfyui' : isImage ? 'image' : 'llm');
+    const providerId = body.provider_id ?? (kind === 'comfyui' ? 'comfyui-local' : 'demo-provider');
+    const models = kind === 'llm' ? ['demo-chat'] : isImage ? ['demo-image'] : [];
+    const adapterType = kind === 'comfyui' ? 'comfyui-prompt' : isImage ? 'openai-images' : 'openai-compatible';
+    const adapter: ProviderSetupAdapterOut = {
+      type: adapterType,
+      path: kind === 'comfyui' ? '/prompt' : isImage ? '/images/generations' : '/chat/completions',
+      poll_url: kind === 'comfyui' ? '/history/{id}' : null,
+      result_json_path: isImage ? 'data.0.url' : kind === 'comfyui' ? 'outputs.*.images[0].filename' : 'choices.0.message.content',
+      models_path: kind === 'comfyui' ? '/object_info' : '/models',
+      auth_header: 'Authorization',
+      auth_prefix: 'Bearer',
+      field_placeholders: kind === 'comfyui' ? { prompt: '{{prompt}}', image: '{{image}}' } : { prompt: 'prompt', model: 'model' },
+    };
+    return {
+      schema: 'tela.providers.setup/1',
+      source: 'template',
+      kind,
+      provider_id: providerId,
+      name: body.name ?? providerId,
+      base_url: baseUrl,
+      models,
+      default_model: models[0] ?? null,
+      local: Boolean(baseUrl && /127\.0\.0\.1|localhost/.test(baseUrl)),
+      adapter,
+      env: {
+        api_key_env: `TELA_${providerId.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`,
+        export_lines: [`export TELA_${providerId.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY='<YOUR_API_KEY>'`],
+      },
+      route: { task: body.task ?? 'script.generate', target: models[0] ? { provider: providerId, model: models[0] } : null, local_only: false },
+      notes: null,
+      warnings: baseUrl ? [] : ['文件裡找不到可用的 API base URL，請手動填寫'],
+      missing: baseUrl ? [] : ['base_url'],
+      user_actions: ['fill_api_key', 'test_connection', 'save_setup'],
+      llm: { used: false, reason: 'no_llm_provider', provider: null, model: null, error: null },
+    };
+  }
+
+  async testProviderSetup(body: ProviderSetupTestBody): Promise<ProviderSetupTestOut> {
+    await delay(140);
+    if (!/^https?:\/\//i.test(body.base_url)) this.fail(422, 'invalid_input', 'base_url 必須是 http(s) URL');
+    const hostMatch = body.base_url.match(/^https?:\/\/(?:\[([^\]]+)\]|([^/:]+))/i);
+    const host = (hostMatch?.[1] ?? hostMatch?.[2] ?? '').toLowerCase();
+    if (/^169\.254\.|^fd00:ec2::254$/i.test(host)) {
+      throw new ApiError(422, 'ssrf_blocked', 'ssrf blocked', { details: { reason: 'link_local_or_metadata', host } });
+    }
+    const isPrivate =
+      host === 'localhost' ||
+      host === '::1' ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^fd[0-9a-f]{2}:/i.test(host) ||
+      /^fe80:/i.test(host);
+    if (isPrivate && body.allow_private !== true) {
+      throw new ApiError(422, 'ssrf_blocked', 'ssrf blocked', { details: { reason: 'loopback_blocked', host } });
+    }
+    if (isPrivate && body.allow_private === true) {
+      throw new ApiError(403, 'forbidden', 'forbidden', { details: { reason: 'allow_private_requires_admin' } });
+    }
+    const base = body.base_url.replace(/\/+$/, '');
+    return {
+      schema: 'tela.providers.setup.test/1',
+      ok: true,
+      status_code: 200,
+      latency_ms: 12.3,
+      url: `${base}${body.models_path ?? '/models'}`,
+      models: ['demo-chat', 'demo-vision'],
+      model_count: 2,
+      warning: null,
+      error: null,
+      key_persisted: false,
+      tested_at: new Date().toISOString(),
+    };
+  }
+
+  async saveProviderSetup(body: ProviderSetupSaveBody): Promise<ProviderSetupSaveOut> {
+    await delay(160);
+    const existing = this.providerSetups.find((item) => item.provider_id === body.provider_id);
+    if (existing) {
+      if (body.expected_version === undefined || body.expected_version === null || body.expected_version !== existing.version) {
+        throw new ApiError(409, 'stale_version', '接入草稿版本已更新', { details: { current_version: existing.version } });
+      }
+    } else if (body.expected_version !== undefined && body.expected_version !== null && body.expected_version !== 0) {
+      throw new ApiError(409, 'stale_version', '接入草稿版本已更新', { details: { current_version: 0 } });
+    }
+    const now = new Date().toISOString();
+    const version = existing ? existing.version + 1 : 1;
+    const record = {
+      provider_id: body.provider_id,
+      name: body.name,
+      kind: body.kind,
+      base_url: body.base_url.replace(/\/+$/, ''),
+      models: body.models ?? [],
+      default_model: body.default_model ?? null,
+      adapter: body.adapter ?? {},
+      env: body.env ?? {},
+      route: body.route ?? null,
+      notes: body.notes ?? null,
+      source: body.source ?? null,
+      created_by: existing?.created_by ?? 'mock-admin',
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+      version,
+    };
+    if (existing) Object.assign(existing, record);
+    else this.providerSetups.push(record);
+    const apiKeyEnv = (body.env?.api_key_env as string | undefined) ?? null;
+    return {
+      saved: true,
+      setup: record,
+      persisted_key: false,
+      env_snippet: {
+        api_key_env: apiKeyEnv,
+        export_lines: (body.env?.export_lines as string[] | undefined) ?? (apiKeyEnv ? [`export ${apiKeyEnv}='<YOUR_API_KEY>'`] : []),
+        env_vars: (body.env?.env_vars as Record<string, string> | undefined) ?? {},
+        note: '尚未保存任何 API key；請在主機環境變數或 secrets 目錄設定 key，再重啟後端讓 provider 註冊',
+      },
+      next_steps: [
+        `在主機環境變數或 secrets 目錄設定 ${apiKeyEnv ?? 'API key'}`,
+        '重啟後端讓 provider auto-register（GET /api/v1/providers 確認）',
+        '需要 per-task 路由時用 POST /api/v1/model-routes/{task} 指向這個 provider/model',
+      ],
+    };
+  }
+
+  async listProviderSetups(): Promise<ProviderSetupListOut> {
+    await delay(30);
+    return { setups: this.providerSetups.map((item) => ({ ...item })), count: this.providerSetups.length };
   }
 
   async listModelRoutes(): Promise<RouteOut[]> {

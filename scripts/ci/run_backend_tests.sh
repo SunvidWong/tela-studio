@@ -40,6 +40,7 @@ cd "$BACKEND_DIR"
 if [[ "${TELA_SDK_INSTALL:-0}" == "1" ]]; then
   "$PY" -m pip install -e ../sdk
 fi
-"$PY" -m ruff check . ../sdk ../scripts/adapters ../scripts/resolve
-"$PY" -m compileall -q app tests ../sdk ../scripts/adapters ../scripts/resolve
+"$PY" -m ruff check . ../sdk ../scripts/adapters ../scripts/resolve ../scripts/secret_scan.py
+"$PY" -m compileall -q app tests ../sdk ../scripts/adapters ../scripts/resolve ../scripts/secret_scan.py
+"$PY" "$REPO_ROOT/scripts/secret_scan.py" --root "$REPO_ROOT" --scope tracked --no-local-env
 "$PY" -m pytest -q

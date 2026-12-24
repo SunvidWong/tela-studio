@@ -100,6 +100,12 @@ def test_frontend_e2e_fixture_routes_exist_in_backend_openapi(tmp_path):
         ("POST", "/api/v1/library/characters/{character_id}/similarity"),
         ("DELETE", "/api/v1/artifacts/{id}"),
         ("DELETE", "/api/v1/renders/{id}"),
+        # 專案體檢＋模型接入助手
+        ("GET", "/api/v1/health/project"),
+        ("GET", "/api/v1/providers/setup"),
+        ("POST", "/api/v1/providers/setup:draft"),
+        ("POST", "/api/v1/providers/setup:test"),
+        ("POST", "/api/v1/providers/setup:save"),
         # tela-ui3：系統彙總／GPU 歷史／C: 掃描歷史／OpenAPI 摘要
         ("GET", "/api/v1/system/status"),
         ("GET", "/api/v1/system/gpu/history"),

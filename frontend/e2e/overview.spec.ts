@@ -28,6 +28,16 @@ test.describe('總覽（Live）', () => {
     await expect(page.locator('.content')).toContainText('prompt.write');
     await expect(page.locator('.content')).toContainText('api_key.created');
 
+    // 專案體檢 compact panel (GET /health/project)
+    const healthPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: '項目體檢（GET /health/project）' }),
+    });
+    await expect(healthPanel).toBeVisible();
+    await expect(healthPanel).toContainText('blocking 0');
+    await expect(healthPanel).toContainText('warnings 3');
+    await expect(healthPanel).toContainText('mock_engine_only');
+    expect(api.requests.some((r) => r.method === 'GET' && r.path === '/health/project')).toBe(true);
+
     // W4 Operations (read-only) tiles: disk / c-scan unknown / backups none / gpu leases
     await expect(statTile(page, '磁碟空間')).toContainText('free');
     await expect(statTile(page, 'C: 掃描 baseline').locator('.stat-value')).toHaveText('unknown');
@@ -108,5 +118,38 @@ test.describe('總覽（Live）', () => {
 
     await expect(statTile(page, '後端健康').locator('.stat-value')).toHaveText('ok');
     await expect(page.locator('.live-error')).toHaveCount(0);
+  });
+
+  test('shows blocked project health state and recovers from a health API error', async ({ page, api }) => {
+    api.failUntilCleared('GET', '/health/project', 500, {
+      code: 'internal_error',
+      message: 'health probe crashed',
+    });
+    await gotoRoute(page, 'overview');
+
+    const healthPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: '項目體檢（GET /health/project）' }),
+    });
+    const errorBlock = healthPanel.locator('.live-error', { hasText: '讀取項目體檢失敗' });
+    await expect(errorBlock).toBeVisible();
+    await expect(errorBlock).toContainText('HTTP 500');
+    await expect(errorBlock).toContainText('health probe crashed');
+
+    api.clearFailures();
+    api.projectHealthBlocked = true;
+    await errorBlock.getByRole('button', { name: '重新整理' }).click();
+
+    await expect(healthPanel).toContainText('blocked');
+    await expect(healthPanel).toContainText('blocking 1');
+    await expect(healthPanel).toContainText('no_engine_available');
+    await expect(healthPanel).toContainText('卡住 · no_engine_available');
+    await expect(healthPanel).toContainText('沒有可用的生成引擎');
+    await expect(healthPanel).not.toContainText('warnings 3');
+
+    api.projectHealthBlocked = false;
+    await healthPanel.getByRole('button', { name: '重新整理' }).click();
+    await expect(healthPanel).toContainText('warning');
+    await expect(healthPanel).toContainText('blocking 0');
+    await expect(healthPanel).toContainText('warnings 3');
   });
 });

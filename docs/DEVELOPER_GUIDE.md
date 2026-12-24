@@ -66,6 +66,7 @@ npm run smoke        # node scripts/smoke-ssr.mjs：SSR 冒煙，不發真 HTTP
 
 - CI 已有 ruff gating lint job（PR #39）：`ruff==0.17.8` 列入 `backend/pyproject.toml` `test` extra，CI 與 `scripts/ci/run_backend_tests.sh` 執行 `cd backend && python -m ruff check .`，必須維持 0 issues（設定見 `pyproject.toml` `[tool.ruff]`／`[tool.ruff.lint]` 與 `scripts/ci/README.md`）。新增程式請維持既有風格（PEP 8、型別註記、模組 docstring、Pydantic `extra="forbid"`、明確錯誤碼）。
 - 前端只有 `tsc --noEmit`（型別檢查）與 Vite build，沒有 ESLint／Prettier 設定。
+- 憑據掃描：`python scripts/secret_scan.py --scope tracked --no-local-env`（CI `secret-scan` job；規則／白名單見 [`SECRET_SCAN.md`](SECRET_SCAN.md)）。新功能設計見 [`PROJECT_HEALTH.md`](PROJECT_HEALTH.md) 與 [`PROVIDER_SETUP_WIZARD.md`](PROVIDER_SETUP_WIZARD.md)。
 
 ### 2.4 文件與連結檢查
 

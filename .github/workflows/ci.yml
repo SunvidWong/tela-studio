@@ -42,7 +42,7 @@ jobs:
           python -m pip install -e ../sdk
 
       - name: Lint backend and bridge scripts with ruff
-        run: python -m ruff check . ../sdk ../scripts/adapters ../scripts/resolve
+        run: python -m ruff check . ../sdk ../scripts/adapters ../scripts/resolve ../scripts/secret_scan.py
 
       - name: Install ffmpeg (real delivery media tests)
         run: |
@@ -54,7 +54,7 @@ jobs:
           ffprobe -hide_banner -version | head -1
 
       - name: Byte-compile app, tests and bridge scripts
-        run: python -m compileall -q app tests ../sdk ../scripts/adapters ../scripts/resolve
+        run: python -m compileall -q app tests ../sdk ../scripts/adapters ../scripts/resolve ../scripts/secret_scan.py
 
       - name: Smoke CLI entry points
         run: |
@@ -63,6 +63,22 @@ jobs:
 
       - name: Run backend tests (mock/fake only, no GPU or network)
         run: python -m pytest -q
+
+  secret-scan:
+    name: Secret scan (tracked files)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Scan tracked files for hard-coded credentials
+        run: python scripts/secret_scan.py --scope tracked --no-local-env --root .
 
   frontend:
     # Keep this job name stable so existing required status checks are not renamed.

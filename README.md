@@ -178,7 +178,10 @@ docs/                  # 開發計劃書 v4.7、拓撲圖、運維／API／狀�
 | [`docs/FINAL_DELIVERY_REPORT.md`](docs/FINAL_DELIVERY_REPORT.md) | **最終交付摘要（owner 版）**：整體完成度、架構、功能清單、真機驗證證據、安全政策、已知限制、運維指令與後續優先級 |
 | [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) | **現行實作狀態**：P0/P1 功能矩陣、仍 mock／placeholder 清單、W4/W5 變更、測試與 CI 狀態、下一步建議 |
 | [`docs/OPERATIONS-P-WORKBENCH.md`](docs/OPERATIONS-P-WORKBENCH.md) | **Windows 11／RTX 6000D `<tela-root>` 運維手冊**：目錄、env 變數、M0 decisions/final/cleanup、TelaOllama、tela 0.5.20、真實 adapter 設定、ACL、allowlist、備份、回滾、故障排查 |
-| [`docs/API_AND_MCP.md`](docs/API_AND_MCP.md) | REST `/api/v1` 端點總表（本分支 `tela-misc-api` 實測 222 method-path pairs／182 paths）、scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（98 工具＝7 MVP＋91 REST、21 靜態＋13 template resources）、UI live 模式、安全注意事項 |
+| [`docs/API_AND_MCP.md`](docs/API_AND_MCP.md) | REST `/api/v1` 端點總表（本分支 `tela-health-wizard` 實測 245 method-path pairs／205 paths）、scope、冪等／樂觀鎖／lease 慣例、錯誤格式、SSE、環境變數、MCP server（98 工具＝7 MVP＋91 REST、21 靜態＋13 template resources）、UI live 模式、安全注意事項 |
+| [`docs/PROJECT_HEALTH.md`](docs/PROJECT_HEALTH.md) | **專案體檢**：`GET /api/v1/health/project`（ready／blocking／warnings／next_steps＋services／last_failure／config_diagnosis）、檢查項、scope、總覽面板、測試與限制 |
+| [`docs/PROVIDER_SETUP_WIZARD.md`](docs/PROVIDER_SETUP_WIZARD.md) | **模型接入助手**：API 文件 → provider/adapter 草稿（LLM 或靜態模板）→ 一次性 key 連通測試 → 保存非機密配置；`/providers/setup*` 端點、表結構、前端分頁、測試與限制 |
+| [`docs/SECRET_SCAN.md`](docs/SECRET_SCAN.md) | **憑據掃描**：`scripts/secret_scan.py` 規則、白名單、行內忽略、CI `secret-scan` job、測試與限制 |
 | [`docs/COMFYUI_IMAGE_GENERATION.md`](docs/COMFYUI_IMAGE_GENERATION.md) | **本地 ComfyUI 生圖（Krea2 白玉 AIO 文生圖）**：ComfyUI 啟動／模型路徑、`/api/v1/images/*` 端點與全部微調參數、`config/image-presets`、前端「生圖」頁（狀態／表單／輪詢／畫廊／Lightbox／歷史）、artifact metadata、測試與 gpu-host 真機結果、故障排查 |
 | [`docs/VIDEO_FACE_SWAP.md`](docs/VIDEO_FACE_SWAP.md) | **影片換臉 / 換人（本地 ComfyUI H3 FaceRefine）**：功能與流水線、`/api/v1/face-swap/*` 端點與參數、ComfyUI 節點／模型路徑與啟動、GPU 串行＋取消、前端「影片換臉 / 換人」頁、QA、限制與許可、故障排查、測試與真機狀態 |
 | [`docs/HOST_ENV_REDIRECT.md`](docs/HOST_ENV_REDIRECT.md) | **Windows 主機環境變數重導／稽核**：`env.ps1` 與 Machine/User 差異、`scripts/windows/sync-host-env.ps1`（Verify 只讀／Apply／Restore）、gpu-host 只讀核查結果（`drift 6`／`missing 13`，未改主機）與 Owner 決策建議 |
