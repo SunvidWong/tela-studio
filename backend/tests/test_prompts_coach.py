@@ -71,6 +71,43 @@ def test_guard_expansion_accepts_preserved_anchors_and_flags_missing():
     assert reason == "扩写把原文改成了另一套分段格式"
 
 
+def test_guard_detects_lost_duplicate_and_reordered_anchors():
+    two_shots = (
+        "detailed_description:\n"
+        "[Shot 1] Cinematic, Mia opens the door.\n"
+        "[Shot 2] At 00:03.000, the shot cuts to Mia looking outside.\n"
+    )
+    reordered = (
+        "detailed_description:\n"
+        "[Shot 2] At 00:03.000, the shot cuts to Mia looking outside.\n"
+        "[Shot 1] Cinematic, Mia opens the door.\n"
+    )
+    check = coach.guard_expansion(two_shots, reordered)
+    assert not check.ok
+    assert check.needs_retry
+    assert "顺序" in (check.break_reason or "")
+    assert coach.missing_anchors(two_shots, reordered) == []
+
+    duplicate_anchor = (
+        "detailed_description:\n"
+        "[Shot 1] Cinematic, Mia opens the door. [Shot 1] The camera holds.\n"
+    )
+    lost_duplicate = "detailed_description:\n[Shot 1] Cinematic, Mia opens the door.\n"
+    check = coach.guard_expansion(duplicate_anchor, lost_duplicate)
+    assert not check.ok
+    assert "应出现 2 次，实际 1 次" in (check.break_reason or "")
+    assert coach.missing_anchors(duplicate_anchor, lost_duplicate) == []
+
+    # Extra anchors inserted between original anchors are fine.
+    extra = (
+        "detailed_description:\n"
+        "[Shot 0] Inserted pickup.\n"
+        "[Shot 1] Cinematic, Mia opens the door.\n"
+        "[Shot 2] At 00:03.000, the shot cuts to Mia looking outside.\n"
+    )
+    assert coach.guard_expansion(two_shots, extra).ok
+
+
 def test_reasoning_dump_detection_and_parse_output():
     dump = (
         "需要判断用户当前提示词是六段格式，需要输出 JSON。系统规则要求只输出 JSON，"

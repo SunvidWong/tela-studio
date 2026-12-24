@@ -21,7 +21,7 @@
 
 ## 3. 模式与互斥
 
-- 模式：`T2VA`、`I2VA`、`FL2VA`、`L2VA`（三段式 `integrated_multimodal_description` / `overall_soundscape` / `non_diegetic_music`）与 `R2VA`（六段式 `subject_definitions` / `summary` / `retention_analysis` / `detailed_description` / `overall_soundscape` / `non_diegetic_music`）。
+- 模式：`T2VA`、`I2VA`、`FL2VA`、`L2VA`（三段式 `integrated_multimodal_description` / `overall_soundscape` / `non_diegetic_music`）与 `R2VA`（六段式 `subject_definitions` / `summary` / `retention_analysis` / `detailed_description` / `overall_soundscape` / `non_diegetic_music`）；官方别名 `Ref2VA` 照常接受，输出统一为 `R2VA`（API/CLI/校验均支持 `Ref2VA`）。
 - **六段与三段互斥**：显式 `mode` 优先；未给 `mode` 且没有可识别的已有提示词时，按参考图槽推断：有任意参考类槽（`character`/`scene`/`prop`/`board`/`keyframe`/`extra`）→ `R2VA`；只有 `start_frame`/`end_frame` 时判 `I2VA`/`FL2VA`/`L2VA`；都没有则 `T2VA`。
 - 让位规则：显式三段模式即使带了多张参考图也只输出三段字段；显式 `R2VA` 必须至少有一个参考图槽（否则报 `missing_references`，HTTP 422）。
 - 校验会拒绝同一份提示词同时出现 `integrated_multimodal_description` 与 `subject_definitions`/`detailed_description`/`retention_analysis` 的混写，或对应模式缺字段。
@@ -60,17 +60,20 @@
   - I2VA：`For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.`
   - FL2VA：`How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot N) aligns with the <end>-second mark of the target video.`
   - L2VA：`How the reference pictures align with the target video — <Picture 1> (from [Shot N]) aligns with the <end>-second mark of the target video.`
+- 首帧语义：`I2VA`（以及 `FL2VA` 的 `<Picture 1>`）里被对齐句指定为首帧的那张图，在身份块里写「actual first frame at 0.00 seconds; continue from its pose...」，不再写 "not the first frame"；`I2VA`/`FL2VA` 中若 `<Picture 1>` 仍带 "not the first frame" 会得到 validation warning。`FL2VA` 的 `<Picture 2>` 与 `L2VA` 的 `<Picture 1>` 按尾帧措辞。
 - `overall_soundscape` 缺失或空时使用中性默认声景；`non_diegetic_music` 缺失/空/`none`/`no music`/纯中文 → `N/A`。
 
 ### 5.2 台词与中文
 
 - 中文只允许留在 `<d>[Chinese] 原词</d>` 内；其他位置的中文字符与中文标点会被清除（`【…】` 等画内文字也不留在提示词里，改走后期/图承载）。
 - `dialogue` 是**可信台词列表**：
-  - 传 `dialogue`（含 `{text, speaker?, voiceover?, shot?}`）时：旧 `<d>` 若与可信列表完全一致且说话人可匹配则保留并清洗；否则清空旧 `<d>`，按可信列表重写为 `(S#) says: <d>…</d>`（画外音 `says in an off-screen voiceover`），多人时附「同一时间只有一人说话、其他人嘴唇闭合不出声」。
+  - 传 `dialogue`（含 `{text, speaker?, voiceover?, shot?}`）时：旧 `<d>` 若与可信列表完全一致且所需 `(S#)` 已存在则保留并清洗；否则清空旧 `<d>`（连同旧 `(S#) says:`/`Says:` 前缀与 quiet 句，故 patch 幂等不增长），按可信列表重写为 `(S#) says: <d>…</d>`（画外音 `says in an off-screen voiceover`），多人时附「同一时间只有一人说话、其他人嘴唇闭合不出声」。
+  - **说话人绑定规则**：`speaker` 先按人物参考的原始名/英文名匹配已有 `(S#)`；只有一个人物参考时绑定该人物；其余无法匹配的说话人（如 T2VA 无人物参考、或人物参考之外的额外说话人）按首次出现顺序分配稳定的合成 `(S#)`（在已有 S 号之后继续编号，并在有人物参考时发 warning）；`speaker` 缺省时绑定第一个在场人物（无人物参考则 `(S1)`）。任何情况下都**不会**生成空的 `Says:` 行。
   - 传 `dialogue: []` 时：删除所有 `<d>` 并清理无对白提示语。
   - 不传 `dialogue`（`null`）时：保留现有 `<d>` 并清洗（去掉场记、表演提示、占位词「无/没有/none」；补语言标签）。
 - 台词清洗：去掉 `人物名：` 前缀、括号表演提示（哭腔/低声等）、`<d>` 内嵌套标签；「无台词/无/none」与镜头描述句不会进 `<d>`；可信台词原文若泄漏在 `<d>` 外会被删除。
 - `patch` 未传 `dialogue` 时保留旧台词并清洗；传入后同样按可信列表规则重写。
+- 中文正文：`description` / `shots.text` 在 `<d>` 之外出现任何中文字符 → 编译直接报 422 `body_not_english`（不静默删字）；`patch` 既有提示词时若 `<d>` 外有中文，会剥离并在 `warnings` 明确提示 `CJK text outside <d> tags was stripped; ...`，同时清理删字留下的重复/悬空标点（如 `alley, 她很悲伤, neon` → `alley, neon`）。
 
 ### 5.3 编译 vs 修补
 
@@ -87,16 +90,16 @@
 | 模式/字段 | 三段/六段字段互斥、缺字段、字段为空、六段顺序、`summary` 前缀合法且不重复、`retention_analysis` 不出现 `(S#)` |
 | 标签 | 六段 `subject_definitions` 必须定义标签；正文引用的标签必须已定义；保留关系标记合法（视觉/音频两套）；`<Picture N>` 连续性与 ≤ 上传数/9 上限 |
 | 镜头 | 必须有 `[Shot 1]`；`[Shot 1]` 不带时间戳；后续镜缺 `At MM:SS.mmm`、非严格递增、≥duration、>15s、序号不连续、间隔过短 |
-| 文本 | 出现 `From X to Ys:`；`[Shot 1]` 外的中文；`This shot is.` 残句；`<d>` 缺语言标签/为空/占位词/场记 |
+| 文本 | 出现 `From X to Ys:`；`[Shot 1]` 外的中文；`This shot is.` 残句；`<d>` 缺语言标签/为空/占位词/场记；`<d>` 缺 `(S#)` 说话人绑定；空说话人行（`Says:`/`(S#) says:` 后无 `<d>`）；首帧 `<Picture 1>` 被写成 "not the first frame"（warning） |
 | 台词 | 传入 `dialogue` 时 `<d>` 必须与可信台词逐句逐序一致 |
 | 声音 | 缺 `overall_soundscape` / `non_diegetic_music`；音乐字段为空或与「无音乐」冲突 |
 | 素材/长度 | 提示词去空白字符 >7000 报错、>6000 告警；`<Picture N>`/`<Audio N>`/`<Video N>`/混合文件上限；one-take 与 `[Shot N]` 并存告警；空洞套话词告警 |
 
-`scan_h3_risks(text)` 返回与 `lint_h3_risks.py` 同分级的 A（做不到）/ B（要改）/ C（提醒）关键词命中（可读文字、名人品牌、大姿态转换、群演同时动作、手部精细活、镜面/内外穿行、复杂运镜、慢动作、血腥武器、一镜到底、首帧+参考混用、空洞词），并带否定语境过滤（「无字幕」不误报）。
+`scan_h3_risks(text)` 返回与 `lint_h3_risks.py` 同分级的 A（做不到）/ B（要改）/ C（提醒）关键词命中（可读文字、名人品牌、大姿态转换、群演同时动作、手部精细活、镜面/内外穿行、复杂运镜、慢动作、血腥武器、一镜到底、首帧+参考混用、空洞词），并带中英文否定语境过滤（「无字幕」「不要出现字幕」「禁止出现招牌」「No readable signage」不误报；跨逗号/句号不误抑制后句的肯定命中）。
 
 ### 与外部校验脚本的已验证兼容
 
-本机用 `h3-storyboard-prompt/scripts/check_h3_prompt.py` 交叉核对本模块生成的 R2VA 样例（4 张参考图）与 I2VA 样例（1 张首帧图）均 `FAIL=0`（示例为独立编写的测试样例；脚本对 `--duration 12.25` 的「4–15 整数秒」检查属于 MiniMax 平台口径，Tela 本地 `12.25s = 294 帧` 不受该检查约束）。
+本机用 `h3-storyboard-prompt/scripts/check_h3_prompt.py` 交叉核对本模块生成的 R2VA 样例（4 张参考图）、I2VA 样例（1 张首帧图）与 T2VA 带对白样例均 `FAIL=0`（T2VA 的 `--duration 5` 仅触发脚本对 tela 本地 17k+5 帧数的既有 WARN；示例为独立编写的测试样例；脚本对 `--duration 12.25` 的「4–15 整数秒」检查属于 MiniMax 平台口径，Tela 本地 `12.25s = 294 帧` 不受该检查约束）。
 
 ## 7. REST 示例
 

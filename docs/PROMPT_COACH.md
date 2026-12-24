@@ -13,7 +13,7 @@
 | 问题 | 代码里的 Guard |
 | --- | --- |
 | 扩写模型把六段/三段字段改掉、删掉标题、换模板 | `extract_format_anchors` + `has_anchor` + `format_break_reason` |
-| 扩写后丢了 `[Shot 1]`、时间范围或 `图1=` 指代 | `missing_anchors`（返回缺失锚点列表与中文反馈） |
+| 扩写后丢了 `[Shot 1]`、时间范围或 `图1=` 指代 | `missing_anchors`（返回缺失锚点列表与中文反馈）；`anchor_sequence_issues` 检查重复次数与顺序（两个 `[Shot 1]` 少一个、`[Shot 2]` 排到 `[Shot 1]` 前面都会拦） |
 | 模型把分析过程/思考过程写进 `prompt` 正文 | `is_reasoning_dump`（长度 ≥40 且命中 ≥2 个推理标记） |
 | 第一次扩写不合格 | `optimize_with_guard` 自动带反馈重写一次（默认 `max_attempts=2`） |
 
@@ -28,6 +28,8 @@
 - 参考图指代：`图1=`（去掉空白后记为 `图1=`）。
 
 匹配时先做去空白、统一破折号、小写归一化比对；不中再退回带 `\s*` 的宽松正则。原文没有任何锚点、而扩写结果突然出现 H3 字段标题 → 判定「扩写把原文改成了另一套分段格式」。
+
+`extract_anchor_sequence(text)` 保留锚点出现顺序与重复次数；`anchor_sequence_issues(original, candidate)` 先比对每个锚点的次数（如 `[Shot 1]` 应出现 2 次实际 1 次），再按原文顺序在候选里做子序列匹配（允许在两锚点之间插入新标记，但调换原顺序会报「扩写改变了原格式的顺序」）。`format_break_reason` / `guard_expansion` 会把这些检查合并进 `break_reason` 与 `feedback`。
 
 ## 4. 主要 API
 

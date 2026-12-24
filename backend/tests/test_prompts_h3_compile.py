@@ -90,8 +90,8 @@ def test_compile_i2va_three_section_alignment_and_trusted_dialogue():
                 {"kind": "prop", "name": "Shell"},
             ],
             "description": (
-                "From 0.00s to 1.50s: 中文注释 Mia picks up the shell and smiles. "
-                "旧台词泄漏 旧的说话内容 <d>[Chinese] 旧台词</d>"
+                "From 0.00s to 1.50s: Mia picks up the shell and smiles. "
+                "Old leak line <d>[Chinese] 旧台词</d>"
             ),
             "dialogue": [{"text": "新台词来了！", "speaker": "Mia"}],
         }
@@ -115,9 +115,7 @@ def test_compile_i2va_three_section_alignment_and_trusted_dialogue():
     assert "[Shot 1] 3D CG, cinematic," in prompt
     assert "<d>[Chinese] 新台词来了！</d>" in prompt
     assert "旧台词" not in prompt
-    assert "旧台词泄漏" not in prompt
     assert "From 0.00s" not in prompt
-    assert "中文注释" not in prompt
     assert "[Shot 1]" in prompt
     _assert_no_cjk_outside_tags(prompt)
 
@@ -150,6 +148,64 @@ def test_compile_fl2va_and_l2va_alignment_lines():
         "<Picture 1> (from [Shot 1]) aligns with the 6.00-second mark of the target video."
         in l2.prompt
     )
+
+
+def test_i2va_picture_one_is_first_frame_and_ref2va_alias_is_accepted():
+    result = h3.compile_h3_prompt(
+        {
+            "mode": "I2VA",
+            "duration": 5,
+            "references": [{"kind": "character", "name": "Mia"}],
+            "description": "Mia opens the door and looks into the alley.",
+        }
+    )
+    assert result.ok, result.issues
+    assert result.mode == "I2VA"
+    assert result.prompt.startswith(
+        "For the target video, at 0.00 seconds into the target video, "
+        "<Picture 1> (from [Shot 1]) is fully referenced."
+    )
+    assert (
+        "(S1) is Mia / <Picture 1>. Keep face, hair, body, age and outfit fixed. "
+        "This picture is the actual first frame at 0.00 seconds"
+    ) in result.prompt
+    assert "actual first frame at 0.00 seconds" in result.sections[
+        "integrated_multimodal_description"
+    ]
+    assert "not the first frame" not in result.prompt
+    assert h3.validate_h3_prompt(result.prompt, mode="I2VA", duration=5).ok
+
+    # Picture 2 is still a normal identity reference when Picture 1 is the first frame.
+    multi = h3.compile_h3_prompt(
+        {
+            "mode": "I2VA",
+            "duration": 5,
+            "references": [{"kind": "start_frame"}, {"kind": "character", "name": "Mia"}],
+            "description": "Mia opens the door.",
+        }
+    )
+    assert "<Picture 1> is the actual first frame at 0.00 seconds." in multi.prompt
+    assert "(S1) is Mia / <Picture 2>. Keep face, hair, body, age and outfit fixed. " \
+        "Identity reference only, not the first frame." in multi.prompt
+
+    alias = h3.compile_h3_prompt(
+        {
+            "mode": "Ref2VA",
+            "duration": 5,
+            "references": [
+                {"kind": "character", "name": "Mia"},
+                {"kind": "scene", "name": "Harbor"},
+            ],
+            "description": "Mia waits on the pier.",
+        }
+    )
+    assert alias.ok, alias.issues
+    assert alias.mode == "R2VA"
+    assert "subject_definitions:" in alias.prompt
+    assert "integrated_multimodal_description:" not in alias.prompt
+    validation = h3.validate_h3_prompt(alias.prompt, mode="Ref2VA", duration=5)
+    assert validation.ok
+    assert validation.mode == "R2VA"
 
 
 def test_compile_shots_builds_shot_markers_and_timestamps():
@@ -265,6 +321,150 @@ def test_compile_rejects_chinese_only_description():
     with pytest.raises(h3.H3CompileError) as excinfo:
         h3.compile_h3_prompt({"mode": "T2VA", "description": "中文画面描述"})
     assert excinfo.value.code == "body_not_english"
+
+
+def test_compile_rejects_mixed_cjk_prose_instead_of_silently_deleting_it():
+    with pytest.raises(h3.H3CompileError) as excinfo:
+        h3.compile_h3_prompt(
+            {
+                "mode": "T2VA",
+                "description": "A woman walks into a rainy alley, 她很悲伤, neon lights flicker.",
+            }
+        )
+    assert excinfo.value.code == "body_not_english"
+    assert "<d>" in str(excinfo.value)
+
+    with pytest.raises(h3.H3CompileError) as excinfo:
+        h3.compile_h3_prompt(
+            {
+                "mode": "T2VA",
+                "shots": [{"text": "Mia opens the door. 中文旁白"}],
+            }
+        )
+    assert excinfo.value.code == "body_not_english"
+
+
+def test_patch_warns_on_cjk_prose_and_cleans_punctuation():
+    result = h3.patch_h3_prompt(
+        {
+            "prompt": (
+                "integrated_multimodal_description:\n"
+                "[Shot 1] A woman walks into a rainy alley, 她很悲伤, neon lights flicker.\n"
+                "overall_soundscape:\nrain\n"
+                "non_diegetic_music:\nN/A\n"
+            ),
+            "mode": "T2VA",
+            "duration": 5,
+        }
+    )
+    assert any("CJK text outside <d>" in item for item in result.warnings)
+    assert "她很悲伤" not in result.prompt
+    assert ",," not in result.prompt
+    assert ", ." not in result.prompt
+    assert "alley, neon lights flicker." in result.prompt
+
+
+def test_t2va_dialogue_binds_speaker_labels_and_patch_is_idempotent():
+    spec = {
+        "mode": "T2VA",
+        "duration": 5,
+        "description": "A woman walks into a rainy alley, neon lights flicker.",
+        "dialogue": [
+            {"speaker": "A", "text": "你好"},
+            {"speaker": "B", "text": "走吧。"},
+        ],
+    }
+    result = h3.compile_h3_prompt(spec)
+    assert result.ok, result.issues
+    assert "(S1) says: <d>[Chinese] 你好</d>" in result.prompt
+    assert "(S2) says: <d>[Chinese] 走吧。</d>" in result.prompt
+    assert "Says:" not in result.prompt
+    assert "Only one speaker talks at a time" in result.prompt
+    assert h3.validate_h3_prompt(result.prompt, mode="T2VA").ok
+
+    first = h3.patch_h3_prompt({"prompt": result.prompt, **spec})
+    second = h3.patch_h3_prompt({"prompt": first.prompt, **spec})
+    assert first.ok and second.ok
+    assert first.prompt == result.prompt
+    assert second.prompt == first.prompt
+    assert second.prompt.count("<d>") == 2
+    assert "Says:\n\n" not in second.prompt
+
+
+def test_buggy_empty_says_output_is_repaired_and_validator_rejects_it():
+    buggy = (
+        "integrated_multimodal_description:\n"
+        "[Shot 1] Live-action, cinematic, A woman walks in.\n\n"
+        "Says:\n\n"
+        "Says: <d>[Chinese] 你好</d>\n\n"
+        "overall_soundscape:\nroom tone\n\n"
+        "non_diegetic_music:\nN/A\n"
+    )
+    validation = h3.validate_h3_prompt(buggy, mode="T2VA")
+    assert not validation.ok
+    assert any("speaker binding" in issue for issue in validation.issues)
+    assert any("empty speaker line" in issue for issue in validation.issues)
+
+    repaired = h3.patch_h3_prompt(
+        {
+            "prompt": buggy,
+            "mode": "T2VA",
+            "duration": 5,
+            "dialogue": [{"speaker": "A", "text": "你好"}],
+        }
+    )
+    assert repaired.ok, repaired.issues
+    assert "(S1) says: <d>[Chinese] 你好</d>" in repaired.prompt
+    assert "Says:\n" not in repaired.prompt
+    assert repaired.prompt.count("<d>") == 1
+    again = h3.patch_h3_prompt(
+        {
+            "prompt": repaired.prompt,
+            "mode": "T2VA",
+            "duration": 5,
+            "dialogue": [{"speaker": "A", "text": "你好"}],
+        }
+    )
+    assert again.prompt == repaired.prompt
+
+    # Without a trusted dialogue list the empty speaker line is still cleaned
+    # and repeated patches do not grow; validation still flags the unbound tag.
+    cleaned = h3.patch_h3_prompt({"prompt": buggy, "mode": "T2VA", "duration": 5})
+    cleaned_again = h3.patch_h3_prompt({"prompt": cleaned.prompt, "mode": "T2VA", "duration": 5})
+    assert cleaned.prompt == cleaned_again.prompt
+    assert "Says:\n\nSays:" not in cleaned.prompt
+    assert not cleaned.ok
+    assert any("speaker binding" in issue for issue in cleaned.issues)
+
+
+def test_unbound_speaker_with_character_references_gets_synthetic_label():
+    result = h3.compile_h3_prompt(
+        {
+            "mode": "R2VA",
+            "duration": 5,
+            "references": [
+                {"kind": "character", "name": "Mia"},
+                {"kind": "character", "name": "Lin"},
+            ],
+            "description": "Mia and Lin turn toward a stranger.",
+            "dialogue": [{"speaker": "Stranger", "text": "站住。"}],
+        }
+    )
+    assert result.ok, result.issues
+    assert "(S3) says: <d>[Chinese] 站住。</d>" in result.prompt
+    assert any("assigned speaker label (S3)" in item for item in result.warnings)
+    assert h3.validate_h3_prompt(result.prompt, mode="R2VA", duration=5).ok
+
+    no_speaker = h3.compile_h3_prompt(
+        {
+            "mode": "T2VA",
+            "duration": 5,
+            "description": "Mia opens the door.",
+            "dialogue": ["你好"],
+        }
+    )
+    assert "(S1) says: <d>[Chinese] 你好</d>" in no_speaker.prompt
+    assert no_speaker.ok
 
 
 def test_patch_repairs_body_audio_and_dialogue():
@@ -542,6 +742,21 @@ def test_risks_helpers_and_rebuild_checks():
     assert ("slow_motion", "B") in levels
     assert ("one_take", "C") in levels
     assert not any(item["rule"] == "readable_onscreen_text" and "无字幕" in item["excerpt"] for item in findings)
+
+    negated = h3.scan_h3_risks(
+        "不要出现字幕\n禁止出现招牌\n画面无字幕\n不要写字幕\n"
+        "No readable signage in frame\n"
+        "她说不要出现字幕，但招牌上有字\n"
+        "字幕清晰可见\n"
+    )
+    by_excerpt = {item["excerpt"]: item for item in negated}
+    assert "不要出现字幕" not in by_excerpt
+    assert "禁止出现招牌" not in by_excerpt
+    assert "画面无字幕" not in by_excerpt
+    assert "不要写字幕" not in by_excerpt
+    assert "No readable signage in frame" not in by_excerpt
+    assert "她说不要出现字幕，但招牌上有字" in by_excerpt
+    assert "字幕清晰可见" in by_excerpt
 
     plan = h3.internal_shot_plan(8, 2)
     assert [item["index"] for item in plan] == [1, 3] or len(plan) == 2

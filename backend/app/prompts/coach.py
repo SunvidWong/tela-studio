@@ -21,6 +21,7 @@ import argparse
 import json
 import re
 import sys
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -158,22 +159,33 @@ def _unique(items: Sequence[str]) -> list[str]:
     return out
 
 
+def _anchor_occurrences(text: str) -> list[tuple[int, str]]:
+    value = str(text or "")
+    found: list[tuple[int, str]] = []
+    for match in _H3_FIELD_RE.finditer(value):
+        found.append((match.start(), f"{match.group(1).casefold()}:"))
+    for match in _ZH_LABEL_RE.finditer(value):
+        found.append((match.start(), match.group(1)))
+    for match in _SHOT_ANCHOR_RE.finditer(value):
+        found.append((match.start(), match.group(0)))
+    for match in _TIME_RANGE_RE.finditer(value):
+        found.append((match.start(), match.group(0)))
+    for match in _PICTURE_REF_RE.finditer(value):
+        found.append((match.start(), re.sub(r"\s+", "", match.group(0))))
+    found.sort(key=lambda item: (item[0], item[1]))
+    return found
+
+
 def extract_format_anchors(text: str) -> list[str]:
     """Extract headings, shot markers, time ranges and picture references."""
 
-    value = str(text or "")
-    anchors: list[str] = []
-    for match in _H3_FIELD_RE.finditer(value):
-        anchors.append(f"{match.group(1).casefold()}:")
-    for match in _ZH_LABEL_RE.finditer(value):
-        anchors.append(match.group(1))
-    for match in _SHOT_ANCHOR_RE.finditer(value):
-        anchors.append(match.group(0))
-    for match in _TIME_RANGE_RE.finditer(value):
-        anchors.append(match.group(0))
-    for match in _PICTURE_REF_RE.finditer(value):
-        anchors.append(re.sub(r"\s+", "", match.group(0)))
-    return _unique(anchors)
+    return _unique([anchor for _, anchor in _anchor_occurrences(text)])
+
+
+def extract_anchor_sequence(text: str) -> list[str]:
+    """Like :func:`extract_format_anchors` but preserves duplicates and order."""
+
+    return [anchor for _, anchor in _anchor_occurrences(text)]
 
 
 def normalize_for_anchor(text: str) -> str:
@@ -192,6 +204,43 @@ def has_anchor(text: str, anchor: str) -> bool:
 
 def missing_anchors(original: str, candidate: str) -> list[str]:
     return [anchor for anchor in extract_format_anchors(original) if not has_anchor(candidate, anchor)]
+
+
+def anchor_sequence_issues(original: str, candidate: str) -> list[str]:
+    """Report lost duplicate occurrences or reordered format anchors."""
+
+    original_seq = extract_anchor_sequence(original)
+    if not original_seq:
+        return []
+    candidate_seq = extract_anchor_sequence(candidate)
+    original_keys = [normalize_for_anchor(anchor) for anchor in original_seq]
+    candidate_keys = [normalize_for_anchor(anchor) for anchor in candidate_seq]
+    display: dict[str, str] = {}
+    for anchor, key in zip(original_seq, original_keys, strict=True):
+        display.setdefault(key, anchor)
+    original_counts = Counter(original_keys)
+    candidate_counts = Counter(candidate_keys)
+    issues: list[str] = []
+    for key, count in original_counts.items():
+        actual = candidate_counts.get(key, 0)
+        if actual < count:
+            issues.append(
+                f"扩写丢掉了原格式标记：{display[key]}（应出现 {count} 次，实际 {actual} 次）"
+            )
+    if issues:
+        return issues
+    cursor = 0
+    for anchor, key in zip(original_seq, original_keys, strict=True):
+        found = None
+        for index in range(cursor, len(candidate_keys)):
+            if candidate_keys[index] == key:
+                found = index
+                break
+        if found is None:
+            issues.append(f"扩写改变了原格式的顺序：{anchor}")
+            break
+        cursor = found + 1
+    return issues
 
 
 def is_reasoning_dump(text: str) -> bool:
@@ -215,6 +264,9 @@ def format_break_reason(original: str, candidate: str) -> str | None:
     missing = [anchor for anchor in anchors if not has_anchor(candidate, anchor)]
     if missing:
         return f"扩写丢掉了原格式：{'、'.join(missing[:8])}"
+    sequence_issues = anchor_sequence_issues(original, candidate)
+    if sequence_issues:
+        return "扩写改变了原格式：" + "；".join(sequence_issues[:4])
     return None
 
 
@@ -542,8 +594,10 @@ __all__ = [
     "CoachCheck",
     "CoachResult",
     "PromptCoachError",
+    "anchor_sequence_issues",
     "build_expansion_messages",
     "build_format_rules",
+    "extract_anchor_sequence",
     "extract_format_anchors",
     "format_break_reason",
     "guard_expansion",

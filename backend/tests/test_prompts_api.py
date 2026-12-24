@@ -126,6 +126,34 @@ def test_compile_endpoint_validation_errors(client):
     assert no_refs.json()["details"]["reason"] == "missing_references"
 
 
+def test_compile_and_validate_accept_ref2va_alias(client):
+    response = client.post(
+        f"{BASE}/prompts/compile",
+        json={
+            "mode": "Ref2VA",
+            "duration": 5,
+            "references": [
+                {"kind": "character", "name": "Mia"},
+                {"kind": "scene", "name": "Harbor"},
+            ],
+            "description": "Mia waits on the pier.",
+        },
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["ok"] is True
+    assert data["mode"] == "R2VA"
+    assert "subject_definitions:" in data["prompt"]
+    assert "integrated_multimodal_description:" not in data["prompt"]
+
+    validated = client.post(
+        f"{BASE}/prompts/validate",
+        json={"prompt": data["prompt"], "mode": "Ref2VA", "duration": 5},
+    )
+    assert validated.status_code == 200
+    assert validated.json()["ok"] is True
+
+
 def test_coach_endpoint_anchors_and_guard(client):
     original = (
         "subject_definitions:\n"

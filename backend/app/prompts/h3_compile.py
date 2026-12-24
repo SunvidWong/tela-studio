@@ -38,6 +38,8 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 H3_MODES: tuple[str, ...] = ("T2VA", "I2VA", "FL2VA", "L2VA", "R2VA")
+H3_MODE_ALIASES: dict[str, str] = {"REF2VA": "R2VA"}
+H3_MODE_CHOICES: tuple[str, ...] = (*H3_MODES, "Ref2VA")
 THREE_SECTION_MODES: frozenset[str] = frozenset({"T2VA", "I2VA", "FL2VA", "L2VA"})
 SIX_SECTION_FIELDS: tuple[str, ...] = (
     "subject_definitions",
@@ -161,7 +163,15 @@ _PERF_PREFIX_RE = re.compile(
     r"^(?:带着[^：:\n]{1,8}|哭着|笑着|低声|轻声|小声|大声|哽咽|颤抖|喘着气|"
     r"冷冷地|平静地|泣声)[地的]?\s*[：:]\s*"
 )
-_NEG_PREFIX_RE = re.compile(r"(?:无|沒有|没有|没|不|禁|非|零|勿|別|别|避免|去除|消除|免除|不含|不要|不得)\s*$")
+_NEG_CONTEXT_RE = re.compile(
+    r"(?:无|沒有|没有|没|不|禁|非|零|勿|別|别|避免|去除|消除|免除|不含|不要|不得|"
+    r"不能|禁止|禁止出现|不出现|没有任何)[^，,。！？!?\n]{0,8}$"
+)
+_NEG_CONTEXT_EN_RE = re.compile(
+    r"\b(?:no|not|never|without|avoid|forbid|forbidden|don't|do not|cannot|can't)\b"
+    r"[^,.;\n]{0,30}$",
+    re.IGNORECASE,
+)
 _ALIGNMENT_LEAD_RE = re.compile(
     r"^\s*(?:For the target video, at 0\.00 seconds into the target video|"
     r"How the reference pictures align with the target video)",
@@ -483,7 +493,7 @@ def coerce_input(value: Any) -> H3PromptInput:
         raise H3CompileError("input must be a mapping or H3PromptInput", code="invalid_input")
     data = dict(value)
     mode_raw = data.get("mode")
-    mode = str(mode_raw).strip().upper() if mode_raw is not None and str(mode_raw).strip() else None
+    mode = normalize_mode_name(mode_raw) if mode_raw is not None and str(mode_raw).strip() else None
     duration_raw = data.get("duration", 5.0)
     if isinstance(duration_raw, bool) or not isinstance(duration_raw, (int, float)):
         raise H3CompileError("duration must be a number", code="invalid_duration")
@@ -586,6 +596,21 @@ def has_style_token(text: str) -> bool:
 
 def _has_cjk(text: str) -> bool:
     return bool(CJK_RE.search(str(text or "")))
+
+
+def normalize_mode_name(value: Any) -> str | None:
+    """Canonicalize H3 mode names and accept official aliases (``Ref2VA``)."""
+
+    if value is None:
+        return None
+    key = str(value).strip().upper()
+    if not key:
+        return None
+    return H3_MODE_ALIASES.get(key, key)
+
+
+def _has_cjk_outside_spoken_tags(text: str) -> bool:
+    return bool(CJK_RE.search(_D_TAG_FULL_RE.sub("", str(text or ""))))
 
 
 def _clean_label(raw: str | None, fallback: str) -> str:
@@ -757,11 +782,11 @@ def resolve_mode(
     slots: Sequence[NormalizedSlot],
     prompt_text: str | None = None,
 ) -> str:
-    if mode:
-        key = str(mode).strip().upper()
+    if mode is not None and str(mode).strip():
+        key = normalize_mode_name(mode)
         if key not in H3_MODES:
             raise H3CompileError(
-                f"unknown H3 mode {mode!r}; expected one of {', '.join(H3_MODES)}",
+                f"unknown H3 mode {mode!r}; expected one of {', '.join(H3_MODE_CHOICES)}",
                 code="invalid_mode",
             )
         return key
@@ -907,27 +932,60 @@ def retention_analysis_block(slots: Sequence[NormalizedSlot]) -> str:
     return "\n".join(lines)
 
 
-def identity_block(slots: Sequence[NormalizedSlot], *, duration: float = 5.0) -> str:
+def identity_block(
+    slots: Sequence[NormalizedSlot],
+    *,
+    duration: float = 5.0,
+    mode: str | None = None,
+) -> str:
     if not slots:
         return ""
+    end = duration_text(duration)
+    canonical_mode = normalize_mode_name(mode)
+    first_picture = 1 if canonical_mode in ("I2VA", "FL2VA") else None
+    last_picture = (
+        2 if canonical_mode == "FL2VA" else 1 if canonical_mode == "L2VA" else None
+    )
     lines = ["Picture identity labels:"]
     for slot in slots:
         picture = f"<Picture {slot.index}>"
+        is_first_frame = slot.index == first_picture
+        is_last_frame = slot.index == last_picture
+        frame_note = ""
+        if is_first_frame:
+            frame_note = (
+                " This picture is the actual first frame at 0.00 seconds; continue from its "
+                "pose, wardrobe, light and set."
+            )
+        elif is_last_frame:
+            frame_note = (
+                f" This picture is the target last frame at {end} seconds; land on its pose, "
+                "wardrobe, light and set."
+            )
         if slot.kind == "prop":
-            lines.append(
+            base = (
                 f"({slot.prop}) is {slot.label} / {picture}. Keep shape, material, colour and "
-                "wear fixed. Multi-angle reference only, not the first frame."
+                "wear fixed."
             )
+            if frame_note:
+                lines.append(base + frame_note)
+            else:
+                lines.append(base + " Multi-angle reference only, not the first frame.")
         elif slot.kind == "character":
-            lines.append(
+            base = (
                 f"({slot.speaker}) is {slot.label} / {picture}. Keep face, hair, body, age and "
-                "outfit fixed. Identity reference only, not the first frame."
+                "outfit fixed."
             )
+            if frame_note:
+                lines.append(base + frame_note)
+            else:
+                lines.append(base + " Identity reference only, not the first frame.")
         elif slot.kind == "scene":
-            lines.append(
+            base = (
                 f"{picture} is the location {slot.label}. Keep space, materials, weather and "
                 "light fixed. One unified place."
             )
+            lines.append(base + frame_note if frame_note else base)
         elif slot.kind == "board":
             lines.append(
                 f"{picture} is a storyboard reference for blocking and order only. Never show "
@@ -939,10 +997,14 @@ def identity_block(slots: Sequence[NormalizedSlot], *, duration: float = 5.0) ->
                 "show the grid, panels or labels on screen."
             )
         elif slot.kind == "extra":
-            lines.append(
+            base = (
                 f"{picture} is an additional reference ({slot.label}). Match people, clothing, "
-                "props, setting or style from it; it is not a first frame."
+                "props, setting or style from it."
             )
+            if frame_note:
+                lines.append(base + frame_note)
+            else:
+                lines.append(base + " It is not a first frame.")
         elif slot.kind == "start_frame":
             lines.append(
                 f"{picture} is the actual first frame at 0.00 seconds. Continue from its pose, "
@@ -950,7 +1012,7 @@ def identity_block(slots: Sequence[NormalizedSlot], *, duration: float = 5.0) ->
             )
         elif slot.kind == "end_frame":
             lines.append(
-                f"{picture} is the target last frame at {duration_text(duration)} seconds. Land "
+                f"{picture} is the target last frame at {end} seconds. Land "
                 "on its pose, wardrobe, light and set."
             )
     if len(_characters(slots)) >= 2:
@@ -1059,6 +1121,12 @@ def sanitize_d_tag_contents(text: str) -> str:
         return f"<d>[{language}] {line}</d>"
 
     cleaned = _D_TAG_RE.sub(replace, str(text or ""))
+    cleaned = re.sub(
+        r"(?m)^[ \t]*(?:\(S\d+\)\s*says(?: in an off-screen voiceover)?:|Says:)[ \t]*$\n?",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
     return _collapse(cleaned)
 
 
@@ -1138,6 +1206,19 @@ def strip_cjk_outside_spoken_tags(text: str) -> str:
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     cleaned = re.sub(r"\s+([,.;:])", r"\1", cleaned)
+    # Remove punctuation debris left behind by clause-level CJK removal, e.g.
+    # ``alley, 她很悲伤, neon`` -> ``alley,, neon`` -> ``alley, neon``.
+    for _ in range(3):
+        cleaned = re.sub(r",\s*,+", ",", cleaned)
+        cleaned = re.sub(r",\s*\.", ".", cleaned)
+        cleaned = re.sub(r"\.\s*,", ".", cleaned)
+        cleaned = re.sub(r";\s*;+", ";", cleaned)
+        cleaned = re.sub(r":\s*:+", ":", cleaned)
+        cleaned = re.sub(r"([.;:])\s*[,]+", r"\1", cleaned)
+        cleaned = re.sub(r"\.\s*\.+", ".", cleaned)
+        cleaned = re.sub(r"\s+([,.;:])", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     cleaned = cleaned.strip()
     return re.sub(r"__H3KEEP(\d+)__", lambda m: held[int(m.group(1))], cleaned)
 
@@ -1164,29 +1245,121 @@ def _match_speaker_code(slots: Sequence[NormalizedSlot], speaker: str | None) ->
     return None
 
 
-def _dialogue_blocks(
+def _bare_speaker_name(raw: str | None) -> str:
+    return re.sub(r"[（(][^）)]{0,16}[）)]", "", str(raw or "")).strip().strip("「」\"'")
+
+
+def _speaker_codes(
     slots: Sequence[NormalizedSlot],
     lines: Sequence[tuple[DialogueLine, str]],
+    warnings: list[str] | None = None,
+) -> list[str]:
+    """Bind every trusted dialogue line to a stable ``(S#)`` speaker label.
+
+    * Existing character slots keep their ``S#`` (matched by source name or label).
+    * A single character reference binds unmatched speakers to that character.
+    * Additional / unreferenced speakers get deterministic synthetic labels
+      ``S<n>`` in first-appearance order (a stable voice tag without a subject).
+    * A line without a speaker defaults to the first character (or ``S1`` when
+      there are no character references, e.g. T2VA).
+    """
+
+    characters = _characters(slots)
+    used_numbers = [
+        int(slot.speaker[1:])
+        for slot in characters
+        if slot.speaker and slot.speaker[1:].isdigit()
+    ]
+    next_number = max(used_numbers, default=0) + 1
+    synthetic: dict[str, str] = {}
+    codes: list[str] = []
+    for item, _cleaned in lines:
+        if item.speaker:
+            matched = _match_speaker_code(slots, item.speaker)
+            if matched:
+                codes.append(matched)
+                continue
+            if len(characters) == 1:
+                codes.append(characters[0].speaker or "S1")
+                continue
+            key = _bare_speaker_name(item.speaker) or str(item.speaker).strip()
+            if key not in synthetic:
+                synthetic[key] = f"S{next_number}"
+                next_number += 1
+                if warnings is not None and characters:
+                    warnings.append(
+                        f"dialogue speaker {item.speaker!r} has no matching character "
+                        f"reference; assigned speaker label ({synthetic[key]})"
+                    )
+            codes.append(synthetic[key])
+        elif len(characters) == 1:
+            codes.append(characters[0].speaker or "S1")
+        elif characters:
+            if warnings is not None:
+                warnings.append("dialogue line without a speaker was bound to (S1)")
+            codes.append(characters[0].speaker or "S1")
+        else:
+            codes.append("S1")
+    return codes
+
+
+_QUIET_CLAUSE_RE = re.compile(
+    r"\n{0,2}Only one speaker talks at a time;[^\n]*(?:makes no sound|completely closed)\.?",
+    re.IGNORECASE,
+)
+
+
+def _strip_dialogue_blocks(text: str) -> str:
+    """Remove old ``<d>`` blocks including generated speaker leads and quiet clause."""
+
+    value = str(text or "")
+    value = re.sub(
+        r"\(S\d+\)\s*says(?: in an off-screen voiceover)?:\s*<d>[\s\S]*?</d>",
+        "",
+        value,
+        flags=re.IGNORECASE,
+    )
+    value = re.sub(
+        r"(?m)(?:^|\n)[ \t]*Says:\s*<d>[\s\S]*?</d>",
+        "\n",
+        value,
+        flags=re.IGNORECASE,
+    )
+    value = _D_TAG_FULL_RE.sub("", value)
+    # Remove orphan/empty speaker lines left by earlier buggy compiles.
+    value = re.sub(
+        r"(?m)^[ \t]*(?:\(S\d+\)\s*says(?: in an off-screen voiceover)?:|Says:)[ \t]*$\n?",
+        "",
+        value,
+        flags=re.IGNORECASE,
+    )
+    value = re.sub(
+        r"\(S\d+\)\s*says(?: in an off-screen voiceover)?:\s*(?=\n|$)",
+        "",
+        value,
+        flags=re.IGNORECASE,
+    )
+    value = _QUIET_CLAUSE_RE.sub("", value)
+    return _collapse(value)
+
+
+def _dialogue_blocks(
+    slots: Sequence[NormalizedSlot],
+    lines: Sequence[tuple[DialogueLine, str, str]],
 ) -> str:
     characters = _characters(slots)
     blocks: list[str] = []
-    for item, cleaned in lines:
+    codes: list[str] = []
+    for item, cleaned, code in lines:
         tag = h3_spoken_tag(cleaned)
         if not tag:
             continue
-        code = _match_speaker_code(slots, item.speaker)
-        if code is None and len(characters) == 1:
-            code = characters[0].speaker
+        codes.append(code)
         if item.voiceover:
-            if code:
-                blocks.append(f"({code}) says in an off-screen voiceover: {tag}")
-            else:
-                blocks.append(f"Off-screen voiceover: {tag}")
-        elif code:
-            blocks.append(f"({code}) says: {tag}")
+            blocks.append(f"({code}) says in an off-screen voiceover: {tag}")
         else:
-            blocks.append(f"Says: {tag}")
-    if len(characters) >= 2 and blocks:
+            blocks.append(f"({code}) says: {tag}")
+    if blocks and (len(characters) >= 2 or len(set(codes)) >= 2):
         blocks.append(
             "Only one speaker talks at a time; every other on-screen character keeps their "
             "lips completely closed and makes no sound."
@@ -1236,57 +1409,45 @@ def rewrite_spoken_tags(
     if dialogue is None:
         return sanitize_d_tag_contents(text)
 
-    prepared: list[tuple[DialogueLine, str]] = []
+    items: list[tuple[DialogueLine, str]] = []
     for item in dialogue:
         cleaned = sanitize_spoken_line(item.text)
         if not cleaned:
             if warnings is not None and str(item.text).strip():
                 warnings.append(f"dialogue line dropped as placeholder or stage direction: {item.text!r}")
             continue
-        prepared.append((item, cleaned))
+        items.append((item, cleaned))
 
-    if not prepared:
-        cleaned = _D_TAG_FULL_RE.sub("", str(text or ""))
+    if not items:
+        cleaned = _strip_dialogue_blocks(text)
         return _strip_silent_speech_priming(cleaned)
 
+    codes = _speaker_codes(slots, items, warnings)
+    prepared: list[tuple[DialogueLine, str, str]] = [
+        (item, cleaned, code)
+        for (item, cleaned), code in zip(items, codes, strict=True)
+    ]
     existing = [
         sanitize_spoken_line(match.group(2) or "")
         for match in _D_TAG_RE.finditer(str(text or ""))
     ]
-    wanted = [line for _item, line in prepared]
-    existing_codes_ok = True
-    required_codes: set[str] = set()
-    for item, _line in prepared:
-        if item.speaker:
-            code = _match_speaker_code(slots, item.speaker)
-            if code is None and len(_characters(slots)) != 1:
-                existing_codes_ok = False
-                if warnings is not None:
-                    warnings.append(
-                        f"dialogue speaker {item.speaker!r} does not match any character reference"
-                    )
-                break
-            if code:
-                required_codes.add(code)
-            elif len(_characters(slots)) == 1:
-                required_codes.add(_characters(slots)[0].speaker or "S1")
-    if existing_codes_ok and required_codes:
-        for code in required_codes:
-            if not re.search(rf"\({code}\)", str(text or "")):
-                existing_codes_ok = False
-                break
+    wanted = [line for _item, line, _code in prepared]
+    required_codes = {code for _item, _line, code in prepared if code}
+    existing_codes_ok = all(
+        re.search(rf"\({code}\)", str(text or "")) for code in required_codes
+    )
     if existing == wanted and existing_codes_ok:
         return sanitize_d_tag_contents(text)
 
-    body = _D_TAG_FULL_RE.sub("", str(text or ""))
+    body = _strip_dialogue_blocks(text)
     body = strip_silent_priming_for_dialogue(body)
-    body = strip_spoken_leaks_outside_tags(body, [line for _item, line in prepared])
+    body = strip_spoken_leaks_outside_tags(body, wanted)
 
     chunks = _split_shot_chunks(body)
     shot_numbers = [number for number, _ in chunks if number is not None]
     fallback_shot = shot_numbers[0] if shot_numbers else None
-    grouped: dict[int | None, list[tuple[DialogueLine, str]]] = {}
-    for item, cleaned in prepared:
+    grouped: dict[int | None, list[tuple[DialogueLine, str, str]]] = {}
+    for item, cleaned, code in prepared:
         target: int | None
         if item.shot is not None and shot_numbers and item.shot in shot_numbers:
             target = item.shot
@@ -1294,7 +1455,7 @@ def rewrite_spoken_tags(
             target = fallback_shot
         else:
             target = None
-        grouped.setdefault(target, []).append((item, cleaned))
+        grouped.setdefault(target, []).append((item, cleaned, code))
 
     output: list[str] = []
     for number, chunk in chunks:
@@ -1646,6 +1807,12 @@ def compile_h3_prompt(value: Any) -> H3CompileResult:
                 "shot body must contain English prose; CJK text is only allowed inside <d> dialogue tags",
                 code="body_not_english",
             )
+        if CJK_RE.search(prose):
+            raise H3CompileError(
+                "shot body contains CJK text outside <d> tags; translate the prose to English "
+                "and keep only spoken lines inside <d>...</d>",
+                code="body_not_english",
+            )
 
     if spec.shots:
         for shot in spec.shots:
@@ -1677,7 +1844,7 @@ def compile_h3_prompt(value: Any) -> H3CompileResult:
     definitions = subject_definitions_block(slots) if mode == "R2VA" else ""
     summary = summary_block(spec, slots) if mode == "R2VA" else ""
     retention = retention_analysis_block(slots) if mode == "R2VA" else ""
-    blocks = identity_block(slots, duration=spec.duration) if mode != "R2VA" else ""
+    blocks = identity_block(slots, duration=spec.duration, mode=mode) if mode != "R2VA" else ""
     prompt_text, sections = _render_sections(
         mode=mode,
         body=body,
@@ -1722,7 +1889,7 @@ def patch_h3_prompt(value: Any) -> H3CompileResult:
         raise H3CompileError("prompt must not be empty", code="empty_prompt")
     warnings: list[str] = []
     slots = normalize_slots(spec.references)
-    explicit_mode = str(spec.mode).strip().upper() if spec.mode else None
+    explicit_mode = normalize_mode_name(spec.mode) if spec.mode else None
     detected = detect_prompt_mode(source)
     target_mode = resolve_mode(explicit_mode, slots, source)
     parsed = parse_sections(source)
@@ -1760,8 +1927,15 @@ def patch_h3_prompt(value: Any) -> H3CompileResult:
         existing_retention = ""
         sound_raw = sections.get("overall_soundscape")
         music_raw = sections.get("non_diegetic_music")
+    cjk_outside_body = _has_cjk_outside_spoken_tags(body)
+    cjk_outside_identity = _has_cjk_outside_spoken_tags(existing_identity)
     body = ensure_official_body(body, aesthetic=spec.aesthetic, duration=spec.duration)
+    cjk_outside_body = cjk_outside_body or _has_cjk_outside_spoken_tags(body)
     body = strip_cjk_outside_spoken_tags(body)
+    if cjk_outside_body or cjk_outside_identity:
+        warnings.append(
+            "CJK text outside <d> tags was stripped; only <d> dialogue may contain Chinese"
+        )
     body = rewrite_spoken_tags(body, spec.dialogue, slots=slots, warnings=warnings)
     if spec.dialogue is None and not re.search(r"[A-Za-z]{2,}", _D_TAG_FULL_RE.sub("", body)):
         warnings.append("shot body has very little English prose after CJK cleanup")
@@ -1793,7 +1967,7 @@ def patch_h3_prompt(value: Any) -> H3CompileResult:
         summary = ""
         retention = ""
         if slots:
-            blocks = identity_block(slots, duration=spec.duration)
+            blocks = identity_block(slots, duration=spec.duration, mode=target_mode)
         else:
             blocks = existing_identity.strip()
         blocks = strip_cjk_outside_spoken_tags(blocks)
@@ -1945,9 +2119,9 @@ def validate_h3_prompt(
     parsed = parse_sections(text)
     sections = parsed["sections"]
     detected = detect_prompt_mode(text)
-    expected_mode = str(mode).strip().upper() if mode else detected
+    expected_mode = normalize_mode_name(mode) if mode else detected
     if mode is not None:
-        expected_mode = str(mode).strip().upper()
+        expected_mode = normalize_mode_name(mode)
         if expected_mode not in H3_MODES:
             issues.append(f"unknown H3 mode {mode!r}")
         elif detected and detected != expected_mode:
@@ -2112,9 +2286,16 @@ def validate_h3_prompt(
     outside = _D_TAG_FULL_RE.sub("", text)
     if CJK_RE.search(outside):
         issues.append("Chinese text is only allowed inside <d> dialogue tags")
+    previous_d_end = 0
     for index, match in enumerate(_D_TAG_RE.finditer(text), start=1):
         meta = (match.group(1) or "").strip()
         inner = (match.group(2) or "").strip()
+        lead = text[max(previous_d_end, match.start() - 260) : match.start()]
+        if not re.search(r"\(S\d+\)", lead):
+            issues.append(
+                f"<d> tag #{index} has no speaker binding (S#) before the dialogue tag"
+            )
+        previous_d_end = match.end()
         if not meta:
             issues.append(f"<d> tag #{index} is missing a language tag such as [Chinese]")
         elif meta.split(",", 1)[0].strip() not in {"Chinese", "English", "Japanese", "Korean"}:
@@ -2124,6 +2305,23 @@ def validate_h3_prompt(
             issues.append(f"<d> tag #{index} is empty, a placeholder or a stage direction")
         elif cleaned != re.sub(r"\s+", " ", inner).strip():
             warnings.append(f"<d> tag #{index} contains stage directions or extra formatting")
+    empty_speaker_lines = re.findall(
+        r"(?mi)^[ \t]*(?:\(S\d+\)\s*says(?: in an off-screen voiceover)?:|Says:)[ \t]*$",
+        text,
+    )
+    if empty_speaker_lines:
+        issues.append(
+            "empty speaker line found "
+            f"({len(empty_speaker_lines)} occurrence(s); says:/Says: without a <d> tag or duplicate lines)"
+        )
+
+    if expected_mode in ("I2VA", "FL2VA"):
+        for line in text.splitlines():
+            if "<Picture 1>" in line and "not the first frame" in line:
+                warnings.append(
+                    "first-frame picture <Picture 1> is described as 'not the first frame'"
+                )
+                break
     tagged = [sanitize_spoken_line(match.group(2) or "") for match in _D_TAG_RE.finditer(text)]
     if dialogue is not None:
         wanted = [sanitize_spoken_line(line) for line in dialogue]
@@ -2211,8 +2409,8 @@ def validate_h3_prompt(
 
 def _has_affirmative_match(pattern: str, line: str) -> bool:
     for match in re.finditer(pattern, line, flags=re.IGNORECASE):
-        prefix = line[max(0, match.start() - 8) : match.start()]
-        if _NEG_PREFIX_RE.search(prefix):
+        prefix = line[max(0, match.start() - 16) : match.start()]
+        if _NEG_CONTEXT_RE.search(prefix) or _NEG_CONTEXT_EN_RE.search(prefix):
             continue
         return True
     return False
@@ -2365,7 +2563,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     validate_parser = sub.add_parser("validate", help="validate an existing prompt")
     validate_parser.add_argument("--prompt-file", "-p", required=True, help="prompt file or - for stdin")
-    validate_parser.add_argument("--mode", choices=H3_MODES)
+    validate_parser.add_argument("--mode", choices=H3_MODE_CHOICES)
     validate_parser.add_argument("--duration", type=float)
     validate_parser.add_argument("--dialogue-file", help="JSON list of trusted dialogue lines")
     validate_parser.add_argument("--images", type=int)
@@ -2454,6 +2652,8 @@ __all__ = [
     "ALL_FIELDS",
     "AUDIO_RETENTION_MARKERS",
     "BLACKLIST_TERMS",
+    "H3_MODE_ALIASES",
+    "H3_MODE_CHOICES",
     "RISK_RULES",
     "SIX_SECTION_FIELDS",
     "TASK_TYPES",
@@ -2482,6 +2682,7 @@ __all__ = [
     "is_complete_ref2va",
     "is_messy_h3_prompt",
     "is_official_h3_prompt",
+    "normalize_mode_name",
     "normalize_slots",
     "parse_sections",
     "patch_h3_prompt",

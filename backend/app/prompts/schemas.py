@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-H3Mode = Literal["T2VA", "I2VA", "FL2VA", "L2VA", "R2VA"]
+H3Mode = Literal["T2VA", "I2VA", "FL2VA", "L2VA", "R2VA", "Ref2VA"]
 SlotKind = Literal[
     "character",
     "scene",

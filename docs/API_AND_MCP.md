@@ -238,7 +238,7 @@
 
 | Method | Path | Scope | 說明 |
 | --- | --- | --- | --- |
-| POST | `/prompts/compile` | read | 編譯或修補 H3 提示詞（body：`mode`、`duration` 4–15、`references` slots、`shots`/`description` 或 `prompt`、`dialogue`、`soundscape`、`music`、`task_types`、`aesthetic`）；回 `{ok, mode, prompt, sections, issues, warnings, metadata}`；語意錯誤 422 `invalid_input`（`details.reason` 為 `missing_description`/`missing_references`/`body_not_english` 等） |
+| POST | `/prompts/compile` | read | 編譯或修補 H3 提示詞（body：`mode`（含官方別名 `Ref2VA`）、`duration` 4–15、`references` slots、`shots`/`description` 或 `prompt`、`dialogue`、`soundscape`、`music`、`task_types`、`aesthetic`）；回 `{ok, mode, prompt, sections, issues, warnings, metadata}`；語意錯誤 422 `invalid_input`（`details.reason` 為 `missing_description`/`missing_references`/`body_not_english` 等；正文在 `<d>` 外含中文亦回 `body_not_english`） |
 | POST | `/prompts/validate` | read | 驗證硬結構／標籤／台詞／素材上限並附 `needs_rebuild` 與 `risks`（`include_risks=false` 可關）；回 `{ok, mode, issues, warnings, needs_rebuild, risks}` |
 | POST | `/prompts/coach` | read | 抽格式錨點＋守衛候選擴寫：body `{original, candidate?, kind, duration?, include_rules?}`；回 `{ok, anchors, missing, reasoning_dump, break_reason, needs_retry, feedback, note, rules}` |
 | GET | `/prompts/shot-qa` | read | 逐鏡 QA 6 項模板：回 `{profile, checklist, items, system_prompt, checklist_text}` |
