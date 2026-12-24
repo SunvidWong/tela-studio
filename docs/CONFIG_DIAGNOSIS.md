@@ -135,11 +135,13 @@
 - 最新一次只有 WARN（无 FAIL）→ `stop_retrying: false`、`stop_reason: "warn_only_soft_metric"`、`next_step: "ignore_warn_only_soft_metric"`，`warn_only: true`，WARN 项列在 `warn_nonpass`；WARN seed 也会打断连续 FAIL 计数。
 - **ratio 类非硬指标**（检查 id 含 `ratio`，或 `details.metric_kind == "ratio"`）按之前约定不当硬失败：仅 ratio 指标未过时 `stop_retrying: false`、`stop_reason: "ratio_only_soft_metric"`、`next_step: "ignore_ratio_soft_metric"`，并记在 `soft_nonpass`，不进入 `hard_failures`。
 - **同一配置才算连续**：`GET /api/v1/jobs/{id}/diagnosis` 只统计与当前 render 配置指纹（engine/checkpoint/preset/lora/sampling/prompt sha256/frames/fps/refs/audio；sidecar 的 observed preset/checkpoint/lora 在两侧都存在时也比对）一致的连续 sibling；配置变了（改 preset/sampling/prompt 等）重新计数。sibling 查询按当前 job 的 `series_id` 过滤 owner，只返回同一 series 的记录。
+- **NULL shot_id/series_id 的 job（daily-english runner 等 free render）**：`gen_render.shot_id/series_id` 为 NULL 时没有 shot 行可归集，`GET /api/v1/jobs/{id}/diagnosis` 改为按「段身份」找 sibling：同一 `type` + 归一化后的 prompt 文本 sha256 + 首帧 sha256（`sampling.first_frame`）+ refs 指纹（`refs_json`）。身份不含 seed/preset/sampling 等生成参数，所以同一段换 seed / 换 preset 的重复尝试会被找到，随后仍走上面的配置指纹截断（配置一变就重新计数）。prompt、首帧或 refs 不同的 job 不会归到一起；prompt/首帧/refs 全空的 free render 不做归集。查询按 `rowid DESC` 取当前 render 及更早的最近 200 条同类型同 series 归属的 free render，再按段身份过滤，最多取最近 8 条；当前 job 较旧时，之后提交的其他段 job 不会把它挤出窗口。
 
 ## 5. API 与 QA report 内嵌
 
 - `POST /api/v1/qa/diagnose`（read scope）：请求体字段 `qa_report/sidecar/preset/request/prompt/first_frame/attempts/prompt_config/expected/config_context/repeat_threshold`，返回诊断 JSON。
-- `GET /api/v1/jobs/{job_id}/diagnosis?repeat_threshold=2`（read scope）：读取该 job 的 render 行、sidecar 文件（`<render_id>.sidecar.json`）及**同 series、同 shot、同配置的连续** sibling（最多取最近 8 个 render 查询，再按配置指纹截断）的 QA 报告/失败记录作为 `attempts`；返回诊断 JSON，并附加 `job_id/job_status/render_id/sidecar_path/sidecar_found/qa_report_found/reported_attempts`。sidecar 支持内嵌 `qa_report`（对象或 JSON 字符串），或放在 render 输出旁且带 `checks`/`layers` 的 `*.qa_report.json` / `qa/<render_id>/qa_report.json` / `<render_id>_qa/qa_report.json`（不读取无关 JSON）。
+- `GET /api/v1/jobs/{job_id}/diagnosis?repeat_threshold=2`（read scope）：读取该 job 的 render 行、sidecar 文件（`<render_id>.sidecar.json`）及**同 series、同 shot（或 NULL shot 按段身份）、同配置的连续** sibling（最多取最近 8 个 render 查询，再按配置指纹截断）的 QA 报告/失败记录作为 `attempts`；返回诊断 JSON，并附加 `job_id/job_status/render_id/sidecar_path/sidecar_found/qa_report_found/reported_attempts`。sidecar 支持内嵌 `qa_report`（对象或 JSON 字符串），或放在 render 输出旁且带 `checks`/`layers` 的 `*.qa_report.json` / `qa/<render_id>/qa_report.json` / `<render_id>_qa/qa_report.json`（不读取无关 JSON）。
+- **runner 的 QA 报告位置**：daily-english runner 把 QA 报告写在 `<tela-root>\projects\tela-output\qa\daily-english-runner\<run>\<seed>\qa\qa_report.json`，不在 render 旁也不嵌入 sidecar。`GET /jobs/{id}/diagnosis` 在 sidecar/输出旁都找不到报告时，会扫描 QA 报告目录（默认 `<data_root>/projects/tela-output/qa` 与 `<output_dir>/qa`，可用环境变量 `TELA_QA_REPORT_DIRS` 追加目录，按 `os.pathsep` 分隔），只读取含 `checks`/`layers` 的 `qa_report.json`，按报告里的 `video.path` / `video.media.path` / `render_id` 与当前 render 的 `output_path`（或 sidecar `output`）/ render id 匹配；同一 render 有多份报告时取 mtime 最新的。扫描结果按文件 mtime/size 增量缓存（15 秒 TTL），不修改任何文件。
 - `POST /api/v1/qa/diagnose`：`attempts` 上限 50 条（`max_length=50`）。`GET` 端点 sibling 查询带 series/owner 过滤，不会读取其他 series 的 render。
 - QA report 内嵌：`build_report_dict` 始终写入 `config_diagnosis`（嵌套完整诊断）、`config_suspicion`（列表）、`stop_retrying`；诊断内部异常不会影响 QA 报告生成，失败时 `config_diagnosis` 写 `error` 且 `config_suspicion=[]`/`stop_retrying=false`。CLI 文本与 HTML report 在有问题时显示「Configuration diagnosis」段落（全绿且无配置上下文时输出不变）。
 - CLI 新增可选参数，便于把生成端上下文带入 QA：`--sidecar <sidecar.json>`、`--preset-config <preset.txt>`、`--prompt-file <prompt.txt>`。
@@ -171,6 +173,7 @@ curl -sS -X POST http://127.0.0.1:17860/api/v1/qa/diagnose \
 - 首帧文件存在性检查默认只在提供 `available_loras`/`lora_dirs`/`filesystem_checks` 时执行（避免跨平台路径误报）；data URI 只做格式/长度近似校验，不做图像内容识别。
 - VLM shadow review 不参与硬失败；比例/ratio 指标与 WARN-only 不作为硬失败（`soft_nonpass`/`warn_nonpass` 分列，不触发 2 次失败停止）。
 - 配置指纹基于提交请求字段与 sidecar 可见归因；若 sidecar 缺失且请求字段相同，仍视为同一配置。
+- NULL shot_id/series_id 的段身份依赖 `gen_render.prompt` 与 `sampling_json`/`refs_json` 里的首帧/参考图指纹：若外部调用方提交同一段时改了 prompt 文本或用未物化（无 sha256）的首帧/refs 描述，可能被当成新段而重新计数。runner 的 QA 报告索引首次扫描会解析目录下所有 `qa_report.json`（本机 474 份约 1 秒，之后走缓存）；`TELA_QA_REPORT_DIRS` 可追加更多 QA 报告目录（默认目录仍会扫描）。
 
 ## 8. 测试
 
@@ -180,4 +183,4 @@ python -m ruff check .
 python -m pytest -q tests/test_qa_config_diagnosis.py
 ```
 
-测试覆盖各诊断分支（LoRA/触发词/家族/文件、steps/sampler/scheduler/cfg/spark/spectral/step_cache、DMAD 4-step、17k+5/32 倍数/24fps、首帧 data URI/旧图/人设/refs、近静音/静音/音频字段、提示词 lint）以及连续 2 次失败停止、ratio 指标不触发硬失败、QA report 内嵌和两个 API 端点；全部用伪造 QA/preset/sidecar 构造，不需要 GPU 或 ffmpeg。
+测试覆盖各诊断分支（LoRA/触发词/家族/文件、steps/sampler/scheduler/cfg/spark/spectral/step_cache、DMAD 4-step、17k+5/32 倍数/24fps、首帧 data URI/旧图/人设/refs、近静音/静音/音频字段、提示词 lint）以及连续 2 次失败停止、ratio 指标不触发硬失败、QA report 内嵌和两个 API 端点；另覆盖 NULL shot_id/series_id（free render）按段身份归集 2 次非 ratio FAIL → `stop_retrying`、ratio/WARN-only 不触发、不同 prompt/首帧不误并，以及从 `<data_root>/projects/tela-output/qa` 扫描 runner QA 报告；全部用伪造 QA/preset/sidecar 构造，不需要 GPU 或 ffmpeg。

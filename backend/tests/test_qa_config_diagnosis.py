@@ -960,3 +960,211 @@ def test_get_job_diagnosis_resets_on_config_change_and_filters_series(env):
     assert changed_body["stop_retrying"] is False
     assert changed_body["consecutive_failures"] == 1
     assert changed_body["reported_attempts"] == 1
+
+
+FIRST_FRAME_A = "data:image/png;base64," + ("A" * 400)
+FIRST_FRAME_B = "data:image/png;base64," + ("B" * 400)
+
+
+def _free_render_video(
+    prompt,
+    *,
+    seed=42,
+    first_frame=None,
+):
+    sampling = {"size": "1376x768"}
+    if first_frame is not None:
+        sampling["first_frame"] = first_frame
+    return {
+        "type": "video",
+        "prompt": prompt,
+        "seed": seed,
+        "frames": 294,
+        "fps": 24,
+        "checkpoint": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "sampling": sampling,
+        "audio": "generate",
+        "engine": "mock",
+    }
+
+
+def _write_free_sidecar(env, body, *, report=None, preset="qfix-fl2va-s6.txt"):
+    render_id = body["render_id"]
+    sidecar = {
+        "schema": "tela.render.sidecar/1",
+        "render_id": render_id,
+        "job_id": body["job_id"],
+        "status": "succeeded",
+        "engine": {"id": "tela", "type": "tela"},
+        "preset": preset,
+        "checkpoint": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "lora": [],
+        "sampling": {"size": "1376x768"},
+        "frames": 294,
+        "fps": 24,
+        "audio_mode": "generate",
+        "audio_present": True,
+        "output": str(env.runtime.output_dir / f"{render_id}.mp4"),
+    }
+    if report is not None:
+        sidecar["qa_report"] = report
+    path = env.runtime.output_dir / f"{render_id}.sidecar.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(sidecar), encoding="utf8")
+    return path
+
+
+def _warn_only_report():
+    return {
+        "status": "warn",
+        "checks": [
+            {
+                "id": "silence",
+                "layer": "L1",
+                "status": "warn",
+                "hard_fail": False,
+                "message": "1 silent segment(s) detected",
+                "actual": {"segments": [{"duration_sec": 0.6}], "total_duration_sec": 0.6},
+            }
+        ],
+    }
+
+
+def _ratio_only_report():
+    return {
+        "status": "fail",
+        "checks": [
+            {
+                "id": "ref_ratio",
+                "layer": "L1",
+                "status": "fail",
+                "hard_fail": True,
+                "message": "reference ratio 0.42 below target",
+                "details": {"metric_kind": "ratio"},
+            }
+        ],
+    }
+
+
+def test_get_job_diagnosis_groups_null_shot_sibling_attempts(env):
+    video = _free_render_video("Della counts coins by the window", first_frame=FIRST_FRAME_A)
+    first = env.post("writer", "/renders", key="free-diag-1", json=video)
+    assert first.status_code == 202, first.text
+    second = env.post("writer", "/renders", key="free-diag-2", json={**video, "seed": 43})
+    assert second.status_code == 202, second.text
+
+    rows = env.db_rows(
+        "SELECT id, shot_id, series_id FROM gen_render WHERE id IN (?, ?)",
+        (first.json()["render_id"], second.json()["render_id"]),
+    )
+    assert len(rows) == 2
+    assert all(row["shot_id"] is None and row["series_id"] is None for row in rows)
+
+    for response in (first, second):
+        _write_free_sidecar(env, response.json(), report=_failed_report())
+
+    diagnosis = env.get("models", f"/jobs/{second.json()['job_id']}/diagnosis")
+    assert diagnosis.status_code == 200, diagnosis.text
+    body = diagnosis.json()
+    assert body["reported_attempts"] == 2
+    assert body["attempts_evaluated"] == 2
+    assert body["consecutive_failures"] == 2
+    assert body["stop_retrying"] is True
+    assert body["stop_reason"] == "consecutive_failures"
+    assert body["qa_report_found"] is True
+
+
+def test_get_job_diagnosis_null_shot_ratio_and_warn_only_do_not_stop(env):
+    ratio_video = _free_render_video("Della opens the ratio gate", first_frame=FIRST_FRAME_A)
+    ratio_first = env.post("writer", "/renders", key="free-ratio-1", json=ratio_video)
+    ratio_second = env.post(
+        "writer", "/renders", key="free-ratio-2", json={**ratio_video, "seed": 43}
+    )
+    for response in (ratio_first, ratio_second):
+        assert response.status_code == 202, response.text
+        _write_free_sidecar(env, response.json(), report=_ratio_only_report())
+
+    ratio_body = env.get(
+        "models", f"/jobs/{ratio_second.json()['job_id']}/diagnosis"
+    ).json()
+    assert ratio_body["reported_attempts"] == 2
+    assert ratio_body["stop_retrying"] is False
+    assert ratio_body["stop_reason"] == "ratio_only_soft_metric"
+    assert ratio_body["consecutive_failures"] == 0
+
+    warn_video = _free_render_video("Della walks quietly past the warn gate", first_frame=FIRST_FRAME_B)
+    warn_first = env.post("writer", "/renders", key="free-warn-1", json=warn_video)
+    warn_second = env.post(
+        "writer", "/renders", key="free-warn-2", json={**warn_video, "seed": 43}
+    )
+    for response in (warn_first, warn_second):
+        assert response.status_code == 202, response.text
+        _write_free_sidecar(env, response.json(), report=_warn_only_report())
+
+    warn_body = env.get(
+        "models", f"/jobs/{warn_second.json()['job_id']}/diagnosis"
+    ).json()
+    assert warn_body["reported_attempts"] == 2
+    assert warn_body["stop_retrying"] is False
+    assert warn_body["stop_reason"] == "warn_only_soft_metric"
+    assert warn_body["warn_only"] is True
+
+
+def test_get_job_diagnosis_null_shot_does_not_merge_different_segments(env):
+    prompt_a = _free_render_video("Della counts coins by the window", first_frame=FIRST_FRAME_A)
+    prompt_b = _free_render_video("Della opens the door slowly", first_frame=FIRST_FRAME_A)
+    first = env.post("writer", "/renders", key="free-seg-1", json=prompt_a)
+    second = env.post("writer", "/renders", key="free-seg-2", json={**prompt_b, "seed": 43})
+    for response in (first, second):
+        assert response.status_code == 202, response.text
+        _write_free_sidecar(env, response.json(), report=_failed_report())
+
+    different_prompt = env.get(
+        "models", f"/jobs/{second.json()['job_id']}/diagnosis"
+    ).json()
+    assert different_prompt["reported_attempts"] == 1
+    assert different_prompt["consecutive_failures"] == 1
+    assert different_prompt["stop_retrying"] is False
+
+    ff_a = _free_render_video("Della waves with the same prompt", first_frame=FIRST_FRAME_A)
+    ff_b = _free_render_video("Della waves with the same prompt", first_frame=FIRST_FRAME_B)
+    third = env.post("writer", "/renders", key="free-ff-1", json=ff_a)
+    fourth = env.post("writer", "/renders", key="free-ff-2", json={**ff_b, "seed": 43})
+    for response in (third, fourth):
+        assert response.status_code == 202, response.text
+        _write_free_sidecar(env, response.json(), report=_failed_report())
+
+    different_frame = env.get(
+        "models", f"/jobs/{fourth.json()['job_id']}/diagnosis"
+    ).json()
+    assert different_frame["reported_attempts"] == 1
+    assert different_frame["stop_retrying"] is False
+
+
+def test_get_job_diagnosis_finds_runner_qa_reports_under_projects_qa(env):
+    video = _free_render_video("Della counts coins in the runner layout", first_frame=FIRST_FRAME_A)
+    first = env.post("writer", "/renders", key="free-ext-1", json=video)
+    second = env.post("writer", "/renders", key="free-ext-2", json={**video, "seed": 43})
+    for response in (first, second):
+        assert response.status_code == 202, response.text
+        _write_free_sidecar(env, response.json())
+
+    data_root = env.runtime.settings.data_root
+    qa_root = data_root / "projects" / "tela-output" / "qa" / "daily-english-runner"
+    for response, seed_dir in ((first, "seed42"), (second, "seed43")):
+        render_id = response.json()["render_id"]
+        report = {
+            **_failed_report(),
+            "video": {"path": str(env.runtime.output_dir / f"{render_id}.mp4")},
+        }
+        report_path = qa_root / "EP094-s01" / seed_dir / "qa" / "qa_report.json"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(report), encoding="utf8")
+
+    diagnosis = env.get("models", f"/jobs/{second.json()['job_id']}/diagnosis")
+    assert diagnosis.status_code == 200, diagnosis.text
+    body = diagnosis.json()
+    assert body["qa_report_found"] is True
+    assert body["reported_attempts"] == 2
+    assert body["consecutive_failures"] == 2
+    assert body["stop_retrying"] is True
