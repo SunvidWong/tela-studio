@@ -3,14 +3,14 @@
 Everything in this module is pure: builders only return argv lists / filter
 strings and never launch a process.  All subprocess arguments are passed as a
 list (never a shell string), so paths containing spaces, Chinese characters
-(e.g. ``<tela-root>``) or shell metacharacters are safe as single argv items.
+(e.g. an arbitrary configured workbench root) or shell metacharacters are safe as single argv items.
 
 Security notes
 --------------
 * Only numeric/derived values are interpolated into ``filter_complex``; user
   supplied paths, render ids and track names never enter the filter graph.
 * Output paths are validated against the allowed roots (default:
-  ``<tela-root>``) so the workbench cannot write outside that root.
+  ``TELA_WORKBENCH_ROOT`` or ``D:\\TelaStudio``) so the workbench cannot write outside that root.
   Tests and deployments on other hosts can override ``allowed_roots`` with a
   temporary directory via settings/parameters.
 * Paths with control characters (NUL, CR, LF, ...) or a leading ``-`` are
@@ -89,7 +89,7 @@ def _check_label_text(value: Any, name: str, *, max_length: int = 256) -> str:
 # Path validation / sandbox
 # ---------------------------------------------------------------------------
 
-DEFAULT_WINDOWS_ROOT = r"<tela-root>"
+DEFAULT_WINDOWS_ROOT = os.getenv("TELA_WORKBENCH_ROOT", r"D:\TelaStudio")
 DEFAULT_OUTPUT_ROOTS: tuple[str, ...] = (DEFAULT_WINDOWS_ROOT,)
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")

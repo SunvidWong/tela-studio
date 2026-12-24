@@ -1,7 +1,7 @@
 """Tela option rules: compatibility table, auto-corrections and downgrade hints.
 
 Pure, dependency-free rules for tela ``0.5.20`` / ``0.5.25`` option
-combinations. Facts come from ``scripts/windows/TELA-0.5.20-PROBE.md`` and the
+combinations. Facts come from ``docs/TELA_RULES_CAPS_PARAMS.md`` and the
 upstream analysis report (``REPORT.md`` P1-3/P1-6, §5 license limits); the
 implementation, naming and tests are ours. Unknown CLI/API flags are never
 invented here.

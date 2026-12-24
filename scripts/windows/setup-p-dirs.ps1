@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     只建立目錄：不改 ACL、不改系統／使用者環境變數、不寫入 C:。
-    目錄清單依 docs/tela-h3-development-plan.md 第八節（目錄結構）與第十九節（遷移至 <tela-root>）。
+    建立 Tela Studio 在本機工作根目錄下的標準目錄結構。
     已存在的目錄會保留，不會被刪除或覆寫。
 
 .PARAMETER Root
@@ -16,7 +16,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Root = '<tela-root>'
+    [string]$Root = $(if ($env:TELA_WORKBENCH_ROOT) { $env:TELA_WORKBENCH_ROOT } else { Join-Path $env:LOCALAPPDATA 'TelaStudio' })
 )
 
 $ErrorActionPreference = 'Continue'

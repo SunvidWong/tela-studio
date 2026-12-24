@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wav2Lip lip-sync command adapter for Tela Studio (gpu-host).
+"""Wav2Lip lip-sync command adapter for Tela Studio.
 
 Invoked by ``CommandLipSyncProvider`` with ``{video_path}``, ``{audio_path}``
 and ``{out_path}`` argv substitutions (never through a shell).  This script:
@@ -51,10 +51,17 @@ ALLOWED_CHECKPOINT_SHA256 = frozenset(
     {"ca9ab7b7b812c0e80a6e70a5977c545a1e8a365a6c49d5e533023c034d7ac3d8"}
 )
 
-DEFAULT_REPO = os.environ.get("TELA_WAV2LIP_DIR") or r"D:\AI-Models\lipsync\wav2lip"
+_WORKBENCH_ROOT = Path(os.environ.get("TELA_WORKBENCH_ROOT", str(Path.home() / "TelaStudio")))
+DEFAULT_REPO = os.environ.get("TELA_WAV2LIP_DIR") or str(
+    _WORKBENCH_ROOT / "models" / "lipsync" / "wav2lip"
+)
 DEFAULT_YUNET = os.environ.get("TELA_YUNET_MODEL") or ""
-DEFAULT_FFMPEG = os.environ.get("TELA_FFMPEG") or r"<tela-root>\tools\ffmpeg\bin\ffmpeg.exe"
-DEFAULT_FFPROBE = os.environ.get("TELA_FFPROBE") or r"<tela-root>\tools\ffmpeg\bin\ffprobe.exe"
+DEFAULT_FFMPEG = os.environ.get("TELA_FFMPEG") or str(
+    _WORKBENCH_ROOT / "tools" / "ffmpeg" / "bin" / "ffmpeg.exe"
+)
+DEFAULT_FFPROBE = os.environ.get("TELA_FFPROBE") or str(
+    _WORKBENCH_ROOT / "tools" / "ffmpeg" / "bin" / "ffprobe.exe"
+)
 MEL_STEP_SIZE = 16
 SAMPLE_RATE = 16000
 

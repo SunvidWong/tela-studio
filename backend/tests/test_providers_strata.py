@@ -97,13 +97,13 @@ def test_strata_provider_chat_vision_local_and_reasoning(tmp_path, monkeypatch):
 
     provider = StrataProvider(
         [MODEL],
-        base_url="http://127.0.0.1:8083",
+        base_url="http://192.168.1.10:18080",
         api_key_ref=SecretRef("TELA_STRATA_TEST_KEY", tmp_path),
         vision_models=[MODEL],
         transport=httpx.MockTransport(handle),
     )
     assert provider.local is True
-    assert provider.url.host == "127.0.0.1"
+    assert provider.url.host == "192.168.1.10"
     assert provider.list_models() == [MODEL]
     assert provider.test_connection() is True
     frame = tmp_path / "畫面 一.png"
@@ -161,16 +161,16 @@ def test_strata_provider_think_option(tmp_path, monkeypatch):
 
 
 def test_strata_provider_host_classification_and_url_normalization():
-    assert normalize_strata_base_url("0.0.0.0:8083") == "http://127.0.0.1:8083"
-    assert normalize_strata_base_url("http://127.0.0.1:8081/v1") == (
-        "http://127.0.0.1:8081/v1"
+    assert normalize_strata_base_url("0.0.0.0:18080") == "http://127.0.0.1:18080"
+    assert normalize_strata_base_url("http://127.0.0.1:18081/v1") == (
+        "http://127.0.0.1:18081/v1"
     )
     with pytest.raises(ProviderError):
-        normalize_strata_base_url("http://user:pass@127.0.0.1:8083")
+        normalize_strata_base_url("http://user:pass@127.0.0.1:18080")
     with pytest.raises(ProviderError):
-        normalize_strata_base_url("ftp://127.0.0.1:8083")
+        normalize_strata_base_url("ftp://127.0.0.1:18080")
 
-    for host in ("127.0.0.1", "localhost", "::1", "127.0.0.1", "192.168.1.5", "host.local"):
+    for host in ("127.0.0.1", "localhost", "::1", "192.168.1.10", "192.168.1.5", "host.local"):
         assert is_lan_or_loopback_host(host) is True
     for host in ("8.8.8.8", "api.example.com", ""):
         assert is_lan_or_loopback_host(host) is False
@@ -183,7 +183,7 @@ def test_strata_provider_host_classification_and_url_normalization():
     assert public.local is False
     loopback = StrataProvider(
         [MODEL],
-        base_url="0.0.0.0:8083",
+        base_url="0.0.0.0:18080",
         api_key_ref=StrataKeyRef(api_key_env="TELA_STRATA_TEST_KEY_LOCAL"),
     )
     assert loopback.local is True and loopback.url.host == "127.0.0.1"
@@ -211,7 +211,7 @@ def test_strata_key_ref_sources_rotation_and_redaction(tmp_path, monkeypatch):
     assert StrataKeyRef(api_key_file=str(plain)).resolve() == "plain-key"
 
     instance_file = tmp_path / "instance.json"
-    _write_json(instance_file, {"port": 8083, "api_key": "instance-key"})
+    _write_json(instance_file, {"port": 18080, "api_key": "instance-key"})
     assert StrataKeyRef(api_key_file=str(instance_file)).resolve() == "instance-key"
 
     state_file = tmp_path / "state.json"
@@ -228,19 +228,19 @@ def test_strata_key_ref_sources_rotation_and_redaction(tmp_path, monkeypatch):
     instances = tmp_path / "native-instances"
     instances.mkdir()
     _write_json(instances / "old.json", {"port": 18501, "api_key": "old-key"}, 1000)
-    _write_json(instances / "new.json", {"port": 8083, "api_key": "new-key"}, 2000)
+    _write_json(instances / "new.json", {"port": 18080, "api_key": "new-key"}, 2000)
     (instances / "bad.json").write_text("{not-json", encoding="utf8")
     os.utime(instances / "bad.json", (3000, 3000))
-    _write_json(instances / "nokey.json", {"port": 8083}, 4000)
+    _write_json(instances / "nokey.json", {"port": 18080}, 4000)
     dir_ref = StrataKeyRef(instance_dir=str(instances))
     assert dir_ref.resolve() == "new-key"
-    assert dir_ref.instance_port() == 8083
+    assert dir_ref.instance_port() == 18080
     assert dir_ref.describe() == "dir:TELA_STRATA_INSTANCE_DIR"
     assert "new-key" not in repr(dir_ref)
 
     # Engine reload writes a newer key; the next resolve follows it without restart.
     _write_json(
-        instances / "rotated.json", {"port": 8083, "api_key": "rotated-key"}, 5000
+        instances / "rotated.json", {"port": 18080, "api_key": "rotated-key"}, 5000
     )
     assert dir_ref.resolve() == "rotated-key"
 
@@ -260,7 +260,7 @@ def test_strata_key_ref_sources_rotation_and_redaction(tmp_path, monkeypatch):
 def test_read_strata_env_base_url_instance_port_and_validation(tmp_path, monkeypatch):
     instances = tmp_path / "native-instances"
     instances.mkdir()
-    _write_json(instances / "a.json", {"port": 8083, "api_key": "k"})
+    _write_json(instances / "a.json", {"port": 18080, "api_key": "k"})
     monkeypatch.setenv("TELA_STRATA_INSTANCE_DIR", str(instances))
     monkeypatch.setenv("TELA_STRATA_MODELS", "model-a, model-b")
     monkeypatch.setenv("TELA_STRATA_VISION_MODELS", "model-b")
@@ -268,7 +268,7 @@ def test_read_strata_env_base_url_instance_port_and_validation(tmp_path, monkeyp
     monkeypatch.setenv("TELA_STRATA_RETRIES", "2")
     monkeypatch.setenv("TELA_STRATA_PROBE_TIMEOUT", "1.5")
     cfg = read_strata_env()
-    assert cfg["base_url"] == "http://127.0.0.1:8083"
+    assert cfg["base_url"] == "http://127.0.0.1:18080"
     assert cfg["models"] == ["model-a", "model-b"]
     assert cfg["vision_models"] == ["model-b"]
     assert cfg["timeout"] == 120.0 and cfg["retries"] == 2
@@ -276,11 +276,11 @@ def test_read_strata_env_base_url_instance_port_and_validation(tmp_path, monkeyp
     assert cfg["api_key"].resolve() == "k"
     assert strata_configured() == (True, "env:TELA_STRATA_INSTANCE_DIR")
 
-    monkeypatch.setenv("TELA_PROVIDER_STRATA_BASE_URL", "0.0.0.0:8081/v1")
-    assert read_strata_env()["base_url"] == "http://127.0.0.1:8081/v1"
+    monkeypatch.setenv("TELA_PROVIDER_STRATA_BASE_URL", "0.0.0.0:18081/v1")
+    assert read_strata_env()["base_url"] == "http://127.0.0.1:18081/v1"
 
-    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8081/v1")
-    assert read_strata_env()["base_url"] == "http://127.0.0.1:8081/v1"
+    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://192.168.1.10:18081/v1")
+    assert read_strata_env()["base_url"] == "http://192.168.1.10:18081/v1"
 
     monkeypatch.setenv("TELA_STRATA_TIMEOUT", "nope")
     with pytest.raises(ProviderError):
@@ -306,8 +306,8 @@ def test_read_strata_env_defaults_to_loopback_8080(monkeypatch):
     cfg = read_strata_env()
     assert cfg["base_url"] == "http://127.0.0.1:8080/v1"
 
-    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8080/v1")
-    assert read_strata_env()["base_url"] == "http://127.0.0.1:8080/v1"
+    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://192.168.1.10:8080/v1")
+    assert read_strata_env()["base_url"] == "http://192.168.1.10:8080/v1"
 
 
 def test_auto_register_strata_default_loopback_discovers_models(env, monkeypatch):
@@ -345,11 +345,11 @@ def test_auto_register_strata_default_loopback_discovers_models(env, monkeypatch
 def test_auto_register_strata_explicit_lan_marks_local_and_warns_plaintext(
     env, monkeypatch
 ):
-    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8080/v1")
+    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://192.168.1.10:8080/v1")
     monkeypatch.setenv("TELA_STRATA_API_KEY", "lan-key")
 
     def handle(req):
-        assert req.url.host == "127.0.0.1" and req.url.port == 8080
+        assert req.url.host == "192.168.1.10" and req.url.port == 8080
         return httpx.Response(200, json={"data": [{"id": MODEL}]})
 
     status = env.runtime.providers.auto_register(
@@ -371,7 +371,7 @@ def test_probe_strata_models_errors_do_not_leak_secret(tmp_path, monkeypatch):
         transport = httpx.MockTransport(handler)
         with pytest.raises(ProviderError) as exc:
             probe_strata_models(
-                "http://127.0.0.1:8083/v1", ref, transport=transport, timeout=1.0
+                "http://127.0.0.1:18080/v1", ref, transport=transport, timeout=1.0
             )
         assert expected in str(exc.value)
         assert "probe-secret-value" not in str(exc.value)
@@ -393,7 +393,7 @@ def test_probe_strata_models_errors_do_not_leak_secret(tmp_path, monkeypatch):
         return httpx.Response(200, json=STRATA_MODELS_PAYLOAD)
 
     found = probe_strata_models(
-        "http://127.0.0.1:8081/v1",
+        "http://127.0.0.1:18081/v1",
         ref,
         transport=httpx.MockTransport(ok),
         timeout=1.0,
@@ -408,7 +408,7 @@ def test_probe_strata_models_errors_do_not_leak_secret(tmp_path, monkeypatch):
 def test_auto_register_strata_state_file_vision_and_visibility(env, monkeypatch):
     state_file = env.tmp_path / "state.json"
     _write_json(state_file, {"serving": {"apiKey": "sk-strata-state-secret"}})
-    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8081/v1")
+    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:18081/v1")
     monkeypatch.setenv("TELA_STRATA_STATE_FILE", str(state_file))
     monkeypatch.setenv("TELA_STRATA_MODELS", MODEL)
     calls = []
@@ -456,7 +456,7 @@ def test_auto_register_strata_instance_dir_derives_port_and_rotates_key(env, mon
     instances = env.tmp_path / "native-instances"
     instances.mkdir()
     instance = instances / "inst.json"
-    _write_json(instance, {"port": 8083, "api_key": "instance-secret-1"})
+    _write_json(instance, {"port": 18080, "api_key": "instance-secret-1"})
     monkeypatch.setenv("TELA_STRATA_INSTANCE_DIR", str(instances))
     seen = []
 
@@ -492,7 +492,7 @@ def test_auto_register_strata_instance_dir_derives_port_and_rotates_key(env, mon
     assert entry["vision_models"] == []
     assert entry["api_key_source"] == "dir:TELA_STRATA_INSTANCE_DIR"
     assert "instance-secret-1" not in json.dumps(status)
-    assert ("127.0.0.1", 8083, "/v1/models", "Bearer instance-secret-1") in seen
+    assert ("127.0.0.1", 18080, "/v1/models", "Bearer instance-secret-1") in seen
 
     provider = env.runtime.providers.provider("strata")
     assert provider.local is True
@@ -513,7 +513,7 @@ def test_auto_register_strata_instance_dir_derives_port_and_rotates_key(env, mon
     provider.transport = httpx.MockTransport(chat_handle)
     result = provider.chat(MSG, MODEL)
     assert result.text == "ok" and calls == ["Bearer instance-secret-1"]
-    _write_json(instance, {"port": 8083, "api_key": "instance-secret-2"})
+    _write_json(instance, {"port": 18080, "api_key": "instance-secret-2"})
     result = provider.chat(MSG, MODEL)
     assert result.text == "ok" and calls == [
         "Bearer instance-secret-1",
@@ -538,7 +538,7 @@ def test_auto_register_strata_instance_dir_derives_port_and_rotates_key(env, mon
     ],
 )
 def test_auto_register_strata_failures_are_graceful(env, monkeypatch, handler, expected):
-    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8083/v1")
+    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:18080/v1")
     monkeypatch.setenv("TELA_STRATA_API_KEY", "failure-secret-value")
     monkeypatch.setenv("TELA_STRATA_MODELS", "missing-model")
     status = env.runtime.providers.auto_register(
@@ -557,7 +557,7 @@ def test_auto_register_strata_failures_are_graceful(env, monkeypatch, handler, e
 
 
 def test_auto_register_strata_missing_key_and_public_host(env, monkeypatch):
-    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8083/v1")
+    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:18080/v1")
     monkeypatch.setenv("TELA_STRATA_MODELS", MODEL)
     monkeypatch.setenv("TELA_STRATA_API_KEY_ENV", "TELA_TEST_MISSING_STRATA_KEY")
 
@@ -598,7 +598,7 @@ def test_translation_adapter_strata_mode_lan_is_local(tmp_path, monkeypatch):
     monkeypatch.setenv("TELA_TRANSLATION_MODEL", MODEL)
     monkeypatch.setenv("TELA_TRANSLATION_LOCAL_ONLY", "1")
     monkeypatch.setenv("TELA_TRANSLATION_PROVIDER", "dashscope")
-    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8081/v1")
+    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://192.168.1.10:18081/v1")
     monkeypatch.setenv("TELA_STRATA_STATE_FILE", str(state_file))
     seen = {}
 
@@ -771,7 +771,7 @@ def test_translation_adapter_strata_discovers_model_with_only_key(tmp_path, monk
 def test_vlm_runner_constructs_local_strata_provider(tmp_path, monkeypatch):
     state_file = tmp_path / "state.json"
     _write_json(state_file, {"serving": {"apiKey": "vlm-secret"}})
-    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:8081/v1")
+    monkeypatch.setenv("TELA_STRATA_BASE_URL", "http://127.0.0.1:18081/v1")
     monkeypatch.setenv("TELA_STRATA_STATE_FILE", str(state_file))
     monkeypatch.setattr(
         vlm_runner_mod,

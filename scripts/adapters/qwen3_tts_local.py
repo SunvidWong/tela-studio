@@ -7,7 +7,7 @@ that ships with the ComfyUI ``tts_audio_suite`` v5.8.3 custom node
 (``engines/qwen3_tts/impl``) under the legacy Transformers 4 runtime that the
 suite already manages (``runtimes/shared_legacy_t4``).
 
-Why not the ComfyUI node itself?  On gpu-host the suite's isolated runtime
+Why not the ComfyUI node itself?  On some installations the suite's isolated runtime
 worker crashes with ``ModuleNotFoundError: No module named 'utils.runtimes';
 'utils' is not a package`` because ComfyUI puts every custom-node directory on
 ``PYTHONPATH`` and a sibling node ships a top-level ``utils.py`` that shadows
@@ -16,7 +16,7 @@ bundled model code directly is the reliable path for Tela ``TTS`` /
 ``VOICE_DESIGN`` command adapters.  To check whether a newer ``tts_audio_suite``
 has fixed it, start ComfyUI and request ``/object_info/Qwen3TTSEngineNode`` and
 run a ``UnifiedVoiceDesignerNode`` prompt with ``local:Qwen3-TTS-12Hz-1.7B-VoiceDesign``
-(see docs/AUDIO_REAL_RUN.md §4.1); if the isolated worker starts, the ComfyUI
+(see scripts/adapters/README.md); if the isolated worker starts, the ComfyUI
 path in ``comfyui_audio.py --capability tts`` can be used again.
 
 Command-adapter contract (see ``backend/app/audio_api/command_adapters.py``):
@@ -89,17 +89,16 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-DEFAULT_MODEL_DIR = (
-    r"<comfyui-root>\ComfyUI-Shared\models\TTS\qwen3_tts"
-    r"\Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+_COMFY_ROOT = Path(os.getenv("TELA_COMFYUI_ROOT", str(Path.home() / "ComfyUI")))
+_HF_HOME = Path(os.getenv("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
+DEFAULT_MODEL_DIR = os.getenv("TELA_QWEN_TTS_MODEL_DIR") or str(
+    _COMFY_ROOT / "models" / "TTS" / "qwen3_tts" / "Qwen3-TTS-12Hz-1.7B-VoiceDesign"
 )
-DEFAULT_BASE_MODEL_DIR = (
-    r"D:\T8\hf\hub\models--Qwen--Qwen3-TTS-12Hz-1.7B-Base\snapshots"
-    r"\fd4b254389122332181a7c3db7f27e918eec64e3"
+DEFAULT_BASE_MODEL_DIR = os.getenv("TELA_QWEN_TTS_BASE_MODEL_DIR") or str(
+    _HF_HOME / "hub" / "models--Qwen--Qwen3-TTS-12Hz-1.7B-Base" / "snapshots"
 )
-DEFAULT_IMPL_DIR = (
-    r"<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\custom_nodes"
-    r"\tts_audio_suite\engines\qwen3_tts\impl"
+DEFAULT_IMPL_DIR = os.getenv("TELA_QWEN_TTS_IMPL_DIR") or str(
+    _COMFY_ROOT / "custom_nodes" / "tts_audio_suite" / "engines" / "qwen3_tts" / "impl"
 )
 DEFAULT_SEED = 12345
 DEFAULT_VOICE_INSTRUCTION = (

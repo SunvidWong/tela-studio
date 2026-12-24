@@ -4,8 +4,7 @@
 
 .DESCRIPTION
     預設掃描：
-        C:\Users\user
-        C:\Users\user
+        %USERPROFILE%
         C:\Windows\Temp
     （可用 -Paths 覆寫或增加。）
 
@@ -32,10 +31,10 @@
     小時數，預設 24。
 
 .PARAMETER Paths
-    要掃描的根路徑清單，預設 C:\Users\user、C:\Users\user、C:\Windows\Temp。
+    要掃描的根路徑清單，預設 %USERPROFILE%、C:\Windows\Temp。
 
 .PARAMETER Root
-    P: 專案根目錄（baseline 檔位置），預設 <tela-root>。
+    <tela-root> 專案根目錄（baseline 檔位置），預設 <tela-root>。
 
 .PARAMETER Baseline
     首次執行用：掃描最近 -Hours 小時，並把目前時間寫入 baseline 檔。
@@ -52,13 +51,13 @@
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\zero-c-scan.ps1 -Baseline
     powershell -NoProfile -ExecutionPolicy Bypass -File .\zero-c-scan.ps1
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\zero-c-scan.ps1 -Hours 12 -Paths 'C:\Users\user','C:\Windows\Temp'
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\zero-c-scan.ps1 -Hours 12 -Paths '%USERPROFILE%','C:\Windows\Temp'
 #>
 [CmdletBinding()]
 param(
     [int]$Hours = 24,
-    [string[]]$Paths = @('C:\Users\user', 'C:\Users\user', 'C:\Windows\Temp'),
-    [string]$Root = '<tela-root>',
+    [string[]]$Paths = @($env:USERPROFILE, 'C:\Windows\Temp'),
+    [string]$Root = $(if ($env:TELA_WORKBENCH_ROOT) { $env:TELA_WORKBENCH_ROOT } else { Join-Path $env:LOCALAPPDATA 'TelaStudio' }),
     [switch]$Baseline,
     [switch]$NoBaselineUpdate,
     [string[]]$ExcludePattern = @(),

@@ -1,6 +1,6 @@
 # `scripts/resolve/resolve_bridge.py`
 
-把 Tela Studio 的 FCPXML／EDL 精修包匯入本機 DaVinci Resolve，並輸出 JSON 回執。完整說明與 gpu-host 真機演練見 [`../../docs/RESOLVE_BRIDGE_AND_WEBHOOK.md`](../../docs/RESOLVE_BRIDGE_AND_WEBHOOK.md)。
+把 Tela Studio 的 FCPXML／EDL 精修包匯入本機 DaVinci Resolve，並輸出 JSON 回執。完整說明與真機演練見 [`../../docs/RESOLVE_BRIDGE_AND_WEBHOOK.md`](../../docs/RESOLVE_BRIDGE_AND_WEBHOOK.md)。
 
 ## 需求
 

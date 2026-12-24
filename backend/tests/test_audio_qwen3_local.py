@@ -96,7 +96,7 @@ def test_resolve_prompt_tts_defaults_and_env_override(monkeypatch):
     assert prompt["language"] == "Auto"
     assert prompt["seed"] == 12345
     assert prompt["model_dir"].endswith("Qwen3-TTS-12Hz-1.7B-VoiceDesign")
-    assert prompt["impl_dir"].endswith("qwen3_tts\\impl")
+    assert prompt["impl_dir"].replace("\\", "/").endswith("qwen3_tts/impl")
     assert prompt["device"] == "cuda:0" and prompt["dtype"] == "bfloat16"
     assert prompt["max_new_tokens"] == 2048
     assert "front-centered" in prompt["instruction"]

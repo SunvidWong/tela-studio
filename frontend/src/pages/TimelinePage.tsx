@@ -160,7 +160,7 @@ function MockTimelinePage({ onNavigate }: PageProps) {
             <button type="button" className="btn" onClick={() => pushNotice('交付出包：EP07_full_subs.mp4、無字幕版、SRT／ASS、每段原始素材、單集審計報告（mock）')}>
               匯出成片
             </button>
-            <button type="button" className="btn" onClick={() => pushNotice('Resolve 精修包：FCPXML／EDL 匯出＋讀回驗證、relink 清單與 checksum → 推送 127.0.0.1（mock）')}>
+            <button type="button" className="btn" onClick={() => pushNotice('Resolve 精修包：FCPXML／EDL 匯出＋讀回驗證、relink 清單與 checksum → 推送本機 Resolve（mock）')}>
               匯出 Resolve 精修包
             </button>
           </>

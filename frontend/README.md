@@ -1,6 +1,6 @@
 # Tela Studio 前端工作台（W4：Library／Assets／Voices／Skills／Operations live wiring；tela-ui2：Webhook／每日報表／GPU 租約／A/B 盲審／角色相似度／artifact・render 刪除；tela-ui3：系統狀態／GPU 歷史／C: 掃描歷史／OpenAPI 摘要面板＋PWA 離線審核）
 
-Tela Studio 本地影片生產工作台的 React + Vite + TypeScript 前端，對齊 `docs/tela-h3-development-plan.md` v4.7（第七、九、十一、二十二節）與 integration branch `SunvidWong/w2-integration` 實際 `/api/v1` 後端路由。
+Tela Studio 本地影片生產工作台的 React + Vite + TypeScript 前端，對齊 `README.md` v4.7（第七、九、十一、二十二節）與 integration branch `main` 實際 `/api/v1` 後端路由。
 
 - **15 頁導航完整保留**（總覽、系列、劇本與分鏡、集數詳情、提示詞工坊、生成任務、審核中心、剪輯時間線、音樂與音效、配音與聲音、資產庫、模型與路由、Agent 與 API、訓練 Skill 工坊、設定），深淺主題與 responsive 樣式沿用原有 CSS 設計系統。
 - **預設 mock 模式**：`VITE_API_MODE=mock`（預設）時所有頁面仍用 `src/lib/mock.ts`，**不發任何網路請求**。
@@ -79,7 +79,7 @@ VITE_TELA_TOKEN=replace-...     # 佔位 placeholder；正式請由設定頁／A
 - **後端 port**：`backend/app/core/config.py` 的 `Settings.port` 預設是 **8000**（可用 `TELA_PORT` 覆寫；計劃書舊值 7860 與實際 config 不同）。`vite.config.ts` 以 `loadEnv` 讀 env，proxy target 優先序：`VITE_BACKEND_TARGET`（完整 URL）→ `TELA_BACKEND_URL` → `TELA_PORT`（port）→ `http://127.0.0.1:8000`。vite dev server 把 `/api` proxy 到該 target（`changeOrigin: true`），dev 同源不需要 CORS。
 - **production 同源服務**：後端 `GET`/`HEAD` `/` 直接提供 `frontend/dist`（`/index.html`、hashed `/assets/*`、`/icons/*`、`/sw.js`、`/manifest.webmanifest`；固定 MIME 表避免 Windows 登錄檔影響 `.js`；`TELA_FRONTEND_DIST` 可覆寫，預設找 `<data_root>/app/frontend/dist` 或 repo 根 `frontend/dist`）。部署時 `deploy-app.ps1 -BuildFrontend` 先在 staging 建置 dist 成功才替換 app；未建置時回 503 `frontend_not_built`（含 `npm run build` hint、不回絕對路徑），`/api/*` 不受影響。
 - **CORS 提示**：後端 `main.py` 已載入 `CORSMiddleware`，allowlist 由 `TELA_CORS_ORIGINS` 解析（逗號分隔完整 origin；未設定時預設 `http://localhost:5173` 與 `http://127.0.0.1:5173`；`*`／`null`／格式錯誤會被拒絕並 fallback 預設）。`allow_headers` 只有 `Authorization`、`Content-Type`、`Idempotency-Key`，`expose_headers` 只有 `X-Request-ID`。
-  - 若把 `VITE_API_BASE_URL` 設成跨來源（例如前端 5173 直接打 `http://127.0.0.1:8000/api/v1`），請把前端 origin 加進 `TELA_CORS_ORIGINS`（例如區網 IP 的 `http://127.0.0.1:5173`），否則瀏覽器會封鎖請求與 SSE（含 `text/event-stream`）。**建議走同源 Vite proxy `/api/v1`**，dev 完全免 CORS。
+  - 若把 `VITE_API_BASE_URL` 設成跨來源（例如前端 5173 直接打 `http://127.0.0.1:8000/api/v1`），請把前端 origin 加進 `TELA_CORS_ORIGINS`（例如區網 IP 的 `http://<host>:5173`），否則瀏覽器會封鎖請求與 SSE（含 `text/event-stream`）。**建議走同源 Vite proxy `/api/v1`**，dev 完全免 CORS。
   - 跨來源時 **`X-Total-Count`／`X-Limit`／`X-Offset`／`X-Next-Offset` 不在 expose_headers**，`GET /assets` 的分頁 header 在瀏覽器跨來源讀不到（同源 proxy 不受影響）；UI 會顯示「總數未知／headers 未 expose」並以頁面筆數推算下一頁。此為後端限制，已記錄在回報（未改 backend）。
   - **admin token 只允許本機**：core auth 檢查 `request.client.host` 必須是 `127.0.0.1` 或 `::1`；經 Vite proxy（本機）時後端看到 `127.0.0.1`，直接從其他主機連後端會 403。
 

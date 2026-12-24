@@ -385,12 +385,12 @@ function MockOverviewPage({ onNavigate }: PageProps) {
               <Badge tone="ok" dot>{C_GUARD.jobObject}</Badge>
             </div>
             <div className="cell-sub">
-              子行程統一注入 TMP／TEMP、HF_HOME、TORCH_HOME、CUDA_CACHE_PATH、TRITON_CACHE_DIR、PYTHONPYCACHEPREFIX、PIP_CACHE_DIR、npm_config_cache、OLLAMA_MODELS、H3_MODELS、H3_CACHE、TELA_OUTPUT_DIR → 全部指向 <tela-root>。
+              子行程統一注入 TMP／TEMP、HF_HOME、TORCH_HOME、CUDA_CACHE_PATH、TRITON_CACHE_DIR、PYTHONPYCACHEPREFIX、PIP_CACHE_DIR、npm_config_cache、OLLAMA_MODELS、H3_MODELS、H3_CACHE、TELA_OUTPUT_DIR → 全部指向 D:\TelaStudio。
             </div>
           </div>
           <div className="guard-card">
             <div className="guard-title">
-              <Badge tone="info" dot>MVP 僅綁 127.0.0.1 ＋ Agent A 同機</Badge>
+              <Badge tone="info" dot>MVP 僅綁 127.0.0.1 ＋ 本機 agent</Badge>
             </div>
             <div className="cell-sub">
               區網開放與 TLS 列上線版；所有寫入帶 Idempotency-Key／expected_version，狀態與事件同一交易。

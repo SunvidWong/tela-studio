@@ -365,7 +365,7 @@ function audioAsset(id: string, type: string, over: Json = {}): Json {
     id,
     type,
     version: 1,
-    path: `<tela-root>/library/${type}/${id}.wav`,
+    path: `D:/TelaStudio/library/${type}/${id}.wav`,
     sha256: 'a'.repeat(64),
     license_status: 'unverified',
     status: 'ready',
@@ -433,7 +433,7 @@ function voiceProfile(id: string, over: Json = {}): Json {
     description: '明亮、慢速、清楚咬字的兒童英語教學旁白',
     style: 'warm, clear, slow',
     tags: ['ollie', 'narration'],
-    ref_audio_path: '<tela-root>/library/voices/ollie_ref.wav',
+    ref_audio_path: 'D:/TelaStudio/library/voices/ollie_ref.wav',
     provider: 'fake-qwen3-tts',
     model: 'qwen3-tts-fake',
     model_snapshot: null,
@@ -563,7 +563,7 @@ function datasetItem(datasetId: string, over: Json = {}): Json {
     source_type: 'render',
     source_id: 'r_ep07_01',
     source_review_id: 'rv_pending_1',
-    path: '<tela-root>/projects/ollie/episodes/EP07/ff/ff01_v1.png',
+    path: 'D:/TelaStudio/projects/ollie/episodes/EP07/ff/ff01_v1.png',
     sha256: 'b'.repeat(64),
     split: 'train',
     negative: false,
@@ -607,13 +607,13 @@ function trainingJob(id: string, over: Json = {}): Json {
     metrics: { final_loss: 0.0412, simulated: true },
     result: { status: 'succeeded', simulated: true },
     model_sha256: 'e'.repeat(64),
-    artifact: { path: '<tela-root>/models/loras/e2e.safetensors', placeholder: true },
+    artifact: { path: 'D:/TelaStudio/models/loras/e2e.safetensors', placeholder: true },
     error: null,
     error_code: null,
     gpu: { mode: 'exclusive', vram_mb: 80000, lease_id: null, lease_token: null, leased: false },
     approval_id: null,
     approval_status: 'not_required',
-    latest_checkpoint: `<tela-root>/training/runs/${id}/step-0020`,
+    latest_checkpoint: `D:/TelaStudio/training/runs/${id}/step-0020`,
     checkpoint_count: 1,
     retry_count: 0,
     created_by: 'fixture',
@@ -632,7 +632,7 @@ function trainingCheckpoint(jobId: string, over: Json = {}): Json {
     job_id: jobId,
     step: 20,
     epoch: 1,
-    path: `<tela-root>/training/runs/${jobId}/step-0020`,
+    path: `D:/TelaStudio/training/runs/${jobId}/step-0020`,
     sha256: 'f'.repeat(64),
     metrics: { loss: 0.0412 },
     size_bytes: 4096,
@@ -749,7 +749,7 @@ function trainingSkill(id: string, over: Json = {}): Json {
 }
 
 function trainingBake(skillId: string, quant = 'int4', over: Json = {}): Json {
-  const path = `<tela-root>/models/loras/baked/${skillId}/${quant}.safetensors`;
+  const path = `D:/TelaStudio/models/loras/baked/${skillId}/${quant}.safetensors`;
   return {
     id: 'bake_e2e_1',
     skill_id: skillId,
@@ -1648,7 +1648,7 @@ export class MockTelaApi {
 
   apiKeys: Json[] = [
     {
-      id: 'key_agent-a',
+      id: 'key_agent_a',
       name: 'Agent A Key',
       agent: 'agent-a',
       agent_name: 'agent-a',
@@ -1690,9 +1690,9 @@ export class MockTelaApi {
       cursor: 1,
       series_id: null,
       type: 'api_key.created',
-      target: 'key_agent-a',
+      target: 'key_agent_a',
       actor: 'admin',
-      payload: { api_key_id: 'key_agent-a', agent: 'agent-a' },
+      payload: { api_key_id: 'key_agent_a', agent: 'agent-a' },
       created_at: '2026-12-19T08:00:00Z',
     },
     {
@@ -1909,7 +1909,7 @@ export class MockTelaApi {
   };
 
   disk: Json = {
-    path: '<tela-root>',
+    path: 'D:/TelaStudio',
     drive: 'D:\\',
     total_bytes: 2_000_000_000_000,
     used_bytes: 1_480_000_000_000,
@@ -3116,18 +3116,18 @@ export class MockTelaApi {
             placements: [],
             clips: [],
             output: {
-              path: `<tela-root>/projects/ollie/episodes/${epId}/out/assemble/assembled.mp4`,
-              video_cut_path: `<tela-root>/projects/ollie/episodes/${epId}/out/assemble/video_cut.mp4`,
+              path: `D:/TelaStudio/projects/ollie/episodes/${epId}/out/assemble/assembled.mp4`,
+              video_cut_path: `D:/TelaStudio/projects/ollie/episodes/${epId}/out/assemble/video_cut.mp4`,
               mix_path: null,
               stems_dir: null,
-              workspace: `<tela-root>/projects/ollie/episodes/${epId}/out/assemble`,
+              workspace: `D:/TelaStudio/projects/ollie/episodes/${epId}/out/assemble`,
               placeholder: !execute,
             },
             plan: { execute_requested: execute, warnings: [] },
             artifact: {
               artifact_id: 'art_asm_1',
               url: `/api/v1/episodes/${epId}/artifacts/art_asm_1/content`,
-              path: `<tela-root>/projects/ollie/episodes/${epId}/out/assemble/assembled.mp4`,
+              path: `D:/TelaStudio/projects/ollie/episodes/${epId}/out/assemble/assembled.mp4`,
               kind: 'assembled',
               version: 1,
               sha256: '4'.repeat(64),
@@ -3206,7 +3206,7 @@ export class MockTelaApi {
         }
         if (seg[2] === 'deliver' && method === 'POST') {
           const file = (name: string, placeholder = false) => ({
-            path: `<tela-root>/projects/ollie/episodes/${epId}/out/delivery/v1/${name}`,
+            path: `D:/TelaStudio/projects/ollie/episodes/${epId}/out/delivery/v1/${name}`,
             relative: name,
             sha256: '8'.repeat(64),
             size_bytes: 2048,
@@ -3259,7 +3259,7 @@ export class MockTelaApi {
             format,
             version: 1,
             cached: false,
-            path: `<tela-root>/projects/ollie/episodes/${epId}/out/resolve/${epId}_${format}.${format}`,
+            path: `D:/TelaStudio/projects/ollie/episodes/${epId}/out/resolve/${epId}_${format}.${format}`,
             url: `/api/v1/episodes/${epId}/artifacts/art_${format}/content`,
             sha256: '3'.repeat(64),
             size_bytes: 4096,
@@ -4279,7 +4279,7 @@ export class MockTelaApi {
             Object.assign(dataset, {
               status: 'frozen',
               manifest_hash: manifest.manifest_hash,
-              manifest_path: `<tela-root>/training/datasets/${dataset.id}/manifest.json`,
+              manifest_path: `D:/TelaStudio/training/datasets/${dataset.id}/manifest.json`,
               manifest,
               frozen_at: T2,
               version: dataset.version + 1,
@@ -6227,7 +6227,7 @@ export class MockTelaApi {
       },
       disk: {
         available: true,
-        path: '<tela-root>',
+        path: 'TelaStudio',
         free_bytes: 520_000_000_000,
         total_bytes: 2_000_000_000_000,
         percent_used: 74,

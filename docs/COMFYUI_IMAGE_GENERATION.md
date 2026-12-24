@@ -33,7 +33,7 @@ CheckpointLoaderSimple（Krea2 FP8）
   負向 `CLIPTextEncode`。
 - 預設值來自 `config/image-presets/krea2-white-marble-t2i.json`：
   checkpoint `Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors`（原 UI 節點是 BF16，主機實際是 FP8）、
-  LoRA 預設 `krea2\breast_size_v2_krea2_loraholic.safetensors`（gpu-host 已安裝，Windows 分隔符；weight 1.0，可選／可關；
+  LoRA 預設 `krea2\breast_size_v2_krea2_loraholic.safetensors`（Windows 主機 已安裝，Windows 分隔符；weight 1.0，可選／可關；
   原工作流的 `KREA2-胸部滑块.safetensors` 主機未安裝，若補上可改選）、1088×1920、steps 8、
   cfg 1.0、sampler `euler`、scheduler `simple`、SeedVR2 關（目標 2160）、後期關。
   seed 統一範圍 **0..2^32-1**（SeedVR2VideoUpscaler 的 seed 輸入上限；`build_workflow` 另有防禦性 fold `seed % 2**32`）。
@@ -57,15 +57,15 @@ CheckpointLoaderSimple（Krea2 FP8）
 
 > 遠端 URL 未開 `TELA_COMFYUI_ALLOW_REMOTE=1` 會回 503（`comfyui_egress_blocked`，details 標明 host）。
 
-## 3. 啟動 ComfyUI（gpu-host）
+## 3. 啟動 ComfyUI（Windows 主機）
 
-主機安裝在 `<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\`，Python 是
-`<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe`（Python 3.13）。
-它的 `extra_model_paths.yaml` 指向 `<comfyui-root>\ComfyUI-Shared\`：
+主機安裝在 `<comfyui-root>\`，Python 是
+`<comfyui-root>\.venv\Scripts\python.exe`（Python 3.13）。
+它的 `extra_model_paths.yaml` 指向 `<comfyui-shared>\`：
 
-- checkpoints：`<comfyui-root>\ComfyUI-Shared\models\checkpoints\`（已有 `Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors`）
-- loras：`<comfyui-root>\ComfyUI-Shared\models\loras\`（含 `krea2/...` 子目錄）
-- SeedVR2 模型：`<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\models\SEEDVR2\`（`seedvr2_ema_3b_fp8_e4m3fn.safetensors`、`ema_vae_fp16.safetensors`）
+- checkpoints：`<comfyui-shared>\models\checkpoints\`（已有 `Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors`）
+- loras：`<comfyui-shared>\models\loras\`（含 `krea2/...` 子目錄）
+- SeedVR2 模型：`<comfyui-root>\models\SEEDVR2\`（`seedvr2_ema_3b_fp8_e4m3fn.safetensors`、`ema_vae_fp16.safetensors`）
 
 啟動前先確認 8188 沒有別的進程（另一個 worker 可能已起好，**不要起第二個實例**）：
 
@@ -73,11 +73,11 @@ CheckpointLoaderSimple（Krea2 FP8）
 Get-NetTCPConnection -LocalPort 8188 -ErrorAction SilentlyContinue
 ```
 
-在 gpu-host 上（先 dot-source `env.ps1`，令快取寫到 P:）：
+在 Windows 主機 上（先 dot-source `env.ps1`，令快取寫到資料根目錄）：
 
 ```powershell
 . '<tela-root>\scripts\windows\env.ps1' -Quiet
-Set-Location '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI'
+Set-Location '<comfyui-root>'
 & '.\.venv\Scripts\python.exe' main.py --listen 127.0.0.1 --port 8188
 ```
 
@@ -87,7 +87,7 @@ Set-Location '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI'
   `app/logger.py` `LogInterceptor` 會重新包裝 `sys.stdout`，stdout 被重定向到檔案時，
   `tqdm` 進度條 flush 會拋 `[Errno 22] Invalid argument`（KSampler 執行時失敗）。
   要嘛用可互動 console 前景跑，要嘛在背景 SSH session 前景跑（stdout 是 pipe 時正常）。
-- 不要佔用 8000（svchost）、Ollama 11434、Strata 8081–8082。GPU 同一時間只跑一個重任務；
+- 不要佔用 8000（svchost）、Ollama 11434、Strata <strata-port>–<strata-port>。GPU 同一時間只跑一個重任務；
   Krea2 FP8 + SeedVR2 需要約 24 GB 以上 VRAM，若 GPU 被另一個 worker 佔用（例如 `tela.exe`）先等它結束。
 - 停止：在跑 ComfyUI 的 console 按 Ctrl+C / 關閉 SSH session，或只殺自己的 `main.py` 進程樹
   （不要殺別人的 `tela.exe`／Strata）。
@@ -266,11 +266,11 @@ npx playwright test e2e/image.spec.ts
   取消進行中 job；`fixture-routes.json` 新增 6 條 `/images/*` route 並納入
   `test_frontend_e2e_fixture_contract.py` required families。
 
-### 6.2 gpu-host 真機驗證（2026-12-23）
+### 6.2 Windows 主機 真機驗證（2026-12-23）
 
-環境：gpu-host（127.0.0.1），ComfyUI 0.48.0（`<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\`，
+環境：Windows 主機（<host>），ComfyUI 0.48.0（`<comfyui-root>\`，
 Python 3.13.12、`.venv`），`127.0.0.1:8188`；Tela 後端以隔離埠 `18591`＋暫存 data root
-`<tela-root>\temp\comfyui-image\real-data` 啟動（未改部署 `<tela-root>\app`、未佔用 8000／11476／8081-8082）。
+`<tela-root>\temp\comfyui-image\real-data` 啟動（未改部署 `<tela-root>\app`、未佔用 8000／11476／<strata-port>-<strata-port>）。
 ComfyUI 由背景 SSH session 前景啟動（首次啟動約 4 分鐘；`/object_info` 約 10.08 MB、8–10 秒）。
 另發現並修正兩個真機問題：`/object_info` 的 SeedVR2 模型清單是 ComfyUI 新式 `["COMBO", {"options": [...]}]`
 格式（parser 已支援）；`Start-Process -RedirectStandardOutput` 啟動 ComfyUI 會因 `app/logger.py`
@@ -294,7 +294,7 @@ seedvr2_vae_models 1（`ema_vae_fp16.safetensors`）、nodes 全部 true
   輪詢（5s 間隔）→ `completed`，`duration_ms=35883.2`（約 35.9s）。
 - artifact：`img_156d10503269434684de9337a233cf98`，PNG **1088×1920、2,924,744 bytes**、
   sha256 `83ae9429…61e4d8`；`GET /api/v1/library/assets/{id}/content` 200；已下載到
-  `/home/user/.agent-a/bots/bot/evals/tela-comfyui-image-smoke-1088x1920.png`（job JSON
+  本地評估截圖（不隨 repo 發布；job JSON
   `tela-comfyui-image-smoke-job.json`）。
 - 技術檢查：PNG 可正常解碼（ffprobe rgb24），非空白（signalstats YAVG 76.24／YMIN 13／YMAX 234／SATAVG 14.80）。
 
@@ -308,7 +308,7 @@ seedvr2_vae_models 1（`ema_vae_fp16.safetensors`）、nodes 全部 true
   `completed`，`duration_ms=86235.4`（約 86.2s，含 SeedVR2 3B 放大＋LayerColor/LayerFilter 後期）。
 - artifact：`img_8ce252d02e304e369a76886710b1b7b9`，PNG **3870×2160、12,601,045 bytes**、
   sha256 `5c1ec9b6…f2c4ff7`（`upscale.effective_scale=1.57`；與生成 1 的 sha 不同，seed/尺寸/LoRA 權重皆生效）；
-  已下載到 `/home/user/.agent-a/bots/bot/evals/tela-comfyui-image-upscale-3870x2160.png`（job JSON
+  已下載到 本地評估截圖（不隨 repo 發布；job JSON
   `tela-comfyui-image-upscale-job.json`）。技術檢查：PNG 可解碼，非空白（YAVG 62.02／YMIN 17／YMAX 233／SATAVG 16.01）。
 - `GET /api/v1/images/history?limit=5` 回 3 筆（1 筆 early failed＋上述 2 筆 completed；job 帶
   `seed`、`images[].asset_id`、`duration_ms`、`upscale.effective_scale`、`postprocess.enabled`）。
@@ -332,7 +332,7 @@ seedvr2_vae_models 1（`ema_vae_fp16.safetensors`）、nodes 全部 true
   `completed`，`duration_ms=67412.6`（约 67.4s）；`upscale.effective_scale=1.125`。
 - artifact：`img_cf0f3d0fce1341fb884c1cce3a33faec`，PNG **2160×3810、10,652,057 bytes**，
   sha256 `1acea5b3e9933d139e00ea07eec98859f7c549b10fddcf3fc34b50414e6d3a00`；
-  本地副本 `/home/user/.agent-a/bots/bot/evals/tela-comfyui-image-fix-randomseed-upscale-2160x3810.png`
+  本地副本（不隨 repo 發布）
   （job JSON 同目录 `tela-comfyui-image-fix-randomseed-upscale-job.json`）。
 - 技术检查：PNG 可解码（sips/ffprobe），非空白（YAVG 67.55／YMIN 13／YMAX 237／SATAVG 13.93）；
   轮询期间 GPU0 峰值 `83,781 / 85,651 MiB`（包含 Strata／其他 worker tela serve／Krea2+SeedVR2）。
@@ -345,7 +345,7 @@ seedvr2_vae_models 1（`ema_vae_fp16.safetensors`）、nodes 全部 true
   `completed`，`duration_ms=15660.3`（约 15.7s）。
 - artifact：`img_0bb3325e0b2d436eaac9dd152fafeb55`，PNG **1088×1920、2,906,100 bytes**，
   sha256 `eef95d3483c034d85c0a9cd150147aa6ea6a3f9d960e2a3e0f99b9eb09076e20`；
-  本地副本 `/home/user/.agent-a/bots/bot/evals/tela-comfyui-image-fix-defaults-1088x1920.png`
+  本地副本（不隨 repo 發布）
   （job JSON `tela-comfyui-image-fix-defaults-job.json`）。
 - 技术检查：PNG 可解码，非空白（YAVG 66.58／YMIN 15／YMAX 239／SATAVG 14.44）；
   轮询期间 GPU0 峰值 `78,135 / 85,651 MiB`。
@@ -358,19 +358,19 @@ seedvr2_vae_models 1（`ema_vae_fp16.safetensors`）、nodes 全部 true
 | --- | --- |
 | `GET /images/comfyui/status` 回 `available=false`／`comfyui_unavailable` | ComfyUI 未起或不在 8188；先 `Get-NetTCPConnection -LocalPort 8188`，確認只起一個實例並等 `/system_stats` 有回應（首次啟動 3–4 分鐘） |
 | status 可用但 resources 全是空、warnings 有 `object_info failed` | `/object_info` 在大量 custom nodes 下很大（~10 MB、可能 >8s）；調高 `TELA_COMFYUI_STATUS_TIMEOUT`（預設 30s）並確認 ComfyUI 已完成啟動 |
-| `POST /images/generate` 回 502 `comfyui_workflow_error` 且 `node_errors` 指到 LoraLoaderModelOnly | LoRA 檔名不在 ComfyUI loras 目錄（預設已改為主機已裝的 `krea2\breast_size_v2_krea2_loraholic.safetensors`；若手動選到不存在的 LoRA，前端 `/object_info` 會自動改成不使用 LoRA；仍可用 status 清單改選，或把 LoRA 放到 `<comfyui-root>\ComfyUI-Shared\models\loras\` 後重啟 ComfyUI） |
-| KSampler 在 gpu-host 失敗 `[Errno 22] Invalid argument`（tqdm flush / `app/logger.py`） | ComfyUI 用 `Start-Process -RedirectStandardOutput` 把 stdout 重定向到檔案導致 `LogInterceptor` flush 失敗；改用 console／背景 SSH session 前景啟動（見 §3） |
+| `POST /images/generate` 回 502 `comfyui_workflow_error` 且 `node_errors` 指到 LoraLoaderModelOnly | LoRA 檔名不在 ComfyUI loras 目錄（預設已改為主機已裝的 `krea2\breast_size_v2_krea2_loraholic.safetensors`；若手動選到不存在的 LoRA，前端 `/object_info` 會自動改成不使用 LoRA；仍可用 status 清單改選，或把 LoRA 放到 `<comfyui-shared>\models\loras\` 後重啟 ComfyUI） |
+| KSampler 在 Windows 主機 失敗 `[Errno 22] Invalid argument`（tqdm flush / `app/logger.py`） | ComfyUI 用 `Start-Process -RedirectStandardOutput` 把 stdout 重定向到檔案導致 `LogInterceptor` flush 失敗；改用 console／背景 SSH session 前景啟動（見 §3） |
 | job 一直 `running`，最後 `failed` `comfyui_timeout` | 生成超過 `TELA_COMFYUI_POLL_TIMEOUT`（預設 1800s）或 ComfyUI 卡住；看 ComfyUI console／`GET /queue`，必要時調整逾時；Tela 會安全取消自己的 prompt（pending queue delete；只有自家 prompt 是 running[0] 才 interrupt）。若只是沒人輪詢，`GET /images/history` 會順帶推進最多 `TELA_IMAGE_HISTORY_RECONCILE_LIMIT`（預設 3）個未終態 job；也可呼叫 `POST /images/jobs/{id}/cancel` |
 | 504 `comfyui_timeout`（送出時） | `/prompt` 單次請求超過 `TELA_COMFYUI_TIMEOUT`（預設 20s）；ComfyUI 忙於載入模型時可調高 |
 | 503 `comfyui_egress_blocked` | `TELA_COMFYUI_BASE_URL` 非 loopback；本機請用 `http://127.0.0.1:8188`，或明確設 `TELA_COMFYUI_ALLOW_REMOTE=1` |
 | 前端沒有圖片 | 確認 `GET /images/jobs/{id}` 的 `images[].asset_id` 與 `/library/assets/{id}/content` 可讀（Bearer token 需 read scope）；`images: []` 檢查 job `error` |
 | 預設 preset 找不到 | `GET /images/presets` 看 id；自訂 preset 放 `TELA_IMAGE_PRESETS_DIR` 或 `<data_root>/config/image-presets`（repo 內建回退） |
-| GPU OOM | Krea2 FP8 + SeedVR2 需 ~24 GB+ VRAM；gpu-host GPU0 常駐 Strata（~38 GB）＋其他 worker `tela.exe`，先等重任務結束；SeedVR2 可調低 `upscale.resolution` 或關閉放大 |
+| GPU OOM | Krea2 FP8 + SeedVR2 需 ~24 GB+ VRAM；Windows 主機 GPU0 常駐 Strata（~38 GB）＋其他 worker `tela.exe`，先等重任務結束；SeedVR2 可調低 `upscale.resolution` 或關閉放大 |
 
 ## 8. 限制與未做
 
 - 真機頁面未部署到 `<tela-root>\app`（本次只驗後端 API + 真 ComfyUI，前端以本機 build／smoke／Playwright E2E 驗證）。
-- 原工作流 LoRA `KREA2-胸部滑块.safetensors` 在 gpu-host 的 loras 目錄不存在；PR #114 复核後預設 preset LoRA
+- 原工作流 LoRA `KREA2-胸部滑块.safetensors` 在 Windows 主機 的 loras 目錄不存在；PR #114 复核後預設 preset LoRA
   已改為主機已有的 `krea2\breast_size_v2_krea2_loraholic.safetensors`（前端在清單不含所選 LoRA 時自動改為不使用
   LoRA）；若日後把原 LoRA 放到 shared loras，可改選原名或改 preset `defaults.lora_name`。
 - UI 工作流的 `Note` 節點（提示詞說明）未帶入 API workflow（僅作說明）；`Image Comparer (rgthree)`、

@@ -25,7 +25,7 @@ Environment variables (all optional):
 
 ``TELA_COMFYUI_URL``                ComfyUI base URL (default ``http://127.0.0.1:8188``)
 ``TELA_COMFYUI_TIMEOUT``            wait budget in seconds for one prompt (default 1500)
-``TELA_FFMPEG``                     ffmpeg executable (fallback: PATH, P: tools dir)
+``TELA_FFMPEG``                     ffmpeg executable (fallback: PATH, workbench tools dir)
 ``TELA_COMFYUI_SEED``               fixed seed for music/SFX/TTS (default: music/SFX random)
 ``TELA_COMFYUI_MUSIC_UNET``         diffusion model (default ``H3\\minimax_music3_dit_fp16.safetensors``)
 ``TELA_COMFYUI_MUSIC_CLIP``         text encoder (default ``minimax_music3_text_encoder_pruned_int8_convrot.safetensors``)
@@ -966,12 +966,10 @@ def find_ffmpeg(explicit: str | None = None) -> str | None:
     candidates = [explicit, os.environ.get("TELA_FFMPEG")]
     candidates.append(shutil.which("ffmpeg"))
     candidates.append(shutil.which("ffmpeg.exe"))
-    candidates.extend(
-        [
-            r"<tela-root>\tools\ffmpeg\bin\ffmpeg.exe",
-            r"<tela-root>\tools\ffmpeg\ffmpeg.exe",
-        ]
-    )
+    tools_root = Path(
+        os.getenv("TELA_WORKBENCH_ROOT", str(Path.home() / "TelaStudio"))
+    ) / "tools" / "ffmpeg"
+    candidates.extend([str(tools_root / "bin" / "ffmpeg.exe"), str(tools_root / "ffmpeg.exe")])
     for candidate in candidates:
         if candidate and Path(candidate).is_file():
             return str(candidate)

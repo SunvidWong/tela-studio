@@ -1,12 +1,12 @@
 # 訓練品質級評估器（paired A/B VLM）＋ A/B 盲評工具
 
 - 執行日期：2026-12-22（主機本地 UTC+08）
-- 分支：`SunvidWong/tela-qeval`（base `main` @ `58af919`；PR #86／#88 之後）
-- 主機：`gpu-host`（`127.0.0.1`，Ollama 0.40.21 `127.0.0.1:11434`，`qwen3-vl:8b`）
+- 分支：`tela-qeval`（base `main` @ `58af919`；PR #86／#88 之後）
+- 主機：`Windows 主機`（`<host>`，Ollama 0.40.21 `127.0.0.1:11434`，`qwen3-vl:8b`）
 - 約束遵守：**未修改 `<tela-root>\app` 部署**；未重啟 Ollama、未改 Ollama 設定；VLM
-  只透過 SSH 本地埠轉發唯讀呼叫（`127.0.0.1:19434 → gpu-host:11434`，結束即關閉）；
-  未佔用 8765／17860，未開任何 uvicorn port；真實樣本以唯讀方式取自既有 gpu-host
-  `<comfyui-root>\ComfyUI-Shared\output\OllieDuck*\clip01_00001.mp4`。
+  只透過 SSH 本地埠轉發唯讀呼叫（`127.0.0.1:19434 → Windows 主機:11434`，結束即關閉）；
+  未佔用 8765／17860，未開任何 uvicorn port；真實樣本以唯讀方式取自既有 Windows 主機
+  `<comfyui-shared>\output\OllieDuck*\clip01_00001.mp4`。
 
 ## 0. 摘要
 
@@ -17,10 +17,10 @@
 | 盲化 | 每對樣本以 `sha256(seed:sample_id)` 決定哪張是 Image A；VLM 不知道哪邊是 LoRA candidate；輸出 winner 再映射回 base／candidate |
 | 後端契約／promote 門檻 | `CommandEvaluatorAdapter` **只認 quality 契約**：顯式 `score_grade=quality` 或 `method` 以 `quality_` 開頭必須帶全部 required `quality_*` 鍵＋`paired_comparison=true`（舊四鍵 → 502 `evaluator_invalid_output`，P0-2）；核對計數／win rate／delta 一致性、範圍、最少 `TELA_QUALITY_MIN_SAMPLES`（預設 4）對、image/manifest sha 與 provenance；default 門檻要求 `quality_provenance_bound>=1.0`（caller_supplied pairs 預設不可 promote，需 `TELA_QUALITY_ALLOW_CALLER_PAIRS=1`，P0-1）、`quality_order_consistency>=0.50`、`quality_score_delta>=0.0`；`paired`/`provenance`/`min samples` 不可用 override 調鬆（P1-3）；無 grade 舊輸出記 legacy、預設不可 promote；結構級仍 409 `evaluation_structural_only`、legacy 級 409 `evaluation_legacy_only` |
 | A/B 盲評工具 | `scripts/adapters/training_ab_blind_review.py`：manifest／兩個目錄 → 隨機 **secret salt** A/B `blind_review.html`（localStorage 投票、進度、只顯示 raw A/B 票數、匯出**無映射** `votes.json`）＋ organiser-only `review.json`（salt＋映射）；`--aggregate votes.json --review review.json` 才可匯總勝率，映射只信 `review.json`、衝突即拒（P1-1） |
-| 真跑（gpu-host Ollama `qwen3-vl:8b`） | 4 對既有 Ollie clip01 幀（base vs LoRA，t=1/4/7/10s，同 prompt+seed）；成功：`score_grade=quality`、`quality_mean_score=0.90`、`quality_min_dimension_score=0.80`、`quality_win_rate=0.25`（candidate 1 勝／base 3 勝）、VLM 6 calls（2 次重試）、**117.612s**、usage prompt 14,912／eval 13,963；`CommandEvaluatorAdapter` 真子行程再跑一次成功（`evaluation_grade=quality`、`sample_count=4`、`mean=0.89`、`min_dim=0.70`、`win_rate=0.5`、2 勝 2 負） |
+| 真跑（Windows 主機 Ollama `qwen3-vl:8b`） | 4 對既有 Ollie clip01 幀（base vs LoRA，t=1/4/7/10s，同 prompt+seed）；成功：`score_grade=quality`、`quality_mean_score=0.90`、`quality_min_dimension_score=0.80`、`quality_win_rate=0.25`（candidate 1 勝／base 3 勝）、VLM 6 calls（2 次重試）、**117.612s**、usage prompt 14,912／eval 13,963；`CommandEvaluatorAdapter` 真子行程再跑一次成功（`evaluation_grade=quality`、`sample_count=4`、`mean=0.89`、`min_dim=0.70`、`win_rate=0.5`、2 勝 2 負） |
 | 防刷分驗證 | 真跑 `quality_win_rate=0.25`／adapter 真跑 `0.5` 均低於預設 0.60 → 此 dry demo 不會通過 promote（正確：既有 clip 幀非新訓 LoRA，且未贏過 base）；單元測試覆蓋 paired 缺失／樣本不足／門檻未達／閾值可配 |
 | 測試／lint | 新增 3 測試檔（quality evaluator 8、quality gate 3、A/B blind review 4）；`ruff check . ../scripts/adapters` 全過；完整 `pytest -q` 見 §7 |
-| 文件 | 本檔、`TRAINING_REAL_RUN.md` §4 交叉連結、`IMPLEMENTATION_STATUS.md` #17、`API_AND_MCP.md` §4.8、`OPERATIONS-P-WORKBENCH.md` §3.3.4、`scripts/adapters/README.md` |
+| 文件 | 本檔、`docs/IMPLEMENTATION_STATUS.md` §4 交叉連結、`IMPLEMENTATION_STATUS.md` #17、`API_AND_MCP.md` §4.8、`scripts/windows/README.md` §3.3.4、`scripts/adapters/README.md` |
 
 ### 0.1 PR #89 复核修正（P0-1／P0-2／P1-1／P1-2／P1-3＋P2）
 
@@ -245,34 +245,34 @@ CLI：`training_eval_quality.py --request R --out-path M [--vlm-url U] [--model 
 [--salt S] [--title T] [--no-embed] [--review-out PATH]`；
 `--aggregate votes.json --review review.json [--summary-out S]`。
 
-## 3. 真跑（gpu-host，Ollama `qwen3-vl:8b`，唯讀）
+## 3. 真跑（Windows 主機，Ollama `qwen3-vl:8b`，唯讀）
 
 ### 3.1 樣本來源（既有 Ollie 影片抽幀，非新訓 LoRA）
 
-- Base：`<comfyui-root>\ComfyUI-Shared\output\OllieDuck\clip01_00001.mp4`
+- Base：`<comfyui-shared>\output\OllieDuck\clip01_00001.mp4`
   （8,289,834 B，sha256 `581fd2f5c19cf58600703237f14530fb1d82f64f360523915c86607fcb7e8c06`）。
-- LoRA：`<comfyui-root>\ComfyUI-Shared\output\OllieDuck_LoRA\clip01_00001.mp4`
+- LoRA：`<comfyui-shared>\output\OllieDuck_LoRA\clip01_00001.mp4`
   （8,682,828 B，sha256 `2414170e429ac0933dada4ce205a253adaa21663d3b5b3ce79fc8dc86ef4c635`）。
 - 兩段皆 12.25s／1376×768／24fps；在本機用 ffmpeg 9.0.1 於 t=1.0／4.0／7.0／10.0s 各抽 1 幀
   （PNG，1.0–1.4 MiB）作為 4 對 paired samples；`seed=20261222`；盲化結果 2/4 對 Image A 為
   candidate（`clip01_t02`、`clip01_t04`）。
 - 共用 prompt（節錄）：`3dsrx, Ollie the yellow duck character in a sunny outdoor beach scene,
   3D animated family film style, only one Ollie, keep face, eyes, proportions and teal scarf consistent.`
-- 影片唯讀下載到本機 `/tmp/tela-qeval-real/videos/`，抽幀到 `/tmp/tela-qeval-real/data/samples/`；
-  **沒有**在 gpu-host 產生 GPU 推論、沒有改部署 app、沒有重啟 Ollama。
+- 影片唯讀下載到本機 `/tmp/tela-eval/videos/`，抽幀到 `/tmp/tela-eval/data/samples/`；
+  **沒有**在 Windows 主機 產生 GPU 推論、沒有改部署 app、沒有重啟 Ollama。
 
 ### 3.2 直接 CLI 真跑結果
 
-> 註：本節數字是 PR #89 初版（`--single-order` 等價、caller_supplied pairs）在 gpu-host 的 dry-run 證據；PR #89 复核修正後預設改為**雙向 2× 呼叫**、新增 provenance/order/unique 指標與 `quality_score_delta`／`quality_order_consistency` 門檻。該 dry-run 若在新版 API 門檻下會因 `caller_supplied`（provenance_bound=0）與 `win_rate=0.25` 被擋（即使設 `TELA_QUALITY_ALLOW_CALLER_PAIRS=1` 仍輸 win_rate 門檻）；新版行為由 §4 的單元／API 測試覆蓋。
+> 註：本節數字是 PR #89 初版（`--single-order` 等價、caller_supplied pairs）在 Windows 主機 的 dry-run 證據；PR #89 复核修正後預設改為**雙向 2× 呼叫**、新增 provenance/order/unique 指標與 `quality_score_delta`／`quality_order_consistency` 門檻。該 dry-run 若在新版 API 門檻下會因 `caller_supplied`（provenance_bound=0）與 `win_rate=0.25` 被擋（即使設 `TELA_QUALITY_ALLOW_CALLER_PAIRS=1` 仍輸 win_rate 門檻）；新版行為由 §4 的單元／API 測試覆蓋。
 
-指令（SSH 埠轉發 `127.0.0.1:19434 → gpu-host:11434`，腳本用本機 Python 3.15）：
+指令（SSH 埠轉發 `127.0.0.1:19434 → Windows 主機:11434`，腳本用本機 Python 3.15）：
 
 ```bash
 TELA_QUALITY_VLM_URL=http://127.0.0.1:19434 \
 TELA_QUALITY_MIN_SAMPLES=4 TELA_QUALITY_VLM_TIMEOUT=150 TELA_QUALITY_VLM_RETRIES=1 \
 python3 scripts/adapters/training_eval_quality.py \
-  --request /tmp/tela-qeval-real/data/quality_request.json \
-  --out-path /tmp/tela-qeval-real/out/quality_metrics.json
+  --request /tmp/tela-eval/data/quality_request.json \
+  --out-path /tmp/tela-eval/out/quality_metrics.json
 ```
 
 - 結果：exit 0、`score_grade="quality"`、`quality_judgement=true`、`sample_count=4`、
@@ -299,9 +299,9 @@ python3 scripts/adapters/training_eval_quality.py \
   → 若走 API eval 會 `verdict=fail`／`thresholds_met=false`、promote 409
   `evaluation_below_threshold`。這是正確的防刷分表現：此 dry demo 用的是既有 clip 影片幀
   （不是本次新訓 LoRA 的輸出發片），candidate 在 4 幀中有 3 幀輸給 base，不應放行。
-- 證據（本機）：`/tmp/tela-qeval-real/out/quality_metrics.json`、
-  `/tmp/tela-qeval-real/out/quality_stdout.log`、`quality_stderr.log`（空）、
-  `/tmp/tela-qeval-real/data/quality_request.json`；已同步複本到
+- 證據（本機）：`/tmp/tela-eval/out/quality_metrics.json`、
+  `/tmp/tela-eval/out/quality_stdout.log`、`quality_stderr.log`（空）、
+  `/tmp/tela-eval/data/quality_request.json`；已同步複本到
   `<tela-root>\temp\qeval-quality-20261222\`（見 §3.5）。
 
 ### 3.3 經 `CommandEvaluatorAdapter` 真子行程再跑
@@ -321,8 +321,8 @@ python3 scripts/adapters/training_eval_quality.py \
   minimum_samples:4}`。
 - 同樣因 `win_rate=0.5 < 0.60` 不會通過預設 promote 門檻；`mean 0.89`／`min_dim 0.70`
   皆高於預設分數門檻，示範「分數高但 paired 對決沒贏 base 仍被擋」。
-- 證據：`/tmp/tela-qeval-real/out/adapter_result.json`；adapter 實際 run dir
-  `/tmp/tela-qeval-real/data/training/evals/runs/eval_2503f2018f2d4f719e59f6e10c9ec80a/`
+- 證據：`/tmp/tela-eval/out/adapter_result.json`；adapter 實際 run dir
+  本機暫存輸出目錄（驗證後清除）。
   （`request.json`、`metrics.json`、`stdout.log`、`stderr.log`）。
 
 ### 3.4 A/B 盲評頁（真實樣本）
@@ -331,8 +331,8 @@ python3 scripts/adapters/training_eval_quality.py \
 
 ```bash
 python3 scripts/adapters/training_ab_blind_review.py \
-  --manifest /tmp/tela-qeval-real/data/ab_manifest.json \
-  --out-dir /tmp/tela-qeval-real/out/blind_review \
+  --manifest /tmp/tela-eval/data/ab_manifest.json \
+  --out-dir /tmp/tela-eval/out/blind_review \
   --title "Ollie clip01 base vs LoRA blind review (dry demo)"
 ```
 
@@ -349,11 +349,11 @@ python3 scripts/adapters/training_ab_blind_review.py \
 
 ### 3.5 證據位置
 
-- 本機：`/tmp/tela-qeval-real/`（`videos/`、`data/samples/*.png`、
+- 本機：`/tmp/tela-eval/`（`videos/`、`data/samples/*.png`、
   `data/quality_request.json`、`data/ab_manifest.json`、
   `out/quality_metrics.json`、`out/quality_stdout.log`、`out/quality_stderr.log`、
   `out/adapter_result.json`、`out/blind_review/`）。
-- gpu-host 複本：`<tela-root>\temp\qeval-quality-20261222\`（上述 request／metrics／logs／
+- Windows 主機 複本：`<tela-root>\temp\qeval-quality-20261222\`（上述 request／metrics／logs／
   adapter_result／blind_review HTML＋images＋review.json；不影響部署 app）。
 
 ## 4. 測試
@@ -505,5 +505,5 @@ python3 scripts/adapters/training_ab_blind_review.py --aggregate votes.json \
 - `cd backend && python -m pytest -q` → **1751 passed, 5 skipped**（本機 macOS Python 3.15.2
   venv；rebase 到 `main` @ `58af919` 後基準 1723 passed / 5 skipped＋本 PR 新增 28 tests（PR #89 兩輪复核後）；
   CI 以 GitHub Actions 結果為準）。
-- PR：`SunvidWong/tela-studio` `SunvidWong/tela-qeval` → `main`（見 PR 描述；本檔 §0 摘要與
+- PR：`tela-studio` `tela-qeval` → `main`（見 PR 描述；本檔 §0 摘要與
   真跑證據如上）。

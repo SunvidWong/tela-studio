@@ -1,6 +1,6 @@
 """Lip-sync adapter protocol, deterministic fake and configurable command backend.
 
-The real gpu-host backend (Wav2Lip) is invoked through an argv-list command
+The real Wav2Lip backend is invoked through an argv-list command
 adapter (never ``shell=True``) that receives ``{video_path}``, ``{audio_path}``
 and writes the lip-synced video to ``{out_path}`` plus an optional JSON
 sidecar.  Outputs stay under ``data_root`` and are validated (container
@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import shlex
 import subprocess
@@ -53,6 +54,12 @@ LIPSYNC_DETECTORS = frozenset({"auto", "sfd", "yunet", "box"})
 _DEFAULT_MAX_BYTES = 500 * 1024 * 1024
 _PLACEHOLDER = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
 _SAFE_EXT = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
+_DEFAULT_WAV2LIP_DIR = os.getenv("TELA_WAV2LIP_DIR") or str(
+    Path(os.getenv("TELA_WORKBENCH_ROOT", str(Path.home() / "TelaStudio")))
+    / "models"
+    / "lipsync"
+    / "wav2lip"
+)
 
 
 @dataclass(frozen=True)
@@ -162,7 +169,7 @@ class LipSyncCommandConfig:
     workdir: str
     out_ext: str
     ffprobe: str | None = None
-    wav2lip_dir: str = r"D:\AI-Models\lipsync\wav2lip"
+    wav2lip_dir: str = _DEFAULT_WAV2LIP_DIR
     checkpoint: str = ""
     yunet_model: str = ""
     device: str = "auto"
@@ -204,9 +211,9 @@ def load_lipsync_command_config(
         out_ext=adapter_setting(settings, "TELA_LIPSYNC_OUT_EXT", ".mp4") or ".mp4",
         ffprobe=adapter_setting(settings, "TELA_FFPROBE"),
         wav2lip_dir=adapter_setting(
-            settings, "TELA_WAV2LIP_DIR", r"D:\AI-Models\lipsync\wav2lip"
+            settings, "TELA_WAV2LIP_DIR", _DEFAULT_WAV2LIP_DIR
         )
-        or r"D:\AI-Models\lipsync\wav2lip",
+        or _DEFAULT_WAV2LIP_DIR,
         checkpoint=adapter_setting(settings, "TELA_WAV2LIP_CHECKPOINT", "") or "",
         yunet_model=adapter_setting(settings, "TELA_YUNET_MODEL", "") or "",
         device=adapter_setting(settings, "TELA_LIPSYNC_DEVICE", "auto") or "auto",

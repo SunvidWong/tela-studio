@@ -7,7 +7,7 @@ One compact specification per tool drives everything:
 - the tool description advertised to MCP clients.
 
 Every path/method pair below was verified against the routers mounted by
-``backend/app/main.py`` on ``SunvidWong/w2-integration`` (pipeline, generation,
+``backend/app/main.py`` (pipeline, generation,
 reviews, delivery, audio_api, training, admin_api). Tools whose REST endpoint
 does not exist (for example ``POST /api-keys`` admin routes) are intentionally
 not defined here.

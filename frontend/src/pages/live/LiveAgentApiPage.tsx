@@ -732,7 +732,7 @@ export function LiveAgentApiPage({ onNavigate }: PageProps) {
                   className="input"
                   value={agentInput}
                   onChange={(event) => setAgentInput(event.target.value)}
-                  placeholder="例：agent-a / agent-b-worker"
+                  placeholder="例：agent-a / agent-b"
                   autoComplete="off"
                 />
               </label>

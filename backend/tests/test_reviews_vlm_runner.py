@@ -179,7 +179,7 @@ def test_ffmpeg_frame_extractor_success_sandbox_and_unavailable(tmp_path):
     assert outside.error_code == "path_outside_sandbox"
 
     # C: paths are refused (never write to C:).
-    c_result = extractor.extract("C:/home/user/clip.mp4")
+    c_result = extractor.extract("C:/Data/x/clip.mp4")
     assert c_result.status == "unavailable"
     assert c_result.error_code == "c_drive_forbidden"
 

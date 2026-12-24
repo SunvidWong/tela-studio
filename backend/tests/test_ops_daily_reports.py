@@ -406,7 +406,7 @@ def test_daily_report_cli_generates_and_persists(tmp_path, capsys, monkeypatch):
 
 def test_daily_report_push_payload_redacts_failures_and_paths(lib, monkeypatch):
     job_error = (
-        "boom at C:\\Users\\acct\\private\\run.exe api_key=supersecret123 "
+        "boom at C:\\Data\\acct\\private\\run.exe api_key=supersecret123 "
         "token=abcdef123456"
     )
     render_error = (
@@ -449,7 +449,7 @@ def test_daily_report_push_payload_redacts_failures_and_paths(lib, monkeypatch):
     report = payload["report"]
     text = received[0].content.decode("utf8")
     for secret in (
-        r"C:\Users\acct",
+        r"C:\Data\acct",
         "/tmp/private/render",
         "/home/acct/review.json",
         "supersecret123",

@@ -1,5 +1,5 @@
 # rotate-logs.smoke.ps1 - offline regression smoke for scripts/windows/rotate-logs.ps1
-# Runs in a throw-away temp root; never touches the real project root (D:\Tela project root).
+# Runs in a throw-away temp root; never touches the real project root (<tela-root>\Tela project root).
 # Compatible with Windows PowerShell 5.1 and PowerShell 7 (CI windows-scripts job).
 [CmdletBinding()]
 param()
@@ -11,7 +11,6 @@ $scriptDir = $PSScriptRoot
 if (-not $scriptDir) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
 $repoRoot = (Resolve-Path (Join-Path $scriptDir '..\..\..')).Path
 $rotateScript = Join-Path $repoRoot 'scripts\windows\rotate-logs.ps1'
-$applyScript = Join-Path $repoRoot 'scripts\windows\apply-owner-m0-decisions.ps1'
 
 $checks = New-Object System.Collections.Generic.List[object]
 function Add-Check {
@@ -22,10 +21,6 @@ function Add-Check {
 
 if (-not (Test-Path -LiteralPath $rotateScript -PathType Leaf)) {
     Write-Host ("rotate-logs.ps1 not found: " + $rotateScript)
-    exit 1
-}
-if (-not (Test-Path -LiteralPath $applyScript -PathType Leaf)) {
-    Write-Host ("apply-owner-m0-decisions.ps1 not found: " + $applyScript)
     exit 1
 }
 
@@ -191,17 +186,6 @@ try {
     $tokens = $null; $errors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile($rotateScript, [ref]$tokens, [ref]$errors)
     Add-Check 'rotate_ps_parse_ok' (-not ($errors -and $errors.Count -gt 0)) ("errors=" + @($errors).Count)
-    $tokens2 = $null; $errors2 = $null
-    [void][System.Management.Automation.Language.Parser]::ParseFile($applyScript, [ref]$tokens2, [ref]$errors2)
-    Add-Check 'apply_owner_ps_parse_ok' (-not ($errors2 -and $errors2.Count -gt 0)) ("errors=" + @($errors2).Count)
-    $tpl = [System.IO.File]::ReadAllText($applyScript)
-    Add-Check 'template_calls_include_deploy' ($tpl.Contains('rotate-logs.ps1" -Root "%ROOT%" -IncludeDeployLogs >"%ROTATE_OUT%" 2>&1')) ''
-    Add-Check 'template_appends_rotate_out_after' ($tpl.Contains('type "%ROTATE_OUT%" >>"%LAUNCH_LOG%"')) ''
-    Add-Check 'template_rem_mentions_deploy_recursive' ($tpl.Contains('logs\deploy-*\**\*.log')) ''
-    Add-Check 'template_rem_mentions_archive' ($tpl.Contains('logs\archive\deploy-logs')) ''
-    $idxRotate = $tpl.IndexOf('-IncludeDeployLogs >"%ROTATE_OUT%"')
-    $idxType = $tpl.IndexOf('type "%ROTATE_OUT%" >>"%LAUNCH_LOG%"')
-    Add-Check 'template_ordering' ($idxRotate -gt 0 -and $idxType -gt $idxRotate) ''
 } finally {
     foreach ($n in $envNames) { [System.Environment]::SetEnvironmentVariable($n, $savedEnv[$n], 'Process') }
     foreach ($d in @($smoke, $smokeB)) {

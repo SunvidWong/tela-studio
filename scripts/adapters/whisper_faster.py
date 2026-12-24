@@ -5,11 +5,12 @@
 list (never through a shell) and normalizes JSON / SRT from stdout or
 ``<audio>.json``.  This script is a thin wrapper around the already-installed
 ``faster-whisper`` package so the Tela delivery pipeline (subtitles re-align +
-dialogue check) can transcribe the final mix offline on gpu-host:
+dialogue check) can transcribe the final mix offline:
 
 * the model is loaded from a **local** CTranslate2 directory (no network);
   by default it resolves a HuggingFace cache repository under
-  ``TELA_WHISPER_HF_HUB`` (``D:\\T8\\hf\\hub`` on gpu-host already holds
+  ``TELA_WHISPER_HF_HUB`` (defaults to ``$HF_HOME/hub`` or
+  ``~/.cache/huggingface/hub``, which should hold
   ``Systran/faster-whisper-small.en`` and ``Systran/faster-whisper-medium``)
   or an explicit ``--model-dir`` / ``TELA_WHISPER_MODEL_DIR``;
 * prints one JSON document to stdout
@@ -21,7 +22,7 @@ dialogue check) can transcribe the final mix offline on gpu-host:
 Example command template (``WhisperCliProvider`` takes a **command string**,
 not a JSON argv array; quote Windows paths that contain spaces)::
 
-    TELA_WHISPER_CMD = '<comfyui-root>\\ComfyUI-Installs\\ComfyUI\\ComfyUI\\.venv\\Scripts\\python.exe "<tela-root>\\app\\scripts\\adapters\\whisper_faster.py" --model small.en --audio {audio}'
+    TELA_WHISPER_CMD = '<comfyui-root>\\.venv\\Scripts\\python.exe "<tela-root>\\app\\scripts\\adapters\\whisper_faster.py" --model small.en --audio {audio}'
 
 The provider appends ``--language <lang>`` automatically when the request
 specifies a language and the template has no ``--language`` flag.
@@ -30,7 +31,7 @@ Environment variables:
 
 ``TELA_WHISPER_MODEL_DIR``      explicit CTranslate2 model directory
 ``TELA_WHISPER_MODEL``          model name (``small.en`` / ``medium``) or path
-``TELA_WHISPER_HF_HUB``         HuggingFace cache hub root (default ``D:\\T8\\hf\\hub``)
+``TELA_WHISPER_HF_HUB``         HuggingFace cache hub root (default ``$HF_HOME/hub`` or ``~/.cache/huggingface/hub``)
 ``TELA_WHISPER_DEVICE``         ``cpu`` (default) / ``cuda`` / ``auto``
 ``TELA_WHISPER_COMPUTE_TYPE``   ``int8`` default on CPU, ``float16`` on CUDA
 ``TELA_WHISPER_BEAM_SIZE``      beam size (default 5)
@@ -50,7 +51,9 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_MODEL = "small.en"
-DEFAULT_HF_HUB = r"D:\T8\hf\hub"
+DEFAULT_HF_HUB = os.getenv("TELA_WHISPER_HF_HUB") or str(
+    Path(os.getenv("HF_HOME", str(Path.home() / ".cache" / "huggingface"))) / "hub"
+)
 DEFAULT_DEVICE = "cpu"
 DEFAULT_BEAM_SIZE = 5
 

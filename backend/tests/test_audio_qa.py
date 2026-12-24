@@ -54,7 +54,7 @@ class RaisingProbe:
 
 def _passing(**overrides) -> AudioMeasurements:
     values = {
-        "path": "<tela-root>\\audio\\mix.wav",
+        "path": "D:\\TelaStudio\\audio\\mix.wav",
         "duration_sec": 12.0,
         "integrated_lufs": -16.0,
         "true_peak_db": -1.5,
@@ -84,8 +84,8 @@ def _statuses(report) -> dict[str, str]:
 
 def test_q1a_all_pass():
     probe = FakeProbe(_passing())
-    report = check_audio_q1a("<tela-root>\\audio\\mix.wav", probe=probe)
-    assert probe.calls == ["<tela-root>\\audio\\mix.wav"]
+    report = check_audio_q1a("D:\\TelaStudio\\audio\\mix.wav", probe=probe)
+    assert probe.calls == ["D:\\TelaStudio\\audio\\mix.wav"]
     assert report.status is CheckStatus.PASS
     assert report.passed is True
     assert report.has_failures is False

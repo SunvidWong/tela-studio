@@ -1798,7 +1798,7 @@ def diagnose_config(
                     "first_frame",
                     "first_frame is a plain path, not a data URI; tela HTTP rejects local paths for first_frame",
                     evidence={"first_frame_prefix": ff_str[:120], "mode": ff_mode, "windows_path": is_win},
-                    suggested_fix="提交前把首帧转成 data:image/png;base64,...（或让后端 refstore 处理）；不要直接传 D:\\ 等本地路径。",
+                    suggested_fix="提交前把首帧转成 data:image/png;base64,...（或让后端 refstore 处理）；不要直接传本地绝对路径（例如 D:\\...）。",
                 )
             if extra.get("first_frame_exists") is False or (
                 filesystem_checks and not is_win and not Path(ff_str).expanduser().is_file()

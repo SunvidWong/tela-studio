@@ -66,7 +66,7 @@ def test_track_ref_roundtrip_and_version_normalization():
         "music",
         "asset_01",
         "2",
-        path=r"<tela-root>\library\music\theme_v2.wav",
+        path=r"D:\TelaStudio\library\music\theme_v2.wav",
         meta={"license_status": "unverified", "source": "ace-step-1.5"},
     )
     assert ref.type is TrackType.MUSIC
@@ -142,10 +142,10 @@ def test_track_ref_from_dict_errors():
 def _sample_tracks() -> EpisodeTracks:
     return EpisodeTracks(
         (
-            _ref("native", "native_ep1", 1, path=r"<tela-root>\projects\Ollie\clips\native.wav"),
-            _ref("dialogue", "dub_ep1", 3, path=r"<tela-root>\projects\Ollie\audio\dub.wav"),
-            _ref("music", "music_theme", 2, path=r"<tela-root>\library\music\theme.wav"),
-            _ref("sfx", "sfx_whoosh", 1, path=r"<tela-root>\library\sfx\whoosh.wav"),
+            _ref("native", "native_ep1", 1, path=r"D:\TelaStudio\projects\Ollie\clips\native.wav"),
+            _ref("dialogue", "dub_ep1", 3, path=r"D:\TelaStudio\projects\Ollie\audio\dub.wav"),
+            _ref("music", "music_theme", 2, path=r"D:\TelaStudio\library\music\theme.wav"),
+            _ref("sfx", "sfx_whoosh", 1, path=r"D:\TelaStudio\library\sfx\whoosh.wav"),
         )
     )
 
@@ -208,7 +208,7 @@ def test_episode_tracks_from_mapping_and_dict_roundtrip():
     assert from_list == tracks
 
     mapping = {
-        "dialogue": {"asset_id": "dlg", "version": 1, "path": r"<tela-root>\d.wav"},
+        "dialogue": {"asset_id": "dlg", "version": 1, "path": r"D:\TelaStudio\d.wav"},
         "music": _ref("music", "mus", 2),
     }
     from_mapping = EpisodeTracks.from_mapping(mapping)
@@ -292,7 +292,7 @@ def test_asset_id_path_meta_changes_all_mark_stale():
     music = baseline["music"]
     for changed in (
         baseline.with_track(_ref("music", "music_other", 2, path=music.path)),
-        baseline.with_track(_ref("music", "music_theme", 2, path=r"<tela-root>\other.wav")),
+        baseline.with_track(_ref("music", "music_theme", 2, path=r"D:\TelaStudio\other.wav")),
         baseline.with_track(
             _ref(
                 "music",

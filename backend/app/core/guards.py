@@ -1,7 +1,7 @@
 """Application writes only: OS pagefile and crash dumps are outside this guard.
 
-The subprocess environment layout mirrors ``scripts/windows/env.ps1`` (the M0
-``<tela-root>`` layout) so Windows workbench paths and backend-injected
+The subprocess environment layout mirrors ``scripts/windows/env.ps1``
+(configured via ``TELA_WORKBENCH_ROOT``) so Windows workbench paths and backend-injected
 subprocess paths stay identical: ``temp``, ``projects/tela-output``,
 ``cache/tela[/spill]``, ``models/ollama``, ``models/h3`` and the shared caches.
 """

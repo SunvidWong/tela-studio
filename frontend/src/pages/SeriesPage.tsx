@@ -259,7 +259,7 @@ function MockSeriesPage({ onNavigate }: PageProps) {
           </p>
           <h3 className="section-title">磁碟與路徑</h3>
           <p className="text-small muted">
-            根目錄 <span className="mono"><tela-root></span>（剩餘 1.86 TB）；歸檔 <span className="mono"><archive-root></span>；備份 <span className="mono">D:\<tela-root>備份</span>；不使用 C:。
+            根目錄 <span className="mono">D:\TelaStudio</span>（剩餘 1.86 TB）；歸檔 <span className="mono">E:\TelaStudioArchive</span>；備份 <span className="mono">D:\TelaStudioBackup</span>；不使用 C:。
           </p>
         </Panel>
       </div>

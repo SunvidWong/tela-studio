@@ -1,6 +1,6 @@
 """Post-render audio loudness mastering for exported MP4 files.
 
-Tela's H3 engine emits native audio at a low level (the 127.0.0.1 10 s test
+Tela's H3 engine emits native audio at a low level (a 10 s test clip
 measured ``-31.8 LUFS`` integrated / ``-13.2 dBTP`` true peak).  The workbench
 therefore masters every exported video render to the project acceptance
 target before the render job is marked succeeded:
@@ -97,7 +97,7 @@ ENV_UPWARD_COMPRESSION_DECAY_SEC = "TELA_AUDIO_UPWARD_COMPRESSION_DECAY_SEC"
 ENV_UPWARD_COMPRESSION_SOFT_KNEE_DB = "TELA_AUDIO_UPWARD_COMPRESSION_SOFT_KNEE_DB"
 
 # Transfer curve validated on the EP003 s3 seeds (see
-# evals/daily-english-pipe/EP003-S03-SILENCE.md 5.2): inter-sentence beds around
+# local eval notes 5.2): inter-sentence beds around
 # -55..-40 dBFS are lifted by 15/8 dB, -20 dBFS and above are left alone.
 DEFAULT_UPWARD_COMPRESSION_POINTS = "-90/-74|-55/-40|-40/-32|-20/-18|0/0"
 
@@ -878,7 +878,8 @@ def resolve_binary(
         for suffix in suffixes:
             candidates.append(str(tools / f"{name}{suffix}"))
         if os.name == "nt":
-            legacy = Path(r"<tela-root>\tools\ffmpeg\bin")
+            legacy_root = Path(os.getenv("TELA_WORKBENCH_ROOT", str(Path.home() / "TelaStudio")))
+            legacy = legacy_root / "tools" / "ffmpeg" / "bin"
             for suffix in suffixes:
                 candidates.append(str(legacy / f"{name}{suffix}"))
     candidates.append(name)

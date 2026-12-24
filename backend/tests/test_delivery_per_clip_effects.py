@@ -54,7 +54,7 @@ def test_per_clip_video_effects_and_overlays_filter_graph(tmp_path):
     cube.write_text("LUT_3D_SIZE 2\n", encoding="utf8")
     a = _clip(
         "a",
-        r"<tela-root>\clips\a.mp4",
+        r"D:\TelaStudio\clips\a.mp4",
         video_effects=VideoEffects(brightness=0.1, contrast=1.2),
         overlays=(
             Overlay(
@@ -70,7 +70,7 @@ def test_per_clip_video_effects_and_overlays_filter_graph(tmp_path):
     )
     b = _clip(
         "b",
-        r"<tela-root>\clips\b.mp4",
+        r"D:\TelaStudio\clips\b.mp4",
         video_effects=VideoEffects(
             sharpen=0.4,
             lut=LutEffect(path=str(cube), intensity=0.5),
@@ -364,7 +364,7 @@ def test_clip_stabilize_is_rejected_explicitly(dclient):
     with pytest.raises(TimelineError):
         _clip(
             "r1",
-            r"<tela-root>\clips\r1.mp4",
+            r"D:\TelaStudio\clips\r1.mp4",
             video_effects=VideoEffects(
                 sharpen=0.2, stabilize=StabilizeEffect(shakiness=5)
             ),

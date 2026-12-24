@@ -48,7 +48,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'models', index: 12, label: '模型與路由', icon: '⇄', group: '模型與資源', hint: '本地 Ollama、線上 provider、per-task route、local_only、預算' },
   { id: 'agent-api', index: 13, label: 'Agent 與 API', icon: '⚙', group: '平台與治理', hint: 'MCP 7 工具、token/scopes、審批佇列、OpenAPI/SSE' },
   { id: 'training', index: 14, label: '訓練 Skill 工坊', icon: '✦', group: '平台與治理', priority: 'P1', hint: '資料集／manifest、trainer、訓練 job、eval/A-B、promote' },
-  { id: 'settings', index: 15, label: '設定', icon: '⚒', group: '平台與治理', hint: '路徑 <tela-root>、env／C: 守衛、音訊政策、備份、授權' },
+  { id: 'settings', index: 15, label: '設定', icon: '⚒', group: '平台與治理', hint: '路徑 D:\\TelaStudio、env／C: 守衛、音訊政策、備份、授權' },
 ];
 
 export interface PageProps {

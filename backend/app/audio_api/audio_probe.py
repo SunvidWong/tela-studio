@@ -153,10 +153,13 @@ def find_ffprobe(explicit: str | None = None) -> str | None:
     found = shutil.which("ffprobe")
     if found:
         return found
+    tools_root = Path(
+        os.getenv("TELA_WORKBENCH_ROOT", str(Path.home() / "TelaStudio"))
+    ) / "tools"
     for candidate in (
-        Path(r"<tela-root>\tools\ffmpeg\bin\ffprobe.exe"),
-        Path(r"<tela-root>\tools\ffmpeg\ffprobe.exe"),
-        Path(r"<tela-root>\tools\ffprobe.exe"),
+        tools_root / "ffmpeg" / "bin" / "ffprobe.exe",
+        tools_root / "ffmpeg" / "ffprobe.exe",
+        tools_root / "ffprobe.exe",
     ):
         if candidate.is_file():
             return str(candidate)

@@ -59,7 +59,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
 
   const runHealthCheck = async () => {
     if (api.mode !== 'live') {
-      pushNotice('健康檢查完成：tela /health 200、Ollama 200、ffmpeg 9.0、CUDA 13.3、sm_120、P: 可讀寫（mock）');
+      pushNotice('健康檢查完成：tela /health 200、Ollama 200、ffmpeg 9.0、CUDA 13.3、sm_120、D: 可讀寫（mock）');
       return;
     }
     try {
@@ -106,7 +106,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
         index={15}
         title="設定"
         priorities={['P0-MVP']}
-        subtitle="引擎與 GPU、路徑 <tela-root>、env／C: 零寫入守衛、音訊政策、備份與授權資訊。"
+        subtitle="引擎與 GPU、路徑 D:\TelaStudio、env／C: 零寫入守衛、音訊政策、備份與授權資訊。"
         actions={
           <>
             <button type="button" className="btn" onClick={runHealthCheck}>
@@ -115,7 +115,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
             <button type="button" className="btn" onClick={() => pushNotice('capability probe 完成：0.5.20 / abi v5 能力表已鎖定（mock；升版先跑回歸）')}>
               能力探測（probe）
             </button>
-            <button type="button" className="btn" onClick={() => pushNotice('acl-probe 通過：服務帳號可讀 <tela-root>\\secrets、可寫 temp、可讀 tools（mock，fail-fast）')}>
+            <button type="button" className="btn" onClick={() => pushNotice('acl-probe 通過：服務帳號可讀 D:\\TelaStudio\\secrets、可寫 temp、可讀 tools（mock，fail-fast）')}>
               執行 acl-probe
             </button>
           </>
@@ -133,7 +133,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
         <LiveOpsStatGrid ops={ops} />
       ) : (
         <div className="stat-grid stat-grid-4">
-          <StatTile label="根目錄" value="<tela-root>" hint="剩餘 1.86 TB；唯一開發／執行根目錄，不使用 C:" tone="ok" icon="◈" />
+          <StatTile label="根目錄" value="D:\TelaStudio" hint="剩餘 1.86 TB；唯一開發／執行根目錄，不使用 C:" tone="ok" icon="◈" />
           <StatTile label="C: 零寫入守衛" value={C_GUARD.state === 'ok' ? '正常' : '告警'} hint={`上次掃描 ${C_GUARD.lastScanAt} · 24h 新檔 ${C_GUARD.newFiles24h}`} tone={C_GUARD.state === 'ok' ? 'ok' : 'danger'} icon="⛨" />
           <StatTile label="引擎" value={`tela ${ENGINE_STATUS.version}`} hint={`${ENGINE_STATUS.abi} · 版本鎖定 · ${ENGINE_STATUS.listen}`} tone="p0mvp" icon="▶" />
           <StatTile label="備份" value={BACKUP_STATUS.restoreVerified ? '還原驗證通過' : '待驗證'} hint={`${BACKUP_STATUS.schedule} → ${BACKUP_STATUS.target}`} tone={BACKUP_STATUS.restoreVerified ? 'ok' : 'warn'} icon="⛁" />
@@ -159,7 +159,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
           {api.mode === 'live' && <LiveGpuMetricsPanel ops={ops} />}
           {api.mode === 'live' && <LiveDiskPanel ops={ops} />}
           {api.mode === 'live' && <LiveGpuLeasesPanel ops={ops} />}
-          <Panel title="路徑規劃（不使用 C:）" subtitle="專案檔、快取、模型、工具、DB、備份全部落在 <tela-root>（可選 R: 歸檔、B: 備份）。" padded={false}>
+          <Panel title="路徑規劃（不使用 C:）" subtitle="專案檔、快取、模型、工具、DB、備份全部落在 D:\TelaStudio（可選 E: 歸檔、D: 備份）。" padded={false}>
             <Table columns={pathColumns} rows={PATH_SETTINGS} rowKey={(p) => p.key} dense />
             <div className="panel-foot-note">
               長路徑與中文空格需測試（subprocess 全用 list args，不拼 shell）；每個 adapter 加中文空格路徑測試；MVP 用服務帳號跑 acl-probe，失敗 fail-fast。
@@ -196,7 +196,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
               </div>
             </div>
             <ActionRow>
-              <button type="button" className="btn btn-sm" onClick={() => pushNotice('已啟動手動備份到 D:\\<tela-root>備份（mock）')}>
+              <button type="button" className="btn btn-sm" onClick={() => pushNotice('已啟動手動備份到 D:\\TelaStudioBackup（mock）')}>
                 立即備份
               </button>
               <button type="button" className="btn btn-sm" onClick={() => pushNotice('已執行還原驗證腳本：DB 412 MB 可還原、metadata checksum 一致（mock）')}>
@@ -394,7 +394,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
                 </div>
               </div>
               <ActionRow>
-                <button type="button" className="btn btn-sm" onClick={() => pushNotice('已開啟備份還原演練（mock；還原到 <tela-root>\\temp\\restore-test 驗證）')}>
+                <button type="button" className="btn btn-sm" onClick={() => pushNotice('已開啟備份還原演練（mock；還原到 D:\\TelaStudio\\temp\\restore-test 驗證）')}>
                   還原演練
                 </button>
                 <button type="button" className="btn btn-sm" onClick={() => onNavigate('agent-api')}>
@@ -422,12 +422,12 @@ export function SettingsPage({ onNavigate }: PageProps) {
             </div>
           </Panel>
           <div className="grid-2">
-            <Panel title="安全設定" subtitle="MVP 只綁 127.0.0.1＋Agent A 同機；區網開放列上線版（必須 API 金鑰＋反向代理 TLS）。">
+            <Panel title="安全設定" subtitle="MVP 只綁 127.0.0.1＋本機 agent；區網開放列上線版（必須 API 金鑰＋反向代理 TLS）。">
               <ul className="plain-list">
                 <li>API base URL：<span className="mono">http://127.0.0.1:8000/api/v1</span>（MVP 僅本機；core config 預設 port 8000，TELA_PORT 可覆寫；dev 建議走 Vite proxy /api → 8000）。</li>
                 <li>請求頭 <span className="mono">Authorization: Bearer &lt;key&gt;</span>；token 分 scope（read／produce／review／models／train／voice／admin）並可限系列。</li>
                 <li>admin token 只允許 REST／本機、不暴露在 MCP；審核 token 不能改寫生成參數。</li>
-                <li>線上模型 API key 存 <span className="mono"><tela-root>\secrets\</span>（ACL 限制）或環境變數，不入庫、不進 log、不放 C:。</li>
+                <li>線上模型 API key 存 <span className="mono">D:\TelaStudio\secrets\</span>（ACL 限制）或環境變數，不入庫、不進 log、不放 C:。</li>
                 <li>大模型交來的提示詞／劇本只當資料處理（防 prompt injection）；寫檔路徑限制在專案目錄與暫存區。</li>
                 <li>所有寫入需 idempotency、expected_version／lease；狀態與事件同一交易；所有寫入 audit 並記 agent 身分。</li>
               </ul>
@@ -440,7 +440,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
                 </button>
               </ActionRow>
             </Panel>
-            <Panel title="部署與服務" subtitle="Windows 11 Pro for Workstations（127.0.0.1 / gpu-host）· RTX 6000D 83.6 GiB · 248 GiB RAM。">
+            <Panel title="部署與服務" subtitle="Windows 11／Linux 工作站 · 本機 GPU · 記憶體依主機而定。">
               <div className="kv-grid kv-single">
                 <div className="kv">
                   <span className="kv-key">服務執行</span>
@@ -448,7 +448,7 @@ export function SettingsPage({ onNavigate }: PageProps) {
                 </div>
                 <div className="kv">
                   <span className="kv-key">帳號／ACL</span>
-                  <span className="kv-val">SSH：gpu-host\user；服務帳號對 tools／models 唯讀執行、對 <tela-root> 可讀寫；acl-probe fail-fast。</span>
+                  <span className="kv-val">SSH 使用者由部署環境決定；服務帳號對 tools／models 唯讀執行、對資料根目錄可讀寫；acl-probe fail-fast。</span>
                 </div>
                 <div className="kv">
                   <span className="kv-key">SQLite</span>

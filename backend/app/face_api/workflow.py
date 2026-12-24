@@ -1,7 +1,7 @@
 """ComfyUI-H3-FaceRefine API-format workflow builder (one prompt per shot).
 
 The graph is the API-format version of the pack's "Auto Select" template that
-was verified on gpu-host (see evals/video-face-swap/proto)::
+was verified on a local Windows host (prototype workflow)::
 
     VHS_LoadVideoPath(skip_first_frames, frame_load_cap)        # one shot
       -> H3FaceTrackCrop (detect / track / crop, cut_detection=none)

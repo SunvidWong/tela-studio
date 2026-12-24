@@ -498,7 +498,7 @@ def detect_external_scripting(
 ) -> dict[str, Any]:
     """Report Resolve's ``External scripting using`` preference when detectable.
 
-    Resolve 21.2 on gpu-host does not persist this value in a readable text
+    Resolve 21.2 on Windows does not persist this value in a readable text
     preference on a fresh install, so ``detected`` can honestly be
     ``"unknown"``; the hint still tells operators exactly which UI setting to
     verify for GUI / existing-instance scripting.  ``TELA_RESOLVE_EXTERNAL_SCRIPTING``

@@ -24,12 +24,12 @@ SCAN_STDOUT = """Tela Studio M0：zero-c-scan（C: 零寫入守衛掃描）
 Scan: 160620 dirs, 824486 files, 0 errors, elapsed=75.3s
 
 --- 掃描視窗內檔案（前 100 筆，依時間新到舊）---
-  2026-12-22 08:10:00          1234  C:\\Users\\user\\foo.txt
-  2026-12-22 08:11:00           567  C:\\Users\\user\\My Files\\bar.txt
+  2026-12-22 08:10:00          1234  C:\\Data\\example\\foo.txt
+  2026-12-22 08:11:00           567  C:\\Data\\example\\My Files\\bar.txt
   ...（其餘 3 筆未顯示；可用 -MaxList 調整）
 
 VERDICT: FOUND — 5 個檔案在掃描視窗內有寫入（非 OS 例外）
-baseline 已更新: <tela-root>\\config\\zero-c-scan-baseline.json
+baseline 已更新: D:\\TelaStudio\\config\\zero-c-scan-baseline.json
 """
 
 
@@ -100,12 +100,12 @@ def test_parse_c_scan_output_full_document():
         {
             "modified_at": "2026-12-22 08:10:00",
             "size_bytes": 1234,
-            "path": r"C:\Users\user\foo.txt",
+            "path": r"C:\Data\example\foo.txt",
         },
         {
             "modified_at": "2026-12-22 08:11:00",
             "size_bytes": 567,
-            "path": r"C:\Users\user\My Files\bar.txt",
+            "path": r"C:\Data\example\My Files\bar.txt",
         },
     ]
 

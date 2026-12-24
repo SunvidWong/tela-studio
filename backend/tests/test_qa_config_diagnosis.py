@@ -90,8 +90,8 @@ def test_preset_parser_and_lora_normalisation():
     assert preset["steps"] == 4  # knots points - 1
     assert preset["sampler"] == "euler" and preset["shift"] == "12/3" and preset["spark"] is True
     # Windows absolute LoRA paths keep their drive colon.
-    entries = normalize_lora_entries(r"<tela-root>\models\3dsrx.safetensors:0.75:fold")
-    assert entries == [{"name": r"<tela-root>\models\3dsrx.safetensors", "weight": 0.75, "mode": "fold"}]
+    entries = normalize_lora_entries(r"D:\TelaStudio\models\3dsrx.safetensors:0.75:fold")
+    assert entries == [{"name": r"D:\TelaStudio\models\3dsrx.safetensors", "weight": 0.75, "mode": "fold"}]
     assert normalize_lora_entries("none") == []
     assert normalize_lora_entries(None) is None
     loaded = load_preset({"checkpoint": "x.safetensors", "lora": "a.safetensors:1", "steps": 8})

@@ -21,10 +21,10 @@ Configuration (all optional; when none is set the startup probe is a no-op):
   or the single-provider ``TELA_OPENAI_COMPATIBLE_BASE_URL`` +
   ``TELA_OPENAI_COMPATIBLE_MODELS`` (+ ``_API_KEY_ENV`` / ``_PROVIDER_ID`` /
   ``_VISION_MODELS`` / ``_TIMEOUT``) shorthand.
-* Strata — local Strata LLM (gpu-host): ``TELA_STRATA_BASE_URL`` (aliases
+* Strata — local Strata-compatible LLM endpoint: ``TELA_STRATA_BASE_URL`` (aliases
   ``TELA_STRATA_PROVIDER_URL`` / ``TELA_PROVIDER_STRATA_BASE_URL`` /
-  ``TELA_STRATA_URL``; default loopback host share
-  ``http://127.0.0.1:8080/v1``, non-loopback/LAN hosts require an explicit
+  ``TELA_STRATA_URL``; default loopback endpoint
+  ``http://127.0.0.1:8080/v1`` (configurable), non-loopback/LAN hosts require an explicit
   URL, or the newest ``native-instances/*.json`` port when an instance
   dir/file is configured),
   model ids discovered from ``/v1/models`` unless ``TELA_STRATA_MODELS`` is

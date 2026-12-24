@@ -12,7 +12,7 @@ ComfyUI 图像生成预设（API 格式工作流模板 + 默认参数 + 分辨�
 | --- | --- | --- | --- |
 | `krea2-white-marble-t2i.json` | Krea2 白玉 AIO 文生图 | `Krea2-turbo-White_Marble-AIO_V1_FP8.safetensors` | 1088×1920（9:16） |
 
-> 默认 LoRA 设为 gpu-host 已安装的 `krea2\breast_size_v2_krea2_loraholic.safetensors`
+> 默认 LoRA 设为本机已安装的 `krea2\breast_size_v2_krea2_loraholic.safetensors`
 >（Windows 分隔符）。若主机有原工作流的 `KREA2-胸部滑块.safetensors`，可在 UI 改选或改
 > `defaults.lora_name`；前端在 `/object_info` 列表不含所選 LoRA 时会自动改为「不使用 LoRA」。
 > seed 统一范围 `0..2**32-1`（SeedVR2VideoUpscaler 的 seed 上限）。

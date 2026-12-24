@@ -240,8 +240,8 @@ def test_profile_from_mapping_normalises_quant_loras_env():
 
 def test_build_serve_command_preserves_windows_paths_and_flags():
     profile = TelaServeProfile(
-        preset=r"<tela-root>\config\tela-presets\m0-fl2va-pruned-int8.txt",
-        models_dir=r"<tela-root>\models\h3",
+        preset=r"D:\TelaStudio\config\tela-presets\m0-fl2va-pruned-int8.txt",
+        models_dir=r"D:\TelaStudio\models\h3",
         host="127.0.0.1",
         port=18767,
         vram_budget="auto",
@@ -250,16 +250,16 @@ def test_build_serve_command_preserves_windows_paths_and_flags():
         preload_codecs=True,
         allow_local_paths=True,
         gpu_limit=90,
-        text_encoder=r"<tela-root>\models\h3\text_encoders\te.safetensors",
+        text_encoder=r"D:\TelaStudio\models\h3\text_encoders\te.safetensors",
         quant=(("text", "int8"), ("vae-video-enc", "w4a8")),
-        loras=((r"<tela-root>\models\lora\pika.safetensors", 0.8, "fold"), ("3dsrx", 1.0, None)),
+        loras=((r"D:\TelaStudio\models\lora\pika.safetensors", 0.8, "fold"), ("3dsrx", 1.0, None)),
         crf=18,
         pix_fmt="yuv420p",
         extra_args=("--preload",),
     )
-    argv = build_serve_command(profile, r"<tela-root>\tools\tela\bin\tela.exe")
-    assert argv[:3] == [r"<tela-root>\tools\tela\bin\tela.exe", "serve", "--models"]
-    assert r"<tela-root>\models\h3" in argv
+    argv = build_serve_command(profile, r"D:\TelaStudio\tools\tela\bin\tela.exe")
+    assert argv[:3] == [r"D:\TelaStudio\tools\tela\bin\tela.exe", "serve", "--models"]
+    assert r"D:\TelaStudio\models\h3" in argv
     assert argv[argv.index("--preset") + 1] == profile.preset
     assert argv[argv.index("--listen") + 1] == "127.0.0.1:18767"
     assert argv[argv.index("--vram-budget") + 1] == "auto"
@@ -271,7 +271,7 @@ def test_build_serve_command_preserves_windows_paths_and_flags():
     assert argv[argv.index("--text-encoder") + 1] == profile.text_encoder
     assert [argv[i + 1] for i, v in enumerate(argv) if v == "--quant"] == ["text=int8", "vae-video-enc=w4a8"]
     assert [argv[i + 1] for i, v in enumerate(argv) if v == "--lora"] == [
-        r"<tela-root>\models\lora\pika.safetensors:0.8:fold",
+        r"D:\TelaStudio\models\lora\pika.safetensors:0.8:fold",
         "3dsrx:1",
     ]
     assert argv[argv.index("--crf") + 1] == "18"

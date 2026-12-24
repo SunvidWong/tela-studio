@@ -212,7 +212,7 @@ class FfprobeVideoProbe:
             errors.append(
                 VideoProbeError(
                     "probe_unavailable",
-                    "ffprobe executable not found (set TELA_FFPROBE or install ffmpeg under <tela-root>\\tools)",
+                    "ffprobe executable not found (set TELA_FFPROBE or install ffmpeg under <TELA_WORKBENCH_ROOT>/tools)",
                 )
             )
             return VideoMeasurements(path=resolved, errors=tuple(errors))

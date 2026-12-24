@@ -47,7 +47,7 @@ def _split_command(command: str) -> list[str]:
     """Split a CLI command template into argv (never via a shell).
 
     POSIX ``shlex.split`` treats backslashes as escapes, which strips the
-    separators from Windows paths such as ``<tela-root>\\...\\python.exe``;
+    separators from Windows paths such as ``D:\\TelaStudio\\...\\python.exe``;
     on Windows split in non-POSIX mode and strip matching surrounding quotes.
     """
     if not _IS_WINDOWS:

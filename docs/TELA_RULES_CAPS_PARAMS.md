@@ -1,7 +1,7 @@
 # Tela 引擎參數規則、二進位能力探測與參數事實參考
 
 - 適用範圍：`backend/app/engine/tela_rules.py`（P1-3 參數互斥／自動修正／自動降級規則表）、`backend/app/engine/tela_caps.py`（P1-4 引擎能力二進位特徵探測）、本文件（P1-6 引擎參數知識）。
-- 依據：本機分析報告 `REPORT.md`（`/home/user/.agent-a/bots/bot/evals/h3-tela-studio-analysis/REPORT.md`，特別是 P1-3、P1-4、P1-5、P1-6、§5、§6）與我們自己的 M0 真機探測 [`scripts/windows/TELA-0.5.20-PROBE.md`](../scripts/windows/TELA-0.5.20-PROBE.md)、[`scripts/windows/probe-tela.ps1`](../scripts/windows/probe-tela.ps1)、`REAL-SMOKE-REPORT.md`。
+- 依據：本機分析報告（內部檔案，不隨 repo 發布；特別是 P1-3、P1-4、P1-5、P1-6、§5、§6）與我們自己的 M0 真機探測 `docs/TELA_RULES_CAPS_PARAMS.md`、`scripts/windows/README.md`、`docs/IMPLEMENTATION_STATUS.md`。
 - 授權前提（見 REPORT.md §5）：上游 `FX-FeiHou/H3-tela-Studio` **沒有 LICENSE**（預設全部權利保留），本任務沒有 clone 上游、沒有複製其程式碼或中文文案；只採用報告中的**事實與思路**（引擎參數名、數學公式、硬約束、錯誤模式、流程設計），由我們獨立設計結構、命名、測試與文件。提示詞內容仍以本專案官方 H3 skill（`h3-storyboard-prompt` 等）為權威，本文件只記錄**引擎側參數事實與介面**。
 - 本任務只新增 5 個檔案（上述兩個模組、兩個測試檔、本文件），不改 `engine/tela.py`、`engine/base.py`、`engine/tela_messages.py`、`engine/tela_serve.py`、`generation/**`、`main.py`、`pyproject.toml`、既有 docs 或 `engine/__init__.py`，與 OPEN 的 PR #61／#62 無檔案重疊。
 
@@ -29,7 +29,7 @@
 | shift 選值 | 步數 `n ≤ 12` 時 `sh = 6`；否則 `sh = 3`。 | REPORT.md P1-6 |
 | sigma 序列公式 | `x = 1 - i/n`（`i = 0…n`），`s_i = sh·x / (1 + (sh - 1)·x)`；`i=0` 得 `s=1`，`i=n` 得 `s=0`。 | REPORT.md P1-6（上游 `knotsForN` 數學） |
 | knots 與步數 | `knots` 的點數 = 步數 + 1；反過來步數 = 點數 − 1。 | REPORT.md P1-6（`req_steps`） |
-| CLI 對應參數 | `--steps <n>`、`--knots <csv>`、`--shift <vid/aud>`、`--sampler <…>`、`--cfg <float>`。 | TELA-0.5.20-PROBE.md §2 |
+| CLI 對應參數 | `--steps <n>`、`--knots <csv>`、`--shift <vid/aud>`、`--sampler <…>`、`--cfg <float>`。 | docs/TELA_RULES_CAPS_PARAMS.md §2 |
 | 上游內建 sigma 表 | 上游另有 K8 / K25 / K6 / KREMAKE 幾張固定表（確實數值不抄）；我們需要任意步數時自行用上述公式產生 knots，再以真機比對。 | REPORT.md P1-6（僅列事實，未抄數值） |
 
 ### 1.3 進度階段區間
@@ -37,19 +37,19 @@
 | 事實 | 內容 | 來源 |
 | --- | --- | --- |
 | progress 階段語義 | 引擎自報進度：**編碼 5–15、採樣 18–85（按步／按塊）、解碼 86–95**；可用來把 UI 進度條映射到階段名。 | REPORT.md P2-8（「循環／預覽進度語義」） |
-| 尺度待確認 | 我們的 0.5.20 probe 只確認 job 有 `progress` 欄位（格式字串 `{:.2f}`，推測 0..1），現有 `engine/tela.py` 文件寫 0..100；兩者尺度不同，接線前需以真機 job 樣本確認後再映射 5–15／18–85／86–95。 | REPORT.md P2-8、TELA-0.5.20-PROBE.md §5.2 |
+| 尺度待確認 | 我們的 0.5.20 probe 只確認 job 有 `progress` 欄位（格式字串 `{:.2f}`，推測 0..1），現有 `engine/tela.py` 文件寫 0..100；兩者尺度不同，接線前需以真機 job 樣本確認後再映射 5–15／18–85／86–95。 | REPORT.md P2-8、docs/TELA_RULES_CAPS_PARAMS.md §5.2 |
 
 ### 1.4 幀數、尺寸與長片分窗（引擎硬約束）
 
 | 事實 | 內容 | 來源 |
 | --- | --- | --- |
-| 幀率 | 引擎固定 **24 fps**（0.5.20 binary 訊息 `fps, the engine renders at 24`；沒有 `--fps` 旗標）。 | TELA-0.5.20-PROBE.md §2 |
+| 幀率 | 引擎固定 **24 fps**（0.5.20 binary 訊息 `fps, the engine renders at 24`；沒有 `--fps` 旗標）。 | docs/TELA_RULES_CAPS_PARAMS.md §2 |
 | 合法幀數 | 只能是 `17k + 5` 型（22、39、56…）。 | REPORT.md P1-1 |
 | 尺寸 | 寬、高皆為 32 的倍數（例：1248×704）。 | REPORT.md P1-1 |
 | 分窗幀數／重疊 | 窗口幀數與重疊幀數也必須是 `17n + 5`；上游常用重疊 39。 | REPORT.md P1-1、P1-2 |
 | 分窗步長 | 步長 =（窗口幀數 − 重疊）按 17 向下取整；最後一個窗口貼齊結尾。 | REPORT.md P1-1 |
-| 分窗 CLI | `--window-frames <0\|n>`、`--window-overlap <0\|n>`、`--window-rope local\|global`、`--window-blend auto\|average\|pin[:carry]\|warmup[:steps[:carry]]`。 | TELA-0.5.20-PROBE.md §2 |
-| windowed 限制（0.5.20 binary） | `render_windowed` 不支援 `--controlnet`、CFG > 1、`--stop-after-step`、`--dwd-adapter`。 | TELA-0.5.20-PROBE.md §2 |
+| 分窗 CLI | `--window-frames <0\|n>`、`--window-overlap <0\|n>`、`--window-rope local\|global`、`--window-blend auto\|average\|pin[:carry]\|warmup[:steps[:carry]]`。 | docs/TELA_RULES_CAPS_PARAMS.md §2 |
+| windowed 限制（0.5.20 binary） | `render_windowed` 不支援 `--controlnet`、CFG > 1、`--stop-after-step`、`--dwd-adapter`。 | docs/TELA_RULES_CAPS_PARAMS.md §2 |
 | 一次生成最長（估算分檔） | 依顯存總量：≥30 GB → 651 幀；≥22 → 481；≥14 → 362；≥10 → 243；其餘 141（上游依 tela 文件估算，只有開 Spark 的 651 幀/27 s 有實測註記）。列為待我們真機驗證。 | REPORT.md P1-1 |
 | 續寫尾巴 | 續寫（extend）帶聲音時，尾巴幀數只認 `39 + 51k`（例如 39、90）。 | REPORT.md P2-8 |
 
@@ -57,22 +57,22 @@
 
 | 參數／事實 | 內容 | 來源 |
 | --- | --- | --- |
-| `--allow-local-paths` | `/v1` 直接收本機素材／輸出路徑（只聽 127.0.0.1）；我們 0.5.20 `--help` 的 81 個旗標裡**沒有**此項，列候選待真機驗證（0.5.25）。 | REPORT.md P1-5、P2-8；TELA-0.5.20-PROBE.md §2 |
+| `--allow-local-paths` | `/v1` 直接收本機素材／輸出路徑（只聽 127.0.0.1）；我們 0.5.20 `--help` 的 81 個旗標裡**沒有**此項，列候選待真機驗證（0.5.25）。 | REPORT.md P1-5、P2-8；docs/TELA_RULES_CAPS_PARAMS.md §2 |
 | `--spark on\|off` | 快（on）vs 更接近 ComfyUI 畫質（off）。 | REPORT.md P1-5 |
-| `--spark-reblock-reuse` | 0.5.20 分塊重用旗標（在我們 probe 的 0.5.20 CLI 清單內）。 | REPORT.md P1-5；TELA-0.5.20-PROBE.md §2 |
-| `--preload-codecs on\|off` | 預先載入編解碼器；0.5.20 CLI 清單與環境變數 `TELA_PRELOAD_CODECS` 均存在。 | TELA-0.5.20-PROBE.md §2、§4 |
+| `--spark-reblock-reuse` | 0.5.20 分塊重用旗標（在我們 probe 的 0.5.20 CLI 清單內）。 | REPORT.md P1-5；docs/TELA_RULES_CAPS_PARAMS.md §2 |
+| `--preload-codecs on\|off` | 預先載入編解碼器；0.5.20 CLI 清單與環境變數 `TELA_PRELOAD_CODECS` 均存在。 | docs/TELA_RULES_CAPS_PARAMS.md §2、§4 |
 | `--vram-budget auto\|Ngb\|Nmb` | 「自動」= 顯卡總量 − 餘量。餘量規則：總量 ≤8 GB 留 1 GB；8–24 GB 留 1.5 GB；≥24 GB 留 2 GB；結果按 256 MB 向下取整，下限 3072 MB。原因：不設上限時 tela 幾乎吃滿 Windows 回報的空閒顯存，桌面／瀏覽器也需要顯存，一滿 Windows 會悄悄挪一部分到共享 GPU 記憶體，生成慢幾十倍、看起來像卡住。 | REPORT.md P1-5 |
-| `--gpu-limit <10..100[%]\|off\|auto>` | 限制 GPU 使用百分比；0.5.20 CLI 清單存在。 | REPORT.md P1-5；TELA-0.5.20-PROBE.md §2 |
-| `--quant <part>=<type>` | 可重複；`dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`，另有 `attn*`、`vae-video-enc/dec`、`text=auto\|int8\|int4\|w4a8\|nvfp4...`；`quantize --in <ckpt> -o <out> [--format int4\|nvfp4]` 等。 | REPORT.md P1-5；TELA-0.5.20-PROBE.md §2 |
-| `--text-encoder <path>` | 指定文字編碼器；換 text encoder 時用獨立 cache 子目錄（防誤用預設編碼器快取）。 | REPORT.md P1-5；TELA-0.5.20-PROBE.md §2 |
-| `--lora <file>[:<strength>[:fold\|branch\|ref]]` | 第三段才是 fold/branch/ref；`--dial none\|<name\|path>[:strength[:hold]]` 是 steering vector，與 LoRA 分開。 | TELA-0.5.20-PROBE.md §2 |
-| `--audio forced\|generate\|none\|<path>[:<start>-<end>]` | `forced` 需要輸入帶聲音；image-only checkpoint 要 `--frames 1 --audio none`。 | TELA-0.5.20-PROBE.md §2 |
+| `--gpu-limit <10..100[%]\|off\|auto>` | 限制 GPU 使用百分比；0.5.20 CLI 清單存在。 | REPORT.md P1-5；docs/TELA_RULES_CAPS_PARAMS.md §2 |
+| `--quant <part>=<type>` | 可重複；`dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`，另有 `attn*`、`vae-video-enc/dec`、`text=auto\|int8\|int4\|w4a8\|nvfp4...`；`quantize --in <ckpt> -o <out> [--format int4\|nvfp4]` 等。 | REPORT.md P1-5；docs/TELA_RULES_CAPS_PARAMS.md §2 |
+| `--text-encoder <path>` | 指定文字編碼器；換 text encoder 時用獨立 cache 子目錄（防誤用預設編碼器快取）。 | REPORT.md P1-5；docs/TELA_RULES_CAPS_PARAMS.md §2 |
+| `--lora <file>[:<strength>[:fold\|branch\|ref]]` | 第三段才是 fold/branch/ref；`--dial none\|<name\|path>[:strength[:hold]]` 是 steering vector，與 LoRA 分開。 | docs/TELA_RULES_CAPS_PARAMS.md §2 |
+| `--audio forced\|generate\|none\|<path>[:<start>-<end>]` | `forced` 需要輸入帶聲音；image-only checkpoint 要 `--frames 1 --audio none`。 | docs/TELA_RULES_CAPS_PARAMS.md §2 |
 | 多卡選卡 | `CUDA_DEVICE_ORDER=PCI_BUS_ID` + `CUDA_VISIBLE_DEVICES=<n>`，讓被選的卡在 tela 內成為 0 號。 | REPORT.md P1-5 |
-| 環境變數（0.5.20 實際讀取） | `TELA_MODELS`（預設 `~/.tela/models`）、`COMFYUI_MODELS`（唯讀 fallback，設 `off` 停用）、`TELA_CACHE`、`TELA_SPILL_DIR`、`TELA_OUTPUT_DIR`、`TELA_OUTPUT_NAME`、`TELA_OVERWRITE`、`TELA_CRF`（預設 16）、`TELA_VRAM_BUDGET`、`TELA_RAM_BUDGET`、`TELA_GPU_LIMIT`、`TELA_PRELOAD_CODECS`、`TELA_PREVIEW_PROTO`、`TELA_API_KEY`。沒有讀 `H3_MODELS`／`H3_CACHE`／`NO_COLOR`。 | TELA-0.5.20-PROBE.md §4 |
-| serve 相關旗標 | `--models <dir>`、`--checkpoint <file>\|--preset <file>`、`--port 8765\|--listen 127.0.0.1:8765`、`--api-key`／`--api-key-file`（互斥，`TELA_API_KEY` 亦可用）、`--crf`、`--pix-fmt`；binary 另有 `--allow-legacy-render`、`--job-ttl-s`、`--max-queue`。 | TELA-0.5.20-PROBE.md §2、§5.2 |
-| legacy `/render` | 預設關閉（404），需 `--allow-legacy-render`；正式入口是 `/v1/videos`（非同步 job + SSE + content + DELETE）與 `/v1/images/*`、`/v1/models`、`/metrics`、`POST /free`。 | TELA-0.5.20-PROBE.md §5.1、§5.2 |
-| `doctor --json` | 模型缺失時 exit code 1 但 stdout 仍是完整 JSON，呼叫端不可只看 exit code 就丟棄 JSON。 | TELA-0.5.20-PROBE.md §2 |
-| 輸出參數 | 引擎沒有 `--fps`、沒有 `--output`；輸出用 `-o <out.mp4\|out.png\|folder/>`；serve 有 `--crf`（預設 16）、`--pix-fmt yuv420p\|yuv444p`。 | TELA-0.5.20-PROBE.md §2 |
+| 環境變數（0.5.20 實際讀取） | `TELA_MODELS`（預設 `~/.tela/models`）、`COMFYUI_MODELS`（唯讀 fallback，設 `off` 停用）、`TELA_CACHE`、`TELA_SPILL_DIR`、`TELA_OUTPUT_DIR`、`TELA_OUTPUT_NAME`、`TELA_OVERWRITE`、`TELA_CRF`（預設 16）、`TELA_VRAM_BUDGET`、`TELA_RAM_BUDGET`、`TELA_GPU_LIMIT`、`TELA_PRELOAD_CODECS`、`TELA_PREVIEW_PROTO`、`TELA_API_KEY`。沒有讀 `H3_MODELS`／`H3_CACHE`／`NO_COLOR`。 | docs/TELA_RULES_CAPS_PARAMS.md §4 |
+| serve 相關旗標 | `--models <dir>`、`--checkpoint <file>\|--preset <file>`、`--port 8765\|--listen 127.0.0.1:8765`、`--api-key`／`--api-key-file`（互斥，`TELA_API_KEY` 亦可用）、`--crf`、`--pix-fmt`；binary 另有 `--allow-legacy-render`、`--job-ttl-s`、`--max-queue`。 | docs/TELA_RULES_CAPS_PARAMS.md §2、§5.2 |
+| legacy `/render` | 預設關閉（404），需 `--allow-legacy-render`；正式入口是 `/v1/videos`（非同步 job + SSE + content + DELETE）與 `/v1/images/*`、`/v1/models`、`/metrics`、`POST /free`。 | docs/TELA_RULES_CAPS_PARAMS.md §5.1、§5.2 |
+| `doctor --json` | 模型缺失時 exit code 1 但 stdout 仍是完整 JSON，呼叫端不可只看 exit code 就丟棄 JSON。 | docs/TELA_RULES_CAPS_PARAMS.md §2 |
+| 輸出參數 | 引擎沒有 `--fps`、沒有 `--output`；輸出用 `-o <out.mp4\|out.png\|folder/>`；serve 有 `--crf`（預設 16）、`--pix-fmt yuv420p\|yuv444p`。 | docs/TELA_RULES_CAPS_PARAMS.md §2 |
 | 非 ASCII 路徑與 LoRA/ref | tela 以系統本地編碼開檔，且 0.5.18 起把帶 `/` 的 LoRA 名稱當相對路徑；LoRA/ref 一律傳**絕對路徑**（本任務 `tela_rules.py` 會對相對路徑回 warning，嚴格模式回 error）。 | REPORT.md P0-3、P1-3 |
 
 ### 1.6 參數互斥與自動降級事實（REPORT.md P1-3）
@@ -170,7 +170,7 @@
 
 #### 路徑輔助
 
-- `is_absolute_path(value)`：辨識 POSIX `/…`、Windows 磁碟機 `D:\…`/`D:/…`、UNC `\\server\share\…`（跨平台，不依賴當前 OS）。
+- `is_absolute_path(value)`：辨識 POSIX `/…`、Windows 磁碟機 `<tela-root>\…`/`<tela-root>/…`、UNC `\\server\share\…`（跨平台，不依賴當前 OS）。
 - `normalize_absolute_path(value)`：純詞法正規化（`ntpath.normpath`／`posixpath.normpath`），不碰檔案系統。
 - `normalize_option_paths(payload) -> (payload, corrections, findings)`、`find_relative_paths(payload) -> tuple[RelativePathFinding, ...]`。
 - 會檢查的路徑選項：`lora`（字串 `path[:strength[:mode]]`、dict `path/file/name`、`[path, weight]`）、`refs`/`ref`、`first_frame`、`last_frame`、`controlnet`、`mask`、`dub`、`audio`（排除 `forced`/`generate`/`none`/`off`）、`refmod`（含副檔名或分隔符才視為路徑，避免把 preset 名誤判）、`upscaler`（同上）。值以 `data:` 或 `refstore://` 開頭時視為 inline 媒體引用，不當路徑檢查／不正規化（#9）。
@@ -244,7 +244,7 @@
 - 串流分塊：每次 `reader(path, offset, size)` 讀 `chunk_size`，保留長度為「最長候選字串 − 1」的 overlap，確保跨 chunk 邊界的字串仍命中；全部特徵命中即提前停止。`max_bytes` 為**跨所有檔案**的總讀取預算，超出即截斷並把未命中項標 `"unknown"`。
 - `reader` 可注入（預設 `default_reader`，以 `seek + read(size)` 讀取）；測試用於模擬短讀、權限錯誤、磁碟錯誤、自訂虛擬檔。
 - `cache`：可傳 `MutableMapping`（key 為 `cache_key(real_path, mtime_ns, size, SCHEME_VERSION)` tuple，value 為 evidence dict）或 JSON 檔路徑（字串 key 為 JSON 編碼的 tuple）。命中回 `CapabilityEvidence(cached=True)`，不重讀檔案。**只快取完整且無錯誤的探測**；錯誤／截斷不寫快取。cache 檔採用同目錄 tmp + `os.replace`，寫入失敗安靜忽略（best-effort），不會因快取而讓探測失敗。
-- 快取位置建議：`default_cache_file(data_root)` → `<data_root>/cache/tela_caps_cache.json`（`data_root` 由 `Settings` 給，Windows 為 `D:\…`；**不要在 C: 盤自選預設路徑**）。
+- 快取位置建議：`default_cache_file(data_root)` → `<data_root>/cache/tela_caps_cache.json`（`data_root` 由 `Settings` 給，Windows 為 `<tela-root>\…`；**不要在 C: 盤自選預設路徑**）。
 - `specs` 可傳自訂 `FeatureSpec` 序列；`chunk_size`／`max_bytes` 可調（測試與大檔調優）。
 
 #### `inspect_tela_binary(tela_binary) -> CudaRuntimeInfo`
@@ -307,22 +307,22 @@
 | 特徵名 | 候選字串（ASCII bytes） | 來源／依據 | 我們 0.5.20 狀態 |
 | --- | --- | --- | --- |
 | `allow_local_paths` | `allow-local-paths` | REPORT.md P1-5、P2-8（上游候選） | **待真機驗證**：0.5.20 `--help` 81 旗標中沒有 |
-| `spark_reblock_reuse` | `spark-reblock-reuse` | TELA-0.5.20-PROBE.md §2（`--spark-reblock-reuse`） | 0.5.20 CLI 清單已確認 |
-| `upscaler` | `--upscaler` | TELA-0.5.20-PROBE.md §2 | 0.5.20 CLI 清單已確認 |
+| `spark_reblock_reuse` | `spark-reblock-reuse` | docs/TELA_RULES_CAPS_PARAMS.md §2（`--spark-reblock-reuse`） | 0.5.20 CLI 清單已確認 |
+| `upscaler` | `--upscaler` | docs/TELA_RULES_CAPS_PARAMS.md §2 | 0.5.20 CLI 清單已確認 |
 | `latent_upscaler` | `latent-upscaler`、`latent_upscaler` | REPORT.md P1-3／P1-4（上游候選） | **待真機驗證**：0.5.20 flags 未見 |
-| `controlnet` | `--controlnet` | TELA-0.5.20-PROBE.md §2 | 0.5.20 CLI 清單已確認 |
-| `dial` | `--dial` | TELA-0.5.20-PROBE.md §2 | 0.5.20 CLI 清單已確認 |
+| `controlnet` | `--controlnet` | docs/TELA_RULES_CAPS_PARAMS.md §2 | 0.5.20 CLI 清單已確認 |
+| `dial` | `--dial` | docs/TELA_RULES_CAPS_PARAMS.md §2 | 0.5.20 CLI 清單已確認 |
 | `extend` | `--extend` | REPORT.md P2-8（續寫尾巴 39+51k） | **待真機驗證**：0.5.20 flags 未見（可能是 v1 API option 字串形式不同） |
 | `dub` | `--dub` | REPORT.md P2-8（只配音） | **待真機驗證**：同上 |
 | `guidance` | `--guidance`、`guidance stages` | REPORT.md P1-3／P1-4（guidance/SLG） | **待真機驗證**：0.5.20 flags 未見 |
 | `spectral` | `--spectral`、`spectral is incompatible`、`spectral: is incompatible` | REPORT.md P1-3／P1-4（Spectral on/speed） | **待真機驗證**：0.5.20 flags 未見；刻意不用裸字 `spectral` 以免在大型 DLL 誤判 |
 | `step_cache`（大小寫忽略） | `liteca`、`step_cache`、`step-cache` | REPORT.md P1-3（LiteCa 步數快取）＋ probe 字串掃描習慣 | **待真機驗證** |
 | `nvenc` | `h264_nvenc`、`hevc_nvenc` | REPORT.md P1-3（`video_codec=nvenc`） | ffmpeg 編碼器名事實；0.5.20 binary 待掃描確認 |
-| `allow_legacy_render` | `allow-legacy-render` | TELA-0.5.20-PROBE.md §2、§5.1、§5.2（`legacy POST /render is disabled`） | 0.5.20 binary 字串已確認 |
-| `windowed` | `--window-frames`、`--window-overlap` | TELA-0.5.20-PROBE.md §2 | 0.5.20 CLI 清單已確認 |
-| `preview` | `--preview`、`preview-scale` | TELA-0.5.20-PROBE.md §2 | 0.5.20 CLI 清單已確認 |
-| `preload_codecs` | `--preload-codecs` | TELA-0.5.20-PROBE.md §2 | 0.5.20 CLI 清單已確認 |
-| `v1_videos` | `/v1/videos` | TELA-0.5.20-PROBE.md §5.1／§5.2（HTTP 路由＋binary 字串） | 0.5.20 路由已確認 |
+| `allow_legacy_render` | `allow-legacy-render` | docs/TELA_RULES_CAPS_PARAMS.md §2、§5.1、§5.2（`legacy POST /render is disabled`） | 0.5.20 binary 字串已確認 |
+| `windowed` | `--window-frames`、`--window-overlap` | docs/TELA_RULES_CAPS_PARAMS.md §2 | 0.5.20 CLI 清單已確認 |
+| `preview` | `--preview`、`preview-scale` | docs/TELA_RULES_CAPS_PARAMS.md §2 | 0.5.20 CLI 清單已確認 |
+| `preload_codecs` | `--preload-codecs` | docs/TELA_RULES_CAPS_PARAMS.md §2 | 0.5.20 CLI 清單已確認 |
+| `v1_videos` | `/v1/videos` | docs/TELA_RULES_CAPS_PARAMS.md §5.1／§5.2（HTTP 路由＋binary 字串） | 0.5.20 路由已確認 |
 
 > 候選表刻意保持小且可覆寫（`specs=`）；不照抄上游整份清單。新增特徵時請同步：(1) 在 `DEFAULT_FEATURES` 加 `source`；(2) 更新本節表格；(3) 遞增 `SCHEME_VERSION`；(4) 補測試。
 
@@ -343,18 +343,18 @@
 
 ## 5. Windows 真機待驗清單（未驗項目，不假裝成功）
 
-1. **真實 0.5.20 執行檔特徵表校正**：在 `gpu-host` 對 `<tela-root>\tools\tela\bin\tela.exe`（及同目錄 `tela.dll`）跑 `probe_tela_capabilities`，與 `<tela-root>\logs\tela-probe\20261220-015946\binary-strings.txt`、`help.txt`、`schema` 逐項對照每個 `DEFAULT_FEATURES` 的 True/False；把實際結果寫回候選表或文件（特別是 `allow_local_paths`、`latent_upscaler`、`extend`、`dub`、`guidance`、`spectral` 等候選）。本機（macOS）只用合成位元組測過，**沒有真 binary**。
+1. **真實 0.5.20 執行檔特徵表校正**：在 `Windows 主機` 對 `<tela-root>\tools\tela\bin\tela.exe`（及同目錄 `tela.dll`）跑 `probe_tela_capabilities`，與 `<tela-root>\logs\tela-probe\20261220-015946\binary-strings.txt`、`help.txt`、`schema` 逐項對照每個 `DEFAULT_FEATURES` 的 True/False；把實際結果寫回候選表或文件（特別是 `allow_local_paths`、`latent_upscaler`、`extend`、`dub`、`guidance`、`spectral` 等候選）。本機（macOS）只用合成位元組測過，**沒有真 binary**。
 2. **0.5.25／CUDA 13.4 版本**：未來換 0.5.25 執行檔（或官方新版）時重跑同一 probe，確認 `cudart64_13.dll`／`libcudart.so.13*` 推斷與新旗標（如真有的 `--allow-local-paths`、preview）。
 3. **`inspect_tela_binary` 真目錄驗證**：確認 0.5.20 安裝目錄實際 `cudart64_12.dll`／`cublas*`／`cudnn*` 檔名，與 `doctor --json` 的 `build.cuda_toolkit=12.8`、`gpu.runtime_version=12080` 對照；注意 cudnn 檔名不代表 CUDA major。
-4. **效能量測**：155 MB `tela.exe` + 154 MB `tela.dll` 的 chunked 掃描時間、記憶體峰值、快取命中時間；Windows 檔案被佔用／權限不足時的 `permission_denied`/`read_error` 行為；快取檔寫入 `D:\…\cache\tela_caps_cache.json` 的原子替換。
+4. **效能量測**：155 MB `tela.exe` + 154 MB `tela.dll` 的 chunked 掃描時間、記憶體峰值、快取命中時間；Windows 檔案被佔用／權限不足時的 `permission_denied`/`read_error` 行為；快取檔寫入 `<tela-root>\…\cache\tela_caps_cache.json` 的原子替換。
 5. **錯誤文字規則校準**：目前 `ERROR_TEXT_RULES` 的 pattern 來自 REPORT.md 事實（`spectral`、`step.cache`/`liteca`、`nvenc`、`video_codec`、`video_preset`、`chain`/`first_frame`）；需用我們真機 tela 0.5.20/0.5.25 的實際 stderr／HTTP 500 文字收集樣本，確認命中與不誤命中（例如一般 video 錯誤不應誤觸發 nvenc 重試）。
 6. **選項語義真機複驗**：分窗 CFG=1 與無 `prompt_neg`、guidance/SLG 需 CFG>1、Spectral/LiteCa 白名單與不相容清單、`video_codec=nvenc` 非裁剪 fallback 與裁剪任務保留、latent 二採＋像素超分的兩趟鏈、ControlNet 與局部重繪／分窗互斥、LoRA/ref 絕對路徑（含非 ASCII 路徑）。這些規則來自報告事實與上游實作描述，本任務未在 tela 真引擎上跑過（不佔 GPU）。
 7. **進度尺度**：確認 `/v1/videos` job 的 `progress` 實際是 0..1 還是 0..100，再決定如何映射 5–15／18–85／86–95 階段。
 8. **與 PR #61／#62 合併後的整合測試**：`probe()` 合併 hints、`build_video_payload` 前呼叫 `validate_option_conflicts`／`apply_option_rules`、job events 落 `corrections`、retry 建議接 scheduler、follow_up 接佇列；跑一次真機（或 dry-run）確認事件與 UI 提示。
 
-### 5.1 2026-12-21 Windows 真機校準結果（gpu-host，tela 0.5.20）
+### 5.1 2026-12-21 Windows 真機校準結果（Windows 主機，tela 0.5.20）
 
-完整證據見 `evals/tela-learn-win-validate.md` 與 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md) §8.10。對規則設計最相關的事實：
+完整證據見 [`TELA_LEARN_INTEGRATION.md`](TELA_LEARN_INTEGRATION.md) §8.10。對規則設計最相關的事實：
 
 - `spectral`／`liteca`／`guidance`／`extend`／`dub`：CLI `tela render` 立即 `tela: unknown option '<name>'`（exit 1）；HTTP `POST /v1/videos` 回 `400 unknown_parameter`；**serve 啟動參數**的未知 `--x y` 會被 `[--key value …]` 吞掉（不報錯）。`tela_caps` 的 `spectral=false`／`guidance=false`／`extend=false`／`dub=false`／`step_cache=true`（`liteca` 品牌名不存在，真旗標 `--step-cache`）與此吻合；規則在 `spectral=false` 時直接不下發，不要依賴錯誤文字降級。
 - `controlnet`：CLI/HTTP 解析接受 `--controlnet`，但真引擎要求同時有 `--control <image|video>`（HTTP 缺它回 `400 invalid_value: controlnet: --controlnet needs --control <image|video>`）；目前 adapter/規則尚未生成 `--control`，`controlnet_windowed_conflict` 的預期首錯也與真引擎不同（真引擎先抱怨缺 `--control`）。

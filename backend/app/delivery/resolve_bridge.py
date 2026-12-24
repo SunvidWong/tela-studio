@@ -90,8 +90,8 @@ def _candidate_install_dirs(settings: Settings | None = None) -> list[Path]:
                 Path(r"C:\Program Files (x86)\Blackmagic Design\DaVinci Resolve"),
             ]
         )
-        # Resolve is commonly installed on a non-system drive (gpu-host uses
-        # A:\app\Blackmagic Design\DaVinci Resolve).
+        # Resolve may also be installed on a secondary drive (e.g. <drive>:\app\...);
+        # scan fixed drives in addition to Program Files.
         drives = (
             list(os.listdrives())
             if hasattr(os, "listdrives")
@@ -282,7 +282,7 @@ def detect_external_scripting(
 ) -> dict[str, Any]:
     """Best-effort read of Resolve's ``External scripting using`` preference.
 
-    Resolve 21.2 on gpu-host does not persist the value in a readable text
+    Resolve 21.2 on Windows does not persist the value in a readable text
     config on a fresh install, so ``detected`` may honestly be ``"unknown"``.
     The accompanying note/hint still names the exact UI setting to verify for
     GUI / already-running instance scripting.  Operators can override with

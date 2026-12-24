@@ -492,8 +492,8 @@ export async function runSmoke(): Promise<{
     check(auditKey.events.length >= 3 && auditKey.events.every((event) => event.type === 'api_key' || event.type.startsWith('api_key.')), 'mock audit type prefix filter');
     check(auditKey.events.some((event) => event.type === 'api_key.created' && event.actor === 'mock-admin'), 'mock audit api_key.created recorded');
     check(!JSON.stringify(auditKey.events).includes(createdKey.key), 'mock audit must not contain plaintext key');
-    const auditActor = await api.listAuditEvents({ actor: 'agent-b-worker' });
-    check(auditActor.events.length >= 1 && auditActor.events.every((event) => event.actor === 'agent-b-worker'), 'mock audit actor filter');
+    const auditActor = await api.listAuditEvents({ actor: 'agent-b' });
+    check(auditActor.events.length >= 1 && auditActor.events.every((event) => event.actor === 'agent-b'), 'mock audit actor filter');
     const auditSeries = await api.listAuditEvents({ series: 'ollie' });
     check(auditSeries.events.length >= 1 && auditSeries.events.every((event) => event.series_id === 'ollie'), 'mock audit series filter');
     const auditRange = await api.listAuditEvents({ from: '2026-12-19', to: '2026-12-19' });

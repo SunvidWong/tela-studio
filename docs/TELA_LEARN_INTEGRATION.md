@@ -7,7 +7,7 @@ PR #62 / #68 合併、或需動保留檔）的待接清單。
 第一階段原則：**不改 PR #62 / #68 會改動的保留檔**（`engine/tela.py`、
 `engine/tela_serve.py`、`engine/tela_messages.py`、`engine/tela_preflight.py`、
 `generation/**`、`main.py`、`docs/API_AND_MCP.md`、`docs/IMPLEMENTATION_STATUS.md`、
-`docs/OPERATIONS-P-WORKBENCH.md`、`docs/TELA_SERVE_AND_ERRORS.md`、
+`scripts/windows/README.md`、`docs/TELA_SERVE_AND_ERRORS.md`、
 `config/tela-presets/**`、`mcp_server/rest_specs.py`、`audio/mastering.py`、
 `jobs/scheduler.py` 與其保留測試），只接線到允許修改的
 `core/guards.py`、`engine/base.py`、`pipeline/**`、`delivery/**`、
@@ -350,9 +350,9 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 ### 8.8 尚未接線／待辦與 Windows 真機驗證清單
 
 1. **Windows 真機（2026-12-21 已完成，結果與本 PR 修復見 §8.10；macOS 無法覆蓋）**：
-   - [x] `prepare_serve_paths` 在 `<tela-root>` 中文／空白路徑下建立真正 `_winapi.CreateJunction`／`mklink /J` 錨點、NTFS 硬連結與複製 fallback；`D:\.tela-path-aliases` 權限；`cleanup_aliases` 對 junction 的移除（以上為原真機驗證）。**`cleanup_anchor` 為本 PR 新增，macOS 以 FakeWinOps／symlink 模擬驗證，尚未在 Windows 真機跑過，Windows 真機複測另排（合併後部署時一併驗）**。
+   - [x] `prepare_serve_paths` 在 `<tela-root>` 中文／空白路徑下建立真正 `_winapi.CreateJunction`／`mklink /J` 錨點、NTFS 硬連結與複製 fallback；`<tela-root>\.tela-path-aliases` 權限；`cleanup_aliases` 對 junction 的移除（以上為原真機驗證）。**`cleanup_anchor` 為本 PR 新增，macOS 以 FakeWinOps／symlink 模擬驗證，尚未在 Windows 真機跑過，Windows 真機複測另排（合併後部署時一併驗）**。
    - [x] 真 `tela.exe` 0.5.20 在 `<tela-root>\temp` 隔離工作目錄以 alias env 啟動 `tela serve`、`doctor --json`、`--controlnet`/`--window-frames`/Spectral/LiteCa 等選項真引擎行為、ACP=936 下 1113 診斷輸出格式。
-   - [x] 真實 0.5.20 binary 的 `probe_tela_capabilities` 特徵表校正（與 `TELA-0.5.20-PROBE.md` 對照）與快取寫入 `<tela-root>\cache\tela_caps_cache.json`。
+   - [x] 真實 0.5.20 binary 的 `probe_tela_capabilities` 特徵表校正（與 `docs/TELA_RULES_CAPS_PARAMS.md` 對照）與快取寫入 `<tela-root>\cache\tela_caps_cache.json`。
    - [x] CLI `-o` 輸出目錄 alias、payload 非 ASCII ref/LoRA 路徑在真 tela serve 的實際讀取。
    - [x] **executable 不可 alias（本 PR 修 #1）**：Windows 真機證實 alias `tela.exe` 後找不到 bundled `assets\qwen2-tokenizer`（serve/CLI 皆 `tokenizer not found`）；serve／CLI／doctor 一律保留原 exe 路徑，其餘路徑（models/preset/LoRA/ref/TEMP/cache/spill/tokenizer）維持 alias；真機回歸已納入 §8.10（重新部署後再跑一次 Windows 真機 serve/CLI 冒煙）。
    - [x] **HTTP `lora` 真引擎語義（本 PR 修 #2）**：`/v1/videos` body 帶 `lora` 在真 0.5.20 永遠 400（即使 `--allow-local-paths`）；改為 HTTP 提交前結構化拒絕 `lora_not_allowed_over_http` 並提示用 serve profile／預設，payload 不再含 `lora`；CLI `--lora` 不變。
@@ -370,7 +370,7 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 
 ### 8.10 Windows 真機驗證（2026-12-21，a11509e）與本 PR 修復（#1–#8）
 
-真機報告：`evals/tela-learn-win-validate.md`（gpu-host 127.0.0.1，Windows build 26200，ACP/OEMCP=936，`<tela-root>`）。本 PR 對應修復：
+真機驗證（Windows 主機，不隨 repo 發布）對應修復：
 
 | 編號 | 真機現象 | 本 PR 處理 |
 | --- | --- | --- |
@@ -378,10 +378,10 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 | #2 P1 | `/v1/videos` body 帶 `lora` 被真 0.5.20 永遠 `400 invalid_value: option 'lora' is not allowed over HTTP`（即使 `--allow-local-paths`） | `build_video_payload` 不再輸出 `lora`（含 extra `lora`）；HTTP `prepare_video_submission` 對 `spec.lora`/payload `lora` 回結構化錯誤 `lora_not_allowed_over_http`（工作室提交 → 422，adapter → error_code）並提示用 serve profile `loras`／預設；CLI `transport="cli"` 保留 `--lora` |
 | #3 P2 | `_SERVE_PATH_FLAGS` 缺 `--spill-dir`（`extra_args` 未 alias，`argv_all_ascii=false`）；`--tokenizer` 兩邊都沒列 | serve path flags 補 `--spill-dir`（dir）、`--tokenizer`（dir）；CLI `path_flags` 同步補兩者並按 is_dir 處理 |
 | #4 P2 | CLI adapter 丟棄 `sampling={"size":"512x512"}`（輸出 1312×736 而非 512×512，無警告） | `_CLI_SAMPLING_FLAGS` 補 `size/width/height`（`--size/--width/--height`），sampling 與 extra 重複時只發一次；無對應旗標的 sampling/extra 鍵記 `cli_option_ignored:<key>` note（`cli_option_notes`／`option_validation.notes`） |
-| #5 P2 | Windows 真機 `test_serve_path_alias_failure_is_structured_warning_not_silent` 失敗（未傳 `base_env` 複製真實 `os.environ` → env alias 成功）；pytest 在 `D:\.tela-path-aliases` 留 6 個錨點 | 該測試與 broken-junction 測試顯式傳 `base_env={"PATH": ""}`；`tests/conftest.py` 的 Windows autouse fixture 只刪本測試新建、名稱 `root-*` 且目標仍指向本測試 `tmp_path` 的錨點（枚舉失敗跳過；不動其他 pytest／serve 錨點）；路徑 alias 測試改用 `ascii_tmp` 獨立 ASCII 暫存根 |
+| #5 P2 | Windows 真機 `test_serve_path_alias_failure_is_structured_warning_not_silent` 失敗（未傳 `base_env` 複製真實 `os.environ` → env alias 成功）；pytest 在 `<tela-root>\.tela-path-aliases` 留 6 個錨點 | 該測試與 broken-junction 測試顯式傳 `base_env={"PATH": ""}`；`tests/conftest.py` 的 Windows autouse fixture 只刪本測試新建、名稱 `root-*` 且目標仍指向本測試 `tmp_path` 的錨點（枚舉失敗跳過；不動其他 pytest／serve 錨點）；路徑 alias 測試改用 `ascii_tmp` 獨立 ASCII 暫存根 |
 | #6 P3 | `codepage_diagnostics.non_ascii_args[].flag` 對 `--flag value` 分離寫法為 `null` | `_collect_non_ascii_args` 記住前一個 `--*` 旗標填入 `flag`，敏感旗標值仍 `[redacted]` |
 | #7 規則校準 | 真引擎 `spectral/liteca/guidance/extend/dub` CLI 是 `unknown option` exit 1、HTTP `400 unknown_parameter`、serve 啟動未知 `--x y` 被吞；`controlnet` 還需 `--control <image\|video>`；HTTP 不驗 `window_frames=50`／`cfg>1+window_frames`／`frames=288`（都 202） | 規則不變但校準如下：工作台 snap／規則仍必要，不可假設 HTTP 會拒絕；`spectral/liteca=false` 時規則直接不下發，不依賴錯誤字串降級；`controlnet` 規則未來需帶 `--control`（見 §8.5／`TELA_RULES_CAPS_PARAMS.md`）。**`guidance/extend/dub` 尚未按 `caps=false` 過濾，列後續 follow-up** |
-| #8 P3 | `cleanup_aliases` 不清 `D:\.tela-path-aliases` 錨點；alias_root 變動留下 dangling 錨點；anchor 目錄繼承 `Everyone/M` 等 ACL | 新增 `core.paths.cleanup_anchor(alias_root, *, anchor_root=None, ops=None)` 只刪對應 `root-<digest>` 且 `same_target` 核對相符的 reparse point（不穿越、不刪真目錄、同名替換連結不刪）；文件記明 anchor 目錄 ACL 繼承現狀（必要時 `icacls` 收緊） |
+| #8 P3 | `cleanup_aliases` 不清 `<tela-root>\.tela-path-aliases` 錨點；alias_root 變動留下 dangling 錨點；anchor 目錄繼承 `Everyone/M` 等 ACL | 新增 `core.paths.cleanup_anchor(alias_root, *, anchor_root=None, ops=None)` 只刪對應 `root-<digest>` 且 `same_target` 核對相符的 reparse point（不穿越、不刪真目錄、同名替換連結不刪）；文件記明 anchor 目錄 ACL 繼承現狀（必要時 `icacls` 收緊） |
 
 **真機選項行為參考（0.5.20，供規則校準）**：
 
@@ -394,7 +394,7 @@ Response 重點：`ok`、`mode`（`single`/`windowed`/`validated`/`plan`）、`w
 
 ### 8.11 回歸修復 #9：data-URI `sampling.first_frame` 在 `spec_from_video_payload` 遺失
 
-真機報告 `evals/tela-deploy-b2b4a73.md` §3 #9（b2b4a73）：runner 以 data URI 提交
+真機部署驗證 §3 #9：runner 以 data URI 提交
 `sampling.first_frame` → 服務把 data URI 物化成 `refstore://<sha>?ct=image%2Fpng`
 存進 `spec.sampling` → `spec_from_video_payload` 只把 `sampler/steps/cfg/shift/knots/denoise`
 放回 `sampling`，其餘（含 `first_frame` token）塞進 `extra` → worker `_spec_for` 只解析
@@ -458,7 +458,7 @@ QA 100，但成片不是 I2VA 結果（首帧 SSIM 0.314 vs 應 ~0.83）。
    tests/test_generation_jobs.py` → **241 passed**；全量 `python -m pytest -q` →
    **1551 passed, 3 skipped**（160 s；3 skip 為環境條件 skip）。
 7. **遺留**：
-   - 需重新部署到 gpu-host 後重跑 Ollie I2VA seed 42 端到端，確認 sidecar 無
+   - 需重新部署到 Windows 主機 後重跑 Ollie I2VA seed 42 端到端，確認 sidecar 無
      `retry_downgrade`、首帧對 `ref_ollie.png` SSIM ≈0.83、mp4 與 9d9220b 的可重現性
      恢復（本次 worker 不改部署環境）。
    - #10（runner wrapper 首次啟動 2.2s 退出、無 exit code 留證、日誌被覆蓋）屬

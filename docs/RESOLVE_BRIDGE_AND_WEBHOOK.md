@@ -8,9 +8,9 @@
 
 ## A. Resolve Bridge
 
-### A.1 gpu-host 環境調查（2026-12-22，只讀探測）
+### A.1 Windows 主機 環境調查（2026-12-22，只讀探測）
 
-調查主機：`gpu-host`（`127.0.0.1`，Windows 11 Pro for Workstations Build 26200，SSH `user`，預設 SSH profile `C:\Users\user`）。
+調查主機：`Windows 主機`（`<host>`，Windows 11 Pro for Workstations Build 26200，SSH `owner`，預設 SSH profile `%USERPROFILE%`）。
 
 實測結論：**DaVinci Resolve Studio 21.2 已安裝，且 scripting API／headless 模式可用**（安裝位置不是預設 `C:\Program Files`）：
 
@@ -23,9 +23,9 @@
 | 環境變數 | 調查時 `RESOLVE_SCRIPT_API`／`RESOLVE_SCRIPT_LIB`／`TELA_RESOLVE_*` 皆未設置（需由啟動端設定；ResolvePython 21.1+ 內建 `import DaVinciResolveScript` 可不設） |
 | 進程 | 調查時無任何 Resolve／Fusion／Blackmagic 進程在跑；`resolve` 不在 PATH，無命令列 wrapper |
 | Headless | README 明載 `Resolve.exe -nogui` 可無 UI 啟動且 scripting API 照常運作；本分支實測可行（見 §A.4） |
-| 使用者設定 | Resolve 曾於 2026-12-02 以 `C:\Users\user` profile 啟動過（`%APPDATA%\Blackmagic Design\DaVinci Resolve` 有既有 logs/preferences）；專案庫 `Resolve Project Library\...\guest\Projects` 調查時為空 |
+| 使用者設定 | Resolve 曾於 2026-12-02 以 `%USERPROFILE%` profile 啟動過（`%APPDATA%\Blackmagic Design\DaVinci Resolve` 有既有 logs/preferences）；專案庫 `Resolve Project Library\...\guest\Projects` 調查時為空 |
 
-> 注意：Resolve 啟動時會使用目前使用者的 shell folder（`C:\Users\user\...`）寫 logs／專案庫，`APPDATA` 環境變數覆寫不能完全隔離專案庫；本分支演練以唯一專案名稱建立、儲存後刪除，並未建立持久專案。
+> 注意：Resolve 啟動時會使用目前使用者的 shell folder（`%USERPROFILE%\...`）寫 logs／專案庫，`APPDATA` 環境變數覆寫不能完全隔離專案庫；本分支演練以唯一專案名稱建立、儲存後刪除，並未建立持久專案。
 
 ### A.2 實作內容
 
@@ -46,7 +46,7 @@
     * `available`：腳本存在且 Resolve 安裝／scripting 可用（或設了 `TELA_RESOLVE_BRIDGE_CMD`）。
     * `available_needs_resolve`：腳本已實作，但本機找不到／未設定 Resolve；不宣稱已驗證。
     * `unavailable`：橋接腳本檔缺失。
-  * `execute_bridge(...)`：以 argv（絕不 `shell=True`）透過 `app.jobs.subprocess_runner.run_process` 執行腳本，沿用 `guards.build_env(data_root)` 的 P: 路徑環境、Windows Job Object 終止與 timeout；可注入 runner 供測試。
+  * `execute_bridge(...)`：以 argv（絕不 `shell=True`）透過 `app.jobs.subprocess_runner.run_process` 執行腳本，沿用 `guards.build_env(data_root)` 的資料根路徑環境、Windows Job Object 終止與 timeout；可注入 runner 供測試。
   * `resolve_bridge_block(...)`：回傳上述公開狀態（`status`／`note`／`script`／`installed`／`verified`／`last_receipt`，不再輸出宿主機絕對路徑）＋`last_receipt`（最新 `resolve_bridge_receipt` artifact 的安全摘要：`artifact_id`／`url`／`format`／`cut_id`／`status`／`ok`／`verified`／`project_name`／`timeline_name`／`reported_frames`／`track_counts`／`export_sha256` 等）＋`verified`（**只依 receipt.verification.verified，且 `export_sha256` 必須等於目前匯出檔 sha256**；`force=true` 重新匯出不同內容後舊回執自動作廢）。`resolve-export` 依當前 export sha 比對；`deliver` 明確取 `fmt="fcpxml"` 並查該 cut/version 最新 fcpxml 匯出 artifact 的 sha 傳入（`require_export_sha=true`），沒有匯出或 sha 不符時 `verified=false`、`last_receipt=null`。
   * 失敗映射：`resolve_not_running`／`resolve_not_installed`／`resolve_script_api_missing` 等 → **503 `resolve_bridge_unavailable`**；逾時 → **504 `resolve_bridge_timeout`**；匯入／其他錯誤 → **502 `resolve_bridge_failed`**；`details` 帶 `bridge_error`、`message`、`details`、stdout/stderr tail 與 receipt。
 
@@ -79,9 +79,9 @@
 * 腳本另驗：frame mismatch／`SaveProject=false`／缺少 expected_frames／SRT rollback 失敗 → `verified=false`、`status=pushed_unverified`、`ok=true`；既有專案加 `delete_project` 不呼叫 `DeleteProject`；非法 project/timeline 名稱被拒。
 * API 整合（注入假 runner 寫出真 receipt 檔）：`GET /resolve-export` 回 `available_needs_resolve` 或 `available` 且不含宿主機路徑；`POST /resolve-bridge` 寫 receipt artifact、事件、`last_receipt`、`verified=true`，verification 失敗時降級為 `pushed_unverified` 且 `verified=false`；失敗 503／504／502 只含安全 error 欄位；`Idempotency-Key` 重播不重跑／不重寫／不重送 webhook，body 不同回 409 `idempotency_conflict`；進程鎖或檔案鎖被佔用時回 409 `resolve_bridge_busy`；`srt_path` 越出本集 output root 回 422 `invalid_path`；`force` 重新匯出不同內容後舊回執不再算 verified（`resolve-export` 與 `deliver` 都驗）；`deliver` 回應帶 `resolve_bridge` 狀態與 `fcpxml` 回執摘要。
 
-### A.4 真機演練（gpu-host，2026-12-22，隔離 data root）
+### A.4 真機演練（Windows 主機，2026-12-22，隔離 data root）
 
-在 `gpu-host` 以本次分支程式碼複本（`<tela-root>\temp\resolve-bridge-drill\repo`）＋隔離 data root（`...\resolve-bridge-drill\data`）跑 in-process FastAPI TestClient（不佔 8000／8765／17860、不動部署 app），用演練用 Ollie 真實成片 `<tela-root>\renders\r_b61a84a5b873.mp4`（12.25s／1376×768／294 幀）：
+在 `Windows 主機` 以本次分支程式碼複本（`<tela-root>\temp\resolve-bridge-drill\repo`）＋隔離 data root（`...\resolve-bridge-drill\data`）跑 in-process FastAPI TestClient（不佔 8000／8765／17860、不動部署 app），用演練用 Ollie 真實成片 `<tela-root>\renders\r_b61a84a5b873.mp4`（12.25s／1376×768／294 幀）：
 
 1. `POST /api/v1/episodes/EP01/cuts`（render_ids=`r_b61a84a5b873`）→ `POST /cuts/{id}/approve`。
 2. `GET /resolve-export?format=fcpxml`：validation 全通過、`total_frames=294`、`resolve_bridge.status=available`、`installed=true`、`install_dir=A:\app\Blackmagic Design\DaVinci Resolve`。
@@ -121,7 +121,7 @@ Receipt 新增 `render` 區塊（`requested`／`ok`／`status=complete|failed|ti
 
 API：`POST /episodes/{ep}/resolve-bridge` body 新增 `render`、`render_output`（限本集 output root；預設 `<episode out>/resolve/render/<export stem>.mp4`，越界回 422 `invalid_path`；拒絕控制字元）、`render_format`、`render_codec`（白名單 `^[A-Za-z0-9][A-Za-z0-9 ._\-+()/]{0,63}$`，禁前導 `-` 與控制字元，不符回 422；允許如 `MXF OP1A`／`H.264 NVIDIA`）、`render_mode`（`single|individual`）、`render_subtitle_format`（`BurnIn|EmbeddedCaptions|SeparateFile`）、`render_timeout`（1–1800s）；`execute_bridge` 在 render 模式下把子行程 timeout 自動拉長至 `max(TELA_RESOLVE_BRIDGE_TIMEOUT, render_timeout + 60)`（上限 3600s）。`TELA_RESOLVE_RENDER_TIMEOUT` 可設未指定 `render_timeout` 時的預設渲染時限（1–1800s，預設 600s）。
 
-**真機結果（gpu-host，Resolve Studio 21.2.0.5，`-nogui`）**：
+**真機結果（Windows 主機，Resolve Studio 21.2.0.5，`-nogui`）**：
 
 * 以 Tela 匯出的 Ollie `r_b61a84a5b873` FCPXML（294 幀／24fps／1376×768）執行 `--render --render-format MP4 --render-codec H264 --render-timeout 300 --export-project … --launch-nogui --stop-resolve --delete-project`：
   * `GetRenderFormats()` 回 `MP4→mp4`、`QuickTime→mov` 等 24 種；`GetRenderCodecs("MP4")` 回 `H.264→H264`、`H.265→H265`、`AV1 8-bit - NVIDIA→AV1YUV420_8_NVIDIA` 等（`GetRenderCodecs("QuickTime")` 回 `{}`）。
@@ -145,7 +145,7 @@ Resolve 21.2 scripting 的 SRT 行為（實測）：
 * MoveItems 失敗或位置/長度驗證不通過 → 維持原本 rollback fallback（`DeleteTrack`／`DeleteClips` 還原 timeline，補空字幕軌，`srt_imported=false`、`method="rollback"`、warning 明列「extended the timeline … rolled back」），不謊稱已置入。
 * SRT 無有效時間戳或 timeline fps 無法讀取時不硬移，走 rollback。
 
-**真機結果（gpu-host，Resolve 21.2.0.5 `-nogui`，Ollie FCPXML 294 幀 + 2 句 SRT：`00:00:00,000–00:00:02,000` "Hello Ollie"、`00:00:04,000–00:00:06,500` "Great work today!"）**：
+**真機結果（Windows 主機，Resolve 21.2.0.5 `-nogui`，Ollie FCPXML 294 幀 + 2 句 SRT：`00:00:00,000–00:00:02,000` "Hello Ollie"、`00:00:04,000–00:00:06,500` "Great work today!"）**：
 
 * 回執 `subtitles.method="append_move_items"`、`srt_imported=true`、`moved=true`、`cues_match=true`、`cue_count=2`、`cue_count_expected=2`、`timeline_end_before=294`、`timeline_end_after_append=450`、`timeline_end_after=294`、`timeline_end_restored=true`；`reported_cues` 為 `Hello Ollie 0–48`（48 幀＝2s@24fps）與 `Great work today! 96–156`（60 幀＝2.5s），`timeline.tracks` subtitle track 1 有 2 items、video 1／audio 1 不變；`verified=true`、`warnings=[]`。
 * burn-in 驗證：同一 timeline 以 `--subtitle` + `--render-subtitle-format BurnIn` 真渲染 `bridge_render_burnin.mp4`（`render.ok=true`、`verified=true`、`deleted=true`）；與未燒錄字幕的 `bridge_render.mp4` 以 ffmpeg `ssim` 比對 **All:0.9969**（Y 0.9967／U 0.9974／V 0.9977），確認字幕像素有進入輸出畫面（相同來源、相同編碼參數下無字幕兩次渲染應幾乎一致）。未做逐句 OCR 驗證。
@@ -164,13 +164,13 @@ Resolve 21.2 scripting 的 SRT 行為（實測）：
 * 自動 push 選項（env／YAML adapter config，預設值）：`TELA_RESOLVE_BRIDGE_AUTO_FORMAT`=`fcpxml`、`..._SUBTITLES`=true、`..._SUBTITLE_TRACK`=false、`..._LAUNCH_NOGUI`=true（若 `..._LAUNCH_GUI=true` 則預設不 launch nogui）、`..._STOP_RESOLVE`=true（只停本次 bridge 自己啟動的 Resolve）、`..._DELETE_PROJECT`=false（預設保留 timeline 供剪輯）、`..._RENDER`=false、`..._FORCE`=false。
 * `POST /produce` 一鍵流程仍停在 `awaiting_human_review`（不自動 deliver），但 handoff 已加 `links.resolve_bridge`／`links.resolve_bridge_auto` 與 `resolve_bridge_auto` 開關說明，`production.service.NOT_IMPLEMENTED` 移除 `resolve_bridge`（僅保留 `deliver` 等人工步驟）；`_dry_run` plan 同步列 `resolve_bridge_auto`。
 * 測試（`test_delivery_resolve_bridge_auto.py`）：停用時不排程；settings／env／body 覆寫；成功寫 receipt artifact＋事件＋run 列；失敗仍 200 且 error 脫敏（含 `external_scripting`／hint）；retry 202 成功 attempts=2；idempotent replay 不重送；busy lock 記 `resolve_bridge_busy` 後 retry 成功；retry 404／新鮮 running 409／succeeded 409 `resolve_bridge_auto_not_failed`／stale running 回收後可 retry 成功；list 端 stale 回收（`reaped_interrupted`）；啟動 recovery 把 queued/running 標成 `interrupted` 且可 retry；列表／options；produce handoff。另加 render_format/render_codec 白名單 422 測試（前導 `-`、`--delete-project`、換行、分號、NUL）與含空格合法值（`MXF OP1A`／`H.264 NVIDIA`）。
-* **真機 API 演練（gpu-host，2026-12-22，隔離 data root `D:\tela-resolve-more-20261222\data_api`）**：以本分支程式碼複本＋部署 venv（Python 3.14.7）in-process FastAPI TestClient（不佔 8000／8765／17860、不動部署 app），`app.state.resolve_bridge_auto_executor = lambda fn: fn()`（同步等待結果）、`TELA_RESOLVE_BRIDGE_AUTO_DELETE_PROJECT=1`；Ollie `r_b61a84a5b873` 建 cut→approve→Q3 pass→`POST /episodes/EP01/deliver` body `{"mode":"auto","burn_in":false,"include_stems":false,"auto_resolve_bridge":true}`：deliver **200**（合成測試素材故 `degraded=true`，deliverables 含 SRT），`resolve_bridge_auto`：`enabled=true`、`source=request`、`triggered=true`、`run_id=rba_fd6f961ec70c4014`、`status=succeeded`、`ok=true`、`verified=true`、`error=null`；run `attempts=1`、`result.receipt_status=pushed`、`receipt_artifact_id=art_bdc7e66f80784fd7`、`project_name=tela_EP01_cut_967b2007e9b247d8_v2_fcpxml`、`resolve.connection_mode=launched_nogui`／`version=21.2.0.5`／`connect_wait_sec=16.18`；deliver 產生的 2 句 SRT（`0–147`／`147–294`）由 bridge 以 `append_move_items` 置入（`timeline_end_after_append=588`→`timeline_end_after=294`、`cues_match=true`、`reported_cues` 兩句）；`resolve_bridge.completed` 事件 1、`resolve_bridge_receipt` artifact 1、`GET /episodes/EP01/resolve-bridge/auto` 回 1 run（`auto_enabled=false` 因僅 per-request 覆寫）；Resolve 專案已由 auto 選項刪除（`DELETE_PROJECT` 後 project library 0 殘留）。
+* **真機 API 演練（Windows 主機，2026-12-22，隔離 data root `<tela-root>\tela-resolve-more-20261222\data_api`）**：以本分支程式碼複本＋部署 venv（Python 3.14.7）in-process FastAPI TestClient（不佔 8000／8765／17860、不動部署 app），`app.state.resolve_bridge_auto_executor = lambda fn: fn()`（同步等待結果）、`TELA_RESOLVE_BRIDGE_AUTO_DELETE_PROJECT=1`；Ollie `r_b61a84a5b873` 建 cut→approve→Q3 pass→`POST /episodes/EP01/deliver` body `{"mode":"auto","burn_in":false,"include_stems":false,"auto_resolve_bridge":true}`：deliver **200**（合成測試素材故 `degraded=true`，deliverables 含 SRT），`resolve_bridge_auto`：`enabled=true`、`source=request`、`triggered=true`、`run_id=rba_fd6f961ec70c4014`、`status=succeeded`、`ok=true`、`verified=true`、`error=null`；run `attempts=1`、`result.receipt_status=pushed`、`receipt_artifact_id=art_bdc7e66f80784fd7`、`project_name=tela_EP01_cut_967b2007e9b247d8_v2_fcpxml`、`resolve.connection_mode=launched_nogui`／`version=21.2.0.5`／`connect_wait_sec=16.18`；deliver 產生的 2 句 SRT（`0–147`／`147–294`）由 bridge 以 `append_move_items` 置入（`timeline_end_after_append=588`→`timeline_end_after=294`、`cues_match=true`、`reported_cues` 兩句）；`resolve_bridge.completed` 事件 1、`resolve_bridge_receipt` artifact 1、`GET /episodes/EP01/resolve-bridge/auto` 回 1 run（`auto_enabled=false` 因僅 per-request 覆寫）；Resolve 專案已由 auto 選項刪除（`DELETE_PROJECT` 後 project library 0 殘留）。
 
 ### A.9 GUI（非 headless）連線與 External scripting 診斷
 
 * `resolve_bridge.py` 新增 `--launch-gui`（`launch_resolve_gui`，與 `--launch-nogui` 互斥，兩者同傳回 `invalid_args`）；未指定 launch 旗標時直接匯入 `DaVinciResolveScript` 並 `scriptapp("Resolve")` 連接既有實例（GUI 或 headless 皆可），回執 `resolve.connection_mode`=`existing|launched_nogui|launched_gui`、`launch_gui` 旗標。指定 launch 旗標時會先嘗試連接既有實例，連不到才啟動（`--launch-nogui` 會重用已存在的 Resolve，不再盲目開第二個；`--stop-resolve` 只停自己啟動的 process tree）。
-* `resolve_bridge_status()` 與 probe／錯誤診斷新增 `external_scripting`：`{"required":"local","preference":"Preferences > System > General > External scripting using","detected":"local|network|none|unknown","source":"env|config_file|not_detected","ok","note"}`。`detect_external_scripting` 以唯讀方式掃 Resolve 偏好檔（Windows `%APPDATA%\Blackmagic Design\DaVinci Resolve\Preferences\{config.dat,config.dat.bak,config.user.xml,UI.preset}`、`%PROGRAMDATA%\...\config.dat`；macOS `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/...`；Linux `~/.config/...`），也接受 `TELA_RESOLVE_EXTERNAL_SCRIPTING=none|local|network` 明確覆寫。Resolve 21.2 在 gpu-host 新安裝的偏好檔中找不到可讀的 external scripting key，因此 `detected` 會誠實回 `unknown`（`source=not_detected`）；`note`／錯誤 `hint` 一律明寫需把 `Preferences → System → General → External scripting using` 設 `Local`（Resolve Studio）。`resolve_not_running`／`resolve_script_api_missing` 失敗細節帶 `hint`＋`external_scripting`；API 錯誤映射保留此欄位。
-* **真機 GUI 實測（gpu-host，SSH session 啟動 `Resolve.exe` 無 `-nogui`）**：
+* `resolve_bridge_status()` 與 probe／錯誤診斷新增 `external_scripting`：`{"required":"local","preference":"Preferences > System > General > External scripting using","detected":"local|network|none|unknown","source":"env|config_file|not_detected","ok","note"}`。`detect_external_scripting` 以唯讀方式掃 Resolve 偏好檔（Windows `%APPDATA%\Blackmagic Design\DaVinci Resolve\Preferences\{config.dat,config.dat.bak,config.user.xml,UI.preset}`、`%PROGRAMDATA%\...\config.dat`；macOS `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/...`；Linux `~/.config/...`），也接受 `TELA_RESOLVE_EXTERNAL_SCRIPTING=none|local|network` 明確覆寫。Resolve 21.2 在 Windows 主機 新安裝的偏好檔中找不到可讀的 external scripting key，因此 `detected` 會誠實回 `unknown`（`source=not_detected`）；`note`／錯誤 `hint` 一律明寫需把 `Preferences → System → General → External scripting using` 設 `Local`（Resolve Studio）。`resolve_not_running`／`resolve_script_api_missing` 失敗細節帶 `hint`＋`external_scripting`；API 錯誤映射保留此欄位。
+* **真機 GUI 實測（Windows 主機，SSH session 啟動 `Resolve.exe` 無 `-nogui`）**：
   * Resolve GUI 可啟動並在約 21–32s 後監聽 127.0.0.1:1144；同機 `scriptapp("Resolve")` 可連接、`GetVersionString()` 回 21.2.0.5、`resolve_bridge.py --probe` 回 `probe_ok`（`current_project=Untitled Project`）——代表此安裝（Resolve Studio）的 external scripting 至少允許 Local 連線。
   * 但在此**非互動 SSH session 的 GUI process** 中，`ProjectManager.CreateProject()` 回 `None`、`LoadProject()` 回 `None`、`DeleteProject()` 回 `false`（重試多次、等待 12s 亦同；headless 完全相同程式碼則正常）。因此 GUI 模式在此環境只驗到「連線／probe」，未能完成專案建立→匯入→存檔流程；推測與非互動 desktop session 的 Project Manager 未就緒有關（未在互動桌面驗證）。`project_create_failed` 錯誤細節已加 hint 導向 headless 或確認 Local 設定。
   * 操作建議：自動化／伺服器請用 `launch_nogui=true`（headless 已完整驗證渲染／字幕／匯入）；若要用編輯者已開的 GUI 實例，請在互動桌面確認 Preferences → System → General → External scripting using = Local，再呼叫 `POST /episodes/{ep}/resolve-bridge`（不帶 launch 旗標）或 `launch_gui=true`（會先重用既有實例）。GUI 專案庫變更流程（建立／匯入／刪除）在互動桌面尚未真機驗證，列為殘留。
@@ -267,4 +267,4 @@ Payload JSON（`episode.delivered`）範例：
 * **回執／日誌**：每次送出（事件或 test）寫一列 `webhook_delivery`（status／delivered／status_code／attempts／duration_ms／error／trigger／receipt_json）並更新訂閱 `last_delivery_at`／`last_status`／`last_status_code`／`last_error`；`tela.webhook` logger 只記 subscription id／event／host／status／attempts／duration；error 會以 secret／URL redact。建立／更新／刪除寫 `webhook.subscription.*` 事件（payload 不含 secret／完整 URL）。
 * **Test send**：`POST /webhooks/{id}/test` 以 `event=webhook.test`、`schema=tela.webhook.test.v1` 立即送出（不受訂閱事件 filter／enabled 限制），回 `webhook` receipt 與 `delivery_id`；delivered／failed／blocked 都記回執且 HTTP 200（看 receipt status），404 只給未知訂閱。
 * **每日報表推送**：`POST /api/v1/system/reports:daily`（admin；`{day?, push?=true}`）與 CLI `python -m app.library.reports --data-root <root> --day YYYY-MM-DD --push` 以 `event=report.daily`（payload `schema=tela.webhook.daily_report.v1`，`report` 為當日 UTC renders／jobs／qa／deliveries／failures／disk／gpu／gpu_leases／backups 摘要）送 legacy env webhook（`TELA_WEBHOOK_EVENTS` 需含 `report.daily` 或 `*`）與所有啟用且訂閱 `report.daily`／`*` 的受管理訂閱；`GET /api/v1/system/reports/daily`（read\|admin）取存檔或 lazy 計算（不寫 DB）。**推送版 payload 已脫敏**（`redaction.applied=true`：failures 的 error/target/reviewer/subject_id 做 token/URL/路徑 redact＋240 字截斷；`backups.latest.path`／`disk.path` 只留 basename、移除 `disk.drive`；本地 `ops_daily_report` 仍保留完整診斷）；**快照語意**：live 快照段（disk/gpu/gpu_leases/backups/jobs.backlog/qa.pending_current）標 `snapshot_at`／`snapshot_is_current_day`＋頂層 `snapshot`，補算過去日期時保留既有 snapshot 欄位（`snapshot.preserved=true`）。receipt（`{event,schema,payload_id,delivered,legacy,managed,checked_at}`）存回 `ops_daily_report.webhook_receipt_json`。
-* **測試**：`backend/tests/test_delivery_webhook_subscriptions.py`（3 函式：admin-only／URL 政策／events 驗證／secret 一次與輪換／update/delete／list filters；test send 簽章＋回執＋log 不洩漏／failure retry／blocked＋deliveries；deliver 與 legacy 並存＋replay 不重送＋delivery history）；`backend/tests/test_ops_daily_reports.py`（4 函式：GET lazy 不落庫／POST admin＋persist revision／legacy+managed fake transport 簽章＋payload／CLI 落盤與 `--push`）。全部 `httpx.MockTransport`／tmp_path，不發真網路、不動 gpu-host。
+* **測試**：`backend/tests/test_delivery_webhook_subscriptions.py`（3 函式：admin-only／URL 政策／events 驗證／secret 一次與輪換／update/delete／list filters；test send 簽章＋回執＋log 不洩漏／failure retry／blocked＋deliveries；deliver 與 legacy 並存＋replay 不重送＋delivery history）；`backend/tests/test_ops_daily_reports.py`（4 函式：GET lazy 不落庫／POST admin＋persist revision／legacy+managed fake transport 簽章＋payload／CLI 落盤與 `--push`）。全部 `httpx.MockTransport`／tmp_path，不發真網路、不動 Windows 主機。

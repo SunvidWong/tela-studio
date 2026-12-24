@@ -39,7 +39,7 @@ def test_discovery_falls_back_to_path_and_reports_unavailable(tmp_path, monkeypa
         assert result is None
 
     # Nothing on PATH and no env var -> structured unavailable, never a crash.
-    # On Windows the documented legacy tools directory (<tela-root>\tools\ffmpeg\bin)
+    # On Windows the documented legacy tools directory (D:\TelaStudio\tools\ffmpeg\bin)
     # exists on the workbench host; point it at a missing path for determinism.
     monkeypatch.setattr("app.delivery.ffmpeg_runner.shutil.which", lambda _name: None)
     monkeypatch.setattr("app.delivery.ffmpeg_runner.WINDOWS_LEGACY_TOOLS", str(tmp_path / "no-legacy-ffmpeg"))
@@ -117,7 +117,7 @@ def test_path_sandbox_blocks_traversal_unc_and_symlink_escape(tmp_path):
         "\\\\server\\share\\clip.mp4",
         "//server/share/clip.mp4",
         "/etc/passwd",
-        "C:\\Users\\x\\clip.mp4",
+        "C:\\Data\\x\\clip.mp4",
         "",
     ):
         with pytest.raises(PathPolicyError) as excinfo:

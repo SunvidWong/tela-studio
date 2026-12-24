@@ -81,7 +81,7 @@ def posix_ops() -> PathOps:
 def test_needs_alias_detects_non_ascii_only():
     assert _needs_alias("C:/ASCII/Models/model.safetensors") is False
     assert _needs_alias("path with spaces/ok.txt") is False
-    assert _needs_alias("<tela-root>/models/h3") is True
+    assert _needs_alias("D:/TelaStudio/模型/h3") is True
     assert _needs_alias(Path("mix 中文/file.txt")) is True
     assert paths.needs_alias("模型") is True
 
@@ -133,7 +133,7 @@ def test_ascii_safe_name_rejects_traversal_and_windows_reserved_names():
 
 def test_posix_to_ascii_path_is_noop(tmp_path):
     ops = posix_ops()
-    source = tmp_path / "<tela-root>" / "模型 檔案.safetensors"
+    source = tmp_path / "工作台目錄" / "模型 檔案.safetensors"
     text = str(source)
     assert to_ascii_path(text, alias_root=tmp_path / "aliases", ops=ops) == text
     assert to_ascii_path(source, alias_root=tmp_path / "aliases", ops=ops) == text
@@ -164,7 +164,7 @@ def test_windows_ascii_path_is_noop_without_creating_alias_root(tmp_path):
 def test_windows_directory_alias_creates_junction_and_reuses_cache(ascii_tmp):
     ops = FakeWinOps()
     alias_root = ascii_tmp / "aliases"
-    source = ascii_tmp / "<tela-root>" / "models" / "h3"
+    source = ascii_tmp / "工作台目錄" / "models" / "h3"
     source.mkdir(parents=True)
     (source / "marker.txt").write_text("ok", encoding="utf8")
 
@@ -268,7 +268,7 @@ def test_windows_alias_fallbacks_are_structured(ascii_tmp, monkeypatch):
     )
     assert forbidden.kind == "fallback" and forbidden.reason == "alias_root_forbidden"
     assert paths._is_forbidden_alias_root("C:/ProgramData/x") is True
-    assert paths._is_forbidden_alias_root("<tela-root>/cache/path-aliases") is False
+    assert paths._is_forbidden_alias_root("D:/TelaStudio/cache/path-aliases") is False
 
     failing_dir = FailingJunctionOps()
     directory = ascii_tmp / "中文目錄"
@@ -613,7 +613,7 @@ def test_codepage_diagnostics_posix_is_noop():
     ops = posix_ops()
     result = codepage_diagnostics(
         "error 1113: No mapping for the Unicode character exists",
-        args=["tela", "serve", "--models", "<tela-root>/models"],
+        args=["tela", "serve", "--models", "D:/TelaStudio/模型"],
         ops=ops,
     )
     assert result["platform"] == "posix" and result["noop"] is True
@@ -631,12 +631,12 @@ def test_codepage_diagnostics_windows_1113_build_acp_and_redaction():
         "tela",
         "serve",
         "--models",
-        "<tela-root>/models/h3",
+        "D:/TelaStudio/工作台/models/h3",
         "--api-key",
         "密碼金鑰",
         "--token=秘密",
         "--output",
-        "<tela-root>/out",
+        "D:/TelaStudio/輸出",
         "--preset",
         "D:/ok/preset.json",
     ]
@@ -670,7 +670,7 @@ def test_codepage_diagnostics_windows_modern_utf8_and_plain_text():
     ops = DiagOps(build=22631, acp=65001, oemcp=65001)
     result = codepage_diagnostics(
         "error 1113: no mapping for the unicode character",
-        args=["tela", "--models", "<tela-root>/models"],
+        args=["tela", "--models", "D:/TelaStudio/models"],
         ops=ops,
     )
     assert result["windows_build"] == 22631
@@ -702,7 +702,7 @@ def test_codepage_diagnostics_windows_modern_utf8_and_plain_text():
 
     fallback = codepage_diagnostics(
         "error 1113",
-        args=["tela", "--models", "<tela-root>/models"],
+        args=["tela", "--models", "D:/TelaStudio/models"],
         ops=NoProbeOps(),
     )
     assert fallback["windows_build"] is None and fallback["acp"] is None
@@ -719,7 +719,7 @@ def test_codepage_diagnostics_redacts_sensitive_values_starting_with_dashes():
             "--api-key",
             "--秘密=值",
             "--preset",
-            "<tela-root>/preset.txt",
+            "D:/TelaStudio/工作台/preset.txt",
         ],
         ops=ops,
     )
@@ -727,7 +727,7 @@ def test_codepage_diagnostics_redacts_sensitive_values_starting_with_dashes():
     assert [(item["index"], item["flag"], item["value"]) for item in found] == [
         (1, "--token", "[redacted]"),
         (3, "--api-key", "[redacted]"),
-        (5, "--preset", "<tela-root>/preset.txt"),
+        (5, "--preset", "D:/TelaStudio/工作台/preset.txt"),
     ]
     rendered = str(result)
     assert "示例" not in rendered and "秘密" not in rendered
@@ -736,7 +736,7 @@ def test_codepage_diagnostics_redacts_sensitive_values_starting_with_dashes():
 def test_default_alias_root_is_under_data_root():
     root = Path("/tmp/data")  # pure path computation, no I/O
     assert default_alias_root(root) == Path("/tmp/data/cache/path-aliases")
-    assert default_alias_root(Path("<tela-root>")) == Path("<tela-root>/cache/path-aliases")
+    assert default_alias_root(Path("D:/TelaStudio")) == Path("D:/TelaStudio/cache/path-aliases")
 
 
 def test_windows_default_alias_root_under_data_root(ascii_tmp):

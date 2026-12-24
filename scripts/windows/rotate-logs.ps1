@@ -8,7 +8,7 @@
     Ollama 由 TelaOllama 工作排程的 start-tela-ollama.cmd 啟動，日誌以 cmd `>>` 重導到
     logs\ollama\{launcher.log, ollama-serve.out.log, ollama-serve.err.log}，不經過 Python
     logging。由於 cmd 持有檔案 handle 時 Windows 不允許改名，本腳本應在 launcher「啟動
-    ollama 之前」執行（apply-owner-m0-decisions.ps1 產生的 launcher 已加入呼叫）。
+    ollama 之前」執行（可由 Ollama launcher 在啟動前呼叫）。
 
     行為（與 backend/app/core/logging_config.py 相同語義）：
       - 主範圍（<LogDir>，預設 <Root>\logs\ollama）：只處理該目錄直接子檔 *.log。
@@ -37,7 +37,7 @@
         不會阻擋啟動；深度／目錄數上限用來限制最壞情況的掃描量。
 
 .PARAMETER Root
-    P: 專案根目錄，預設 <tela-root>（Ollama 日誌目錄 <Root>\logs\ollama；-IncludeDeployLogs 掃 <Root>\logs\deploy-*）。
+    <tela-root> 專案根目錄，預設 <tela-root>（Ollama 日誌目錄 <Root>\logs\ollama；-IncludeDeployLogs 掃 <Root>\logs\deploy-*）。
 
 .PARAMETER LogDir
     覆寫 Ollama launcher 日誌目錄（測試／隔離冒煙用）。-IncludeDeployLogs 仍以 <Root>\logs 為準。
@@ -76,7 +76,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Root = '<tela-root>',
+    [string]$Root = $(if ($env:TELA_WORKBENCH_ROOT) { $env:TELA_WORKBENCH_ROOT } else { Join-Path $env:LOCALAPPDATA 'TelaStudio' }),
     [string]$LogDir = '',
     [long]$MaxBytes = 0,
     [int]$Keep = 0,

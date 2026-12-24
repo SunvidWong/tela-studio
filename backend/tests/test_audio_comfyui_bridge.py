@@ -793,7 +793,7 @@ def test_validate_server_loopback_only_and_remote_optin(monkeypatch):
     assert bridge.validate_server("http://localhost:8188") == "http://localhost:8188"
     assert bridge.validate_server("http://[::1]:8188") == "http://[::1]:8188"
     for bad in (
-        "http://127.0.0.1:8188",
+        "http://192.168.1.10:8188",
         "https://comfy.example.com",
         "http://192.168.1.5:8188",
         "ftp://127.0.0.1:21",
@@ -806,12 +806,12 @@ def test_validate_server_loopback_only_and_remote_optin(monkeypatch):
             bridge.validate_server(bad)
     monkeypatch.setenv("TELA_COMFYUI_ALLOW_REMOTE", "1")
     assert (
-        bridge.validate_server("http://127.0.0.1:8188")
-        == "http://127.0.0.1:8188"
+        bridge.validate_server("http://192.168.1.10:8188")
+        == "http://192.168.1.10:8188"
     )
     monkeypatch.delenv("TELA_COMFYUI_ALLOW_REMOTE")
     monkeypatch.setenv("TELA_AUDIO_ALLOW_ONLINE", "true")
-    assert bridge.validate_server("http://127.0.0.1:8188") == "http://127.0.0.1:8188"
+    assert bridge.validate_server("http://192.168.1.10:8188") == "http://192.168.1.10:8188"
 
 
 def test_run_bridge_rejects_remote_server_before_any_request(tmp_path, monkeypatch):
@@ -821,7 +821,7 @@ def test_run_bridge_rejects_remote_server_before_any_request(tmp_path, monkeypat
             capability="music",
             out_path=tmp_path / "out.wav",
             request={"prompt": "x", "duration_sec": 1},
-            server="http://127.0.0.1:8188",
+            server="http://192.168.1.10:8188",
             timeout=5,
         )
     assert "posts" not in calls
@@ -1092,7 +1092,7 @@ def test_main_exit_codes_request_config_comfy_output(tmp_path, monkeypatch, caps
             "--request-json",
             str(request_ok),
             "--server",
-            "http://127.0.0.1:8188",
+            "http://192.168.1.10:8188",
         ]
     )
     assert code == 2

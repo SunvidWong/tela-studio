@@ -32,7 +32,7 @@ from backend.app.audio.timeline import (  # noqa: E402
     join_path,
 )
 
-W_ROOT = r"<tela-root>"
+W_ROOT = r"D:\TelaStudio"
 
 
 def _episode_tracks(root: str = W_ROOT) -> EpisodeTracks:
@@ -377,7 +377,7 @@ def test_mix_plan_validation_and_sandbox():
     with pytest.raises(MixError):
         build_mix_plan([], rf"{W_ROOT}\out\mix.wav")
     with pytest.raises(MixError):
-        build_mix_plan(tracks, r"C:\Users\user\mix.wav")  # outside P: root
+        build_mix_plan(tracks, r"C:\Data\example\mix.wav")  # outside workbench root
     with pytest.raises(MixError):
         build_mix_plan(tracks, rf"{W_ROOT}\..\escape\mix.wav")
     with pytest.raises(MixError):

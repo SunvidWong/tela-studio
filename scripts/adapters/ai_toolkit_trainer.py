@@ -18,14 +18,14 @@ real_adapters.py) on top of an existing `ostris/ai-toolkit` checkout:
 
 Exit codes: 0 success, 2 request/config error, 3 training/model error.
 
-Environment (all optional; defaults target the gpu-host layout):
+Environment (all optional; set paths for your local installation):
 
-* ``TELA_AI_TOOLKIT_ROOT``       ai-toolkit checkout (default ``D:\\ai-toolkit``)
+* ``TELA_AI_TOOLKIT_ROOT``       ai-toolkit checkout (default ``~/ai-toolkit``)
 * ``TELA_AI_TOOLKIT_PYTHON``     python executable (default ``<root>\\.venv\\Scripts\\python.exe``)
 * ``TELA_AI_TOOLKIT_ARCH``       ``qwen_image_2`` (default), ``qwen_image``, ``minimax_h3``, ``minimax_h3_ref2va``
 * ``TELA_AI_TOOLKIT_BASE``       model ``name_or_path`` (default ``Comfy-Org/Qwen-Image-2.1``)
 * ``TELA_AI_TOOLKIT_MODELS_PATH`` ``MODELS_PATH`` for ai-toolkit (default ``<root>/models``)
-* ``TELA_AI_TOOLKIT_HF_HOME``    HF cache for configs/processor (default ``D:\\hf`` when present)
+* ``TELA_AI_TOOLKIT_HF_HOME``    HF cache for configs/processor (default ``$HF_HOME`` or ``<cache_base>/hf``)
 * ``TELA_AI_TOOLKIT_HF_ENDPOINT`` override ``HF_HUB_ENDPOINT`` (e.g. ``https://huggingface.co``)
 * ``TELA_AI_TOOLKIT_OFFLINE``    ``=1`` sets ``HF_HUB_OFFLINE=1`` (default off: some processor/config files are fetched online)
 * ``TELA_AI_TOOLKIT_TRIGGER``    trigger word override (default manifest/name derived)
@@ -62,9 +62,11 @@ _SAVED_RE = re.compile(r"Saved checkpoint to\s+(.+?\.safetensors)", re.IGNORECAS
 # the match bounded so a job id ending in a timestamp is not read as a step.
 _STEP_FILE_RE = re.compile(r"_(\d{4,9})\.safetensors$", re.IGNORECASE)
 _SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-# Shared-host HF cache default on Windows (the gpu-host layout). Kept as a
-# module constant so tests can make the fallback environment-independent.
-_WINDOWS_HF_CANDIDATES: tuple[Path, ...] = (Path(r"D:\hf"),)
+# Generic user HF cache candidate on Windows. Kept as a module constant so
+# tests can make the fallback environment-independent.
+_WINDOWS_HF_CANDIDATES: tuple[Path, ...] = (
+    Path(os.getenv("HF_HOME", str(Path.home() / ".cache" / "huggingface"))),
+)
 
 
 class BridgeError(Exception):
@@ -114,7 +116,7 @@ def _env_first(name: str, default: str = "") -> str:
 
 
 def _resolve_root(env_root: str | None) -> Path:
-    root = env_root or os.environ.get("TELA_AI_TOOLKIT_ROOT") or r"D:\ai-toolkit"
+    root = env_root or os.environ.get("TELA_AI_TOOLKIT_ROOT") or str(Path.home() / "ai-toolkit")
     path = Path(root).expanduser()
     if not path.is_dir():
         raise BridgeError(f"ai-toolkit root does not exist: {path}")

@@ -993,7 +993,7 @@ def test_edl_dissolve_export_and_wipe_fallback(dclient):
 def test_transition_mapping_table_matches_resolve_verification():
     """Per-class Resolve verification results recorded in the mapping table.
 
-    FCPXML (DaVinci Resolve Studio 21.2.0.5 headless, gpu-host 2026-12-22):
+    FCPXML (DaVinci Resolve Studio 21.2.0.5 headless, internal-host 2026-12-22):
     all 12 types imported at the exact offsets/durations; Cross Dissolve,
     Dip To Color Dissolve (Fade To Color) and Edge Wipe (Wipe) are verified,
     while FCP Slide was imported as Edge Wipe (not a slide) and stays

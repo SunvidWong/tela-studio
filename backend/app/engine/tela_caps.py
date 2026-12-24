@@ -4,7 +4,7 @@ Version-agnostic, dependency-free capability evidence for tela ``0.5.20`` /
 ``0.5.25``. Instead of trusting a version string, the probe streams the tela
 executable (plus tela companion libraries and an injected ``reader``) and looks
 for a small, curated set of ASCII marker strings. Every candidate comes from
-our own probe/report facts (``scripts/windows/TELA-0.5.20-PROBE.md`` and
+our own probe/report facts (``docs/TELA_RULES_CAPS_PARAMS.md`` and
 ``REPORT.md`` P1-3/P1-4/P1-5/P2-8); see ``docs/TELA_RULES_CAPS_PARAMS.md`` for
 the source of each marker and the Windows real-binary verification checklist.
 
@@ -80,13 +80,13 @@ DEFAULT_FEATURES: tuple[FeatureSpec, ...] = (
         name="spark_reblock_reuse",
         needles=(b"spark-reblock-reuse",),
         summary="0.5.20 block reuse flag",
-        source="TELA-0.5.20-PROBE.md §2 CLI flags (--spark-reblock-reuse)",
+        source="docs/TELA_RULES_CAPS_PARAMS.md §2 CLI flags (--spark-reblock-reuse)",
     ),
     FeatureSpec(
         name="upscaler",
         needles=(b"--upscaler",),
         summary="pixel upscaler option",
-        source="TELA-0.5.20-PROBE.md §2 CLI flags (--upscaler)",
+        source="docs/TELA_RULES_CAPS_PARAMS.md §2 CLI flags (--upscaler)",
     ),
     FeatureSpec(
         name="latent_upscaler",
@@ -98,13 +98,13 @@ DEFAULT_FEATURES: tuple[FeatureSpec, ...] = (
         name="controlnet",
         needles=(b"--controlnet",),
         summary="ControlNet conditioning option",
-        source="TELA-0.5.20-PROBE.md §2 CLI flags (--controlnet)",
+        source="docs/TELA_RULES_CAPS_PARAMS.md §2 CLI flags (--controlnet)",
     ),
     FeatureSpec(
         name="dial",
         needles=(b"--dial",),
         summary="steering vector (dial) option",
-        source="TELA-0.5.20-PROBE.md §2 CLI flags (--dial)",
+        source="docs/TELA_RULES_CAPS_PARAMS.md §2 CLI flags (--dial)",
     ),
     FeatureSpec(
         name="extend",
@@ -134,7 +134,7 @@ DEFAULT_FEATURES: tuple[FeatureSpec, ...] = (
         name="step_cache",
         needles=(b"liteca", b"step_cache", b"step-cache"),
         summary="LiteCa step cache option",
-        source="REPORT.md P1-3 (LiteCa step cache) + TELA-0.5.20-PROBE.md binary string scan style",
+        source="REPORT.md P1-3 (LiteCa step cache) + docs/TELA_RULES_CAPS_PARAMS.md binary string scan style",
         case_insensitive=True,
     ),
     FeatureSpec(
@@ -147,31 +147,31 @@ DEFAULT_FEATURES: tuple[FeatureSpec, ...] = (
         name="allow_legacy_render",
         needles=(b"allow-legacy-render",),
         summary="legacy POST /render opt-in flag",
-        source="TELA-0.5.20-PROBE.md §2/§5.1/§5.2 (legacy /render disabled message)",
+        source="docs/TELA_RULES_CAPS_PARAMS.md §2/§5.1/§5.2 (legacy /render disabled message)",
     ),
     FeatureSpec(
         name="windowed",
         needles=(b"--window-frames", b"--window-overlap"),
         summary="long-video windowing options",
-        source="TELA-0.5.20-PROBE.md §2 CLI flags (--window-frames/--window-overlap)",
+        source="docs/TELA_RULES_CAPS_PARAMS.md §2 CLI flags (--window-frames/--window-overlap)",
     ),
     FeatureSpec(
         name="preview",
         needles=(b"--preview", b"preview-scale"),
         summary="sampling preview option",
-        source="TELA-0.5.20-PROBE.md §2 CLI flags (--preview/--preview-scale)",
+        source="docs/TELA_RULES_CAPS_PARAMS.md §2 CLI flags (--preview/--preview-scale)",
     ),
     FeatureSpec(
         name="preload_codecs",
         needles=(b"--preload-codecs",),
         summary="preload codecs option",
-        source="TELA-0.5.20-PROBE.md §2 CLI flags (--preload-codecs)",
+        source="docs/TELA_RULES_CAPS_PARAMS.md §2 CLI flags (--preload-codecs)",
     ),
     FeatureSpec(
         name="v1_videos",
         needles=(b"/v1/videos",),
         summary="asynchronous /v1/videos job API",
-        source="TELA-0.5.20-PROBE.md §5.1/§5.2 HTTP routes + binary strings",
+        source="docs/TELA_RULES_CAPS_PARAMS.md §5.1/§5.2 HTTP routes + binary strings",
     ),
 )
 

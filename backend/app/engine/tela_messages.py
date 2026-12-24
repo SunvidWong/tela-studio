@@ -431,7 +431,7 @@ CATALOG: tuple[TelaIssue, ...] = (
         detail="preset 指向的 checkpoint 在当前模型目录里找不到。",
         hints=(
             "用 tela doctor --json 看模型清单，确认 preset 里的文件名与磁盘完全一致。",
-            "内置 default preset 期待的 v1.3 文件本机没有时，改用工作台的 P: preset 路径，不要自己改名或伪造文件。",
+            "内置 default preset 期待的 v1.3 文件本机没有时，改用工作台的 preset 路径，不要自己改名或伪造文件。",
         ),
         retryable=False,
     ),
@@ -454,7 +454,7 @@ CATALOG: tuple[TelaIssue, ...] = (
         title="doctor 报告缺模型组件",
         detail="tela doctor 认为模型目录缺少必需组件（checkpoint / text encoder / VAE）。",
         hints=(
-            "先加载工作台环境脚本，让 TELA_MODELS 指向 P: 的模型目录，再跑 tela doctor --json。",
+            "先加载工作台环境脚本，让 TELA_MODELS 指向工作台的模型目录，再跑 tela doctor --json。",
             "缺什么补什么，保持文件名与 preset 一致；doctor 退出码为 1 时 stdout 仍有完整 JSON。",
         ),
         retryable=False,
@@ -749,7 +749,7 @@ CATALOG: tuple[TelaIssue, ...] = (
         title="找不到指定路径",
         detail="目录不存在或盘符未挂载。",
         hints=(
-            "确认盘符（如 P:）已挂载、目录存在且拼写正确。",
+            "确认盘符（如 D:）已挂载、目录存在且拼写正确。",
             "检查 preset / 模型根目录 / 输出目录是否都在可用盘上。",
         ),
         retryable=False,

@@ -1,7 +1,7 @@
 """Configurable local command/CLI audio backends.
 
 Commands are always argv lists (JSON array or tokenized, never ``shell=True``),
-run through :func:`app.jobs.subprocess_runner.run_process` with the D:/data_root
+run through :func:`app.jobs.subprocess_runner.run_process` with the <data_root>/
 environment from :mod:`app.core.guards`, a bounded timeout and optional
 cancellation.  Every output is written under ``data_root`` and must exist,
 be non-empty and decode as a recognized audio format before it is accepted.

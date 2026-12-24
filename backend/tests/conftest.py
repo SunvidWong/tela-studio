@@ -340,7 +340,7 @@ def _cleanup_windows_alias_anchors(tmp_path):
     """Remove ``.tela-path-aliases`` anchors created by a test on Windows.
 
     The real Windows test host has its TEMP under a non-ASCII data root
-    (``<tela-root>\\temp``), so pytest ``tmp_path`` alias roots get an
+    (``D:\\TelaStudio\\temp``), so pytest ``tmp_path`` alias roots get an
     ASCII junction anchor on the drive root. Tests must not leave those
     behind when ``TEMP`` changes or the temp dir disappears.
     """

@@ -55,10 +55,10 @@ function MockAssetsPage({ onNavigate }: PageProps) {
         subtitle="角色卡、場景卡、LoRA／訓練 Skill、tela 檢查點（INT4／INT8／FL2VA）、配樂與字型；磁碟空間守衛與保留策略。"
         actions={
           <>
-            <button type="button" className="btn" onClick={() => pushNotice('已開啟上傳對話框（mock：圖片／音檔／LoRA 權重；寫入 <tela-root>\\library）')}>
+            <button type="button" className="btn" onClick={() => pushNotice('已開啟上傳對話框（mock：圖片／音檔／LoRA 權重；寫入 D:\\TelaStudio\\library）')}>
               ⬆ 上傳資產
             </button>
-            <button type="button" className="btn" onClick={() => pushNotice('磁碟空間檢查：P: 剩餘 1.86 TB、R: 14.5 TB、B: 11.2 TB；C: 不使用（mock）')}>
+            <button type="button" className="btn" onClick={() => pushNotice('磁碟空間檢查：D: 剩餘 1.86 TB、E: 14.5 TB、B: 11.2 TB；C: 不使用（mock）')}>
               檢查磁碟空間
             </button>
             <button type="button" className="btn" onClick={() => onNavigate('training')}>
@@ -77,7 +77,7 @@ function MockAssetsPage({ onNavigate }: PageProps) {
         <StatTile label="場景卡" value={`${assets.filter((a) => a.kind === '場景卡').length} 張`} hint="海邊花園、動物園入口" tone="info" icon="▣" />
         <StatTile label="LoRA／Skill" value={`${assets.filter((a) => a.kind === 'LoRA').length} 個`} hint="3dsrx v2（branch）；skill-ollie-style v0.3.0 候選" tone="p0launch" icon="✦" />
         <StatTile label="檢查點" value={`${assets.filter((a) => a.kind === '檢查點').length} 個`} hint="h3-int4-fast8／baked-v2（烘焙中）／qwen-image-2.1-int4" tone="p0mvp" icon="❖" />
-        <StatTile label="磁碟 P:" value="剩 1.86 TB" hint="models 1.02 TB · projects 318 GB · cache 226 GB" tone="ok" icon="◈" />
+        <StatTile label="磁碟 D:" value="剩 1.86 TB" hint="models 1.02 TB · projects 318 GB · cache 226 GB" tone="ok" icon="◈" />
       </div>
 
       <Tabs
@@ -171,10 +171,10 @@ function MockAssetsPage({ onNavigate }: PageProps) {
           </ActionRow>
         </Panel>
 
-        <Panel title="磁碟空間與保留策略" subtitle="根目錄 <tela-root>（不使用 C:）；素材不自動刪除，備份到 B:。">
+        <Panel title="磁碟空間與保留策略" subtitle="根目錄 D:\TelaStudio（不使用 C:）；素材不自動刪除，備份到 D:。">
           <div className="disk-row">
             <div className="disk-head">
-              <span className="cell-strong">P: 專案盤</span>
+              <span className="cell-strong">D: 專案盤</span>
               <span className="mono">剩 1.86 TB / 2.0 TB</span>
             </div>
             <Progress value={74} tone="warn" label="已使用 74%" />
@@ -202,7 +202,7 @@ function MockAssetsPage({ onNavigate }: PageProps) {
             <div className="cell-sub">只保留 OS 與既有系統；OS pagefile／崩潰傾印不在管轄。</div>
           </div>
           <InfoNote tone="info">
-            舊版永不覆蓋：每次生成都是新版本；checkpoint／runs 只保留 promoted 與必要回溯版本，其餘依保留策略清理或移到 D:\<tela-root>備份。
+            舊版永不覆蓋：每次生成都是新版本；checkpoint／runs 只保留 promoted 與必要回溯版本，其餘依保留策略清理或移到 D:\TelaStudioBackup。
           </InfoNote>
         </Panel>
       </div>

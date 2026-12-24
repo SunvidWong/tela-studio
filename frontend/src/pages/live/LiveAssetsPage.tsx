@@ -863,7 +863,7 @@ export function LiveAssetsPage({ onNavigate }: PageProps) {
             <Table columns={voiceColumns} rows={voicesRes.data} rowKey={(voice) => voice.id} dense />
           )}
           <div className="panel-foot-note">
-            參考音檔目前只存路徑字串（<tela-root>/library/voices），沒有音檔串流或上傳端點。
+            參考音檔目前只存路徑字串（D:/TelaStudio/library/voices），沒有音檔串流或上傳端點。
           </div>
         </Panel>
       )}
