@@ -32,6 +32,7 @@ from typing import Any
 from ..audio.qa import AudioProbe, FfmpegAudioProbe
 from ..core import events
 from ..core.errors import Error
+from ..prompts import shot_qa as shot_qa_template
 from . import migrations, repository, vlm
 from .media import find_binary
 from .models import (
@@ -700,13 +701,27 @@ def _attach_shadow(
     vlm_runner: Any,
     shadow_checklist: Sequence[str] | None,
     shadow_context: Mapping[str, Any] | None,
+    shadow_profile: str | None = None,
 ) -> dict[str, Any]:
     render_id = info["id"]
     version = int(info["version"])
+    context = dict(shadow_context or {})
+    profile = shot_qa_template.normalize_qa_profile(
+        shadow_profile if shadow_profile is not None else context.get("qa_profile")
+    )
+    if profile:
+        context["qa_profile"] = profile
+    if shadow_checklist:
+        checklist = list(shadow_checklist)
+    elif profile == shot_qa_template.SHOT_QA_PROFILE:
+        checklist = list(shot_qa_template.SHOT_QA_CHECKLIST)
+    else:
+        checklist = list(DEFAULT_Q2_CHECKLIST)
     request = vlm.VlmReviewRequest(
-        checklist=list(shadow_checklist) if shadow_checklist else list(DEFAULT_Q2_CHECKLIST),
+        checklist=checklist,
+        qa_profile=profile,
         context={
-            **dict(shadow_context or {}),
+            **context,
             "render_id": render_id,
             "render_version": version,
             "series_id": info.get("series_id"),
@@ -774,11 +789,16 @@ def create_render_reviews(
     video_config: Q1Config | None = None,
     shadow_checklist: Sequence[str] | None = None,
     shadow_context: Mapping[str, Any] | None = None,
+    shadow_profile: str | None = None,
     ensure_q0: bool = True,
 ) -> dict[str, Any]:
     """Create/reuse Q1, Q1a, Q2 review rows (and optional VLM shadow)."""
 
     migrations.ensure_schema(database)
+    if shadow_profile is None:
+        shadow_profile = shot_qa_template.normalize_qa_profile(
+            os.getenv("TELA_REVIEWS_VLM_PROFILE")
+        )
     with database.connect() as db:
         info = _render_info(db, render_id)
         if info is None:
@@ -856,6 +876,7 @@ def create_render_reviews(
             vlm_runner=vlm_runner,
             shadow_checklist=shadow_checklist,
             shadow_context=shadow_context,
+            shadow_profile=shadow_profile,
         )
         summary["vlm_shadow"] = shadow_doc
         if isinstance(summary.get("q2"), dict):
@@ -931,6 +952,15 @@ def on_render_succeeded(runtime: Any, render_id: str, job: Any = None) -> dict[s
     settings = getattr(runtime, "settings", None)
     data_root = getattr(settings, "data_root", None)
     database = getattr(runtime, "db", None)
+    profile = None
+    if app_state is not None:
+        profile = shot_qa_template.normalize_qa_profile(
+            getattr(app_state, "reviews_vlm_profile", None)
+        )
+    if profile is None:
+        profile = shot_qa_template.normalize_qa_profile(
+            os.getenv("TELA_REVIEWS_VLM_PROFILE")
+        )
     try:
         return create_render_reviews(
             database,
@@ -939,6 +969,7 @@ def on_render_succeeded(runtime: Any, render_id: str, job: Any = None) -> dict[s
             audio_probe=audio_probe,
             vlm_runner=runner if run_shadow else None,
             run_vlm_shadow=run_shadow,
+            shadow_profile=profile,
             data_root=data_root,
         )
     except Exception as exc:

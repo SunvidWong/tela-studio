@@ -11,7 +11,7 @@ The models cover:
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -157,6 +157,7 @@ class VlmReviewRequest(BaseModel):
     provider: str | None = None
     model: str | None = None
     checklist: list[str] | None = None
+    qa_profile: Literal["default", "shot_qa"] | None = None
     frames: list[str] = Field(default_factory=list)
     context: dict[str, Any] = Field(default_factory=dict)
 

@@ -18,6 +18,8 @@ qa = ["scenedetect>=0.6", "faster-whisper>=1.0"]
 [project.scripts]
 tela-studio-mcp = "app.mcp_server.server:main"
 tela-video-qa = "app.qa.cli:main"
+tela-h3-compile = "app.prompts.h3_compile:main"
+tela-prompt-coach = "app.prompts.coach:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]

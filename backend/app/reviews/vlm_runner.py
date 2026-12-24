@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from ..core.errors import Error
+from ..prompts import shot_qa as shot_qa_template
 from ..providers.base import (
     BudgetExceeded,
     DataEgressBlocked,
@@ -873,6 +874,17 @@ class ProviderVlmRunner:
         frame_metadata: Mapping[str, Any],
         request: VlmReviewRequest,
     ) -> list[dict[str, str]]:
+        profile = shot_qa_template.normalize_qa_profile(
+            getattr(request, "qa_profile", None)
+            or (getattr(request, "context", None) or {}).get("qa_profile")
+        )
+        if profile == shot_qa_template.SHOT_QA_PROFILE:
+            return shot_qa_template.build_shot_qa_messages(
+                render_id,
+                checklist,
+                frame_metadata,
+                getattr(request, "context", None),
+            )
         context = dict(request.context or {})
         context.pop("render_path", None)
         context.pop("frame_output_dir", None)
@@ -909,7 +921,9 @@ class ProviderVlmRunner:
         previous_route = router.resolver.routes.get(self.task)
         router.resolver.routes[self.task] = route
         try:
-            checklist = tuple(request.checklist) if request.checklist else self.checklist
+            checklist = shot_qa_template.resolve_review_checklist(
+                request, self.checklist, DEFAULT_Q2_CHECKLIST
+            )
             frames, frame_metadata = self._resolve_frames(request, render_id)
             messages = self._messages(render_id, checklist, frame_metadata, request)
             episode = str(
