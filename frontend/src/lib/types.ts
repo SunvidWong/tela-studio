@@ -1,4 +1,4 @@
-// Tela Studio 前端共用型別（對齊 docs/tela-h3-development-plan.md v4.7 的資料契約）
+// Tela Studio 前端共用型別（對齊後端 API 的資料契約（見 docs/API_AND_MCP.md））
 
 export type Priority = 'P0-MVP' | 'P0-上線' | 'P1';
 export type AudioPolicy = 'native' | 'native_music_off' | 'external_dub';

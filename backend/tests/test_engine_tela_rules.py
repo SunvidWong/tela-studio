@@ -1,7 +1,7 @@
 """Tests for app.engine.tela_rules (option rules, auto-corrections, downgrade hints).
 
 Pure unit tests: no engine, no filesystem, no GPU. Facts follow
-``scripts/windows/TELA-0.5.20-PROBE.md`` and ``REPORT.md`` P1-3/P1-6.
+``docs/TELA_RULES_CAPS_PARAMS.md`` and ``REPORT.md`` P1-3/P1-6.
 """
 from __future__ import annotations
 

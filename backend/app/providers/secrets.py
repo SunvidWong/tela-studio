@@ -9,7 +9,9 @@ from .base import ProviderNotConfigured
 @dataclass(frozen=True, repr=False)
 class SecretRef:
     name: str
-    root: Path = Path(r"<tela-root>\secrets")
+    root: Path = Path(
+        os.getenv("TELA_WORKBENCH_ROOT", str(Path.home() / "TelaStudio"))
+    ) / "secrets"
 
     def resolve(self) -> str:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", self.name):

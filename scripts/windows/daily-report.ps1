@@ -13,7 +13,7 @@
     the pinned ops bundle at ``<Root>\ops\daily-report\backend``.
 
     Default day is *yesterday* in UTC: when run shortly after 00:00 UTC
-    (08:00 +08:00 on gpu-host) it summarizes the UTC day that just ended.
+    (after 08:00 local time) it summarizes the UTC day that just ended.
     Override with -Day YYYY-MM-DD (UTC).
 
 .PARAMETER Root
@@ -30,7 +30,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Root = '<tela-root>',
+    [string]$Root = $(if ($env:TELA_WORKBENCH_ROOT) { $env:TELA_WORKBENCH_ROOT } else { Join-Path $env:LOCALAPPDATA 'TelaStudio' }),
     [string]$Day = '',
     [switch]$Push,
     [string]$CodeRoot = ''

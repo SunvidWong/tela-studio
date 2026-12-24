@@ -287,7 +287,7 @@ function MockTrainingSkillPage({ onNavigate }: PageProps) {
       </InfoNote>
 
       <InfoNote tone="warn">
-        <strong>P1 模組</strong>：MVP 先做資料集快照／匯出 hook；訓練服務在 P1 落地。所有資料只來自核准素材（<span className="mono">dataset_item.source_review_id</span>、排除 pass-flagged 與重做過的片、已退回片另存負樣本評估集）；trainer 在 <span className="mono"><tela-root>\tools</span> 獨立 venv 執行並鎖定版本／checksum。
+        <strong>P1 模組</strong>：MVP 先做資料集快照／匯出 hook；訓練服務在 P1 落地。所有資料只來自核准素材（<span className="mono">dataset_item.source_review_id</span>、排除 pass-flagged 與重做過的片、已退回片另存負樣本評估集）；trainer 在 <span className="mono">D:\TelaStudio\tools</span> 獨立 venv 執行並鎖定版本／checksum。
       </InfoNote>
 
       <div className="stat-grid stat-grid-4">
@@ -356,7 +356,7 @@ function MockTrainingSkillPage({ onNavigate }: PageProps) {
         <>
           <Panel
             title="Trainer adapter 介面（prepare(dataset)→config、run→progress/checkpoint、resume、export→skill）"
-            subtitle="輸出 env.lock（pip freeze／commit／CUDA）；在 <tela-root>\tools 獨立 venv 執行；禁止任意下載執行。"
+            subtitle="輸出 env.lock（pip freeze／commit／CUDA）；在 D:\TelaStudio\tools 獨立 venv 執行；禁止任意下載執行。"
           >
             <div className="trainer-grid">
               {TRAINERS.map((t) => (
@@ -405,7 +405,7 @@ function MockTrainingSkillPage({ onNavigate }: PageProps) {
 
       {tab === 'jobs' && (
         <>
-          <Panel title="訓練 job 佇列（GET /training/jobs）" subtitle="獨立 GPU 佇列（exclusive）、checkpoint/resume、logs 寫入 <tela-root>\training\runs\<job>\logs。" padded={false}>
+          <Panel title="訓練 job 佇列（GET /training/jobs）" subtitle="獨立 GPU 佇列（exclusive）、checkpoint/resume、logs 寫入 D:\TelaStudio\training\runs\<job>\logs。" padded={false}>
             <Table columns={jobColumns} rows={jobs} rowKey={(j) => j.id} />
           </Panel>
           <div className="grid-2">
@@ -419,7 +419,7 @@ function MockTrainingSkillPage({ onNavigate }: PageProps) {
                   </div>
                   <Progress value={runningJob.progress} tone="info" label={`${runningJob.progress}% · 約 42 分鐘剩餘`} />
                   <pre className="code-block">{`[12:01:02] epoch 4/6 step 120/200  loss=0.0412  lr=1e-4  vram=39.8GB
-[12:01:04] eval sample 8/20  saved: <tela-root>\\training\\runs\\trj_201\\samples
+[12:01:04] eval sample 8/20  saved: D:\\TelaStudio\\training\\runs\\trj_201\\samples
 [12:01:06] checkpoint saved: step-0120 (resume ok)`}</pre>
                 </>
               ) : (
@@ -430,7 +430,7 @@ function MockTrainingSkillPage({ onNavigate }: PageProps) {
               <ul className="plain-list">
                 <li>訓練為 <span className="mono">exclusive</span> gpu_lease：先 drain 正在跑的 tela／VLM／TTS，再卸載 Ollama 大文字模型。</li>
                 <li>可設夜間窗口 00:00–06:00；白天不得搶佔生成排程。</li>
-                <li>失敗可從 checkpoint 續跑；logs 寫入 <span className="mono"><tela-root>\training\runs\&lt;job&gt;\logs</span>。</li>
+                <li>失敗可從 checkpoint 續跑；logs 寫入 <span className="mono">D:\TelaStudio\training\runs\&lt;job&gt;\logs</span>。</li>
                 <li>資料集與模型卡可追溯（license、dataset hash、config hash、LoRA checksum）。</li>
                 <li>外部 GPU 訓練包匯出需 <span className="mono">approval_request</span>（owner 明確啟動）與 <span className="mono">train</span> scope。</li>
               </ul>

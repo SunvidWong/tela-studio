@@ -3,9 +3,9 @@
     安全部署 Tela Studio 原始碼封存檔（zip / tar / tar.gz / tgz / 目錄）到 <tela-root>\app。
 
 .DESCRIPTION
-    對應 docs/tela-h3-development-plan.md（v4.7）第三、十、十一、十九、二十二節：
+    Windows 部署輔助腳本：
       - 所有專案檔案只寫入 <tela-root>，不寫 C:。
-      - dot-source M0 的 env.ps1，讓本行程與子行程的 TMP/TEMP、pip 快取、pycache 等全部指向 P:。
+      - dot-source M0 的 env.ps1，讓本行程與子行程的 TMP/TEMP、pip 快取、pycache 等全部指向資料根目錄。
       - 先解壓／複製到 <tela-root>\temp 下的暫存目錄，檢查無誤才更新 <tela-root>\app。
       - 更新 app 時「保留」既有 .venv（預設；可用 -Preserve 調整），清除其餘舊原始碼檔，再移入新檔；
         不触碰 app 以外的目錄（projects、config、models、tools…）。
@@ -28,7 +28,7 @@
     選填。要寫入 deploy.json 的 git commit SHA（例如 git rev-parse FETCH_HEAD 的結果）。
 
 .PARAMETER Branch
-    選填。要寫入 deploy.json 的 branch 名稱（例如 SunvidWong/w2-integration）。
+    選填。要寫入 deploy.json 的 branch 名稱（例如 main）。
 
 .PARAMETER EnvScript
     選填。env.ps1 路徑。預設依序找 <tela-root>\scripts\windows\env.ps1、$PSScriptRoot\env.ps1。
@@ -61,7 +61,7 @@
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy-app.ps1 `
         -Source '<tela-root>\temp\tela-w2-integration.tar.gz' `
-        -CommitSha '8fb42f5...' -Branch 'SunvidWong/w2-integration'
+        -CommitSha '8fb42f5...' -Branch 'main'
 
 .EXAMPLE
     # 目錄來源 + 預覽
@@ -77,7 +77,7 @@ param(
 
     [string]$Target = '',
 
-    [string]$Root = '<tela-root>',
+    [string]$Root = $(if ($env:TELA_WORKBENCH_ROOT) { $env:TELA_WORKBENCH_ROOT } else { Join-Path $env:LOCALAPPDATA 'TelaStudio' }),
 
     [string]$CommitSha = '',
 

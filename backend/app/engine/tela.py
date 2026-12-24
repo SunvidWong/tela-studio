@@ -1,7 +1,7 @@
 """Tela adapters: HTTP (``tela serve`` 0.5.20) and CLI (``tela render``).
 
 Aligned with the M0 probe of tela ``v0.5.20 (abi v5)`` (see
-``scripts/windows/TELA-0.5.20-PROBE.md``):
+``docs/TELA_RULES_CAPS_PARAMS.md``):
 
 * ``serve`` defaults to ``127.0.0.1:8765``. ``POST /render`` is disabled unless
   ``--allow-legacy-render`` is passed, so the HTTP adapter never calls it by
@@ -14,7 +14,7 @@ Aligned with the M0 probe of tela ``v0.5.20 (abi v5)`` (see
 * ``doctor --json`` writes complete JSON on stdout even when it exits 1 (models
   missing); callers must parse stdout before looking at the exit code.
 * ``DELETE /v1/videos/{id}`` is the cancellation route (verified on the
-  gpu-host: accepted for queued / in-progress / completed jobs, returns
+  Windows host: accepted for queued / in-progress / completed jobs, returns
   ``{"deleted": true, ...}``; a 409 conflict while in progress is surfaced).
 * Known unknowns (kept explicit, never faked): success schemas of
   ``/v1/videos`` and ``/v1/images/*``, SSE event names/sequence beyond

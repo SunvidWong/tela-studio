@@ -10,9 +10,19 @@ from .models import AudioPolicy
 from .template_names import normalize_template_name
 
 
+def default_workbench_root() -> Path:
+    """Default data root; override with ``TELA_WORKBENCH_ROOT`` or ``TELA_DATA_ROOT``."""
+
+    override = os.getenv("TELA_WORKBENCH_ROOT") or os.getenv("TELA_DATA_ROOT")
+    if override and override.strip():
+        return Path(override).expanduser()
+    # Generic non-system default on Windows; POSIX keeps the conventional ~/.tela.
+    return Path("D:/TelaStudio") if os.name == "nt" else Path.home() / ".tela"
+
+
 class Settings(BaseModel):
     data_root: Path = Field(
-        default=Path(r"<tela-root>") if os.name == "nt" else Path.home() / ".tela",
+        default_factory=default_workbench_root,
         validate_default=True,
     )
     port: int = Field(default=8000, ge=1, le=65535)

@@ -323,7 +323,7 @@ def test_admin_local_only_and_agents_connections(tmp_path):
 
         # admin token from a non-loopback address is rejected on admin routes,
         # while ordinary read tokens still work.
-        with rest_env(tmp_path / "lan", client_host=("127.0.0.1", 50123)) as lan:
+        with rest_env(tmp_path / "lan", client_host=("192.168.1.55", 50123)) as lan:
             lan_keys = lan.get("admin", "/api-keys")
             assert lan_keys.status_code == 403 and _code(lan_keys) == "forbidden"
             assert lan.post(

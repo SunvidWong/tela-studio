@@ -26,7 +26,7 @@ DOCTOR_OK = {
     "version": "0.5.20",
     "abi_version": 5,
     "models": {
-        "dir": "<tela-root>/models/h3",
+        "dir": "D:/TelaStudio/models/h3",
         "checkpoints": ["Minimax-h3_ref2va_pruned_int8_convrot.safetensors"],
         "text_encoders": ["text_encoder.safetensors"],
         "vaes": ["video_vae.safetensors"],

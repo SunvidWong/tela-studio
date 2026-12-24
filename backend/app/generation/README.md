@@ -194,7 +194,7 @@ The scheduler runner is **off by default** (no infinite loop in tests).
 | `TELA_TELA_ENABLED` | off | Enable the `tela` HTTP adapter; it stays `provisional` until a real probe verifies it |
 | `TELA_API_KEY` | unset | Optional tela API key (always redacted from responses and logs) |
 | `TELA_API_KEY_HEADER` | `bearer` | How the tela API key is sent: `bearer`/`authorization`/`auth` → `Authorization: Bearer`, `x-api-key` → `X-API-Key` |
-| `TELA_DOCTOR_EXECUTABLE` / `TELA_ENGINE_DOCTOR` | `<tela-root>\tools\tela\bin\tela.exe` (Windows only; unset on non-Windows) | `tela doctor` binary used by probe; values under `C:` are ignored |
+| `TELA_DOCTOR_EXECUTABLE` / `TELA_ENGINE_DOCTOR` | `<TELA_WORKBENCH_ROOT>\tools\tela\bin\tela.exe` (default on Windows; override with `TELA_DOCTOR_EXECUTABLE`) | `tela doctor` binary used by probe; values under `C:` are ignored |
 | `TELA_SERVE_PRESET` / `TELA_PRESET` | unset | Optional path/name of the preset currently served by `tela serve`; parsed for render attribution (`preset`, `checkpoint`, `lora`) when no active serve manager profile exists. Switching presets still requires restarting serve. |
 | `TELA_FRONTEND_DIST` | repo `frontend/dist` (or `<data_root>/app/frontend/dist`) | Built frontend directory served on the same origin (`GET`/`HEAD` `/`, `/index.html`, `/assets/*`, `/icons/*`, `/sw.js`, `/manifest.webmanifest`; explicit MIME table independent of Windows registry); missing dist returns 503 `frontend_not_built` with a hint (absolute path logged server-side only). |
 | `TELA_ALLOW_LEGACY_RENDER` | off | Opt in to the deprecated tela `POST /render` fallback (`/v1/videos` and `/v1/images/*` are used by default) |

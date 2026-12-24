@@ -278,7 +278,7 @@ def build_mix_plan(
 
     ``tracks`` accepts an :class:`EpisodeTracks`, a sequence of
     :class:`TrackRef`, :class:`MixLane` or mappings.  Output and stems paths
-    are validated against ``allowed_roots`` (default ``<tela-root>``).
+    are validated against ``allowed_roots`` (default ``TELA_WORKBENCH_ROOT`` or ``D:\\TelaStudio``).
     """
 
     if isinstance(tracks, EpisodeTracks):

@@ -1442,7 +1442,8 @@ def default_serve_executable() -> str:
     if env_exe and env_exe.strip():
         return env_exe.strip()
     if sys.platform == "win32":
-        return r"<tela-root>\tools\tela\bin\tela.exe"
+        root = Path(os.getenv("TELA_WORKBENCH_ROOT", str(Path.home() / "TelaStudio")))
+        return str(root / "tools" / "tela" / "bin" / "tela.exe")
     return "tela"
 
 
@@ -2174,7 +2175,7 @@ class TelaServeManager:
                         "executable": self.executable,
                         "hints": [
                             "设置 TELA_SERVE_EXECUTABLE 或 TELA_DOCTOR_EXECUTABLE 指向 tela 可执行文件。",
-                            "Windows 上确认盘符（如 P:）已挂载且路径正确。",
+                            "Windows 上确认盘符（如 D:）已挂载且路径正确。",
                         ],
                         "error": f"{type(exc).__name__}: {exc}",
                     },

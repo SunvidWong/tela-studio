@@ -488,10 +488,10 @@ def test_external_audio_arg_policy_mapping():
     assert external_audio_arg("none") == ["--audio", "none"]
     assert external_audio_arg("forced") == ["--audio", "forced"]
 
-    dub_path = r"<tela-root>\projects\Ollie\audio\dub_ep01.wav"
+    dub_path = r"D:\TelaStudio\projects\Ollie\audio\dub_ep01.wav"
     assert external_audio_arg("external_dub", dub_path) == ["--audio", dub_path]
     # Spaces, Chinese and shell characters stay a single argv token.
-    tricky = r"<tela-root>\projects\Ollie 系列\配音; rm -rf $(x).wav"
+    tricky = r"D:\TelaStudio\projects\Ollie 系列\配音; rm -rf $(x).wav"
     assert external_audio_arg("external_dub", tricky) == ["--audio", tricky]
 
 

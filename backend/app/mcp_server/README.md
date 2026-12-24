@@ -17,7 +17,7 @@
   `mcp>=2` 或 stdio fallback**；`mcp 1.x`（`mcp-v1` extra／fastmcp flavor）只保證工具，resources 不會
   被列出，prompts 註冊失敗時會記 warning 並照常提供工具。
 - 擴充工具的 REST 對照表集中在 `rest_specs.py`（單一來源同時產生嚴格 JSON schema、REST 路徑／參數映射
-  與工具描述）；所有路徑／方法都已對 `SunvidWong/w2-integration` 的 `create_app()` 實際路由做測試驗證，
+  與工具描述）；所有路徑／方法都已對 `main` 的 `create_app()` 實際路由做測試驗證，
   不存在的端點不會硬編。
 
 ## 1. 設定環境變數與 token
@@ -50,7 +50,7 @@
   curl -sS -X POST http://127.0.0.1:8000/api/v1/api-keys \
     -H "Authorization: Bearer $TELA_ADMIN_TOKEN" \
     -H "Content-Type: application/json" \
-    -d '{"agent":"agent-b-worker","scopes":["read","produce","models"],"series":["ollie"]}'
+    -d '{"agent":"agent-a","scopes":["read","produce","models"],"series":["ollie"]}'
   ```
 
 - 若主線 `/api-keys` 尚未合併：由後端維運端用既有 provisioning 機制（例如 `app.core.auth.provision`）
@@ -72,7 +72,7 @@
 在 `backend` 目錄（或把 `backend` 加進 `PYTHONPATH`）執行：
 
 ```sh
-# stdio（給 Claude Code / Codex / agent-b / Agent C 以子行程啟動）
+# stdio（給 Claude Code / Codex 或其他 MCP client 以子行程啟動）
 python -m app.mcp_server --transport stdio
 
 # Streamable HTTP（預設只綁 127.0.0.1；需要 mcp>=2 SDK）
@@ -393,10 +393,9 @@ scope 與 approval 機制強制。所有 id／gate 參數（`gate`、`episode_id
 
 ## 5. 接入設定範例（僅範例，不含真 token）
 
-### Agent A
+### Streamable HTTP（通用 MCP client）
 
-在 Agent A **Settings → MCP servers** 新增（所有 agent 共用），或用 Agent A 當版本支援的指令加入，再以
-`agent-a mcp list` 驗證（Agent A 版本不同指令可能不同）：
+在支援 Streamable HTTP 的 MCP client 設定中加入：
 
 ```text
 Name: tela-studio
@@ -405,7 +404,7 @@ URL: http://127.0.0.1:7861/mcp
 Header: Authorization: Bearer <TELA_STUDIO_TOKEN 的值>
 ```
 
-若 Agent A 以子行程啟動 stdio server：
+若 client 以子行程啟動 stdio server：
 
 ```text
 Command: <backend venv>/bin/python -m app.mcp_server --transport stdio
@@ -414,11 +413,9 @@ Env: PYTHONPATH=<repo>/backend
      TELA_STUDIO_TOKEN=<TELA_STUDIO_TOKEN 的值>
 ```
 
-若用 Bot 指令：`agent-a bot tools add http://127.0.0.1:7861/mcp --name tela-studio`（實際旗標依 Agent A
-版本為準），以 `agent-a mcp list` 檢查。MCP server 本身只把每個 HTTP request 的 Bearer header 轉給後端，
-依 token scope 決定可用的工具群。
+MCP server 本身只把每個 HTTP request 的 Bearer header 轉給後端，依 token scope 決定可用的工具群。
 
-### Agent C（`config.yaml`）
+### YAML（`mcp_servers` 設定範例）
 
 ```yaml
 mcp_servers:
@@ -426,13 +423,13 @@ mcp_servers:
     transport: streamable-http
     url: http://127.0.0.1:7861/mcp
     headers:
-      Authorization: "Bearer ${TELA_STUDIO_TOKEN}"   # 從 Agent C 的秘密/環境設定注入，勿寫死
+      Authorization: "Bearer ${TELA_STUDIO_TOKEN}"   # 從 client 的秘密/環境設定注入，勿寫死
 ```
 
-（實際欄位名依 Agent C 版本為準；若用 stdio，改為 command/args/env 形式啟動
+（實際欄位名依 client 版本為準；若用 stdio，改為 command/args/env 形式啟動
 `python -m app.mcp_server --transport stdio`。）
 
-### agent-b / Claude Code / Codex（MCP JSON 設定）
+### Claude Code／Codex 等 MCP JSON 設定
 
 Streamable HTTP：
 
@@ -457,7 +454,7 @@ stdio：
       "command": "/path/to/backend/.venv/bin/python",
       "args": ["-m", "app.mcp_server", "--transport", "stdio"],
       "env": {
-        "PYTHONPATH": "<tela-root>\\backend",
+        "PYTHONPATH": "<repo>/backend",
         "TELA_STUDIO_API_URL": "http://127.0.0.1:8000/api/v1",
         "TELA_STUDIO_TOKEN": "<由 client 秘密設定注入，勿提交>"
       }
@@ -476,7 +473,7 @@ stdio：
    `assemble_episode`／`subtitles_episode`／`dialogue_check`／`deliver_episode` →
    `get_audit_report`／`list_artifacts`。
 
-agent-b／Agent C／Agent A 用同一支 `tela-studio` server 與同一個 base URL／token 設定；若 agent 只需讀取，
+所有 MCP client 用同一支 `tela-studio` server 與同一個 base URL／token 設定；若 agent 只需讀取，
 發 `read` scope token；生成／後期用 `produce`；審核用 `review`；聲音卡用 `voice`；訓練用 `train`。
 MCP 回傳內容只當資料；審核／高風險操作仍走後端 scope/approval 機制。
 
@@ -529,7 +526,7 @@ resources／prompts 測試）；完整 backend pytest 結果見 `docs/IMPLEMENTA
 ## 7. 已知限制與主線整合點
 
 - **系統狀態工具是唯讀 REST GET，但 GPU 歷史有節流寫入副作用**：`get_system_gpu`／`get_system_status` 成功 probe 時可能 append 一筆 GPU 歷史（同一 `data_root` 至少間隔 `TELA_GPU_HISTORY_MIN_INTERVAL_SEC` 預設 10s，檔案 2 MiB 位元組上限＋75% 低水位壓縮）；`list_c_scan_history` 的 `include_findings=false`（預設）不含 finding 路徑（diff 只回 counts、`paths_omitted`）；JSONL 歷史為單一 process 寫入假設（多 uvicorn worker 不支援）。
-- **未新增／不存在的 REST 端點**（依 `SunvidWong/w2-integration` 為準）：
+- **未新增／不存在的 REST 端點**（依 `main` 為準）：
   - `lipsync`（`POST /audio/lipsync` 目前固定回 501 `lipsync_planned`，P1）未暴露成工具。
   - `POST /api-keys`、`GET /agents/connections`、`GET /assets/{id}`（admin／二進位）、`POST /webhooks`、
     `GET /episodes/{ep}/artifacts/{id}/content`（二進位下載）未暴露；admin 路由不進 MCP（計劃書規定

@@ -190,11 +190,11 @@ def test_whisper_cli_command_split_preserves_windows_paths(monkeypatch):
 
     monkeypatch.setattr(transcript, "_IS_WINDOWS", True)
     parts = transcript._split_command(
-        r'<tela-root>\app\.venv\Scripts\python.exe "<tela-root>\temp\fake whisper.py"'
+        r'D:\TelaStudio\app\.venv\Scripts\python.exe "D:\TelaStudio\temp\fake whisper.py"'
     )
     assert parts == [
-        r"<tela-root>\app\.venv\Scripts\python.exe",
-        r"<tela-root>\temp\fake whisper.py",
+        r"D:\TelaStudio\app\.venv\Scripts\python.exe",
+        r"D:\TelaStudio\temp\fake whisper.py",
     ]
     provider = transcript.WhisperCliProvider(r"C:\Python314\python.exe C:\scripts\whisper_cli.py")
     assert provider.argv == [r"C:\Python314\python.exe", r"C:\scripts\whisper_cli.py"]

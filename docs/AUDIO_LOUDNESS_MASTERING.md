@@ -1,6 +1,6 @@
 # 成片音訊響度：根因、修復與驗證
 
-> 對應事故：127.0.0.1 上以 Tela（`main@fdba2e5`）生成 10 秒測試片 `r_0f8c005a4237.mp4`，
+> 對應事故：<host> 上以 Tela（`main@fdba2e5`）生成 10 秒測試片 `r_0f8c005a4237.mp4`，
 > 成片 QA 實測 **-31.8 LUFS**（true peak -13.2 dBTP），與專案驗收口徑 **-16 LUFS ±1 LU**
 > 相差 -15.8 LU，QA L1 `loudness_lufs` 硬 FAIL。本文件記錄根因證據、修復方式與主機複測步驟。
 
@@ -54,7 +54,7 @@
 
 ### 2.1 QA 與獨立重測
 
-QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
+QA 報告（本機驗證，不隨 repo 發布）：
 
 - 檔案：`r_0f8c005a4237.mp4`，512x512、24 fps、243 幀、10.125 s、h264 + AAC LC 32 kHz stereo，
   解碼正常；`silence` 檢查無靜音段（不是靜音偵測誤判）。
@@ -87,7 +87,7 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
 
 ### 2.2 後續真機現象（issue #58，2026-12-21）
 
-127.0.0.1 上連續 6 個 Ref2VA render 的 linear 母帶落在 **-16.4、-16.5、-16.7、-16.5、
+<host> 上連續 6 個 Ref2VA render 的 linear 母帶落在 **-16.4、-16.5、-16.7、-16.5、
 -16.9、-16.8 LUFS**，其中 -16.9 距 -17.0 的 FAIL 線只剩 0.1 LU；獨立 `ebur128`
 複核一致。原因：loudnorm 的 `measured_I` 與 `ebur128` 在 32 kHz 動態素材上口徑差 0.4–0.9 LU，
 單次 linear pass 加上 -1 dBTP／0.5 dB AAC headroom 後系統性偏低；舊版把 -16.4/-16.9 當成
@@ -211,7 +211,7 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
 ### 3.3 QA 驗收口徑
 
 - Tela 專案驗收 expected spec 以專案計劃書口徑為準：`thresholds.loudness_target_lufs=-16.0`、
-  `loudness_tolerance_lu=1.0`、`true_peak_max_db=-1.0`（127.0.0.1 的
+  `loudness_tolerance_lu=1.0`、`true_peak_max_db=-1.0`（<host> 的
   `gen10s_expected.json` 已是此設定）。
 - `backend/app/qa/config.py` 的通用預設 `DEFAULT_THRESHOLDS["loudness_target_lufs"]`
   維持 `-14.0` 以向後兼容既有通用 QA 用例；`docs/VIDEO_QA_PIPELINE.md` 已註明 Tela
@@ -219,7 +219,7 @@ QA 報告 `evals/tela1010-run/REPORT.md` / `qa_report.json`：
 
 ### 3.4 防靜音兜底：loudnorm 前的 upward compression（預設關閉）
 
-> 依據：`evals/daily-english-pipe/EP003-S03-SILENCE.md` §2、§5.2（EP003 第 3 段，
+> 依據：本機評估紀錄 §2、§5.2（EP003 第 3 段，
 > run `EP003-s03-20261223-065940`，七個 seed 全部 `qa_exit=0 / warn / score 95 /
 > 14 PASS / 1 WARN`，唯一非 pass 項都是 `L1/silence`）。
 
@@ -340,13 +340,13 @@ python -m ruff check .
 python -m pytest -q
 ```
 
-## 5. 127.0.0.1 複測步驟（修復後）
+## 5. <host> 複測步驟（修復後）
 
-> 不要直接改 127.0.0.1；等分支/PR 合入後依既有部署 runbook 部署，再執行以下步驟。
+> 不要直接改 <host>；等分支/PR 合入後依既有部署 runbook 部署，再執行以下步驟。
 
 1. 部署新 commit 到 `<tela-root>\app`，啟動 `tela serve`（8765）與 uvicorn（17860），
    環境變數與 `docs`/runbook 相同（`TELA_TELA_ENABLED=1`、`TELA_ENGINE_URL=...`、
-   `TELA_GENERATION_WORKER=1`、`TELA_FFMPEG`/`TELA_FFPROBE` 指 P: ffmpeg）。
+   `TELA_GENERATION_WORKER=1`、`TELA_FFMPEG`/`TELA_FFPROBE` 指工作台 ffmpeg）。
 2. 用與上次相同的提示詞與參數重新提交（換新的 `Idempotency-Key`，例如
    `tela-1010-testgen-10s-v2`）：
    `POST /api/v1/renders`（engine=tela, type=video, frames=240, fps=24, seed=42,
@@ -422,4 +422,4 @@ python -m pytest -q
   不要設成全域預設——否則會把「模板本來就貼著 -40 dB 線在過」這個信號一起屏蔽掉。
 - **upward compression 的真峰餘量會變薄**：實測已綠片回歸中出現過 -1.2 dBTP（仍 PASS）；更尖的素材靠現有
   closed-loop 自動加大 `true_peak_margin_db` 重跑，尚未串 `alimiter`。
-- 127.0.0.1 真機複測仍需在部署後執行（本次未直接修改主機；upward compression 的真機複測步驟見 §5 第 8 項）。
+- <host> 真機複測仍需在部署後執行（本次未直接修改主機；upward compression 的真機複測步驟見 §5 第 8 項）。

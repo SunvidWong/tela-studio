@@ -61,10 +61,10 @@ test.describe('Agent 與 API（Live）', () => {
     await expect(page.locator('.content')).toContainText('確認撤銷 API key？');
     await page.locator('.info-note', { hasText: '確認撤銷 API key？' }).getByRole('button', { name: '確認' }).click();
 
-    await expect(page.getByText('已撤銷 API key key_agent-a（狀態 revoked）')).toBeVisible();
+    await expect(page.getByText('已撤銷 API key key_agent_a（狀態 revoked）')).toBeVisible();
 
     const revoke = api.requests.find(
-      (r) => r.method === 'POST' && r.path === '/api-keys/key_agent-a/revoke',
+      (r) => r.method === 'POST' && r.path === '/api-keys/key_agent_a/revoke',
     );
     expect(revoke).toBeTruthy();
     expect(revoke!.headers['idempotency-key']).toBeTruthy();
@@ -92,7 +92,7 @@ test.describe('Agent 與 API（Live）', () => {
 
     const firstRow = page.locator('tr', { hasText: 'api_key.created' }).first();
     await firstRow.getByRole('button', { name: 'payload' }).click();
-    await expect(page.locator('.result-box', { hasText: 'audit payload' })).toContainText('key_agent-a');
+    await expect(page.locator('.result-box', { hasText: 'audit payload' })).toContainText('key_agent_a');
   });
 
   test('approves a pending approval request with reason', async ({ page, api }) => {

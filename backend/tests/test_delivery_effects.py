@@ -37,7 +37,7 @@ from app.audio.timeline import (
     retime_subtitles,
 )
 
-W_ROOT = r"<tela-root>"
+W_ROOT = r"D:\TelaStudio"
 
 
 @pytest.fixture

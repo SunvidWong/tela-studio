@@ -34,7 +34,7 @@ from backend.app.audio.timeline import (  # noqa: E402
     validate_path_arg,
 )
 
-W_ROOT = r"<tela-root>"
+W_ROOT = r"D:\TelaStudio"
 
 
 def _clip(render_id: str, **kwargs) -> Clip:
@@ -51,14 +51,14 @@ def test_windows_path_sandbox():
     assert is_path_within_roots(rf"{W_ROOT}\projects\EP01\out\ep01.mp4") is True
     assert is_path_within_roots(rf"{W_ROOT}\projects\EP01\out\ep01.mp4", (W_ROOT,)) is True
     # Sibling prefix must not count as inside.
-    assert is_path_within_roots(r"<tela-root>2\out\ep01.mp4") is False
+    assert is_path_within_roots(r"D:\TelaStudio2\out\ep01.mp4") is False
     # Traversal escapes.
     assert is_path_within_roots(rf"{W_ROOT}\..\Windows\x.mp4") is False
     # Other drive / C: drive is never allowed by default.
-    assert is_path_within_roots(r"C:\Users\user\x.mp4") is False
+    assert is_path_within_roots(r"C:\Data\example\x.mp4") is False
     assert is_path_within_roots(r"D:\other\x.mp4") is False
     # Case-insensitive drive/root comparison.
-    assert is_path_within_roots(r"<tela-root>\out\x.mp4") is True
+    assert is_path_within_roots(r"d:\telastudio\out\x.mp4") is True
     # Relative path rejected.
     assert is_path_within_roots(r"projects\out\x.mp4") is False
     # Root itself / directory form rejected as an output file.
@@ -304,7 +304,7 @@ def test_concat_rejects_output_outside_allowed_roots(tmp_path):
     timeline = Timeline(clips=(_clip("c1"),))
     with pytest.raises(PathPolicyError):
         build_ffmpeg_concat_command(
-            timeline, r"C:\Users\user\out\final.mp4", allowed_roots=(str(tmp_path),)
+            timeline, r"C:\Data\example\out\final.mp4", allowed_roots=(str(tmp_path),)
         )
     with pytest.raises(PathPolicyError):
         build_ffmpeg_concat_command(

@@ -1070,7 +1070,7 @@ export function LiveTrainingSkillPage({ onNavigate }: PageProps) {
                     </label>
                     <label className="live-form-field">
                       <span>path（選填）</span>
-                      <input className="input mono" value={itemPath} onChange={(event) => setItemPath(event.target.value)} placeholder="<tela-root>/..." />
+                      <input className="input mono" value={itemPath} onChange={(event) => setItemPath(event.target.value)} placeholder="D:/TelaStudio/..." />
                     </label>
                     <label className="live-form-field live-form-wide">
                       <span>caption（選填）</span>

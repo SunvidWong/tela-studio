@@ -7,11 +7,11 @@ Tela Studio 的「影片換臉 / 換人」頁把主機已安裝的 **ComfyUI-H3-
 - **修臉 `refine`**：保留本人身份修清臉部；`reference_image` 可留空（用同一鏡追蹤到的本人臉 crop 當參考）。
 - **換臉 `swap`**：保留姿態／表情／口型，把臉換成 `reference_image` 的身份；必須提供參考臉圖。
 - **換人 `replace`**：介面與 `POST /face-swap/jobs` 已預留，**本版回 501 `mode_not_implemented`**；計畫接
-  Director `rv2v` 或 SwapStudio（見 [`evals/video-face-swap/REPORT.md`](/home/user/.agent-a/bots/bot/evals/video-face-swap/REPORT.md) §4）。
+  Director `rv2v` 或 SwapStudio（設計參考內部原型報告 §4，不隨 repo 發布）。
 
-> 設計與原型依據：`/home/user/.agent-a/bots/bot/evals/video-face-swap/REPORT.md` 與 `proto/`
+> 設計與原型依據：內部原型報告與 `proto/`（不隨 repo 發布）
 > （`auto_shot_faceswap.py` CPU 骨架、`facerefine_workflow_api.json`、`run_facerefine_api.py`、`compare_and_qa.py`）。
-> proto 實測（gpu-host，105 幀 2 鏡）：H3 FaceRefine 512² 8 步 denoise 0.40 單條 ~163s、成片 1376×768 帶原聲、
+> proto 實測（Windows 主機，105 幀 2 鏡）：H3 FaceRefine 512² 8 步 denoise 0.40 單條 ~163s、成片 1376×768 帶原聲、
 > 臉框內平均差 11.0／13.7、框外 1.7（僅重編碼差）。本模組把那條已驗證工作流改成 Tela 的逐鏡串行流水線。
 
 ## 1. 模組與檔案
@@ -217,9 +217,9 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 | job `interrupted_by_restart` | 後端重啟時該 job 尚未終態；啟動 recovery 標 failed（details 記 previous_status／recoverable），部分資產與 workdir 已清，可直接重提 |
 | job `face_swap_failed` | 未預期例外（防禦性 boundary，記 exception_type） |
 
-## 4. ComfyUI 節點與模型（gpu-host）
+## 4. ComfyUI 節點與模型（Windows 主機）
 
-### 4.1 已安裝節點包（`<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\custom_nodes\`）
+### 4.1 已安裝節點包（`<comfyui-root>\custom_nodes\`）
 
 - **ComfyUI-H3-FaceRefine 1.1.2（MIT）**：`H3FaceTrackCrop`、`H3FaceStitch`、`H3InjectVideoLatent`、
   `H3PerFrameDenoise`（本版未接）、`H3FaceMaskSAM`（未接）、`H3FaceTransformInfo`。含 PySceneDetect 自動切點／逐鏡鎖臉。
@@ -234,7 +234,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 
 | 用途 | 檔案 | 位置（預設值） |
 | --- | --- | --- |
-| H3 ref2va UNET | `H3\minimax_h3_ref2va_pruned_int8_convrot.safetensors` | `<comfyui-root>\ComfyUI-Shared\models\diffusion_models\` |
+| H3 ref2va UNET | `H3\minimax_h3_ref2va_pruned_int8_convrot.safetensors` | `<comfyui-shared>\models\diffusion_models\` |
 | H3 turbo 8-step LoRA | `H3\minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors` | `…\Shared\models\loras\` |
 | H3 文編（Qwen3-VL 32B） | `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | `…\Shared\models\text_encoders\` |
 | H3 video VAE | `minimax_h3_video_vae_fp16.safetensors` | `…\Shared\models\vae\` |
@@ -246,9 +246,9 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 - 缺口（不阻塞主鏈，**未下載**）：`person_yolov8m-seg.pt`（~50 MB）、InsightFace `buffalo_l`（非商用＋主機只有 CPU EP，
   **建議不下載**）、`MiniMaxH3NativeAudioLock` 節點（口型鎖，可選）。詳細清單見 REPORT.md §2.2。
 
-### 4.3 啟動 ComfyUI（gpu-host）與目前狀態
+### 4.3 啟動 ComfyUI（Windows 主機）與目前狀態
 
-- 安裝：`<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\`，Python：`…\ComfyUI\.venv\Scripts\python.exe`（3.13，
+- 安裝：`<comfyui-root>\`，Python：`…\ComfyUI\.venv\Scripts\python.exe`（3.13，
   已含 `scenedetect 0.7.1`、`ultralytics 8.4.184`、`cv2 5.0.0`）。
 - 確認 8188 沒有別的進程（**不要起第二個實例**）：
   ```powershell
@@ -259,7 +259,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
   `LogInterceptor` 會 flush 失敗；也不要 `Win32_Process Create` 脫離後無法追 log，除非你清楚在跑什麼）：
   ```powershell
   . '<tela-root>\scripts\windows\env.ps1' -Quiet
-  Set-Location '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI'
+  Set-Location '<comfyui-root>'
   & '.\.venv\Scripts\python.exe' main.py --listen 127.0.0.1 --port 8188
   ```
 - 首次啟動約 3–4 分鐘；`GET http://127.0.0.1:8188/system_stats` 有回應且 `/object_info` 可讀才算 ready。
@@ -268,18 +268,18 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
   （Magi 重渲／並發 benchmark 在用，另有數個 python 進程），GPU1 GTX 1660 Ti 3,637/6,144 MiB。
   因此**本次沒有啟動 ComfyUI、沒有真機跑換臉**（見 §10）。節點／模型／Python 套件已以 SSH 唯讀確認在位。
 
-### 4.4 建議的 gpu-host env（Tela 後端）
+### 4.4 建議的 Windows 主機 env（Tela 後端）
 
 ```powershell
 . '<tela-root>\scripts\windows\env.ps1' -Quiet
-$env:TELA_FACE_SWAP_PYTHON = '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe'
-$env:TELA_FACE_SWAP_DETECTOR_PATH = '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\models\ultralytics\bbox\face_yolov8m.pt'
+$env:TELA_FACE_SWAP_PYTHON = '<comfyui-root>\.venv\Scripts\python.exe'
+$env:TELA_FACE_SWAP_DETECTOR_PATH = '<comfyui-root>\models\ultralytics\bbox\face_yolov8m.pt'
 $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
 # 可選：TELA_FACE_SWAP_POLL_TIMEOUT=1800、TELA_FACE_SWAP_POLL_INTERVAL=2、TELA_FACE_SWAP_CLIENT_ID?（沿用 TELA_COMFYUI_CLIENT_ID）
 ```
 
 > 後端需與 ComfyUI **同機共享檔案系統**：`VHS_LoadVideoPath` 直接吃源視頻的絕對路徑（`<data_root>/library/uploads/...`）。
-> 跨機部署（`TELA_COMFYUI_ALLOW_REMOTE=1`）目前不支援影片上傳路徑對映（只上傳參考臉圖），建議先在 gpu-host 本機跑。
+> 跨機部署（`TELA_COMFYUI_ALLOW_REMOTE=1`）目前不支援影片上傳路徑對映（只上傳參考臉圖），建議先在 Windows 主機 本機跑。
 > Tela 的 `TELA_COMFYUI_*`（base URL／timeout／poll timeout／loopback 限制）沿用 `image_api` 的設定。
 
 ### 4.5 環境變數
@@ -291,7 +291,7 @@ $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
 | `TELA_FACE_SWAP_POLL_TIMEOUT` | 未設（用 `TELA_COMFYUI_POLL_TIMEOUT`） | 覆寫單鏡輪詢逾時（秒） |
 | `TELA_FACE_SWAP_POLL_INTERVAL` | `2` | `/history` 輪詢間隔（秒，0.01–） |
 | `TELA_FACE_SWAP_HISTORY_RETRIES` | `5` | 單鏡 `/history` 連續瞬時失敗（`comfyui_unavailable`／`comfyui_timeout`／`comfyui_upstream_error`）容忍次數；指數退避（interval×2^n，上限 30s），耗盡則 job failed 並 best-effort 取消該 prompt |
-| `TELA_FACE_SWAP_PYTHON` | 未設 | 跑 PySceneDetect 分鏡與臉部 QA helper 的 Python（gpu-host 指 ComfyUI `.venv`）；未設 → 分鏡退化單鏡、QA 只做幾何／PSNR |
+| `TELA_FACE_SWAP_PYTHON` | 未設 | 跑 PySceneDetect 分鏡與臉部 QA helper 的 Python（Windows 主機 指 ComfyUI `.venv`）；未設 → 分鏡退化單鏡、QA 只做幾何／PSNR |
 | `TELA_FACE_SWAP_SCENEDETECT_PYTHON`／`TELA_FACE_SWAP_QA_PYTHON` | 未設 | 可分別覆寫分鏡／QA 用的 Python |
 | `TELA_FACE_SWAP_DETECTOR_PATH` | 未設（QA script 需 `--detector` 或此 env） | QA helper 的 YOLO 人臉模型檔（`face_yolov8m.pt`） |
 | `TELA_FACE_SWAP_CUT_TIMEOUT` | `120` | PySceneDetect 子行程逾時（秒） |
@@ -434,11 +434,11 @@ npx playwright test e2e/face-swap.spec.ts
   `MockTelaApi` face swap 檢查）；Playwright `e2e/face-swap.spec.ts` **5 passed**（狀態／表單預設與 cuts 切換、上傳＋換臉＋
   手動切點＋進度＋取消按鈕＋完成＋對比滑桿＋逐鏡表＋QA＋歷史、修臉單鏡自參考、取消任務、切點驗證／換臉參考必填／501／503 錯誤）；
   `fixture-routes.json` 新增 5 條 `/face-swap/*`，`test_frontend_e2e_fixture_contract.py` 加入 required families。
-- 全量回歸：見報告 `/home/user/.agent-a/bots/bot/evals/tela-face-swap.md`（ruff／pytest 全量／Playwright 全量）。
+- 全量回歸：以 repo 內 ruff／pytest 全量／Playwright 全量為準。
 
-### 10.2 gpu-host 真機：**未跑**（GPU 忙碌）
+### 10.2 Windows 主機 真機：**未跑**（GPU 忙碌）
 
-2026-12-23 本次工作時段以 SSH 檢查 gpu-host（127.0.0.1）：
+2026-12-23 本次工作時段以 SSH 檢查 Windows 主機（<host>）：
 
 - `8188` 未監聽、無 ComfyUI 進程。
 - GPU0 RTX 6000D：**48,691 / 85,651 MiB、util 100%**；GPU1 GTX 1660 Ti：3,637 / 6,144 MiB、util 1%；
@@ -449,7 +449,7 @@ npx playwright test e2e/face-swap.spec.ts
 
 **已備妥的真機驗證步驟（等 GPU 空或 owner 通知）**：
 
-1. 在 gpu-host 起 ComfyUI（§4.3），確認 `/system_stats`。
+1. 在 Windows 主機 起 ComfyUI（§4.3），確認 `/system_stats`。
 2. 設好 §4.4 env，以隔離 data root 起 Tela 後端（避免動部署），`GET /api/v1/face-swap/status` 應見
    `available=true`、`modes.refine/swap.available=true`、nodes 19/19、models 6/6。
 3. 用 2 鏡短片（proto 的 `twoshot_av.mp4` 或我們自己的 2 鏡成片）：
@@ -459,7 +459,7 @@ npx playwright test e2e/face-swap.spec.ts
 4. 下載 `output.content_url` 成片與 `comparisons` 對比幀，確認：臉框內有變化、框外幾乎不變（`qa.checks.outside_diff_ok`）、
    有原聲（`has_audio`）、分辨率／fps／幀數與源片一致（`qa.checks.*`）、每幀仍檢到人臉（`faces_detected_in_output`）。
 5. 把樣例（成片、對比幀、job JSON、status JSON、nvidia-smi 輸出、耗時）存到
-   `/home/user/.agent-a/bots/bot/evals/video-face-swap/tela-e2e/`，並更新 §10.2 與報告。
+   本地評估目錄（不隨 repo 發布），並更新 §10.2。
 6. **用完停 ComfyUI**（只停自己起的 `main.py`），清 temp data root，不改動 `<tela-root>\app` 部署。
 
 > 風險提示（尚未真機確認的假設）：VHS_LoadVideoPath 的 `skip_first_frames`／`frame_load_cap` 在 2 鏡切片上的行為、
@@ -472,7 +472,7 @@ npx playwright test e2e/face-swap.spec.ts
 | --- | --- |
 | `GET /face-swap/status` 回 `available=false` `comfyui_unavailable` | ComfyUI 沒起／8188 被佔／不是 127.0.0.1；先 `Get-NetTCPConnection -LocalPort 8188`，背景 SSH 前景起 `main.py --listen 127.0.0.1 --port 8188`；首次啟動要 3–4 分鐘 |
 | `modes.refine/swap.available=false` `missing nodes` | 檢查 `custom_nodes/ComfyUI-H3-FaceRefine`、`ComfyUI-VideoHelperSuite` 是否載入；重啟 ComfyUI；`/object_info` 查節點名 |
-| `missing models: unet/lora/clip/...` | `extra_model_paths.yaml` 是否指到 `<comfyui-root>\ComfyUI-Shared\models\`；UNET 子目錄 `H3\…` 要與 `/object_info` 枚舉一致（Windows 反斜線）；預設模型見 §4.2 |
+| `missing models: unet/lora/clip/...` | `extra_model_paths.yaml` 是否指到 `<comfyui-shared>\models\`；UNET 子目錄 `H3\…` 要與 `/object_info` 枚舉一致（Windows 反斜線）；預設模型見 §4.2 |
 | job failed `comfyui_out_of_memory` | 改 `canvas:512`、減少單鏡幀數（先切段／減 `cuts` 間隔）、關掉其他 GPU 任務（Strata／Magi／其他 worker）；不要同時並發多個換臉 job |
 | job failed `comfyui_timeout` | 單鏡超過 `TELA_COMFYUI_POLL_TIMEOUT`（1800s）；可調 `TELA_FACE_SWAP_POLL_TIMEOUT` 或縮短單鏡；看 ComfyUI console 是否卡在模型載入 |
 | job failed `comfyui_workflow_error` | details `errors`／`node_errors` 看哪個節點：常見是模型名不在 `/object_info`、`VHS_LoadVideoPath` 路徑不存在、源片無音軌（本 pipeline 會補靜音軌，但若外部 workflow 直跑要注意） |
@@ -485,7 +485,7 @@ npx playwright test e2e/face-swap.spec.ts
 
 ## 12. 相關文件
 
-- 評估與原型：`/home/user/.agent-a/bots/bot/evals/video-face-swap/REPORT.md`、`proto/`
+- 評估與原型：內部原型報告與 `proto/`（不隨 repo 發布）
 - 本地生圖共用 ComfyUI client： [`COMFYUI_IMAGE_GENERATION.md`](COMFYUI_IMAGE_GENERATION.md)
 - REST 端點索引： [`API_AND_MCP.md`](API_AND_MCP.md) §4.7.2
 - 實作狀態： [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md)

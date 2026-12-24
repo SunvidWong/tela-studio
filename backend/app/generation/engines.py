@@ -24,6 +24,7 @@ import os
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from app.core.errors import Error
@@ -41,7 +42,13 @@ from app.engine.tela import TelaAdapter
 from .util import redact, safe_error
 
 DEFAULT_TELA_URL = TELA_DEFAULT_URL  # http://127.0.0.1:8765
-DEFAULT_TELA_DOCTOR_EXECUTABLE = r"<tela-root>\tools\tela\bin\tela.exe"
+DEFAULT_TELA_DOCTOR_EXECUTABLE = str(
+    Path(os.getenv("TELA_WORKBENCH_ROOT", str(Path.home() / "TelaStudio")))
+    / "tools"
+    / "tela"
+    / "bin"
+    / "tela.exe"
+)
 TELA_PROVISIONAL_NOTE = (
     "provisional: tela 0.5.20 surface follows the adapter probe; run an "
     "enabled probe on the RTX 6000D host to verify models and payload schemas"
@@ -421,7 +428,7 @@ class EngineManager:
             verified=False,
             notes=(
                 entry.note or "disabled; provisional",
-                "cancel=yes via DELETE /v1/videos/{id} (verified on gpu-host; 409 conflict surfaced)",
+                "cancel=yes via DELETE /v1/videos/{id} (verified on a Windows host; 409 conflict surfaced)",
             ),
         )
 

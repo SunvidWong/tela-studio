@@ -572,9 +572,9 @@ def test_lipsync_stub_reports_missing_backends_and_install_options(ctx):
     assert (Path(__file__).resolve().parents[2] / details["docs"]).is_file()
     assert "Wav2Lip" in details["detail"]
     # generic API response: host paths / host names stay in the report only
-    assert "D:\\" not in response.text and "D:\\" not in response.text
-    assert "gpu-host" not in details["detail"]
-    assert "gpu-host" not in json.dumps(details["missing_components"])
+    assert "E:\\" not in response.text and "D:\\" not in response.text
+    assert "internal-host" not in details["detail"]
+    assert "internal-host" not in json.dumps(details["missing_components"])
     assert ctx.client.post(
         BASE + "/audio/lipsync", json={}, headers=auth(ctx, "reader")
     ).status_code == 403

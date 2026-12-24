@@ -81,7 +81,14 @@ def test_windows_env_ps1_strata_defaults():
     start = text.index("$featureMap = [ordered]@{")
     block = text[start : text.index("\n}", start)]
     scalars = dict(re.findall(r"'([^']+)'\s*=\s*'([^']*)'", block))
-    assert scalars["TELA_STRATA_STATE_FILE"] == r"C:\Users\user\.strata\data\state.json"
+    # State file resolves from the current user profile; no hard-coded user path.
+    state_lines = [
+        line for line in block.splitlines()
+        if "'TELA_STRATA_STATE_FILE'" in line and not line.lstrip().startswith("#")
+    ]
+    assert len(state_lines) == 1
+    assert "USERPROFILE" in state_lines[0] and ".strata\\data\\state.json" in state_lines[0]
+    assert "Users" not in state_lines[0]
     assert scalars["TELA_STRATA_THINK"] == "false"
     assert scalars["TELA_STRATA_TIMEOUT"] == "60"
     # BASE_URL is documented as an explicit opt-in (loopback is the code default),

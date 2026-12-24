@@ -5,7 +5,7 @@ generic HTTP provider cannot infer:
 
 * ``think: bool`` — enables/disables thinking mode on reasoning models
   (``qwen3.5:27b`` took 240 s with thinking enabled vs 22 s with
-  ``think=false`` on gpu-host);
+  ``think=false`` on local hosts);
 * ``options: {temperature, num_ctx, num_predict, ...}`` — the model-level
   sampler / context options.
 

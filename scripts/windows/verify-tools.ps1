@@ -5,16 +5,16 @@
 .DESCRIPTION
     驗證項目：
       1. env.ps1 的變數是否全部指向 <tela-root>\...（沒有任何一個指向 C:）。
-      2. P: 工具版本：python、node、git、ffmpeg、ffprobe、tela、ollama。
+      2. <tela-root> 工具版本：python、node、git、ffmpeg、ffprobe、tela、ollama。
       3. 環境變數是否真的傳到子行程：
            python 的 tempfile.gettempdir()、sys.prefix、pip cache dir
            node 的 os.tmpdir()、npm config get cache
       4. Ollama：
            - 靜態解析 <tela-root>\models\ollama\manifests → 模型清單與 blob 完整性。
-           - 啟動一個「只在 127.0.0.1:11499、OLLAMA_MODELS 指向 P:」的臨時 ollama serve，
-             執行 `ollama list` 驗證 P: 的模型可被讀取，完成後立即停止該臨時行程。
+           - 啟動一個「只在 127.0.0.1:11499、OLLAMA_MODELS 指向資料根目錄」的臨時 ollama serve，
+             執行 `ollama list` 驗證 <tela-root> 的模型可被讀取，完成後立即停止該臨時行程。
              （不改動目前 11434 上的 Ollama 服務；若 11434 有服務，只回報其模型清單作為資訊。）
-    不輸出任何 token／秘密；只印 P: 環境變數與工具版本。
+    不輸出任何 token／秘密；只印 <tela-root> 環境變數與工具版本。
     預設把結果另存 <tela-root>\logs\verify-tools.json。
 
 .PARAMETER Root
@@ -35,7 +35,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Root = '<tela-root>',
+    [string]$Root = $(if ($env:TELA_WORKBENCH_ROOT) { $env:TELA_WORKBENCH_ROOT } else { Join-Path $env:LOCALAPPDATA 'TelaStudio' }),
     [switch]$SkipOllamaServeCheck,
     [switch]$CheckLegacyService11434,
     [string]$ReportPath = ''
@@ -203,13 +203,13 @@ foreach ($sc in $subChecks) {
 Write-Output ''
 
 # --- 4. Ollama 模型 ---------------------------------------------------------
-Write-Output '--- Ollama 模型（OLLAMA_MODELS 指向 P:）-----------------------------------'
+Write-Output '--- Ollama 模型（OLLAMA_MODELS 指向 <tela-root>）-----------------------------------'
 $modelsDir = [Environment]::GetEnvironmentVariable('OLLAMA_MODELS')
 Write-Output ("  OLLAMA_MODELS (目前行程): {0}" -f $modelsDir)
 $static = Test-OllamaModelsDir -ModelsDir $modelsDir
 Write-Output ("  manifests={0}  models=[{1}]  blobs={2} files / {3} GB" -f $static.Manifests, (($static.Models | Sort-Object) -join ', '), $static.BlobFiles, [math]::Round($static.BlobBytes / 1GB, 3))
 $staticPass = ($static.Manifests -ge 1 -and $static.MissingBlobs.Count -eq 0 -and $static.SizeMismatch.Count -eq 0)
-Add-Check -Area 'ollama' -Check 'P: models manifests + blobs integrity' -Result $(if ($staticPass) { 'PASS' } else { 'FAIL' }) -Detail ("manifests={0} missing={1} sizeMismatch={2} models=[{3}]" -f $static.Manifests, $static.MissingBlobs.Count, $static.SizeMismatch.Count, (($static.Models | Sort-Object) -join ', '))
+Add-Check -Area 'ollama' -Check '<tela-root> models manifests + blobs integrity' -Result $(if ($staticPass) { 'PASS' } else { 'FAIL' }) -Detail ("manifests={0} missing={1} sizeMismatch={2} models=[{3}]" -f $static.Manifests, $static.MissingBlobs.Count, $static.SizeMismatch.Count, (($static.Models | Sort-Object) -join ', '))
 foreach ($x in $static.MissingBlobs) { Write-Output ("  [MISSING] {0}" -f $x) }
 foreach ($x in $static.SizeMismatch) { Write-Output ("  [SIZE]    {0}" -f $x) }
 
@@ -230,17 +230,17 @@ else {
     Write-Output '  [INFO] 未呼叫 11434 舊服務（預設；避免它在 C: 寫 log；要檢查可加 -CheckLegacyService11434）。'
 }
 
-# 4b. 臨時隔離 ollama serve（只讀 P: 模型）
+# 4b. 臨時隔離 ollama serve（只讀 <tela-root> 模型）
 $ollamaExe = Join-Path $Root 'tools\ollama\ollama.exe'
 $listTextAll = ''
 $liveNames = @()
 $liveSizeGB = $null
 if ($SkipOllamaServeCheck) {
-    Add-Check -Area 'ollama' -Check 'ollama list (isolated P: serve)' -Result 'SKIP' -Detail '-SkipOllamaServeCheck'
+    Add-Check -Area 'ollama' -Check 'ollama list (isolated <tela-root> serve)' -Result 'SKIP' -Detail '-SkipOllamaServeCheck'
     Write-Output '  [-SkipOllamaServeCheck] 跳過臨時 ollama serve 驗證。'
 }
 elseif (-not (Test-Path -LiteralPath $ollamaExe -PathType Leaf)) {
-    Add-Check -Area 'ollama' -Check 'ollama list (isolated P: serve)' -Result 'FAIL' -Detail ('missing exe: ' + $ollamaExe)
+    Add-Check -Area 'ollama' -Check 'ollama list (isolated <tela-root> serve)' -Result 'FAIL' -Detail ('missing exe: ' + $ollamaExe)
 }
 else {
     $port = 11499
@@ -275,7 +275,7 @@ else {
         if ($ready) {
             $listRes = Invoke-Native -Exe $ollamaExe -Arguments @('list')
             $listTextAll = $listRes.Text
-            Write-Output '  ollama list（臨時 127.0.0.1:11499，OLLAMA_MODELS=P:）：'
+            Write-Output '  ollama list（臨時 127.0.0.1:11499，OLLAMA_MODELS=<tela-root>）：'
             foreach ($l in ($listTextAll -split "`n")) { Write-Output ("    " + $l.TrimEnd()) }
             if ($tags -and $tags.models) {
                 foreach ($m in @($tags.models)) {
@@ -301,7 +301,7 @@ else {
         }
     }
     $livePass = ($ready -and $liveNames.Count -ge 1)
-    Add-Check -Area 'ollama' -Check 'ollama list (isolated P: serve, 127.0.0.1:11499)' -Result $(if ($livePass) { 'PASS' } else { 'FAIL' }) -Detail ("models=[{0}]" -f ($liveNames -join ', '))
+    Add-Check -Area 'ollama' -Check 'ollama list (isolated <tela-root> serve, 127.0.0.1:11499)' -Result $(if ($livePass) { 'PASS' } else { 'FAIL' }) -Detail ("models=[{0}]" -f ($liveNames -join ', '))
 }
 
 Write-Output ''

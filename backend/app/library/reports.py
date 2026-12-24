@@ -18,7 +18,7 @@ Scheduled entry point::
     python -m app.library.reports --data-root <data_root> --day <YYYY-MM-DD> --push
 
 The entry point is side-effect free besides the report row and the webhook
-push; it never talks to the gpu-host host or modifies datasets.
+push; it never talks to a remote host or modifies datasets.
 """
 
 from __future__ import annotations

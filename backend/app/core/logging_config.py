@@ -1,7 +1,7 @@
 """Rotating file logging for the backend and the local tela engine logs.
 
 The FastAPI process and ``tela serve`` child-process logs are persisted under
-``<data_root>/logs`` (Windows: ``<tela-root>\\logs``):
+``<data_root>/logs`` (Windows: ``<TELA_WORKBENCH_ROOT>\\logs``):
 
 * backend / API / uvicorn logs -> ``logs/backend/app.log``
 * tela engine serve logs       -> ``logs/engine/tela-serve.log``

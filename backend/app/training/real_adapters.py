@@ -3,7 +3,7 @@
 Defaults stay deterministic fakes.  ``TELA_TRAINING_ADAPTER=command`` (or a
 per-component ``TELA_TRAINER_ADAPTER`` / ``TELA_EVALUATOR_ADAPTER`` /
 ``TELA_BAKER_ADAPTER``) enables external commands.  Everything runs with argv
-lists (never ``shell=True``), the D:/data_root environment from
+lists (never ``shell=True``), the <data_root>/ environment from
 ``core.guards.build_env``, bounded timeouts and optional cancellation.  No
 model is downloaded, no GPU is touched directly and missing binaries/outputs
 fail with structured errors instead of fabricating a trained artifact.
@@ -69,7 +69,13 @@ _PLACEHOLDER = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
 _STEP_RE = re.compile(r"\bstep\s*[=: ]\s*(\d+)(?:\s*/\s*(\d+))?", re.IGNORECASE)
 _LOSS_RE = re.compile(r"\bloss\s*[=: ]\s*([-+0-9.eE]+)", re.IGNORECASE)
 _TRAINING_MODES = ("mock", "command")
-_DEFAULT_TELA_BIN = r"<tela-root>\tools\tela\bin\tela.exe"
+_DEFAULT_TELA_BIN = str(
+    Path(os.getenv("TELA_WORKBENCH_ROOT", str(Path.home() / "TelaStudio")))
+    / "tools"
+    / "tela"
+    / "bin"
+    / "tela.exe"
+)
 _BAKER_QUANT_FORMATS = {"int4": "int4", "nvfp4": "nvfp4"}
 _BAKER_LORA_MODES = frozenset({"fold"})
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")

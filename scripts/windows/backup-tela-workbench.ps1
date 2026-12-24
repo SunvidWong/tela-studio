@@ -1,9 +1,9 @@
 ﻿<#
 .SYNOPSIS
-    每日備份 <tela-root> 關鍵資料到 B:（含還原驗證與保留策略）。
+    每日備份 <tela-root> 關鍵資料到備份根目錄（含還原驗證與保留策略）。
 
 .DESCRIPTION
-    在 gpu-host（Windows 11 Pro for Workstations，Windows PowerShell 5.1）上執行。
+    在 Windows 主機（Windows PowerShell 5.1）上執行。
 
     備份範圍（不抄大模型／工具／快取／輸出）：
       - studio.db：以 Python sqlite3 online backup API 做一致性快照（含 WAL 已提交內容），
@@ -18,10 +18,10 @@
           studio.db-wal / studio.db-shm（已併入快照）。
 
     流程：
-      1) 建立備份根目錄（預設 <backup-root>\<tela-root>；B: 不可用時退回 <Root>\backups 並標記
+      1) 建立備份根目錄（預設 <backup-root>；不可用時退回 <Root>\backups 並標記
          degraded（除非 -AllowLocalFallback）；可用 -BackupRoot 或環境變數 TELA_BACKUP_ROOT
          覆寫；先做安全防呆，拒絕盤根／源根及其祖先／子路徑）並收緊 ACL（只留目前使用者、
-         <tela-root> owner、SYSTEM、Administrators；移除 Everyone/Authenticated Users/Users）。
+         <tela-root> 擁有者、SYSTEM、Administrators；移除 Everyone/Authenticated Users/Users）。
       2) 每日一次：今天已有非降級成功回執（status=completed、restore_verify.status=passed）則
          跳過（-Force 可強制再跑；completed_degraded 不會擋當日重試）。
       3) 複製上述範圍到 <BackupRoot>\<yyyyMMdd-HHmmss>\files\，計算每個檔案 SHA-256 寫入
@@ -43,12 +43,12 @@
       - 退出碼：0 成功（或今日已備份／鎖忙碌跳過）／1 失敗或 degraded（completed_degraded）。
 
 .PARAMETER Root
-    P: 專案根目錄，預設 <tela-root>。
+    <tela-root> 專案根目錄，預設 <tela-root>。
 .PARAMETER BackupRoot
-    備份根目錄；未指定時讀環境變數 TELA_BACKUP_ROOT；再無則 <backup-root>\<tela-root>；
-    若 D:\ 不存在則退到 <Root>\backups 並標記 degraded（除非 -AllowLocalFallback）。
+    備份根目錄；未指定時讀環境變數 TELA_BACKUP_ROOT；再無則 <backup-root>；
+    若備份根目錄不可用則退到 <Root>\backups 並標記 degraded（除非 -AllowLocalFallback）。
 .PARAMETER AllowLocalFallback
-    D:\ 不存在而退到同卷 <Root>\backups 時，仍視為 completed（不標 degraded）；預設不允許。
+    退到同卷 <Root>\backups 時，仍視為 completed（不標 degraded）；預設不允許。
 .PARAMETER RetentionDays
     保留天數，預設 14（未指定時讀 TELA_BACKUP_RETENTION_DAYS）。
 .PARAMETER KeepMin
@@ -80,7 +80,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Root = '<tela-root>',
+    [string]$Root = $(if ($env:TELA_WORKBENCH_ROOT) { $env:TELA_WORKBENCH_ROOT } else { Join-Path $env:LOCALAPPDATA 'TelaStudio' }),
     [string]$BackupRoot = '',
     [int]$RetentionDays = 0,
     [switch]$AllowLocalFallback,
@@ -144,12 +144,7 @@ if ($PSBoundParameters.ContainsKey('MaxTotalBytes') -eq $false) {
 if ($MaxTotalBytes -lt 1) { $MaxTotalBytes = 2147483648 }
 $FallbackUsed = $false
 if ([string]::IsNullOrWhiteSpace($BackupRoot)) {
-    if (Test-Path -LiteralPath 'D:\') {
-        $BackupRoot = '<backup-root>\<tela-root>'
-    } else {
-        $BackupRoot = Join-Path $Root 'backups'
-        $FallbackUsed = $true
-    }
+    $BackupRoot = Join-Path $env:USERPROFILE 'TelaStudioBackup'
 }
 
 $ScriptVersion = 2
@@ -196,7 +191,7 @@ function Resolve-Python {
     }
     $cmd = Get-Command python.exe -ErrorAction SilentlyContinue
     if ($null -ne $cmd -and $cmd.Source) { return $cmd.Source }
-    throw 'python.exe not found (expected <tela-root>\tools\python\python.exe)'
+    throw "python.exe not found (expected $(Join-Path $Root 'tools\python\python.exe'))"
 }
 
 function Get-BackupPrincipals {

@@ -914,10 +914,10 @@ def test_validate_base_url_loopback_and_remote(monkeypatch):
     assert validate_base_url("http://127.0.0.1:8188/") == "http://127.0.0.1:8188"
     assert validate_base_url("http://localhost:8188") == "http://localhost:8188"
     with pytest.raises(Exception) as excinfo:
-        validate_base_url("http://127.0.0.1:8188")
+        validate_base_url("http://192.168.1.10:8188")
     assert getattr(excinfo.value, "code", None) == "comfyui_egress_blocked"
     monkeypatch.setenv("TELA_COMFYUI_ALLOW_REMOTE", "1")
-    assert validate_base_url("http://127.0.0.1:8188") == "http://127.0.0.1:8188"
+    assert validate_base_url("http://192.168.1.10:8188") == "http://192.168.1.10:8188"
     with pytest.raises(Exception):
         validate_base_url("ftp://127.0.0.1:8188")
     with pytest.raises(Exception):

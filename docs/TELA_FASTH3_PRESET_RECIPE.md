@@ -6,7 +6,7 @@
 2. **Tela preset／CLI 沒有 scheduler 欄位**，ComfyUI 的 `SigmaShift 12/3 + beta + euler + 8 steps` 只能部分對應；本文列出 preset 實際確認的鍵、CLI／HTTP 對應欄位與差異。
 3. **`/api/v1/renders` 的 `first_frame`／`refs` 必須是 data URI**（本機路徑會被 tela HTTP 引擎以 400 拒絕）；#57／#65 已把 refs／sampling data URI 改成 digest 儲存並在日誌／紀錄脫敏，本文整理限制與文件入口。
 
-> 事實來源：`scripts/windows/TELA-0.5.20-PROBE.md`（`tela --help` 81 個旗標、serve 旗標、doctor、binary 字串掃描）、`scripts/windows/REAL-SMOKE-REPORT.md`（真實 serve 日誌與 `/v1/videos` schema 探測）、`scripts/windows/M0-FINAL-REPORT.md`（`default.txt` 內容與模型清單）、`config/tela-presets/`、`backend/app/engine/tela.py`、`backend/app/engine/tela_preflight.py`、`backend/app/engine/tela_messages.py`。本文沒有在 macOS 開發機上執行真 `tela.exe`；真機欄位以 repo 內的 probe／real smoke 記錄為準，未驗證處明確標示。127.0.0.1 上的真實 FastH3 trim 檔案已於 2026-12-21 做過只讀 safetensors header 檢查（見 §1.4）。
+> 事實來源：`docs/TELA_RULES_CAPS_PARAMS.md`（`tela --help` 81 個旗標、serve 旗標、doctor、binary 字串掃描）、`docs/IMPLEMENTATION_STATUS.md`（真實 serve 日誌與 `/v1/videos` schema 探測）、`scripts/windows/README.md`（`default.txt` 內容與模型清單）、`config/tela-presets/`、`backend/app/engine/tela.py`、`backend/app/engine/tela_preflight.py`、`backend/app/engine/tela_messages.py`。本文沒有在 macOS 開發機上執行真 `tela.exe`；真機欄位以 repo 內的 probe／real smoke 記錄為準，未驗證處明確標示。<host> 上的真實 FastH3 trim 檔案已於 2026-12-21 做過只讀 safetensors header 檢查（見 §1.4）。
 
 ---
 
@@ -16,9 +16,9 @@
 
 - issue #63 的實測：`fastvideo_fasth3_trim_8step_int8_convrot.safetensors`（18.9 GB）是 **42-block trim** 模型；tela 0.5.20 按 **50-block H3** 載入（查找 `blocks.0..49`），因此報 `no tensor blocks.42`，而且 `tela serve` 進程留在 loading，最後只能強殺。
 - 我們能查到的 tela 0.5.20 介面**沒有** trim／block-count／跳過缺塊的參數：
-  - `tela --help` 的 81 個旗標（`TELA-0.5.20-PROBE.md` §2）沒有 `--trim`、`--blocks` 或 block 數量選項；`tela serve` 專屬旗標只有 `--models`、`--checkpoint|--preset`、`--port|--listen`、`--api-key*`、`--crf`、`--pix-fmt` 等。
+  - `tela --help` 的 81 個旗標（`docs/TELA_RULES_CAPS_PARAMS.md` §2）沒有 `--trim`、`--blocks` 或 block 數量選項；`tela serve` 專屬旗標只有 `--models`、`--checkpoint|--preset`、`--port|--listen`、`--api-key*`、`--crf`、`--pix-fmt` 等。
   - `tela serve --help` 輸出與全域 `--help` 相同，不能提供子命令專屬說明或隱藏參數。
-  - 可用 checkpoint 的 serve 日誌（`REAL-SMOKE-REPORT.md` §2.2）顯示 `weights minimax_h3_fl2va_pruned_int8_convrot.safetensors | 21.0 GB resident (50/50)`，即 tela 0.5.20 的 H3 路徑固定是 50/50 blocks。
+  - 可用 checkpoint 的 serve 日誌（`docs/IMPLEMENTATION_STATUS.md` §2.2）顯示 `weights minimax_h3_fl2va_pruned_int8_convrot.safetensors | 21.0 GB resident (50/50)`，即 tela 0.5.20 的 H3 路徑固定是 50/50 blocks。
 - `minimax_h3_fl2va_pruned_int8_convrot.safetensors` 與 `minimax_h3_ref2va_pruned_int8_convrot.safetensors` 是 50-block、tela layout（932 tensors、有 `adaln_t_table`、無 `time_embedder`），tela 0.5.20 可正常載入；`3dsrx` LoRA 的形狀也與 fl2va pruned 底模對得上。
 - 因此本 PR **不嘗試偽造 trim 支撐**；改為在 `tela serve` 啟動前只讀 safetensors JSON header 判斷 block 佈局，發現 trim checkpoint 就快速失敗並給中文修復建議，不再等 loading／卡死。
 
@@ -56,7 +56,7 @@
 
 ### 1.4 主機真機只讀 header 驗證（2026-12-21 已完成）
 
-- 在 `gpu-host`（127.0.0.1）以 Python 只開檔讀 8 bytes header 長度與 JSON header（**不讀 tensor payload**）檢查 `<tela-root>\models\h3\diffusion_models\fastvideo_fasth3_trim_8step_int8_convrot.safetensors`（檔案大小 18,924,757,904 bytes）：
+- 在 `Windows 主機`（<host>）以 Python 只開檔讀 8 bytes header 長度與 JSON header（**不讀 tensor payload**）檢查 `<tela-root>\models\h3\diffusion_models\fastvideo_fasth3_trim_8step_int8_convrot.safetensors`（檔案大小 18,924,757,904 bytes）：
   - `header_len = 97,720` bytes（約 95 KB），`tensor_count = 930`，`__metadata__` 只有 `format`。
   - `has_adaln_t_table = true`、`has_time_embedder = false` → 模型族歸類為 `h3-tela`，不是 `incompatible_model_family`。
   - 主 blocks：`blocks.0..41` 共 **42** 個、從 0 連續；`first_missing_in_0_49 = 42`。前綴統計主要是 `blocks`（882 個 tensor）、`token_refiner`（33）、`final_layer`（7）等，`token_refiner.blocks.*` 不計入主 blocks。
@@ -86,8 +86,8 @@
 
 其他旗標／欄位（不是已確認的 preset 鍵，但屬 tela CLI 或 `/v1/videos` 請求表面）：
 
-- `tela --help`（`TELA-0.5.20-PROBE.md` §2）有 `--sampler`、`--steps`、`--cfg`、`--shift <vid/aud>`、`--knots <csv>`、`--denoise` 等；`--spark on|off` 見 repo serve profile／規則文件。
-- `POST /v1/videos`（`REAL-SMOKE-REPORT.md` §3.5）接受頂層 scalar：`steps`、`sampler`、`cfg`、`shift`、`knots`、`denoise`、`spark`、`spark_reblock_reuse`、`lora`（字串或字串陣列）、`checkpoint` 等。**`sampling` 不是合法欄位**（會 400 `'sampling' must be a scalar value`）——tela 的 sampling 選項要攤平成頂層。
+- `tela --help`（`docs/TELA_RULES_CAPS_PARAMS.md` §2）有 `--sampler`、`--steps`、`--cfg`、`--shift <vid/aud>`、`--knots <csv>`、`--denoise` 等；`--spark on|off` 見 repo serve profile／規則文件。
+- `POST /v1/videos`（`docs/IMPLEMENTATION_STATUS.md` §3.5）接受頂層 scalar：`steps`、`sampler`、`cfg`、`shift`、`knots`、`denoise`、`spark`、`spark_reblock_reuse`、`lora`（字串或字串陣列）、`checkpoint` 等。**`sampling` 不是合法欄位**（會 400 `'sampling' must be a scalar value`）——tela 的 sampling 選項要攤平成頂層。
 - **preset 檔是否吃 `steps=`／`shift=`／`sampler=`／`cfg=` 沒有在 probe／real smoke 中驗證**；repo 內 preset 只用了 `checkpoint`／`lora`／`knots`／`spark`。在拿到 tela 原始碼或主機實測前，不要假設 preset 會解析這四個鍵；要指定步數／shift／sampler，優先走 CLI（`tela render`）或 `/v1/videos` 頂層欄位，或把步數反映在 `knots` 點數（步數 = knots 點數 − 1）。
 - **`tela serve` 的 `--help` 沒有 scheduler 欄位**，也沒有 `--scheduler`；serve 載入 preset 後使用引擎內建 schedule（real smoke 日誌：`schedule source=default steps=6 shift=12/3`）。`serve` 的 preset 固定在啟動參數，要換 preset／schedule 需重啟 serve（ready 約 40–56s）。
 
@@ -126,7 +126,7 @@ Ref2VA 對照：`config/tela-presets/m0-ref2va-pruned-int8.txt`（`minimax_h3_re
 ### 2.4 default preset v1.3 checkpoint 與 2D Image VAE（2026-12-22 晚已下載並實測可載入）
 
 - `<tela-root>\tools\tela\presets\default.txt`（274 B、sha256 `2449A5B9…625E`）指向 `checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors`＋`lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1`＋6-step knots＋`spark=on`。**該 v1.3 檔已於 2026-12-22 晚下載到 `<tela-root>\models\h3\diffusion_models\`**（20,967,647,456 B、sha256 `412a7b12…49cce` 核對通過，經 hf-mirror.com；直連 huggingface.co 不通）。`default.txt` 本身不改（tela 安裝內建檔、升級可能覆蓋；Ollie 生產用 `m0-fasth3-8step-3dsrx.txt`，不依賴它）。
-- **tela 0.5.20 實測可載入 v1.3**：header 預檢 932 tensors／`adaln_t_table` 有／`time_embedder` 無／blocks 0..49 共 50 塊（`h3-tela` family，與 `minimax_h3_ref2va_pruned_int8_convrot` 同簽名）；隔離埠 18767 `tela serve --preset default.txt --vram-budget 24gb` **ready 46.6s、21.0 GB resident（50/50）**。注意：**本主機 Strata 常駐佔 GPU0 ≈45 GB，auto 預算會 OOM**（`[Heap: address reserve]`），需 `--vram-budget`（實測 24gb 可用）或釋放 Strata。完整過程見 [`TELA_DEFAULT_PRESET_V13_IMAGE_VAE_REPORT.md`](TELA_DEFAULT_PRESET_V13_IMAGE_VAE_REPORT.md) §6。
+- **tela 0.5.20 實測可載入 v1.3**：header 預檢 932 tensors／`adaln_t_table` 有／`time_embedder` 無／blocks 0..49 共 50 塊（`h3-tela` family，與 `minimax_h3_ref2va_pruned_int8_convrot` 同簽名）；隔離埠 18767 `tela serve --preset default.txt --vram-budget 24gb` **ready 46.6s、21.0 GB resident（50/50）**。注意：**本主機 Strata 常駐佔 GPU0 ≈45 GB，auto 預算會 OOM**（`[Heap: address reserve]`），需 `--vram-budget`（實測 24gb 可用）或釋放 Strata。完整過程見 `docs/TELA_FASTH3_PRESET_RECIPE.md` §6。
 - 2D Image VAE `minimax_h3_image_vae_fp16.safetensors` **也已下載到 `<tela-root>\models\h3\vae\`**（1,168,505,312 B、sha256 `d80e9c2e…8721af` 核對通過；來源 [`Comfy-Org/MiniMax-H3-Image`](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) `vae/`，授權 other `minimax-h3-image-community-license-agreement`，owner 已同意下載）。`tela doctor` 現列 3 個 VAE；serve 日誌無 `no 2D Image VAE found … falling back` 提示。image 生成完整可用仍需 image diffusion model（未下載，影片模式不需要）。
 - 同 repo 的 w4a8 pruned（11.77 GB）與 non-pruned v1.3 int8（34.00 GB）不是 `default.txt` 指定的檔，本機 v2 int8 亦不可混用。其他可用替代（未變）：`m0-ref2va-pruned-int8.txt`、`m0-fl2va-pruned-int8.txt`。
 
@@ -137,7 +137,7 @@ Ref2VA 對照：`config/tela-presets/m0-ref2va-pruned-int8.txt`（`minimax_h3_re
 已在 `docs/API_AND_MCP.md` §4.3 的 issue #57／#65 註記，以及 `backend/app/generation/README.md` 記錄；這裡補上 issue #63 的確認與操作重點：
 
 - **`refs` 與 `sampling.first_frame`／同類影像鍵在 tela HTTP adapter 必須是 data URI**（例：`data:image/png;base64,iVBORw0KGgo...`，可加 `;name=first.png`）。
-  - 把本機路徑（`D:\...\first.png`、`C:\...`）送給 `tela serve` 會由引擎以 400 拒絕：
+  - 把本機路徑（`<tela-root>\...\first.png`、`C:\...`）送給 `tela serve` 會由引擎以 400 拒絕：
     - refs：`local file paths are not allowed over HTTP for refs`
     - first frame：`local file paths are not allowed over HTTP for 'first_frame'`（`last_frame` 同類）
   - 這不是後端 API 在提交時回 400（API 接受 `sampling` 內字串）；是 job 執行時引擎 HTTP 回 400，最後 job `last_error` 會帶此訊息。要避免來回失敗，呼叫端應直接送 data URI。
@@ -158,7 +158,7 @@ Ref2VA 對照：`config/tela-presets/m0-ref2va-pruned-int8.txt`（`minimax_h3_re
   - `backend/app/engine/tela_preflight.py`：safetensors 主 blocks 收集、42-block trim 與缺主 block 偵測、中文錯誤＋hints、`preflight_serve_profile`（preset 或 checkpoint profile；只擋確認問題、其餘 fail-open），CLI 印 hints。
   - `backend/app/engine/tela_serve.py`：`TelaServeManager` 啟動前非同步 preflight（`asyncio.to_thread`，可注入；`TELA_SERVE_PREFLIGHT` 逃生開關），失敗不 spawn、狀態 `failed`、`last_error` 帶 `explanation`／`hints`／`preflight`。
   - `backend/tests/test_engine_tela_preflight.py`、`test_tela_serve.py`、`test_generation_serve_api.py`、`test_tela_messages.py`：fake safetensors header 與 serve／API 測試。
-  - 文件：本文件、`docs/TELA_SERVE_AND_ERRORS.md`、`docs/API_AND_MCP.md`、`docs/OPERATIONS-P-WORKBENCH.md`、`config/tela-presets/README.md`。
+  - 文件：本文件、`docs/TELA_SERVE_AND_ERRORS.md`、`docs/API_AND_MCP.md`、`scripts/windows/README.md`、`config/tela-presets/README.md`。
 - 重現：
   ```bash
   cd backend

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    定義 Tela Studio 的 P: 環境變數（只影響目前這個 PowerShell 行程與其子行程）。
+    定義 Tela Studio 的 <tela-root> 環境變數（只影響目前這個 PowerShell 行程與其子行程）。
 
 .DESCRIPTION
     以 dot-source 套用到目前 PowerShell：
@@ -17,7 +17,7 @@
     M0 實測 tela 0.5.20 的 `tela --help` 顯示它實際讀的是：
         TELA_MODELS（預設 ~/.tela/models）、TELA_CACHE（預設 ~/.cache/tela）、TELA_SPILL_DIR、
         TELA_OUTPUT_DIR（預設 ~/tela-output）、COMFYUI_MODELS（預設 ~/ComfyUI/models）
-    這些預設值全部在 C:，所以本腳本一併重導到 P:，並把 COMFYUI_MODELS 設為 off（停用 C: 的唯讀 fallback）。
+    這些預設值全部在 C:，所以本腳本一併重導到資料根目錄，並把 COMFYUI_MODELS 設為 off（停用 C: 的唯讀 fallback）。
     計劃書的 H3_MODELS／H3_CACHE 也保留設定（供工作台與後續引擎 adapter 使用）。
 
 .PARAMETER Root
@@ -35,7 +35,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Root = '<tela-root>',
+    [string]$Root = $(if ($env:TELA_WORKBENCH_ROOT) { $env:TELA_WORKBENCH_ROOT } else { Join-Path $env:LOCALAPPDATA 'TelaStudio' }),
     [switch]$Quiet,
     [switch]$PassThru
 )
@@ -87,8 +87,8 @@ $global:TelaWorkbenchRoot = $Root
 # --- 近期新增功能 env（非路徑重導；與程式預設值一致，僅集中列出便於覆寫） ----
 # TELA_LOG_DIR 不在此設定：logging_config 預設 <data_root>\logs（Windows 即
 # <tela-root>\logs），保留預設才能讓自訂 TELA_DATA_ROOT（測試／冒煙）寫到自己的 logs。
-# TELA_BACKUP_ROOT 也不預設：backup-tela-workbench.ps1 預設 <backup-root>\<tela-root>，
-# 且 B: 不存在時才回退同卷（預設 degraded）；若這裡硬設值會繞過該回退。
+# TELA_BACKUP_ROOT 也不預設：backup-tela-workbench.ps1 預設 <backup-root>，
+# 且備份根目錄不可用時才回退同卷（預設 degraded）；若這裡硬設值會繞過該回退。
 $featureMap = [ordered]@{
     'TELA_SERVE_PREFLIGHT'        = '1'
     'TELA_GPU_METRICS'            = 'on'
@@ -109,12 +109,12 @@ $featureMap = [ordered]@{
     'TELA_BACKUP_KEEP_MIN'        = '3'
     'TELA_BACKUP_MAX_TOTAL_BYTES' = '2147483648'
     'TORCHINDUCTOR_CACHE_DIR'     = (Join-Root $Root 'cache\torchinductor')
-    # 本地 LLM Strata（PR #107）：唯讀 gpu-host 本機 Strata state.json 的
+    # 本地 LLM Strata：唯讀本機 Strata state.json 的
     # serving.apiKey（不寫 C:）；模型與翻譯模型由啟動 probe /v1/models 動態發現，
     # 不預設 TELA_STRATA_MODELS／TELA_TRANSLATION_MODEL。
-    'TELA_STRATA_STATE_FILE'      = 'C:\Users\user\.strata\data\state.json'
+    'TELA_STRATA_STATE_FILE'      = (Join-Path $env:USERPROFILE '.strata\data\state.json')
     # TELA_STRATA_BASE_URL 不預設：程式預設 loopback http://127.0.0.1:8080/v1；
-    # 只有顯式設定（例 http://<gpu-host-ip>:8080/v1）才走 LAN（明文 HTTP 風險）。
+    # 只有顯式設定（例 http://<host>:8080/v1）才走 LAN（明文 HTTP 風險）。
     # TELA_STRATA_THINK 可選：false 關閉 thinking；移除即回模型預設 thinking。
     'TELA_STRATA_THINK'           = 'false'
     'TELA_STRATA_TIMEOUT'         = '60'
@@ -124,19 +124,19 @@ $featureWarnings = New-Object System.Collections.Generic.List[string]
 
 # Whisper ASR（PR #85 真跑配置）：TELA_WHISPER_CMD 是指令字串模板（不是 JSON argv），
 # 只有 ComfyUI .venv 的 python 與部署的 whisper_faster.py 都存在時才設定，避免指到不存在的執行檔。
-$whisperRuntime = '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe'
+$whisperRuntime = if ($env:TELA_WHISPER_RUNTIME) { $env:TELA_WHISPER_RUNTIME } else { Join-Path $env:USERPROFILE 'ComfyUI\.venv\Scripts\python.exe' }
 $whisperScript = Join-Root $Root 'app\scripts\adapters\whisper_faster.py'
 if ((Test-Path -LiteralPath $whisperRuntime -PathType Leaf) -and (Test-Path -LiteralPath $whisperScript -PathType Leaf)) {
     $featureMap['TELA_WHISPER_CMD'] = '"' + $whisperRuntime + '" "' + $whisperScript + '" --model small.en --audio {audio}'
     $featureMap['TELA_WHISPER_TIMEOUT'] = '300'
 }
 else {
-    $featureWarnings.Add(('TELA_WHISPER_CMD 未設定（缺少 S: runtime 或 {0}）' -f $whisperScript))
+    $featureWarnings.Add(('TELA_WHISPER_CMD 未設定（缺少 ComfyUI runtime 或 {0}）' -f $whisperScript))
 }
 
 # Voice clone（Qwen3-TTS Base）：JSON argv 字串；參考逐字稿由每次 POST /voices/{id}/clone
 # 的 ref_text 帶入（不要在此設全域 TELA_QWEN_TTS_CLONE_REF_TEXT，裸 env 會被忽略）。
-$cloneRuntime = '<comfyui-root>\ComfyUI-Installs\ComfyUI\ComfyUI\custom_nodes\tts_audio_suite\runtimes\shared_legacy_t4\Scripts\python.exe'
+$cloneRuntime = if ($env:TELA_VOICE_CLONE_RUNTIME) { $env:TELA_VOICE_CLONE_RUNTIME } else { Join-Path $env:USERPROFILE 'ComfyUI\custom_nodes\tts_audio_suite\runtimes\shared_legacy_t4\Scripts\python.exe' }
 $cloneScript = Join-Root $Root 'app\scripts\adapters\qwen3_tts_local.py'
 if ((Test-Path -LiteralPath $cloneRuntime -PathType Leaf) -and (Test-Path -LiteralPath $cloneScript -PathType Leaf)) {
     $cloneArgv = @($cloneRuntime, $cloneScript, '--out-path', '{out_path}', '--capability', 'voice_clone') | ConvertTo-Json -Compress
@@ -148,7 +148,7 @@ if ((Test-Path -LiteralPath $cloneRuntime -PathType Leaf) -and (Test-Path -Liter
     $featureMap['TELA_QWEN_TTS_CLONE_TEXT'] = "Hello! I'm Ollie. Let's learn some English together today!"
 }
 else {
-    $featureWarnings.Add(('TELA_VOICE_CLONE_CMD 未設定（缺少 S: runtime 或 {0}）' -f $cloneScript))
+    $featureWarnings.Add(('TELA_VOICE_CLONE_CMD 未設定（缺少 ComfyUI runtime 或 {0}）' -f $cloneScript))
 }
 
 foreach ($key in $featureMap.Keys) {

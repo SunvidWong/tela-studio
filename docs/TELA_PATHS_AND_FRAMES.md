@@ -8,7 +8,7 @@
 > - `backend/app/engine/tela_frames.py` — 合法幀數 `17k+5`、時長換算、32 倍數尺寸、顯存分檔、分窗規劃、裁尾資訊
 > - `backend/tests/test_core_paths.py`、`backend/tests/test_engine_tela_frames.py` — 單元／性質測試
 >
-> 本任務只新增以上檔案與本文件，沒有修改 `engine/tela.py`、`engine/base.py`、`generation/**`、`main.py`、`docs/API_AND_MCP.md`、`IMPLEMENTATION_STATUS.md`、`OPERATIONS-P-WORKBENCH.md` 等 PR #61/#62 會動到的檔案。
+> 本任務只新增以上檔案與本文件，沒有修改 `engine/tela.py`、`engine/base.py`、`generation/**`、`main.py`、`docs/API_AND_MCP.md`、`IMPLEMENTATION_STATUS.md`、`scripts/windows/README.md` 等 PR #61/#62 會動到的檔案。
 
 ## 1. 事實來源（REPORT.md）
 
@@ -47,7 +47,7 @@ REPORT §5 明確：上游倉庫**沒有 LICENSE**，預設全部權利保留，
 | 任何失敗 | **不丟例外**：回傳原路徑，`AliasResult.kind = "fallback"` 並附 `reason` |
 
 - `alias_root` 預設為 `data_root/cache/path-aliases`（`default_alias_root`），可用 `alias_root=` 參數、`data_root=` 參數或 `TELA_PATH_ALIAS_ROOT`／`TELA_DATA_ROOT` 環境變數覆寫；**不寫 `C:/ProgramData`**（`C:/ProgramData/**` 與 `C:/Windows/**` 會被拒絕並回 `alias_root_forbidden`），測試也不寫 C:。
-- 若 `alias_root` 本身含非 ASCII（例如預設的 `<tela-root>\cache\path-aliases`），實體別名仍建在 `alias_root` 內，但對外透過同磁碟的 ASCII junction 錨點（預設 `D:\.tela-path-aliases\root-<hash>`，或由 `anchor_root=` 指定；C: 不做錨點）暴露成純 ASCII 路徑。錨點建立失敗時回 structured fallback。
+- 若 `alias_root` 本身含非 ASCII（例如預設的 `<tela-root>\cache\path-aliases`），實體別名仍建在 `alias_root` 內，但對外透過同磁碟的 ASCII junction 錨點（預設 `<tela-root>\.tela-path-aliases\root-<hash>`，或由 `anchor_root=` 指定；C: 不做錨點）暴露成純 ASCII 路徑。錨點建立失敗時回 structured fallback。
 - 檔名語意：`_ascii_safe_name` 保留原 ASCII 副檔名、抽出原檔名中可辨識的英文／數字片段作前綴（例如 `模型_v2.safetensors` → `v2-<8hex>.safetensors`），完全沒有可用前綴時用 `file-<8hex>`；同一來源路徑重複呼叫會重用同一個別名（`AliasResult.reused = True`），因為目標路徑由正規化絕對路徑的 SHA-1 前 10 位決定（目錄）／前 8 位（檔名）決定，本身就是冪等的 alias cache。
 - 安全：不接受路徑穿越，alias 子目錄建立時逐層檢查不得是 symlink／reparse point，並確認 realpath 仍在 alias root 內（違者 `path_escape`）；alias root 本身是 symlink／reparse 時拒絕（`unsafe_alias_root`）；目標已存在但指向別的來源時回 `alias_conflict`，不覆蓋。
 
@@ -75,7 +75,7 @@ from app.core.paths import (
 - 目錄連結優先呼叫 `_winapi.CreateJunction(source, dest)`，失敗才退回 `cmd /c mklink /J dest source`；junction 不需管理員權限、不佔額外空間、不改原目錄。**不使用 POSIX symlink 冒充 Windows junction**；`PathOps` 將所有 OS 呼叫抽象成可注入方法，測試在非 Windows 以 `PathOps(platform="win32")` 加 symlink 只驗證決策流程並明確標註，Windows 真 junction／硬連結由 `skipif sys.platform != "win32"` 的測試覆蓋。
 - 硬連結需同磁碟且檔案系統支援（NTFS 可以；exFAT／FAT 不行），失敗時才複製；複製上限預設 4 GiB（`MAX_COPY_BYTES`），可用 `max_copy_bytes` 覆寫。
 - **Windows 真機驗證狀態（2026-12-21，<tela-root>）**：原列 1–5 項（junction／錨點權限、isjunction／rmdir cleanup、NTFS 硬連結與複製回退、ACP/OEMCP/build）已實測通過（真 `_winapi.CreateJunction` junction、硬連結、複製 fallback、`cleanup_aliases` 不穿越 junction、ACP=936；見 `TELA_LEARN_INTEGRATION.md` §8.10）。實測注意事項：
-  - `D:\.tela-path-aliases` 錨點目錄繼承 `D:\` 根的 ACL（例如 `Everyone:(I)(OI)(CI)(M)`、`Authenticated Users:(I)(M)`、`Users:(I)(RX)`），實體 alias root（`<tela-root>\cache\path-aliases`）為 `Administrators/SYSTEM/user` 全控；功能正常。若需更嚴格，可用 `icacls D:\.tela-path-aliases /inheritance:r ...` 顯式收緊（本專案未自動修改 ACL）。
+  - `<tela-root>\.tela-path-aliases` 錨點目錄繼承 `<tela-root>\` 根的 ACL（例如 `Everyone:(I)(OI)(CI)(M)`、`Authenticated Users:(I)(M)`、`Users:(I)(RX)`），實體 alias root（`<tela-root>\cache\path-aliases`）為 `Administrators/SYSTEM/owner` 全控；功能正常。若需更嚴格，可用 `icacls <tela-root>\.tela-path-aliases /inheritance:r ...` 顯式收緊（本專案未自動修改 ACL）。
   - `cleanup_aliases` 只清 alias root 內的 links／hardlinks，不會清共享 anchor 目錄；alias root 變動或 pytest tmp 造成的 dangling `root-*` 錨點請用 `cleanup_anchor(alias_root)` 移除（支援重複呼叫；不可穿越；同名替換連結不刪）。Windows 測試在 `tests/conftest.py` 有 autouse 清理 fixture：只追蹤本測試新建、名稱 `root-*`、且目標仍指向本測試 `tmp_path` 內的錨點；枚舉失敗即跳過，不動其他 pytest／serve 的錨點；另提供 `ascii_tmp` fixture 給路徑 alias 測試使用獨立 ASCII 暫存根。
   - `prepare_serve_paths` 實測 `extra_args` 的 `--spill-dir` 與 `--tokenizer` 需列入 path flags 才會 alias（現已補，兩者為目錄）。
 

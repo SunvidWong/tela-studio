@@ -274,7 +274,7 @@ function MockAgentApiPage({ onNavigate }: PageProps) {
 
       <div className="stat-grid stat-grid-4">
         <StatTile label="MVP MCP 工具" value="7 個" hint="studio_status、list_models、next_prompt_task、heartbeat_prompt_task、submit_prompt、get_job、wait_for_event" tone="p0mvp" icon="⚙" />
-        <StatTile label="Agent 連線" value={`${AGENT_CONNECTIONS.filter((c) => c.state === 'connected').length} 已連線`} hint="Agent A、agent-b 已連線；Agent C 閒置；Claude Code 未設定" tone="ok" icon="⇄" />
+        <StatTile label="Agent 連線" value={`${AGENT_CONNECTIONS.filter((c) => c.state === 'connected').length} 已連線`} hint="Agent A、Agent B 已連線；Agent C 閒置；Claude Code 未設定" tone="ok" icon="⇄" />
         <StatTile label="有效 token" value={`${tokens.filter((t) => t.state === 'active').length} / ${tokens.length}`} hint="每個 agent 獨立 token；rate limit＋每日寫入上限" tone="info" icon="⚿" />
         <StatTile label="待審批" value={pendingApprovals.length} hint="approval_request：聲音克隆、外部 GPU 訓練匯出" tone={pendingApprovals.length > 0 ? 'warn' : 'ok'} icon="⚑" />
       </div>
@@ -311,7 +311,7 @@ function MockAgentApiPage({ onNavigate }: PageProps) {
           </Panel>
 
           <div className="grid-2">
-            <Panel title="Agent 連線狀態（GET /agents/connections）" subtitle="Agent A、agent-b、Agent C、Claude Code 的傳輸與認證方式列入 M0 冒煙驗證。" padded={false}>
+            <Panel title="Agent 連線狀態（GET /agents/connections）" subtitle="Agent A、Agent B、Agent C、Claude Code 等 MCP client 的傳輸與認證方式列入冒煙驗證。" padded={false}>
               <Table columns={connectionColumns} rows={AGENT_CONNECTIONS} rowKey={(c) => c.id} dense />
             </Panel>
 

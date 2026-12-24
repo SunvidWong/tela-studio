@@ -22,7 +22,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Root = '<tela-root>'
+    [string]$Root = $(if ($env:TELA_WORKBENCH_ROOT) { $env:TELA_WORKBENCH_ROOT } else { Join-Path $env:LOCALAPPDATA 'TelaStudio' })
 )
 
 $ErrorActionPreference = 'Continue'
@@ -163,7 +163,7 @@ foreach ($pair in @(@('tela', $telaExe), @('git', $gitExe))) {
     }
 }
 
-# --- P: 根目錄 --------------------------------------------------------------
+# --- <tela-root> 根目錄 --------------------------------------------------------------
 $rootRw = Test-WriteReadDelete -Dir $Root
 Add-Check -Area 'root' -Check 'P root create/read/delete' -Result $(if ($rootRw.Ok) { 'PASS' } else { 'FAIL' }) -Detail $rootRw.Detail
 
@@ -228,7 +228,7 @@ foreach ($line in $aclDump) { Write-Output $line }
 Write-Output ''
 
 if ($broadAceWarnings.Count -gt 0) {
-    Write-Output '[WARN] 以下寬鬆 ACE 可能是繼承自 D:\ 根目錄；上線前應收緊（尤其 secrets），需 owner 決定是否改 ACL：'
+    Write-Output '[WARN] 以下寬鬆 ACE 可能是繼承自 <tela-root>\ 根目錄；上線前應收緊（尤其 secrets），需 owner 決定是否改 ACL：'
     foreach ($w in ($broadAceWarnings | Sort-Object -Unique)) { Write-Output ("  - {0}" -f $w) }
     Write-Output ''
 }

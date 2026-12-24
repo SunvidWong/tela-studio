@@ -39,7 +39,7 @@ DOCTOR_OK = {
     "version": "0.5.20",
     "abi_version": 5,
     "models": {
-        "dir": "<tela-root>/models/h3",
+        "dir": "D:/TelaStudio/models/h3",
         "checkpoints": ["Minimax-h3_int8.safetensors"],
         "text_encoders": ["text_encoder.safetensors"],
         "vaes": ["video_vae.safetensors"],
@@ -52,7 +52,7 @@ DOCTOR_MISSING = {
     "version": "0.5.20",
     "abi_version": 5,
     "models": {
-        "dir": "<tela-root>/models/h3",
+        "dir": "D:/TelaStudio/models/h3",
         "checkpoints": [],
         "text_encoders": [],
         "vaes": [],
@@ -296,7 +296,7 @@ def test_engine_manager_tela_default_8765_env_and_config_override(monkeypatch):
         assert adapter.base_url == "http://127.0.0.1:8765"
         assert adapter.allow_legacy_render is False
         if os.name == "nt":
-            assert adapter._doctor_executable == r"<tela-root>\tools\tela\bin\tela.exe"
+            assert adapter._doctor_executable == r"D:\TelaStudio\tools\tela\bin\tela.exe"
         else:
             assert adapter._doctor_executable is None
         adapter.close()
@@ -356,7 +356,7 @@ def test_runtime_passes_tela_env_options_and_defaults_to_8765(
 
     monkeypatch.setenv("TELA_ENGINE_URL", "http://127.0.0.1:18765/")
     monkeypatch.setenv("TELA_API_KEY", TELA_SECRET)
-    monkeypatch.setenv("TELA_DOCTOR_EXECUTABLE", r"<tela-root>\tools\tela\bin\tela.exe")
+    monkeypatch.setenv("TELA_DOCTOR_EXECUTABLE", r"D:\TelaStudio\tools\tela\bin\tela.exe")
     monkeypatch.setenv("TELA_ALLOW_LEGACY_RENDER", "1")
     app2 = create_app(Settings(data_root=tmp_path / "tela-env"))
     runtime2 = app2.state.generation
@@ -367,7 +367,7 @@ def test_runtime_passes_tela_env_options_and_defaults_to_8765(
     try:
         assert isinstance(adapter, TelaAdapter)
         assert adapter._api_key == TELA_SECRET
-        assert adapter._doctor_executable == r"<tela-root>\tools\tela\bin\tela.exe"
+        assert adapter._doctor_executable == r"D:\TelaStudio\tools\tela\bin\tela.exe"
         assert adapter.allow_legacy_render is True
         assert TELA_SECRET not in repr(adapter)
         assert TELA_SECRET not in repr(runtime2.engines)
@@ -377,7 +377,7 @@ def test_runtime_passes_tela_env_options_and_defaults_to_8765(
     # A doctor path on C: is ignored (never executed); no crash and no leak.
     monkeypatch.delenv("TELA_DOCTOR_EXECUTABLE", raising=False)
     monkeypatch.setenv("TELA_ALLOW_LEGACY_RENDER", "0")
-    c_manager = EngineManager(tela_doctor_executable=r"C:\Users\user\tela.exe")
+    c_manager = EngineManager(tela_doctor_executable=r"C:\Data\example\tela.exe")
     c_adapter = c_manager.adapter("tela")
     try:
         assert c_adapter._doctor_executable is None
@@ -534,7 +534,7 @@ def test_tela_missing_doctor_executable_probe_is_unknown_not_crash(env):
 
     adapter = _mock_tela_adapter(
         _tela_routes(),
-        doctor_executable=r"<tela-root>\tools\tela\bin\tela.exe",
+        doctor_executable=r"D:\TelaStudio\tools\tela\bin\tela.exe",
         cli_runner=missing_runner,
     )
     _mount_tela(env, adapter)

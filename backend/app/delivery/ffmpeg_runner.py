@@ -5,7 +5,7 @@ Design rules (plan §4 edit/assemble + §15 operations/security):
 * **List argv only** — never ``shell=True``.  Every command is a ``list[str]``.
 * **Binary discovery order**: ``TELA_FFMPEG`` / ``TELA_FFPROBE`` env vars →
   ``<data_root>/tools/ffmpeg/bin/ffmpeg.exe`` (the documented
-  ``<tela-root>\\tools\\ffmpeg\\bin`` location) → ``PATH``.  When nothing is
+  ``<TELA_WORKBENCH_ROOT>/tools/ffmpeg/bin`` location) → ``PATH``.  When nothing is
   found the runner reports ``available=False`` and callers return a structured
   "unavailable" status instead of pretending the render succeeded.
 * **Timeout + capture** — stdout/stderr captured and truncated; timeout or a
@@ -42,7 +42,12 @@ from ..core.guards import build_env
 FFMPEG_ENV = "TELA_FFMPEG"
 FFPROBE_ENV = "TELA_FFPROBE"
 WINDOWS_FFMPEG_RELATIVE = ("tools", "ffmpeg", "bin")
-WINDOWS_LEGACY_TOOLS = r"<tela-root>\tools\ffmpeg\bin"
+WINDOWS_LEGACY_TOOLS = str(
+    Path(os.getenv("TELA_WORKBENCH_ROOT", str(Path.home() / "TelaStudio")))
+    / "tools"
+    / "ffmpeg"
+    / "bin"
+)
 
 _STDERR_TAIL = 2000
 _UNSAFE_ARG_RE = re.compile(r"^(\\\\|//)")

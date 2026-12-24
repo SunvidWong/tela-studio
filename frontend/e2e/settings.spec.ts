@@ -75,7 +75,7 @@ test.describe('設定（Live）', () => {
     const diskPanel = page.locator('section.panel', {
       has: page.locator('h2.panel-title', { hasText: '磁碟用量' }),
     });
-    await expect(diskPanel).toContainText('<tela-root>');
+    await expect(diskPanel).toContainText('D:/TelaStudio');
     await expect(diskPanel).toContainText('low_space');
 
     const backupsPanel = page.locator('section.panel', {

@@ -17,9 +17,9 @@
         寫入前先把舊 User 值備份到 <Root>\logs\host-env\host-env-backup-<stamp>.json。
       - 不會改 Machine 環境變數，除非同時加 -IncludeMachine（需管理員權限）。
       - 可用 -ExcludeKeys TMP,TEMP 排除不想重導的 key（例如 TMP/TEMP 會影響所有以
-        user 登入的程式與 SSH 工作階段，建議由 owner 決定）。
-      - 注意：這會改變 user 使用者的全域環境變數，**必須由 owner 明確同意後才可執行**；
-        本腳本在 gpu-host 上只跑過預設 Verify 模式（未執行 Apply）。
+        the local user 登入的程式與 SSH 工作階段，建議由 owner 決定）。
+      - 注意：這會改變 the local user 使用者的全域環境變數，**必須由 owner 明確同意後才可執行**；
+        本腳本預設只跑 Verify 模式（未執行 Apply）。
       - 退出碼：0 = 套用後全部一致；2 = 套用後仍有差異；1 = 參數／權限錯誤。
 
     -RestorePath <backup.json>：讀 Apply 產生的備份 JSON，把 User（及 -IncludeMachine 的
@@ -67,7 +67,7 @@
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [string]$Root = '<tela-root>',
+    [string]$Root = $(if ($env:TELA_WORKBENCH_ROOT) { $env:TELA_WORKBENCH_ROOT } else { Join-Path $env:LOCALAPPDATA 'TelaStudio' }),
     [ValidateSet('Verify', 'Apply')]
     [string]$Mode = 'Verify',
     [string]$RestorePath = '',
@@ -520,7 +520,7 @@ $result = [ordered]@{
     notes            = @(
         'env.ps1 的 19 個路徑 key 仍以 dot-source 注入行程；本稽核只讀 Machine/User。',
         'verify 模式不呼叫 setx / SetEnvironmentVariable，不改 Machine/User，不寫檔（-JsonPath 除外）。',
-        'PATH 不在本腳本管理範圍（M0 cleanup 已把專案工具指向 P:）；path_c_entries 僅資訊性列出 C: 條目。',
+        'PATH 不在本腳本管理範圍（M0 cleanup 已把專案工具指向 <tela-root>）；path_c_entries 僅資訊性列出 C: 條目。',
         '未被 env.ps1 管理的全域 TELA_* 只輸出 key 名、value_set 與 value_length，永不輸出原值；feature env 值對敏感名稱套用 [REDACTED]。',
         'Apply/Restore 支援 -WhatIf/-Confirm；Restore 前會先寫 host-env-pre-restore-<stamp>.json。'
     )

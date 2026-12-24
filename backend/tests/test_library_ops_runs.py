@@ -207,7 +207,7 @@ def test_backup_run_pass_skip_degraded_and_verify_only(lib, monkeypatch):
             returncode=0,
             stdout=(
                 "backup_id=20261222-010101\n"
-                "target=D:\\\\<backup-root>\\<tela-root>\\20261222-010101\n"
+                "target=D:\\\\Backups\\TelaStudio\\20261222-010101\n"
                 f"receipt={lib.root / 'logs' / 'backups' / 'backup-20261222-010101.json'}\n"
                 "[backup] RESULT: PASS\n"
             ),

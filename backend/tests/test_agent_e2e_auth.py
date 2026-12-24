@@ -231,7 +231,7 @@ def test_admin_local_only_and_voice_train_approval_scopes(tmp_path):
         assert len(listed.json()) == 2
 
     # Admin token from a non-loopback address is rejected even for read/admin routes.
-    with rest_env(tmp_path / "lan", client_host=("127.0.0.1", 50123)) as lan:
+    with rest_env(tmp_path / "lan", client_host=("192.168.1.55", 50123)) as lan:
         assert lan.get("admin", "/model-routes").status_code == 403
         lan_create = lan.post("admin", "/model-routes/prompt.write", json=ROUTE)
         assert lan_create.status_code == 403 and _code(lan_create) == "forbidden"

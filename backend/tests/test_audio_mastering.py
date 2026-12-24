@@ -115,7 +115,7 @@ def _make_gapped_clip(
     """A clip whose inter-sentence gap keeps a bed just under the QA gate.
 
     Reproduces the EP003 s3 pattern from
-    ``evals/daily-english-pipe/EP003-S03-SILENCE.md``: the bed never stops, it
+    local eval notes: the bed never stops, it
     just sits 2-5 dB below ``silencedetect=noise=-40dB``, so QA reports
     ``L1/silence`` even though audio is present.
     """

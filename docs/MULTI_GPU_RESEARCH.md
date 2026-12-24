@@ -5,16 +5,16 @@
 ## 1. 結論（TL;DR）
 
 1. **tela 0.5.20 是「每個進程單卡」**：CLI 有全域 `--device <n>`（`tela doctor --device <n>` 實測可用），也可用 `CUDA_DEVICE_ORDER=PCI_BUS_ID`＋`CUDA_VISIBLE_DEVICES=<n>` 讓被選的卡在進程內成為 device 0；`tela serve` 一次只載入一份模型到一張卡，`/health` 只有單一 `gpu`／單一 render 佇列，沒有多卡池／多卡分派 API 或旗標。
-2. **gpu-host 有兩張卡但不是都可拿來生 H3**：`nvidia-smi --list-gpus` 回
+2. **Windows 主機 有兩張卡但不是都可拿來生 H3**：`nvidia-smi --list-gpus` 回
    - GPU 0：`NVIDIA RTX 6000D`（cc 12.0、85,404 MiB、`tela doctor --json --device 0` 回 `ok=true`、`support="supported"`）；
    - GPU 1：`NVIDIA GeForce GTX 1660 Ti`（cc 7.5、6,143 MiB、`doctor --json --device 1` 回 `gpu.ok=true` 但 `support="untested"`）；
    以 `CUDA_DEVICE_ORDER=PCI_BUS_ID`＋`CUDA_VISIBLE_DEVICES=1` 跑 `doctor --json` 確認 tela 進程內 device 0 變成 `GTX 1660 Ti`（6,143 MiB），但 6 GB／cc 7.5 未獲支援、不足以跑 H3 生成，因此**本輪沒有在第二張卡上做真 H3 生成**。
 3. **本分支已落地（含 PR #106 复核修正）**：請求可帶 `gpu.gpu_index`（0–31），環境變數 `TELA_TELA_GPU_INDEX` 可設預設；`gpu_index` 會寫入 response／job／sidecar（`gpu_index`＋`gpu_selection{index,source}`）、傳進 scheduler `LeaseRequest` 與 core `GpuLeaseRequest`，租約表（`gpu_lease.gpu_index`，library migration `0004_gpu_lease_gpu_index`）與 HTTP 租約端點都可標註／查詢。**安全閘門**：新增 `TELA_GPU_INDICES`（預設 `0`）作為實際存在／允許的 GPU 白名單，`gpu_index` 不在白名單一律 422 `gpu_index_unavailable`（`check_admission` 回 `(False, "gpu_index_unavailable")`），不再能靠不存在的卡號建立獨立 admission bucket 繞過 GPU0 的「一次一個 render／VRAM」閘門；tela render 另要求 `gpu_index`（或 env 預設）等於 active `tela serve` 綁定的 GPU（未設 serve profile 時用 `serve_profile_from_env()`，None＝GPU 0），不同則 422 `gpu_index_unavailable`（details 帶 `serve_gpu_index`）；`gpu_index=None`／未設時保持舊行為（GPU 0，response 不新增欄位）。`GpuLeaseManager`／`check_admission` 的 admission 與容量才以 `gpu_index` 分組（`None`＝GPU 0），且只限白名單內的卡；不同 GPU 可各有一個 render 租約並存只在 `TELA_GPU_INDICES` 明確列出多卡時才生效。`tela serve` profile 的 `gpu_index`（`TELA_SERVE_GPU_INDEX`／`ServeStartRequest.gpu_index`）在未設時 fallback `TELA_TELA_GPU_INDEX`，`build_serve_env()` 仍以 `CUDA_VISIBLE_DEVICES=<n>` 綁卡。
 4. **尚未做的真正多卡**：單一 `TelaServeManager` 仍只管理一個 `tela serve` 進程；沒有多 serve 實例池（每卡一進程、各一 port）與按 `gpu_index` 把 render 路由到對應 serve 的机制；也沒有第二張 >=30 GB GPU 可實測。
 
-## 2. 調研證據（gpu-host，唯讀）
+## 2. 調研證據（Windows 主機，唯讀）
 
-環境：`gpu-host`（127.0.0.1）、Windows、`<tela-root>\tools\tela\bin\tela.exe` → `sfumato tela 0.5.20 (abi v5)`。所有指令唯讀，未啟 `tela serve`、未動部署 app／8765／17860／Ollama 例項。
+環境：`Windows 主機`（<host>）、Windows、`<tela-root>\tools\tela\bin\tela.exe` → `sfumato tela 0.5.20 (abi v5)`。所有指令唯讀，未啟 `tela serve`、未動部署 app／8765／17860／Ollama 例項。
 
 | 探測 | 結果 |
 | --- | --- |
@@ -22,7 +22,7 @@
 | `tela doctor --json --device 0` | `version=0.5.20`、`gpu={device:0, name:"NVIDIA RTX 6000D", cc:120, ok:true, support:"supported", vram_total_mb:85404, vram_free_mb:83157}` |
 | `tela doctor --json --device 1` | `gpu={device:1, name:"GTX 1660 Ti", cc:75, ok:true, support:"untested", vram_total_mb:6143, vram_free_mb:5134}` |
 | `CUDA_DEVICE_ORDER=PCI_BUS_ID`＋`CUDA_VISIBLE_DEVICES=1`＋`tela doctor --json` | `gpu={device:0, name:"GTX 1660 Ti", cc:75, ok:true, support:"untested", vram_total_mb:6143}`（證明 env 選卡有效，被選卡在進程內成為 0 號） |
-| `scripts/windows/TELA-0.5.20-PROBE.md` | CLI 旗標含 `--device`、`--gpu-limit`；`served` 用法只有 `--models`／`--checkpoint|--preset`／`--port|--listen`／`--api-key` 等，無多卡旗標；`doctor` 支援 `--device <n>` |
+| `docs/TELA_RULES_CAPS_PARAMS.md` | CLI 旗標含 `--device`、`--gpu-limit`；`served` 用法只有 `--models`／`--checkpoint|--preset`／`--port|--listen`／`--api-key` 等，無多卡旗標；`doctor` 支援 `--device <n>` |
 | `docs/TELA_RULES_CAPS_PARAMS.md` §1.5 | 已知選卡方式為 `CUDA_DEVICE_ORDER=PCI_BUS_ID`＋`CUDA_VISIBLE_DEVICES=<n>`（讓選中卡在 tela 內成為 0 號）；`--gpu-limit` 是使用率百分比不是卡號 |
 
 ### 2.1 現有相關欄位盤點（本分支前）
@@ -51,11 +51,11 @@
 2. **依 `gpu_index` 路由 render**：`EngineManager`／`TelaAdapter` 目前只有單一 base_url；需 per-GPU adapter（或動態 rebind per job），scheduler 取得租約後（租約已帶 `gpu_index`）把 render 送到同卡 serve；`retake`／probe／free／cancel 亦需指定卡。
 3. **每卡容量/模型**：`GpuLeaseManager` 目前每卡共用同一 capacity／light limit；多卡不同 VRAM（如 24G＋48G）需 per-GPU capacity 設定；不同 checkpoint 是否已載入也要納入 scheduler 分組。
 4. **訓練／其他 GPU 任務**：`TELA_AI_TOOLKIT_DEVICE=cuda:<n>`（`scripts/adapters/ai_toolkit_trainer.py`）、Qwen3-TTS `TELA_QWEN_TTS_DEVICE=cuda:<n>`、Wav2Lip `--device cuda` 已支援裝置字串，但尚未統一吃 `gpu_index`／租約；多卡訓練（DDP／FSDP）沒有。
-5. **真機驗收**：需要第二張 >=30 GB（或至少能載入目標 checkpoint）的 NVIDIA GPU；本機 gpu-host 的 GPU 1 是 6 GB GTX 1660 Ti（cc 7.5、`support=untested`），只能證明選卡路徑可用，不能當 H3 多卡生成實測。
+5. **真機驗收**：需要第二張 >=30 GB（或至少能載入目標 checkpoint）的 NVIDIA GPU；本機 Windows 主機 的 GPU 1 是 6 GB GTX 1660 Ti（cc 7.5、`support=untested`），只能證明選卡路徑可用，不能當 H3 多卡生成實測。
 
 ## 5. 限制
 
 - `gpu_index` 是**裝置選擇與租約標註**；單一 `tela serve` 仍只綁一張卡。复核後：不在允許集合（明示 `TELA_GPU_INDICES` 或未設時預設 `{0} ∪ {serve GPU}`）的卡號一律 422 `gpu_index_unavailable`，tela render 的 `gpu_index` 與 serve 綁定卡不符也 422，不會再出現「用 gpu_index=7 繞過 GPU0 閘門」；serve 綁非 0 GPU 且未設白名單時 render/lease 一致（二輪 N1 修正），不再永久排隊；真多卡仍要等上述多 serve 路由。
 - `GpuLeaseManager.draining` 仍是單一 slot（記錄最後要求 exclusive 的 GPU），不同 GPU 同時 exclusive 的邊界競態未細分；一般混合 shared/exclusive 場景已按 GPU 分組。
 - `TelaServeProfile.__post_init__` 只驗 `gpu_index >= 0`（env fallback 也是），`ServeStartRequest`／請求 schema 上限 31；超過 31 的 env 值在 serve profile 不會被 clamp，只會被忽略於 render 請求。
-- 未在 gpu-host 部署新端點、未重啟任何服務；本輪只做唯讀 doctor／`nvidia-smi` 探測。
+- 未在 Windows 主機 部署新端點、未重啟任何服務；本輪只做唯讀 doctor／`nvidia-smi` 探測。

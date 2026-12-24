@@ -197,9 +197,9 @@ VLM rubric（`config.VLM_RUBRIC`，1–5 分，每個項目）：
 
 ### 4.1 Tela 專案響度口徑與匯出端正規化
 
-- **專案驗收目標**（`docs/tela-h3-development-plan.md`）：成片整合響度 **-16 LUFS ±1 LU**、
+- **專案驗收目標**（`README.md`）：成片整合響度 **-16 LUFS ±1 LU**、
   true peak **≤ -1 dBTP**。Tela 專案的 expected spec 固定寫
-  `thresholds.loudness_target_lufs=-16.0`（例如 127.0.0.1 測試用的 `gen10s_expected.json`），
+  `thresholds.loudness_target_lufs=-16.0`（例如 <host> 測試用的 `gen10s_expected.json`），
   或用 CLI `--loudness-target -16`；QA 通用預設 `-14.0` 為向後兼容保留，不影響專案口徑。
 - **匯出端處理**：`POST /api/v1/renders`／`/shots/{id}/render` 的影片在 job 轉 succeeded
   前，於 `GenerationService.prepare_sidecar()` 完成屏障中由
@@ -303,7 +303,7 @@ VLM 外送政策：預設不連網；只有使用者明確加 `--vlm-review` 且
 
 逐 seed 重跑同一段、取第一個 QA 全綠的 runner，沒辦法分辨「這次是隨機沒中」與
 「這條提示詞／系統根本過不了」。實測代價見
-`evals/daily-english-pipe/EP003-S03-SILENCE.md` §5.3：七個 seed、**41.5 分鐘 GPU**，
+本機評估紀錄 §5.3：七個 seed、**41.5 分鐘 GPU**，
 每一個都卡在**同一條** `L1/silence` WARN。
 
 QA 報告因此固定帶一個 `outcome_signature`，是所有非 PASS 檢查的穩定指紋

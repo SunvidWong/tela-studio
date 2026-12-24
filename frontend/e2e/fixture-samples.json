@@ -11,7 +11,7 @@
         "ollie",
         "narration"
       ],
-      "ref_audio_path": "<tela-root>/library/voices/ollie_ref.wav",
+      "ref_audio_path": "D:/TelaStudio/library/voices/ollie_ref.wav",
       "provider": "fake-qwen3-tts",
       "model": "qwen3-tts-fake",
       "model_snapshot": null,
@@ -55,7 +55,7 @@
         "ollie",
         "narration"
       ],
-      "ref_audio_path": "<tela-root>/library/voices/ollie_ref.wav",
+      "ref_audio_path": "D:/TelaStudio/library/voices/ollie_ref.wav",
       "provider": "fake-voice-design",
       "model": "voice-design-fake",
       "model_snapshot": null,
@@ -102,7 +102,7 @@
         "ollie",
         "narration"
       ],
-      "ref_audio_path": "<tela-root>/library/voices/ollie_ref.wav",
+      "ref_audio_path": "D:/TelaStudio/library/voices/ollie_ref.wav",
       "provider": "fake-qwen3-tts",
       "model": "qwen3-tts-fake",
       "model_snapshot": null,
@@ -145,7 +145,7 @@
       "id": "music_colors_v2",
       "type": "music",
       "version": 2,
-      "path": "<tela-root>/library/music/music_colors_v2.wav",
+      "path": "D:/TelaStudio/library/music/music_colors_v2.wav",
       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "license_status": "unverified",
       "status": "ready",
@@ -181,7 +181,7 @@
       "id": "sfx_garden_v1",
       "type": "sfx",
       "version": 1,
-      "path": "<tela-root>/library/sfx/sfx_garden_v1.wav",
+      "path": "D:/TelaStudio/library/sfx/sfx_garden_v1.wav",
       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "license_status": "verified",
       "status": "ready",
@@ -215,7 +215,7 @@
       "id": "music_jingle_v1",
       "type": "music",
       "version": 1,
-      "path": "<tela-root>/library/music/music_jingle_v1.wav",
+      "path": "D:/TelaStudio/library/music/music_jingle_v1.wav",
       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "license_status": "verified",
       "status": "ready",
@@ -304,7 +304,7 @@
       "val_count": 1,
       "negative_count": 0,
       "manifest_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-      "manifest_path": "<tela-root>/training/datasets/ds_e2e_frozen/manifest.json",
+      "manifest_path": "D:/TelaStudio/training/datasets/ds_e2e_frozen/manifest.json",
       "frozen_at": "2026-12-19T10:00:00Z",
       "manifest": {
         "dataset_id": "ds_e2e_frozen",
@@ -363,7 +363,7 @@
       },
       "model_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
       "artifact": {
-        "path": "<tela-root>/models/loras/e2e.safetensors",
+        "path": "D:/TelaStudio/models/loras/e2e.safetensors",
         "placeholder": true
       },
       "error": null,
@@ -377,7 +377,7 @@
       },
       "approval_id": null,
       "approval_status": "not_required",
-      "latest_checkpoint": "<tela-root>/training/runs/trj_e2e_done/step-0020",
+      "latest_checkpoint": "D:/TelaStudio/training/runs/trj_e2e_done/step-0020",
       "checkpoint_count": 1,
       "retry_count": 0,
       "created_by": "fixture",
@@ -430,7 +430,7 @@
       },
       "model_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
       "artifact": {
-        "path": "<tela-root>/models/loras/e2e.safetensors",
+        "path": "D:/TelaStudio/models/loras/e2e.safetensors",
         "placeholder": true
       },
       "error": "CUDA out of memory",
@@ -444,7 +444,7 @@
       },
       "approval_id": null,
       "approval_status": "not_required",
-      "latest_checkpoint": "<tela-root>/training/runs/trj_e2e_failed/step-0020",
+      "latest_checkpoint": "D:/TelaStudio/training/runs/trj_e2e_failed/step-0020",
       "checkpoint_count": 1,
       "retry_count": 0,
       "created_by": "fixture",

@@ -67,7 +67,7 @@ FCPXML_EFFECT_CROSS_DISSOLVE = {
 # plugin list (every built-in FxTransition); Final Cut writes them with the
 # ``FxPlug:`` prefix.
 #
-# Real-device verification (gpu-host 2026-12-22, DaVinci Resolve Studio
+# Real-device verification (2026-12-22, DaVinci Resolve Studio
 # 21.2.0.5 headless, 12 per-type FCPXML exports + a mixed 5-clip export):
 # every FCPXML import succeeded and placed each transition item at the exact
 # expected offset/duration.  Resolve's own transition names (TimelineItem
@@ -203,7 +203,7 @@ EDL_EFFECT_NAMES: dict[str, str] = {
     "fadeblack": "DIP TO BLACK",
     "fadewhite": "DIP TO WHITE",
 }
-# Real-device verification (gpu-host 2026-12-22, DaVinci Resolve Studio
+# Real-device verification (2026-12-22, DaVinci Resolve Studio
 # 21.2.0.5 headless): MediaPool.ImportTimelineFromFile() DOES accept EDL files
 # (the scripting API documents AAF/EDL/XML/FCPXML/DRT/ADL/OTIO).  The two-line
 # CMX 3600 dissolve EDL sample (fade 12 + fadeblack 6 and a dissolve-only
@@ -247,11 +247,11 @@ EDL_DISSOLVE_VERIFICATION: dict[str, dict[str, Any]] = {
 EDL_MAX_DISSOLVE_FRAMES = 999
 RESOLVE_VERIFIED_WITH = (
     "DaVinci Resolve Studio 21.2.0.5 headless FCPXML import "
-    "(gpu-host, 2026-12-22; Final Cut Pro not tested)"
+    "(2026-12-22; Final Cut Pro not tested)"
 )
 RESOLVE_EDL_VERIFIED_WITH = (
     "DaVinci Resolve Studio 21.2.0.5 headless EDL import "
-    "(gpu-host, 2026-12-22; Resolve centers dissolves, clips are offline, "
+    "(2026-12-22; Resolve centers dissolves, clips are offline, "
     "timeline defaults to 1920x1080 and has no audio events; Final Cut Pro "
     "not tested)"
 )
@@ -749,7 +749,7 @@ def build_export_context(
             "mode": transition_mode,
             "video_transitions_exported": bool(native_transitions),
             # Verification facts from DaVinci Resolve Studio 21.2.0.5 headless
-            # (gpu-host, 2026-12-22; see docs/NLE_IMPORT_VERIFICATION.md):
+            # (2026-12-22; see docs/NLE_IMPORT_VERIFICATION.md):
             # every FCPXML transition type imported at the exact
             # offsets/durations; Cross Dissolve, Dip To Color Dissolve (Fade To
             # Color) and Edge Wipe (Wipe) are verified, while FCP Slide is

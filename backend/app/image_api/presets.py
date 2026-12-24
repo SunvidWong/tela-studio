@@ -103,7 +103,7 @@ BUILTIN_PRESET: dict[str, Any] = {
     ],
     "notes": [
         "预设文件：config/image-presets/krea2-white-marble-t2i.json；此内建副本用于只部署 backend 时的回退。",
-        "默认 LoRA 为 gpu-host 已安装的 krea2\\breast_size_v2_krea2_loraholic.safetensors（Windows 分隔符）；若主机装有原工作流的 KREA2-胸部滑块.safetensors，可在 UI 改选或修改 preset defaults.lora_name。",
+        "默认 LoRA 为本机已安装的 krea2\\breast_size_v2_krea2_loraholic.safetensors（Windows 分隔符）；若主机装有原工作流的 KREA2-胸部滑块.safetensors，可在 UI 改选或修改 preset defaults.lora_name。",
         "SeedVR2VideoUpscaler 的 seed 输入上限为 2**32-1；全流程 seed 统一限制为 0..2**32-1。",
     ],
 }

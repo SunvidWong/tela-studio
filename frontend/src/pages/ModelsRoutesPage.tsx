@@ -250,7 +250,7 @@ function MockModelsRoutesPage(_props: PageProps) {
             <button type="button" className="btn" onClick={() => pushNotice('已測試供應商連線：ollama 127.0.0.1:11434 200 OK、OpenAI-compatible 200 OK、DashScope 200 OK（mock）')}>
               測試供應商連線
             </button>
-            <button type="button" className="btn" onClick={() => pushNotice('已新增供應商草稿（mock POST /providers；金鑰存 <tela-root>\\secrets，介面遮罩，不入庫、不進 log）')}>
+            <button type="button" className="btn" onClick={() => pushNotice('已新增供應商草稿（mock POST /providers；金鑰存 D:\\TelaStudio\\secrets，介面遮罩，不入庫、不進 log）')}>
               ＋ 新增供應商
             </button>
             <button type="button" className="btn" onClick={() => pushNotice('已釋放 Ollama 大文字模型（keep_alive=0），VLM 保留（mock）')}>
@@ -317,7 +317,7 @@ function MockModelsRoutesPage(_props: PageProps) {
             <Table columns={modelColumns} rows={models} rowKey={(m) => m.id} />
           </Panel>
 
-          <Panel title="線上 provider（MVP 最小集合 → 上線版擴充）" subtitle="金鑰存 <tela-root>\secrets（ACL 限制）或環境變數；介面遮罩顯示，不寫入 DB／log。">
+          <Panel title="線上 provider（MVP 最小集合 → 上線版擴充）" subtitle="金鑰存 D:\TelaStudio\secrets（ACL 限制）或環境變數；介面遮罩顯示，不寫入 DB／log。">
             <div className="provider-grid">
               {ONLINE_PROVIDERS.map((p) => (
                 <div className={`provider-card provider-${p.status}`} key={p.id}>

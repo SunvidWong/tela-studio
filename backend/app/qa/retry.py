@@ -3,7 +3,7 @@
 A runner that renders the same prompt with several seeds and accepts the first
 QA-green result has no way to tell a *random* miss from a *systematic* one.
 The EP003 s3 diagnosis
-(``evals/daily-english-pipe/EP003-S03-SILENCE.md`` section 5.3) recorded the
+(local eval notes section 5.3) recorded the
 cost: seven seeds, 41.5 minutes of GPU time, and every single one failed on the
 exact same ``L1/silence`` warning — a prompt-level problem that no amount of
 reseeding can fix.

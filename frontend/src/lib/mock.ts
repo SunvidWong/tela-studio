@@ -87,7 +87,7 @@ export const SCOPE_LABELS: Record<Scope, string> = {
 /* ── 目前工作上下文（頂部列） ─────────────────────────────── */
 
 export const SESSION_CONTEXT = {
-  user: 'user',
+  user: 'studio-admin',
   role: 'admin',
   roleLabel: 'owner / admin（mock token）',
   tokenMasked: 'tela_admin_••••9f2c',
@@ -312,7 +312,7 @@ export const C_GUARD: CGuardStatus = {
   lastScanAt: '2026-12-19 14:00',
   newFiles24h: 0,
   excluded: 'OS pagefile／崩潰傾印（不在管轄）',
-  scannedDirs: ['C:\\Users\\user', 'C:\\Windows\\Temp', 'C:\\ProgramData'],
+  scannedDirs: ['C:\\Data\\example', 'C:\\Windows\\Temp', 'C:\\ProgramData'],
   jobObject: 'Windows Job Object 已綁定 3 個子行程樹（tela／Ollama／Qwen3-TTS）',
 };
 
@@ -320,7 +320,7 @@ export const APPROVALS: ApprovalRequest[] = [
   {
     id: 'apr_301',
     action: '聲音克隆（Qwen3-TTS / VoxCPM2）',
-    requester: 'agent:agent-b-voice-01（voice scope）',
+    requester: 'agent:agent-voice-01（voice scope）',
     risk: '高',
     status: 'pending',
     createdAt: '2026-12-19 14:18',
@@ -329,7 +329,7 @@ export const APPROVALS: ApprovalRequest[] = [
   {
     id: 'apr_302',
     action: '外部 GPU 訓練匯出包',
-    requester: 'agent:agent-b-trainer-02（train scope）',
+    requester: 'agent:agent-trainer-02（train scope）',
     risk: '高',
     status: 'pending',
     createdAt: '2026-12-19 13:47',
@@ -338,7 +338,7 @@ export const APPROVALS: ApprovalRequest[] = [
   {
     id: 'apr_300',
     action: '訓練 job（ai-toolkit 1.3.0 / Qwen Image 2.1 LoRA）',
-    requester: 'user（admin, 本機）',
+    requester: 'studio-admin（admin, 本機）',
     risk: '中',
     status: 'approved',
     createdAt: '2026-12-19 10:05',
@@ -571,7 +571,7 @@ export const EP07_RULE_CHECKS: RuleCheck[] = [
 export const EP07_SCRIPT_VERSIONS: ScriptVersion[] = [
   {
     version: 4,
-    author: 'user（人工定稿）',
+    author: 'studio-admin（人工定稿）',
     at: '2026-12-19 12:48',
     frozen: false,
     note: '修正段 4 台詞說話者、新增段 9 收尾句；待處理段 6 禁用詞',
@@ -587,7 +587,7 @@ export const EP07_SCRIPT_VERSIONS: ScriptVersion[] = [
   },
   {
     version: 2,
-    author: 'user',
+    author: 'studio-admin',
     at: '2026-12-19 11:32',
     frozen: true,
     note: '調整段 5 與段 6 動作描述',
@@ -627,11 +627,11 @@ export const PROMPT_TASKS: PromptTask[] = [
       nonce: 'n_7f3a91c2',
       signature: 'sig_9c2e…4b7a',
     },
-    author: 'user',
+    author: 'studio-admin',
     model: 'qwen4:35b-a3b',
     versions: [
-      { version: 3, author: 'user', at: '2026-12-19 13:41', note: '手動補上 3dsrx 觸發詞與三段式欄位（來源憑證已重簽）' },
-      { version: 2, author: 'agent:agent-b-prompt-writer', at: '2026-12-19 13:20', note: '模型依工單撰寫，時間軸 0–12.0s' },
+      { version: 3, author: 'studio-admin', at: '2026-12-19 13:41', note: '手動補上 3dsrx 觸發詞與三段式欄位（來源憑證已重簽）' },
+      { version: 2, author: 'agent:agent-prompt-writer', at: '2026-12-19 13:20', note: '模型依工單撰寫，時間軸 0–12.0s' },
       { version: 1, author: 'qwen4:35b-a3b', at: '2026-12-19 13:02', note: '首次生成（結構校驗未過）' },
     ],
   },
@@ -688,11 +688,11 @@ export const PROMPT_TASKS: PromptTask[] = [
       nonce: 'n_expired_4a20',
       signature: 'sig_expired',
     },
-    author: 'agent:agent-b-prompt-writer',
+    author: 'agent:agent-prompt-writer',
     model: 'qwen3.8:27b',
     versions: [
-      { version: 4, author: 'agent:agent-b-prompt-writer', at: '2026-12-19 13:05', note: '422 rejected：時間軸只到 10.0s' },
-      { version: 3, author: 'user', at: '2026-12-19 12:58', note: '手改動作描述' },
+      { version: 4, author: 'agent:agent-prompt-writer', at: '2026-12-19 13:05', note: '422 rejected：時間軸只到 10.0s' },
+      { version: 3, author: 'studio-admin', at: '2026-12-19 12:58', note: '手改動作描述' },
     ],
   },
 ];
@@ -895,7 +895,7 @@ export const REVIEW_QUEUE: ReviewItem[] = [
     gate: 'Q2',
     gates: ['Q1', 'Q1a', 'Q2'],
     state: 'pending',
-    authorAgent: 'agent:agent-b-prompt-writer',
+    authorAgent: 'agent:agent-prompt-writer',
     model: 'qwen4:35b-a3b',
     sampleRateNote: '影子期：100% 人工複審；VLM 僅記錄建議',
     checklist: [
@@ -936,7 +936,7 @@ export const REVIEW_QUEUE: ReviewItem[] = [
     gate: 'Q2',
     gates: ['Q1', 'Q1a', 'Q2'],
     state: 'pending',
-    authorAgent: 'agent:agent-b-prompt-writer',
+    authorAgent: 'agent:agent-prompt-writer',
     model: 'qwen4:35b-a3b',
     sampleRateNote: 'Q1a true peak 超標（-0.4 dBTP）：音訊 job 可重試，不自動判退',
     checklist: [
@@ -1022,7 +1022,7 @@ export const REVIEW_QUEUE: ReviewItem[] = [
     gate: 'Q0',
     gates: ['Q0'],
     state: 'pending',
-    authorAgent: 'agent:agent-b-prompt-writer',
+    authorAgent: 'agent:agent-prompt-writer',
     model: 'qwen3.8:27b',
     sampleRateNote: 'Q0 擋渲染：不合格不進渲染；來源憑證需有效',
     checklist: [
@@ -1048,7 +1048,7 @@ export const REVIEW_QUEUE: ReviewItem[] = [
     gate: 'Q2',
     gates: ['Q1', 'Q1a', 'Q2'],
     state: 'stale',
-    authorAgent: 'agent:agent-b-prompt-writer',
+    authorAgent: 'agent:agent-prompt-writer',
     model: 'qwen4:35b-a3b',
     sampleRateNote: '首幀替換 → 對應影片與已送判定失效（404/409 stale），不沿用舊通過結果',
     checklist: [],
@@ -1299,7 +1299,7 @@ export const ONLINE_PROVIDERS: OnlineProvider[] = [
     apiKeyMasked: 'sk-••••••••7f3a',
     priority: 'MVP',
     models: ['qwen-plus', 'qwen-max'],
-    outboundNote: '需 per-series 白名單；金鑰存 <tela-root>\\secrets（不入庫、不進 log）。',
+    outboundNote: '需 per-series 白名單；金鑰存 D:\\TelaStudio\\secrets（不入庫、不進 log）。',
   },
   {
     id: 'dashscope-omni',
@@ -1379,18 +1379,18 @@ export const MCP_TOOLS: McpTool[] = [
 ];
 
 export const AGENT_CONNECTIONS: AgentConnection[] = [
-  { id: 'agent-a', name: 'Agent A', transport: 'Streamable HTTP', state: 'connected', lastSeen: '12 秒前', tokenLabel: 'tela_agent_agent-a_••••a1f0', note: 'Settings → MCP servers 加入一次；Bot：agent-a bot tools add http://127.0.0.1:8000/mcp --name tela-studio' },
-  { id: 'agent-b', name: 'agent-b', transport: 'Streamable HTTP / REST', state: 'connected', lastSeen: '3 秒前', tokenLabel: 'tela_agent_agent-b_••••4c2b', note: 'Bearer header；本次前端骨架即由 agent-b worker 產出。' },
-  { id: 'agent-c', name: 'Agent C', transport: 'Streamable HTTP', state: 'idle', lastSeen: '18 分鐘前', tokenLabel: 'tela_agent_agent-c_••••9e77', note: 'config.yaml → mcp_servers: 加入 endpoint 與 token。' },
+  { id: 'agent-a', name: 'Agent A', transport: 'Streamable HTTP', state: 'connected', lastSeen: '12 秒前', tokenLabel: 'tela_agent_a_••••a1f0', note: 'Streamable HTTP：POST http://127.0.0.1:8000/mcp（Bearer token）。' },
+  { id: 'agent-b', name: 'Agent B', transport: 'Streamable HTTP / REST', state: 'connected', lastSeen: '3 秒前', tokenLabel: 'tela_agent_b_••••4c2b', note: 'Bearer header；Streamable HTTP 或 REST／OpenAPI。' },
+  { id: 'agent-c', name: 'Agent C', transport: 'Streamable HTTP', state: 'idle', lastSeen: '18 分鐘前', tokenLabel: 'tela_agent_c_••••9e77', note: 'YAML config → mcp_servers: 加入 endpoint 與 token。' },
   { id: 'claude-code', name: 'Claude Code / Codex', transport: 'stdio（tela-studio-mcp）', state: 'disconnected', lastSeen: '—', tokenLabel: '（未設定）', note: '不支援 MCP 時直接用 REST／OpenAPI。' },
 ];
 
 export const AGENT_TOKENS: AgentToken[] = [
-  { id: 'tok_agent-a', name: 'Agent A Bot', tokenMasked: 'tela_agent_agent-a_••••a1f0', kind: 'agent', scopes: ['read', 'produce', 'review'], seriesLimit: 'Ollie 兒童英語系列', dailyWrites: 128, dailyLimit: 500, rateLimit: '60 req/min', lastSeen: '12 秒前', state: 'active' },
-  { id: 'tok_agent-b', name: 'agent-b Worker', tokenMasked: 'tela_agent_agent-b_••••4c2b', kind: 'agent', scopes: ['read', 'produce', 'review', 'models'], seriesLimit: '全部（Ollie + 短劇）', dailyWrites: 311, dailyLimit: 1000, rateLimit: '120 req/min', lastSeen: '3 秒前', state: 'active' },
-  { id: 'tok_agent-c', name: 'Agent C Agent', tokenMasked: 'tela_agent_agent-c_••••9e77', kind: 'agent', scopes: ['read', 'produce'], seriesLimit: 'Ollie 兒童英語系列', dailyWrites: 0, dailyLimit: 200, rateLimit: '30 req/min', lastSeen: '18 分鐘前', state: 'active' },
+  { id: 'tok_agent_a', name: 'Agent A', tokenMasked: 'tela_agent_a_••••a1f0', kind: 'agent', scopes: ['read', 'produce', 'review'], seriesLimit: 'Ollie 兒童英語系列', dailyWrites: 128, dailyLimit: 500, rateLimit: '60 req/min', lastSeen: '12 秒前', state: 'active' },
+  { id: 'tok_agent_b', name: 'Agent B', tokenMasked: 'tela_agent_b_••••4c2b', kind: 'agent', scopes: ['read', 'produce', 'review', 'models'], seriesLimit: '全部（Ollie + 短劇）', dailyWrites: 311, dailyLimit: 1000, rateLimit: '120 req/min', lastSeen: '3 秒前', state: 'active' },
+  { id: 'tok_agent_c', name: 'Agent C', tokenMasked: 'tela_agent_c_••••9e77', kind: 'agent', scopes: ['read', 'produce'], seriesLimit: 'Ollie 兒童英語系列', dailyWrites: 0, dailyLimit: 200, rateLimit: '30 req/min', lastSeen: '18 分鐘前', state: 'active' },
   { id: 'tok_trainer', name: 'Trainer Agent（P1）', tokenMasked: 'tela_agent_trainer_••••0d55', kind: 'agent', scopes: ['read', 'train'], seriesLimit: 'Ollie 兒童英語系列', dailyWrites: 4, dailyLimit: 20, rateLimit: '10 req/min', lastSeen: '1 小時前', state: 'active' },
-  { id: 'tok_admin', name: 'user（本機 admin）', tokenMasked: 'tela_admin_••••9f2c', kind: 'admin', scopes: ['read', 'produce', 'review', 'models', 'train', 'voice', 'admin'], seriesLimit: '全部', dailyWrites: 42, dailyLimit: 9999, rateLimit: '無限（僅 REST／本機）', lastSeen: '現在', state: 'active' },
+  { id: 'tok_admin', name: 'studio-admin（本機 admin）', tokenMasked: 'tela_admin_••••9f2c', kind: 'admin', scopes: ['read', 'produce', 'review', 'models', 'train', 'voice', 'admin'], seriesLimit: '全部', dailyWrites: 42, dailyLimit: 9999, rateLimit: '無限（僅 REST／本機）', lastSeen: '現在', state: 'active' },
 ];
 
 export const EVENT_TYPES = [
@@ -1432,38 +1432,38 @@ export const SKILL_VERSIONS: SkillVersion[] = [
 /* ── 設定 ─────────────────────────────────────────────────── */
 
 export const PATH_SETTINGS: PathSetting[] = [
-  { key: 'root', path: '<tela-root>', note: '本專案唯一開發與執行根目錄（不使用 C:）', usage: '剩餘 1.86 TB', state: 'ok' },
-  { key: 'app', path: '<tela-root>\\app', note: '原始碼（本 repo 部署位置）', usage: '—', state: 'ok' },
-  { key: 'studio.db', path: '<tela-root>\\studio.db', note: 'SQLite（WAL、單一寫入者、busy_timeout）', usage: '412 MB', state: 'ok' },
-  { key: 'projects', path: '<tela-root>\\projects', note: '系列／集數專案與生成版本', usage: '318 GB', state: 'ok' },
-  { key: 'library', path: '<tela-root>\\library', note: 'music／voices／characters／scenes', usage: '96 GB', state: 'ok' },
-  { key: 'models', path: '<tela-root>\\models', note: 'H3 檢查點、LoRA、Ollama、ACE-Step、TTS', usage: '1.02 TB', state: 'ok' },
-  { key: 'tools', path: '<tela-root>\\tools', note: 'tela／ffmpeg／venv／node（版本鎖定）', usage: '8.4 GB', state: 'ok' },
-  { key: 'secrets', path: '<tela-root>\\secrets', note: 'API 金鑰（ACL 限制，不進 DB／log）', usage: '—', state: 'ok' },
-  { key: 'cache', path: '<tela-root>\\cache', note: 'HF／TORCH／CUDA／TRITON／pip／npm 快取', usage: '226 GB', state: 'ok' },
-  { key: 'archive', path: 'D:\\<archive-root>', note: '可選歸檔舊版素材（非 C:）', usage: '剩餘 14.5 TB', state: 'ok' },
-  { key: 'backup', path: 'D:\\<tela-root>備份', note: '每日備份 DB 與關鍵 metadata（非 C:）', usage: '剩餘 11.2 TB', state: 'ok' },
+  { key: 'root', path: 'D:\\TelaStudio', note: '本專案唯一開發與執行根目錄（不使用 C:）', usage: '剩餘 1.86 TB', state: 'ok' },
+  { key: 'app', path: 'D:\\TelaStudio\\app', note: '原始碼（本 repo 部署位置）', usage: '—', state: 'ok' },
+  { key: 'studio.db', path: 'D:\\TelaStudio\\studio.db', note: 'SQLite（WAL、單一寫入者、busy_timeout）', usage: '412 MB', state: 'ok' },
+  { key: 'projects', path: 'D:\\TelaStudio\\projects', note: '系列／集數專案與生成版本', usage: '318 GB', state: 'ok' },
+  { key: 'library', path: 'D:\\TelaStudio\\library', note: 'music／voices／characters／scenes', usage: '96 GB', state: 'ok' },
+  { key: 'models', path: 'D:\\TelaStudio\\models', note: 'H3 檢查點、LoRA、Ollama、ACE-Step、TTS', usage: '1.02 TB', state: 'ok' },
+  { key: 'tools', path: 'D:\\TelaStudio\\tools', note: 'tela／ffmpeg／venv／node（版本鎖定）', usage: '8.4 GB', state: 'ok' },
+  { key: 'secrets', path: 'D:\\TelaStudio\\secrets', note: 'API 金鑰（ACL 限制，不進 DB／log）', usage: '—', state: 'ok' },
+  { key: 'cache', path: 'D:\\TelaStudio\\cache', note: 'HF／TORCH／CUDA／TRITON／pip／npm 快取', usage: '226 GB', state: 'ok' },
+  { key: 'archive', path: 'E:\\TelaStudioArchive', note: '可選歸檔舊版素材（非 C:）', usage: '剩餘 14.5 TB', state: 'ok' },
+  { key: 'backup', path: 'D:\\TelaStudioBackup', note: '每日備份 DB 與關鍵 metadata（非 C:）', usage: '剩餘 11.2 TB', state: 'ok' },
   { key: 'c-drive', path: 'C:\\（禁止寫入）', note: '只保留 OS 與既有系統；OS pagefile／崩潰傾印除外', usage: '守衛啟用中', state: 'ok' },
 ];
 
 export const ENV_GUARD_ITEMS: EnvGuardItem[] = [
-  { name: 'TMP / TEMP', value: '<tela-root>\\temp', purpose: '暫存檔不落 C:' },
-  { name: 'HF_HOME', value: '<tela-root>\\cache\\huggingface', purpose: '模型快取' },
-  { name: 'TORCH_HOME', value: '<tela-root>\\cache\\torch', purpose: 'PyTorch 權重快取' },
-  { name: 'CUDA_CACHE_PATH', value: '<tela-root>\\cache\\cuda', purpose: 'CUDA JIT 快取' },
-  { name: 'TRITON_CACHE_DIR', value: '<tela-root>\\cache\\triton', purpose: 'Triton 編譯快取' },
-  { name: 'PYTHONPYCACHEPREFIX', value: '<tela-root>\\cache\\pycache', purpose: 'Python 位元碼快取' },
-  { name: 'PIP_CACHE_DIR', value: '<tela-root>\\cache\\pip', purpose: 'pip 快取' },
-  { name: 'npm_config_cache', value: '<tela-root>\\cache\\npm', purpose: 'npm 快取' },
-  { name: 'OLLAMA_MODELS', value: '<tela-root>\\models\\ollama', purpose: 'Ollama 模型' },
-  { name: 'H3_MODELS', value: '<tela-root>\\models\\h3', purpose: 'tela H3 模型' },
-  { name: 'H3_CACHE', value: '<tela-root>\\cache\\h3', purpose: 'tela 編譯／張量快取' },
-  { name: 'TELA_OUTPUT_DIR', value: '<tela-root>\\projects\\_renders', purpose: '生成輸出（先暫存再原子改名）' },
+  { name: 'TMP / TEMP', value: 'D:\\TelaStudio\\temp', purpose: '暫存檔不落 C:' },
+  { name: 'HF_HOME', value: 'D:\\TelaStudio\\cache\\huggingface', purpose: '模型快取' },
+  { name: 'TORCH_HOME', value: 'D:\\TelaStudio\\cache\\torch', purpose: 'PyTorch 權重快取' },
+  { name: 'CUDA_CACHE_PATH', value: 'D:\\TelaStudio\\cache\\cuda', purpose: 'CUDA JIT 快取' },
+  { name: 'TRITON_CACHE_DIR', value: 'D:\\TelaStudio\\cache\\triton', purpose: 'Triton 編譯快取' },
+  { name: 'PYTHONPYCACHEPREFIX', value: 'D:\\TelaStudio\\cache\\pycache', purpose: 'Python 位元碼快取' },
+  { name: 'PIP_CACHE_DIR', value: 'D:\\TelaStudio\\cache\\pip', purpose: 'pip 快取' },
+  { name: 'npm_config_cache', value: 'D:\\TelaStudio\\cache\\npm', purpose: 'npm 快取' },
+  { name: 'OLLAMA_MODELS', value: 'D:\\TelaStudio\\models\\ollama', purpose: 'Ollama 模型' },
+  { name: 'H3_MODELS', value: 'D:\\TelaStudio\\models\\h3', purpose: 'tela H3 模型' },
+  { name: 'H3_CACHE', value: 'D:\\TelaStudio\\cache\\h3', purpose: 'tela 編譯／張量快取' },
+  { name: 'TELA_OUTPUT_DIR', value: 'D:\\TelaStudio\\projects\\_renders', purpose: '生成輸出（先暫存再原子改名）' },
 ];
 
 export const BACKUP_STATUS: BackupStatus = {
   lastBackupAt: '2026-12-19 03:30',
-  target: 'D:\\<tela-root>備份',
+  target: 'D:\\TelaStudioBackup',
   size: '1.42 GB（DB + metadata + 關鍵設定）',
   restoreVerified: true,
   schedule: '每日 03:30（含還原驗證腳本）',

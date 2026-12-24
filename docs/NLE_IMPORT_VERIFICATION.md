@@ -1,6 +1,6 @@
 # FCPXML / EDL 轉場真機匯入驗證（DaVinci Resolve Studio 21.2.0.5）
 
-本報告記錄 2026-12-22 在 `gpu-host`（`127.0.0.1`）以 **真實 DaVinci Resolve Studio 21.2.0.5 headless** 匯入 Tela Studio 匯出的每一類轉場 FCPXML 與 CMX 3600 EDL dissolve 的結果。所有結果都是實際匯入後從 Resolve scripting API 讀出的 timeline items（名稱／位置／時長／TransitionType），並回寫到 `backend/app/delivery/resolve_export.py` 的映射表與 `transition_export` 回應欄位。
+本報告記錄 2026-12-22 在 `Windows 主機`（`<host>`）以 **真實 DaVinci Resolve Studio 21.2.0.5 headless** 匯入 Tela Studio 匯出的每一類轉場 FCPXML 與 CMX 3600 EDL dissolve 的結果。所有結果都是實際匯入後從 Resolve scripting API 讀出的 timeline items（名稱／位置／時長／TransitionType），並回寫到 `backend/app/delivery/resolve_export.py` 的映射表與 `transition_export` 回應欄位。
 
 > 對應程式碼：`backend/app/delivery/resolve_export.py`（`FCPXML_EFFECTS`、`FCPXML_TRANSITION_MAP`、`EDL_DISSOLVE_VERIFICATION`、`_transition_mapping_entry`、`build_export_context`）。
 > 對應測試：`backend/tests/test_delivery_resolve_export.py`（`test_transition_mapping_table_matches_resolve_verification` 及轉場／EDL 匯出測試）。
@@ -10,13 +10,13 @@
 
 | 項目 | 實際值 |
 | --- | --- |
-| 主機 | `gpu-host`（`127.0.0.1`），SSH `user` |
+| 主機 | `Windows 主機`（`<host>`），SSH `owner` |
 | Resolve | `A:\app\Blackmagic Design\DaVinci Resolve\Resolve.exe -nogui`；`resolve.GetVersionString()` 回 **21.2.0.5**（Resolve Studio） |
 | Resolve Python | `ResolvePython\ResolvePython.exe` 載入 `DaVinciResolveScript`；匯入以 `MediaPool.ImportTimelineFromFile(filePath, importOptions)` 進行 |
-| 隔離工作區 | `D:\tela-nle-verify-20261222`（ASCII 暫存，已於演練後整棵刪除） |
-| 受測程式碼 | 本分支 HEAD 的 `backend`／`scripts`／`sdk` 以 `git archive` 複製到 `D:\tela-nle-verify-20261222\src`（未改動 `<tela-root>\app` 部署檔） |
+| 隔離工作區 | `<tela-root>\tela-nle-verify-20261222`（ASCII 暫存，已於演練後整棵刪除） |
+| 受測程式碼 | 本分支 HEAD 的 `backend`／`scripts`／`sdk` 以 `git archive` 複製到 `<tela-root>\tela-nle-verify-20261222\src`（未改動 `<tela-root>\app` 部署檔） |
 | Python 執行環境 | `<tela-root>\app\.venv\Scripts\python.exe`（僅唯讀使用既有 venv 套件）＋ `<tela-root>\tools\ffmpeg\bin\ffmpeg.exe`（9.0-full_build） |
-| 資料隔離 | 獨立 data root `D:\tela-nle-verify-20261222\data`（SQLite＋artifacts），未寫入正式 DB／`projects\` |
+| 資料隔離 | 獨立 data root `<tela-root>\tela-nle-verify-20261222\data`（SQLite＋artifacts），未寫入正式 DB／`projects\` |
 | 資源 | 未佔用 8765／17860，未觸碰 Ollama 11434；Resolve 由 probe 腳本啟動並在結束時以 `taskkill /F /T` 整棵關閉 |
 
 ### 1.1 匯出樣本
@@ -138,9 +138,9 @@
 
 ## 5. 重現與清理
 
-- 隔離工作區 `D:\tela-nle-verify-20261222`（`src`、`media`、`out`、`data`、`data4k_*`）與腳本 `gen_exports.py`／`nle_resolve_probe.py`／`longform4k.py` 均為暫存，**演練完成後已整棵刪除**（見下方清理紀錄）。
+- 隔離工作區 `<tela-root>\tela-nle-verify-20261222`（`src`、`media`、`out`、`data`、`data4k_*`）與腳本 `gen_exports.py`／`nle_resolve_probe.py`／`longform4k.py` 均為暫存，**演練完成後已整棵刪除**（見下方清理紀錄）。
 - probe 結束時已關閉由它啟動的 Resolve（`taskkill /F /T`）；Probe 結果中每個匯入的 `saved=true`、`deleted=true`，Resolve 專案庫沒有殘留專案。
-- **清理紀錄（2026-12-22）**：`D:\tela-nle-verify-20261222` 與上傳的 `D:\tela-nle-verify-src.tgz` 已刪除（`Test-Path` 回 `False`）；Resolve／Fusion／ffmpeg 行程數 **0**；本機 8765／17860／17861 無本次 listener；Ollama 服務未被重啟或修改（僅既有 `ollama` 服務本身）。
+- **清理紀錄（2026-12-22）**：`<tela-root>\tela-nle-verify-20261222` 與上傳的 `<tela-root>\tela-nle-verify-src.tgz` 已刪除（`Test-Path` 回 `False`）；Resolve／Fusion／ffmpeg 行程數 **0**；本機 8765／17860／17861 無本次 listener；Ollama 服務未被重啟或修改（僅既有 `ollama` 服務本身）。
 - 未動 `<tela-root>\app` 部署檔、未佔用 8765／17860、未觸碰 Ollama 11434。
 
 ## 6. 限制

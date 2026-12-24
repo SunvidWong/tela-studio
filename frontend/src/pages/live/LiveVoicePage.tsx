@@ -809,7 +809,7 @@ export function LiveVoicePage({ onNavigate }: PageProps) {
                   </label>
                   <label className="live-form-field">
                     <span>ref_audio_path</span>
-                    <input className="input mono" value={voiceRefAudio} onChange={(event) => setVoiceRefAudio(event.target.value)} placeholder="<tela-root>/library/voices/ollie_ref.wav" />
+                    <input className="input mono" value={voiceRefAudio} onChange={(event) => setVoiceRefAudio(event.target.value)} placeholder="D:/TelaStudio/library/voices/ollie_ref.wav" />
                   </label>
                   <label className="live-form-field">
                     <span>consent_hash（設定後需 scope＋到期日）</span>
@@ -1486,7 +1486,7 @@ export function LiveVoicePage({ onNavigate }: PageProps) {
                   </label>
                   <label className="live-form-field">
                     <span>external_audio_path（選填）</span>
-                    <input className="input mono" value={strategyExternalAudio} onChange={(event) => setStrategyExternalAudio(event.target.value)} placeholder="<tela-root>/.../dub.wav" />
+                    <input className="input mono" value={strategyExternalAudio} onChange={(event) => setStrategyExternalAudio(event.target.value)} placeholder="D:/TelaStudio/.../dub.wav" />
                   </label>
                 </div>
                 <ActionRow>

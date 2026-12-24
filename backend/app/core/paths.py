@@ -4,7 +4,7 @@ Fact source
 -----------
 ``REPORT.md`` (H3-tela-Studio analysis) §2 P0-3, §5.2 and §6: tela/ffmpeg open
 files through the Windows local code page, while the workbench passes UTF-8.
-Non-ASCII paths (``<tela-root>``, Chinese model/media/output/cache/TEMP
+Non-ASCII paths (a local workbench root such as ``D:\\TelaStudio``, Chinese model/media/output/cache/TEMP
 names) can then fail with ``error 1113`` or ``No mapping for the Unicode
 character exists in the target multi-byte code page``.
 
@@ -558,7 +558,7 @@ def _prepare_alias_root(
         return root_abs, None
 
     # The physical alias root itself has non-ASCII components (for example
-    # <tela-root>\cache\path-aliases).  Keep the physical storage there, but
+    # <workbench-root>\cache\path-aliases).  Keep the physical storage there, but
     # expose it through an ASCII junction anchor on the same drive so every
     # returned alias path is pure ASCII.
     if ops.lexists(root_abs) and (ops.is_reparse_point(root_abs) or not ops.is_dir(root_abs)):
@@ -1060,7 +1060,7 @@ def _split_lora_suffix(value: str) -> tuple[str, str]:
     strength_match = _LORA_STRENGTH_RE.search(rest)
     if strength_match:
         start = strength_match.start()
-        # Do not treat a drive-relative path such as "P:12" as a strength suffix.
+        # Do not treat a drive-relative path such as "D:12" as a strength suffix.
         if not (start == 1 and rest[0].isascii() and rest[0].isalpha()):
             suffix = rest[start:] + suffix
             rest = rest[:start]

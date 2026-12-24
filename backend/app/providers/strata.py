@@ -1,18 +1,16 @@
 """Local Strata LLM provider (OpenAI-compatible engine / host server).
 
-Strata on gpu-host exposes an OpenAI-compatible inference API on several
-local listeners:
+Strata-compatible local servers expose an OpenAI-compatible inference API on
+local listeners.  The default endpoint is loopback
+``http://127.0.0.1:8080/v1`` and can be overridden with
+``TELA_STRATA_BASE_URL`` (the URL is required for non-loopback/LAN hosts
+because plaintext HTTP sends the key/content over the network):
 
-* the Strata host server local-share API (``0.0.0.0:8080``, loopback default
-  ``http://127.0.0.1:8080/v1``; the loopback-only main API is
-  ``127.0.0.1:8081``; LAN clients must opt in explicitly with
-  ``TELA_STRATA_BASE_URL=http://<gpu-host-ip>:8080/v1`` because plaintext
-  HTTP sends the key/content over the LAN) authenticated with
-  ``serving.apiKey`` from ``~/.strata/data/state.json``;
-* the loaded engine directly (``127.0.0.1:8083`` in the current install)
-  authenticated with ``api_key`` from the newest
-  ``~/.strata/data/native-instances/*.json`` (the key rotates on model
-  reload).
+* a host-server "local share" API authenticated with ``serving.apiKey`` from
+  a state file configured via ``TELA_STRATA_STATE_FILE``;
+* a loaded engine instance authenticated with ``api_key`` from the newest
+  ``native-instances/*.json`` file (the key rotates on model reload) when
+  ``TELA_STRATA_INSTANCE_DIR`` / ``TELA_STRATA_INSTANCE_FILE`` is set.
 
 Both speak ``GET /v1/models`` and ``POST /v1/chat/completions`` (and the
 engine also answers Anthropic ``POST /v1/messages``); this module uses the
@@ -24,11 +22,10 @@ Configuration (all optional; any one enables auto-registration at startup):
 
 * endpoint — ``TELA_STRATA_BASE_URL`` (aliases ``TELA_STRATA_PROVIDER_URL``,
   ``TELA_PROVIDER_STRATA_BASE_URL``, ``TELA_STRATA_URL``); defaults to
-  loopback host share ``http://127.0.0.1:8080/v1``; non-loopback/LAN hosts
-  require an explicit URL (plaintext HTTP is not enabled by default), or use
-  ``http://127.0.0.1:8083`` to hit the engine directly, or the port of the
-  newest instance file when ``TELA_STRATA_INSTANCE_DIR`` /
-  ``TELA_STRATA_INSTANCE_FILE`` is set;
+  loopback ``http://127.0.0.1:8080/v1`` (override for your local server);
+  non-loopback/LAN hosts require an explicit URL (plaintext HTTP is not
+  enabled by default), or the port of the newest instance file when
+  ``TELA_STRATA_INSTANCE_DIR`` / ``TELA_STRATA_INSTANCE_FILE`` is set;
 * credential — resolved per request (so key rotation needs no restart), in
   order: ``TELA_STRATA_API_KEY`` env / ``secret_ref`` file under the Tela
   secrets root, ``TELA_STRATA_API_KEY_FILE`` (plain text or JSON instance /
@@ -60,6 +57,7 @@ from .ollama import parse_bool
 from .openai_compatible import OpenAICompatibleProvider
 from .secrets import SecretRef
 
+# Loopback default for a local Strata-compatible server; override with TELA_STRATA_BASE_URL.
 DEFAULT_STRATA_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_STRATA_API_KEY_ENV = "TELA_STRATA_API_KEY"
 DEFAULT_PROVIDER_ID = "strata"

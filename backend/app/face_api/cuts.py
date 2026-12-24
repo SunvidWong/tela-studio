@@ -7,7 +7,7 @@ environment, so detection tries:
 
 1. an in-process import of ``scenedetect``;
 2. a configurable Python interpreter (``TELA_FACE_SWAP_PYTHON`` or
-   ``TELA_FACE_SWAP_SCENEDETECT_PYTHON``; on gpu-host point it at the
+   ``TELA_FACE_SWAP_SCENEDETECT_PYTHON``; on a Windows host point it at the
    ComfyUI ``.venv`` Python which already has PySceneDetect 0.7.1);
 3. otherwise treats the clip as a single shot with a warning (no false cuts).
 """

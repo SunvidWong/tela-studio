@@ -14,7 +14,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-_WINDOWS_TOOLS_ROOT = Path(r"<tela-root>\tools")
+_WINDOWS_TOOLS_ROOT = Path(
+    os.getenv("TELA_WORKBENCH_ROOT", str(Path.home() / "TelaStudio"))
+) / "tools"
 
 
 def _is_c_drive(path: str | os.PathLike[str]) -> bool:
@@ -37,7 +39,7 @@ def find_binary(name: str, *, env_var: str | None = None) -> str | None:
     """Locate a media binary without touching the network or C:.
 
     Order: explicit env var, ``PATH``, then Windows project tools directory
-    (``<tela-root>\\tools``). On non-Windows hosts the Windows candidates are
+    (<TELA_WORKBENCH_ROOT>/tools). On non-Windows hosts the Windows candidates are
     harmless non-existent paths.
     """
 

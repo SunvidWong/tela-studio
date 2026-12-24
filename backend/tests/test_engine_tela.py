@@ -62,7 +62,7 @@ DOCTOR_OK = {
     "abi_version": 5,
     "gpu": {"name": "NVIDIA RTX 6000D", "support": "supported", "ok": True},
     "models": {
-        "dir": "<tela-root>/models/h3",
+        "dir": "D:/TelaStudio/models/h3",
         "checkpoints": ["Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"],
         "text_encoders": ["text_encoder.safetensors"],
         "vaes": ["video_vae.safetensors"],
@@ -75,7 +75,7 @@ DOCTOR_MISSING = {
     "version": "0.5.20",
     "abi_version": 5,
     "models": {
-        "dir": "<tela-root>/models/h3",
+        "dir": "D:/TelaStudio/models/h3",
         "checkpoints": [],
         "text_encoders": [],
         "vaes": [],

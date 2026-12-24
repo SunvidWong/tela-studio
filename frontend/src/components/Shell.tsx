@@ -115,11 +115,11 @@ export function Shell({ route, onNavigate, theme, onToggleTheme, children }: She
 
         <div className="sidebar-foot">
           {collapsed ? (
-            <span className="foot-mini" title="根目錄 <tela-root>（不使用 C:）">P:</span>
+            <span className="foot-mini" title="根目錄 D:\TelaStudio（可由 TELA_WORKBENCH_ROOT 覆寫）">D:</span>
           ) : (
             <>
               <div className="foot-line">
-                <span className="mono"><tela-root></span>
+                <span className="mono">D:\TelaStudio</span>
               </div>
               <div className="foot-line muted">根目錄不使用 C: · MVP 僅綁 127.0.0.1</div>
             </>
