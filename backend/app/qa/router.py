@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import time
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -97,7 +99,11 @@ def _embedded_qa_report(sidecar: dict[str, Any] | None) -> dict[str, Any] | list
     return None
 
 
-def _qa_report_for_render(render: dict[str, Any] | None, sidecar: dict[str, Any] | None) -> Any:
+def _qa_report_for_render(
+    render: dict[str, Any] | None,
+    sidecar: dict[str, Any] | None,
+    qa_index: dict[str, tuple[float, str]] | None = None,
+) -> Any:
     embedded = _embedded_qa_report(sidecar)
     if embedded is not None:
         return embedded
@@ -123,7 +129,187 @@ def _qa_report_for_render(render: dict[str, Any] | None, sidecar: dict[str, Any]
         report = _read_json_file(str(candidate))
         if report is not None and ("checks" in report or "layers" in report):
             return report
+    if qa_index:
+        for lookup_key in sorted(_render_qa_lookup_keys(render, sidecar)):
+            found = qa_index.get(lookup_key)
+            if found is None:
+                continue
+            report = _read_json_file(found[1])
+            if report is not None and ("checks" in report or "layers" in report):
+                return report
     return None
+
+
+# QA reports produced by external runners (for example the daily-english
+# runner) live under ``<data_root>/projects/tela-output/qa`` instead of next
+# to the render.  Index them lazily by the render path/ID recorded inside the
+# report so ``GET /jobs/{id}/diagnosis`` can still recover sibling attempts.
+_QA_REPORT_INDEX_CACHE: dict[str, dict[str, Any]] = {}
+_QA_REPORT_INDEX_TTL_SECONDS = 15.0
+_QA_REPORT_SCAN_LIMIT = 4000
+
+
+def _normalized_lookup_path(value: str) -> str:
+    return value.strip().replace("\\", "/").lower()
+
+
+def _path_lookup_keys(raw: Any) -> set[str]:
+    keys: set[str] = set()
+    if not isinstance(raw, str) or not raw.strip():
+        return keys
+    normalized = _normalized_lookup_path(raw)
+    keys.add("path:" + normalized)
+    name = normalized.rsplit("/", 1)[-1]
+    if "." in name:
+        name = name.rsplit(".", 1)[0]
+    if name:
+        keys.add("name:" + name)
+    return keys
+
+
+def _render_qa_lookup_keys(
+    render: dict[str, Any], sidecar: dict[str, Any] | None
+) -> set[str]:
+    keys: set[str] = set()
+    render_id = render.get("id")
+    if isinstance(render_id, str) and render_id.strip():
+        keys.add("id:" + render_id.strip().lower())
+    for raw in (
+        render.get("output_path"),
+        (sidecar or {}).get("output"),
+    ):
+        keys |= _path_lookup_keys(raw)
+    if not any(key.startswith(("path:", "name:")) for key in keys) and isinstance(
+        render_id, str
+    ):
+        keys.add("name:" + render_id.strip().lower())
+    return keys
+
+
+def _qa_report_lookup_keys(report: dict[str, Any]) -> set[str]:
+    keys: set[str] = set()
+    render_id = report.get("render_id")
+    if isinstance(render_id, str) and render_id.strip():
+        keys.add("id:" + render_id.strip().lower())
+    video = report.get("video")
+    paths: list[Any] = [report.get("video_path")]
+    if isinstance(video, dict):
+        paths.append(video.get("path"))
+        media = video.get("media")
+        if isinstance(media, dict):
+            paths.append(media.get("path"))
+    elif isinstance(video, str):
+        paths.append(video)
+    for raw in paths:
+        keys |= _path_lookup_keys(raw)
+    return keys
+
+
+def _qa_report_roots(runtime: Any) -> list[Path]:
+    roots: list[Path] = []
+    env_value = os.getenv("TELA_QA_REPORT_DIRS") or ""
+    for part in env_value.split(os.pathsep):
+        text = part.strip()
+        if text:
+            roots.append(Path(text).expanduser())
+    data_root = getattr(getattr(runtime, "settings", None), "data_root", None)
+    output_dir = getattr(runtime, "output_dir", None)
+    candidates: list[Path] = []
+    if data_root is not None and str(data_root):
+        candidates.append(Path(data_root) / "projects" / "tela-output" / "qa")
+    if output_dir is not None and str(output_dir):
+        output = Path(output_dir)
+        candidates.append(output / "qa")
+        candidates.append(output.parent / "projects" / "tela-output" / "qa")
+    for candidate in candidates:
+        try:
+            if candidate.is_dir():
+                roots.append(candidate)
+        except OSError:
+            continue
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        try:
+            key = str(root.resolve()).lower()
+        except OSError:
+            key = str(root).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(root)
+    return deduped
+
+
+def _scan_qa_reports(
+    root: Path, previous: dict[str, dict[str, Any]]
+) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[float, str]]]:
+    files: dict[str, dict[str, Any]] = {}
+    entries: dict[str, tuple[float, str]] = {}
+    scanned = 0
+    try:
+        walker = os.walk(root)
+    except OSError:
+        return files, entries
+    for dirpath, _dirnames, filenames in walker:
+        if "qa_report.json" not in filenames:
+            continue
+        scanned += 1
+        if scanned > _QA_REPORT_SCAN_LIMIT:
+            break
+        path = Path(dirpath) / "qa_report.json"
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        fingerprint = [stat.st_mtime, stat.st_size]
+        cached = previous.get(str(path))
+        if cached is not None and cached.get("fingerprint") == fingerprint:
+            lookup_keys = list(cached.get("keys") or [])
+            mtime = float(cached.get("mtime", stat.st_mtime))
+        else:
+            try:
+                report = json.loads(path.read_text(encoding="utf8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(report, dict) or not (
+                "checks" in report or "layers" in report
+            ):
+                continue
+            lookup_keys = sorted(_qa_report_lookup_keys(report))
+            mtime = stat.st_mtime
+        files[str(path)] = {
+            "fingerprint": fingerprint,
+            "keys": lookup_keys,
+            "mtime": mtime,
+        }
+        for lookup_key in lookup_keys:
+            current = entries.get(lookup_key)
+            if current is None or mtime > current[0]:
+                entries[lookup_key] = (mtime, str(path))
+    return files, entries
+
+
+def _qa_report_index(runtime: Any) -> dict[str, tuple[float, str]]:
+    index: dict[str, tuple[float, str]] = {}
+    now = time.monotonic()
+    for root in _qa_report_roots(runtime):
+        cache_key = str(root)
+        cached = _QA_REPORT_INDEX_CACHE.get(cache_key)
+        if (
+            cached is None
+            or now - float(cached.get("scanned_at", 0.0)) > _QA_REPORT_INDEX_TTL_SECONDS
+        ):
+            files, entries = _scan_qa_reports(
+                root, cached.get("files", {}) if cached else {}
+            )
+            cached = {"scanned_at": now, "files": files, "entries": entries}
+            _QA_REPORT_INDEX_CACHE[cache_key] = cached
+        for lookup_key, found in cached.get("entries", {}).items():
+            current = index.get(lookup_key)
+            if current is None or found[0] > current[0]:
+                index[lookup_key] = found
+    return index
 
 
 def _canonical_json(value: Any) -> str:
@@ -219,6 +405,105 @@ def _same_render_config(
     return True
 
 
+def _normalized_prompt_text(value: Any) -> str:
+    text = str(value or "")
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _first_frame_identity(render: dict[str, Any]) -> str:
+    sampling = render.get("sampling")
+    if not isinstance(sampling, dict):
+        return ""
+    first_frame = sampling.get("first_frame")
+    if isinstance(first_frame, dict):
+        sha = first_frame.get("sha256")
+        if isinstance(sha, str) and sha.strip():
+            return sha.strip().lower()
+        return _canonical_json(first_frame)
+    if isinstance(first_frame, str) and first_frame.strip():
+        return "sha256:" + hashlib.sha256(
+            first_frame.strip().encode("utf8")
+        ).hexdigest()
+    return ""
+
+
+def _segment_identity(render: dict[str, Any]) -> str | None:
+    """Content identity of one shot/segment, ignoring generation config.
+
+    Free renders (``shot_id/series_id`` NULL) have no shot row to group by, so
+    repeated attempts at the same segment are matched on what was asked for:
+    the prompt text plus the first-frame/ref image identities.  Different
+    prompts or different first frames/refs never share an identity.
+    """
+
+    prompt = _normalized_prompt_text(render.get("prompt"))
+    first_frame = _first_frame_identity(render)
+    refs = render.get("refs")
+    refs_blob = _canonical_json(refs) if isinstance(refs, list) and refs else ""
+    if not prompt and not first_frame and not refs_blob:
+        return None
+    return _canonical_json(
+        {
+            "type": render.get("type") or "video",
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf8")).hexdigest()
+            if prompt
+            else "",
+            "first_frame": first_frame,
+            "refs_sha256": hashlib.sha256(refs_blob.encode("utf8")).hexdigest()
+            if refs_blob
+            else "",
+        }
+    )
+
+
+def _free_render_siblings(
+    database, render: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Recent renders for the same free-render segment (NULL shot/series)."""
+
+    render_id = render.get("id")
+    if not isinstance(render_id, str) or not render_id:
+        return []
+    current_identity = _segment_identity(render)
+    if current_identity is None:
+        return []
+    render_type = render.get("type") or "video"
+    current_series = render.get("series_id")
+    if current_series is not None:
+        sql = (
+            "SELECT * FROM gen_render WHERE shot_id IS NULL AND deleted_at IS NULL "
+            "AND type=? AND series_id=? AND rowid <= COALESCE("
+            "(SELECT rowid FROM gen_render WHERE id=?), 9223372036854775807) "
+            "ORDER BY rowid DESC LIMIT 200"
+        )
+        params: tuple[Any, ...] = (render_type, current_series, render_id)
+    else:
+        sql = (
+            "SELECT * FROM gen_render WHERE shot_id IS NULL AND deleted_at IS NULL "
+            "AND type=? AND series_id IS NULL AND rowid <= COALESCE("
+            "(SELECT rowid FROM gen_render WHERE id=?), 9223372036854775807) "
+            "ORDER BY rowid DESC LIMIT 200"
+        )
+        params = (render_type, render_id)
+    try:
+        with database.connect() as db:
+            rows = db.execute(sql, params).fetchall()
+    except Exception:
+        rows = []
+    matches: list[dict[str, Any]] = []
+    for row in rows:
+        item = render_dict(row)
+        if not isinstance(item, dict) or item.get("shot_id") is not None:
+            continue
+        if _segment_identity(item) != current_identity:
+            continue
+        matches.append(item)
+        if len(matches) >= 8:
+            break
+    matches.reverse()
+    return matches
+
+
 def _request_from_render(render: dict[str, Any], sidecar: dict[str, Any] | None) -> dict[str, Any]:
     request: dict[str, Any] = {
         "engine": render.get("engine"),
@@ -283,7 +568,20 @@ def job_diagnosis(
     sidecar_path = render.get("sidecar_path") if render else None
     sidecar = _read_json_file(str(sidecar_path)) if sidecar_path else None
 
-    current_report = _qa_report_for_render(render, sidecar) if render else None
+    qa_index: dict[str, tuple[float, str]] | None = None
+
+    def qa_report_for(
+        item: dict[str, Any] | None, item_sidecar: dict[str, Any] | None
+    ) -> Any:
+        nonlocal qa_index
+        found = _qa_report_for_render(item, item_sidecar)
+        if found is not None:
+            return found
+        if qa_index is None:
+            qa_index = _qa_report_index(runtime)
+        return _qa_report_for_render(item, item_sidecar, qa_index)
+
+    current_report = qa_report_for(render, sidecar) if render else None
     attempts: list[Any] = []
     siblings: list[dict[str, Any]] = []
     if render and render.get("shot_id"):
@@ -310,6 +608,11 @@ def job_diagnosis(
             for item in (render_dict(row) for row in reversed(rows))
             if isinstance(item, dict)
         ]
+    elif render:
+        # Free renders (daily-english runner etc.) have NULL shot_id/series_id:
+        # group repeated attempts by segment identity (prompt + first frame +
+        # refs) instead of a shot row.
+        siblings = _free_render_siblings(request.app.state.db, render)
     # Keep only the consecutive same-configuration suffix ending at the current
     # render: changing preset/sampling/lora/prompt starts a fresh failure count.
     if siblings and render:
@@ -333,7 +636,7 @@ def job_diagnosis(
             qa_report = (
                 current_report
                 if is_current and current_report is not None
-                else _qa_report_for_render(sibling, sibling_sidecar)
+                else qa_report_for(sibling, sibling_sidecar)
             )
             if qa_report is not None:
                 attempts.append(qa_report)
