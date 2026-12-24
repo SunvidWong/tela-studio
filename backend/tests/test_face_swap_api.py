@@ -43,6 +43,8 @@ SOURCE_PROBE = {
     "fps": 24.0,
     "frame_count": 105,
     "duration_ms": 4375.0,
+    "video_duration_ms": 4375.0,
+    "audio_duration_ms": 4450.0,
     "has_audio": True,
     "video_codec": "h264",
     "audio_codec": "aac",
@@ -229,6 +231,9 @@ class FakeFaceMedia:
         }
         self.face_qa_reason: str | None = None
         self.assemble_calls: list[dict] = []
+        self.score_identity_calls: list[dict] = []
+        self.score_identity_payload: dict | None = None
+        self.score_identity_reason: str | None = "clip_vision model weights not found in test fixture"
         self.hstack_calls = 0
         self.on_final_probe = None
         self.on_face_qa = None
@@ -271,6 +276,20 @@ class FakeFaceMedia:
         if hook is not None:
             hook()
         return (copy.deepcopy(self.face_qa) if self.face_qa is not None else None), self.face_qa_reason
+
+    def score_identity(self, reference_path, output_path, *, picks, identity_model="clip_vision"):
+        self.score_identity_calls.append(
+            {
+                "reference": str(reference_path),
+                "output": str(output_path),
+                "picks": list(picks),
+                "identity_model": identity_model,
+            }
+        )
+        return (
+            copy.deepcopy(self.score_identity_payload) if self.score_identity_payload is not None else None,
+            self.score_identity_reason,
+        )
 
     def extract_frame_png(self, path, t_seconds, out_png, *, height=360):
         if self.extract_frame_error is not None:
@@ -381,7 +400,7 @@ def test_face_swap_status_modes_and_missing_resources(ctx):
     assert data["modes"]["swap"]["available"] is True
     assert data["modes"]["replace"]["available"] is False
     assert data["modes"]["replace"]["reserved"] is True
-    assert data["defaults"]["denoise"] == {"refine": 0.18, "swap": 0.40}
+    assert data["defaults"]["denoise"] == {"refine": 0.18, "swap": 0.32}
     assert data["prerequisites"]["ffmpeg"]["available"] in (True, False)
     assert "helper_python" in data["prerequisites"]
     assert any(warning["code"] == "helper_python_not_configured" for warning in data["warnings"])
@@ -500,6 +519,27 @@ def test_create_job_validation_scopes_and_cancel(ctx):
     assert ctx.client.get(BASE + "/face-swap/jobs/nope", headers=auth(ctx, "reader")).status_code == 404
 
 
+def test_create_swap_job_uses_new_032_denoise_default(ctx):
+    source_id = upload(ctx, "src.mp4", "video/mp4", b"fake-source-video")
+    ref_id = upload(ctx, "ref.png", "image/png", b"\x89PNG\r\n\x1a\nfake-ref")
+    # Old clients omitting denoise get the new lower swap default.
+    created = create_job(
+        ctx,
+        {"source_video": source_id, "mode": "swap", "reference_image": ref_id},
+    )
+    assert created.status_code == 202, created.text
+    job = created.json()
+    assert job["params"]["denoise"] == 0.32
+    assert job["params"]["identity_model"] == "clip_vision"
+    # Explicit values (including the old 0.40) are still honoured.
+    explicit = create_job(
+        ctx,
+        {"source_video": source_id, "mode": "swap", "reference_image": ref_id, "denoise": 0.4},
+    )
+    assert explicit.status_code == 202
+    assert explicit.json()["params"]["denoise"] == 0.4
+
+
 def test_create_job_idempotency_key(ctx):
     source_id = upload(ctx, "idem.mp4", "video/mp4", b"fake-idem-source")
     body = {"source_video": source_id, "mode": "refine", "auto_shot_split": False}
@@ -566,6 +606,9 @@ def test_full_pipeline_swap_with_mock_comfyui(ctx):
         assert shot["ref_source"] == "uploaded"
         assert shot["params"]["denoise"] == 0.35
         assert shot["report_parsed"]["found_frames"] == 64
+        # Report has no "lost:" line; the parser/pipeline must still fill 0.
+        assert shot["report_parsed"]["lost_frames"] == 0
+        assert shot["lost_frames"] == 0
         assert "_output_file" not in shot
     assert first["params"]["seed"] == 42 and second["params"]["seed"] == 43
 
@@ -619,6 +662,7 @@ def test_full_pipeline_swap_with_mock_comfyui(ctx):
     assert qa["checks"]["fps_match"] is True
     assert qa["checks"]["frame_count_match"] is True
     assert qa["checks"]["audio_preserved"] is True
+    assert qa["checks"]["audio_duration_ok"] is True
     assert qa["checks"]["inside_changed"] is True
     assert qa["checks"]["outside_diff_ok"] is True
     assert qa["checks"]["faces_detected_in_output"] is True
@@ -626,6 +670,13 @@ def test_full_pipeline_swap_with_mock_comfyui(ctx):
     assert qa["metrics"]["face"]["abs_diff_inside_facebox"] == 12.5
     assert len(qa["metrics"]["psnr_samples"]) == 3
     assert qa["metrics"]["identity_similarity"]["available"] is False
+    assert qa["metrics"]["identity_similarity"]["identity_model"] == "clip_vision"
+    assert qa["metrics"]["identity_similarity"]["identity_score"] is None
+    assert "test fixture" in qa["metrics"]["identity_similarity"]["reason"]
+    assert qa["identity_score"] is None
+    assert len(ctx.media.score_identity_calls) == 1
+    assert ctx.media.score_identity_calls[0]["picks"] == [0, 52, 104]
+    assert ctx.media.score_identity_calls[0]["identity_model"] == "clip_vision"
 
     # progress final state + assemble call + history + workdir cleanup
     assert job["progress"]["stage"] == "completed" and job["progress"]["percent"] == 100
@@ -638,6 +689,46 @@ def test_full_pipeline_swap_with_mock_comfyui(ctx):
     history = ctx.client.get(BASE + "/face-swap/history?status=completed", headers=auth(ctx, "reader")).json()
     assert history["count"] == 1 and history["jobs"][0]["id"] == job_id
     assert not (ctx.tmp_path / "temp" / "face-swap" / job_id).exists()
+
+
+def test_pipeline_identity_score_reported_when_available(ctx):
+    source_id = upload(ctx, "twoshot.mp4", "video/mp4", b"fake-two-shot-source")
+    ref_id = upload(ctx, "ref.png", "image/png", b"\x89PNG\r\n\x1a\nref-face")
+    ctx.media.score_identity_payload = {
+        "available": True,
+        "identity_model": "clip_vision",
+        "method": "clip_vision_cosine",
+        "model": "dino_v3_vit_h.safetensors",
+        "identity_score": 0.83,
+        "samples": 3,
+    }
+    created = create_job(
+        ctx,
+        {
+            "source_video": source_id,
+            "mode": "swap",
+            "reference_image": ref_id,
+            "consent_confirmed": True,
+        },
+    )
+    assert created.status_code == 202, created.text
+    run_job(ctx.app.state, created.json()["id"])
+    job = ctx.client.get(BASE + f"/face-swap/jobs/{created.json()['id']}", headers=auth(ctx, "reader")).json()
+    assert job["status"] == "completed", job
+    qa = job["qa"]
+    assert qa["verdict"] == "pass"
+    assert qa["identity_score"] == 0.83
+    similarity = qa["metrics"]["identity_similarity"]
+    assert similarity["available"] is True
+    assert similarity["identity_model"] == "clip_vision"
+    assert similarity["identity_score"] == 0.83
+    assert similarity["method"] == "clip_vision_cosine"
+    assert len(ctx.media.score_identity_calls) == 1
+    call = ctx.media.score_identity_calls[0]
+    assert call["identity_model"] == "clip_vision"
+    assert call["reference"].endswith("ref.png")
+    assert call["output"].endswith("final.mp4")
+    assert call["picks"] == [0, 52, 104]
 
 
 def test_pipeline_refine_self_and_manual_cuts(ctx):
@@ -662,6 +753,9 @@ def test_pipeline_refine_self_and_manual_cuts(ctx):
     assert wf["3"]["inputs"]["image"] == ["2", 0]
     assert wf["1"]["inputs"]["frame_load_cap"] == 105
     assert job["reference_source"] == "self"
+    assert job["qa"]["metrics"]["identity_similarity"]["available"] is False
+    assert "refine" in job["qa"]["metrics"]["identity_similarity"]["reason"]
+    assert ctx.media.score_identity_calls == []
 
     # manual cuts override automatic detection
     ctx.app.state.face_swap_cut_detector = lambda video, threshold: pytest.fail("auto detector must not run")

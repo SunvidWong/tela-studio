@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+from pathlib import Path
 
 import pytest
+from test_qa_support import FFPROBE_BIN, real_ffmpeg, run_ffmpeg
 
 from app.face_api.comfyui import (
     REQUIRED_NODES,
@@ -109,7 +112,13 @@ def test_parse_probe_and_psnr():
                 "nb_frames": "105",
                 "codec_name": "h264",
             },
-            {"codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": "48000"},
+            {
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "channels": 2,
+                "sample_rate": "48000",
+                "duration": "4.450000",
+            },
         ],
         "format": {"duration": "4.375"},
     }
@@ -117,6 +126,8 @@ def test_parse_probe_and_psnr():
     assert info["width"] == 1376 and info["height"] == 768
     assert info["fps"] == 24.0 and info["frame_count"] == 105
     assert info["duration_ms"] == 4375.0
+    assert info["video_duration_ms"] == 4375.0
+    assert info["audio_duration_ms"] == 4450.0
     assert info["has_audio"] is True and info["audio_codec"] == "aac"
     # fallback frame count from duration * fps when nb_frames is missing
     payload["streams"][0].pop("nb_frames")
@@ -124,6 +135,7 @@ def test_parse_probe_and_psnr():
     assert info2["frame_count"] == 105
     silent = parse_probe({"streams": [{"codec_type": "video", "width": 640, "height": 360, "r_frame_rate": "30000/1001"}]})
     assert silent["has_audio"] is False
+    assert silent["audio_duration_ms"] is None
     assert abs(silent["fps"] - 29.97) < 0.01
     assert parse_psnr("[Parsed_psnr_0 @ 0x1] PSNR y:40.1 u:42.2 v:41.0 average:40.62 min:38.0 max:44.0") == 40.62
     assert parse_psnr("no psnr here") is None
@@ -146,6 +158,14 @@ def test_parse_face_report():
     assert parsed["has_faces"] is True
     assert parse_face_report("") == {}
     assert parse_face_report(["faces: max 1 in one frame", "frames=10  face=0 (0%)"])["has_faces"] is False
+    # FaceRefine omits the "lost:" line when nothing was lost; lost_frames must
+    # still be a real number (frames - found) instead of staying null.
+    clean = parse_face_report(
+        "subject: largest_face\nfaces: max 1 in one frame\nframes=64  face=64 (100%)  interpolated=0\n"
+    )
+    assert clean["lost_frames"] == 0 and clean["face_found_pct"] == 100.0
+    partial = parse_face_report("faces: max 1 in one frame\nframes=64  face=60 (93.8%)  interpolated=4\n")
+    assert partial["lost_frames"] == 4
 
 
 def test_workflow_builder_refine_self_and_swap():
@@ -213,7 +233,7 @@ def test_workflow_builder_refine_self_and_swap():
         fps=23.976,
     )
     assert eff2["ref_source"] == "uploaded"
-    assert eff2["denoise"] == DEFAULT_DENOISE["swap"] == 0.40
+    assert eff2["denoise"] == DEFAULT_DENOISE["swap"] == 0.32
     assert wf2["3"] == {"class_type": "LoadImage", "inputs": {"image": "tela_faceswap/job1/ref.png"}}
     assert wf2["18"]["inputs"]["frame_rate"] == 23.976
 
@@ -235,6 +255,30 @@ def test_workflow_builder_refine_self_and_swap():
         )
 
     assert resolve_shot_params(base_params, shot0)["seed"] == 42
+
+
+def test_swap_denoise_default_032_and_overrides():
+    # Old requests that omit denoise pick up the new lower swap default.
+    swap_default = resolve_params(
+        FaceSwapJobRequest(source_video="asset_src", mode="swap", reference_image="asset_ref")
+    )
+    assert swap_default["denoise"] == 0.32
+    refine_default = resolve_params(FaceSwapJobRequest(source_video="asset_src", mode="refine"))
+    assert refine_default["denoise"] == 0.18
+    explicit = resolve_params(
+        FaceSwapJobRequest(
+            source_video="asset_src",
+            mode="swap",
+            reference_image="asset_ref",
+            denoise=0.4,
+            shot_options=[{"shot": 1, "denoise": 0.34}],
+        )
+    )
+    assert explicit["denoise"] == 0.4
+    shot0 = {"index": 0, "start_frame": 0, "frame_count": 10}
+    shot1 = {"index": 1, "start_frame": 10, "frame_count": 10}
+    assert resolve_shot_params(explicit, shot0)["denoise"] == 0.4
+    assert resolve_shot_params(explicit, shot1)["denoise"] == 0.34
 
 
 def test_parse_face_resources_and_history_extraction():
@@ -324,8 +368,14 @@ def test_media_tools_with_fake_runner(tmp_path):
     concat_call = runner.calls[-2]
     assert concat_call[1:6] == ["-y", "-v", "error", "-f", "concat"] or "concat" in concat_call
     assert any("concat.txt" in arg for arg in concat_call)
+    # The intermediate is mp4, not mkv: Matroska's 1 ms time base quantises
+    # 24 fps timestamps and made avg_frame_rate drift to 17500/729.
+    assert str(tmp_path / "assembled.mp4") in concat_call
+    assert not any("assembled.mkv" in arg for arg in concat_call)
     mux_call = runner.calls[-1]
     assert "copy" in mux_call and "+faststart" in mux_call and "1:a:0" in mux_call
+    # -shortest used to truncate ~0.1 s of the (slightly longer) source audio.
+    assert "-shortest" not in mux_call
     # audio codec that mp4 cannot copy is re-encoded
     tools.assemble(shots, tmp_path / "src.mp4", tmp_path / "final2.mp4", tmp_path, has_audio=True, source_audio_codec="pcm_s16le")
     assert "aac" in runner.calls[-1]
@@ -356,3 +406,224 @@ def test_media_tools_face_qa_runner(monkeypatch, tmp_path):
     monkeypatch.delenv("TELA_FACE_SWAP_PYTHON", raising=False)
     payload, reason = tools.run_face_qa(tmp_path / "a.mp4", tmp_path / "b.mp4", picks=[0])
     assert payload is None and "not configured" in reason
+
+
+def test_media_tools_score_identity_runner(monkeypatch, tmp_path):
+    ref = tmp_path / "ref.png"
+    out = tmp_path / "out.mp4"
+    ref.write_bytes(b"png")
+    out.write_bytes(b"mp4")
+
+    class Runner:
+        def __init__(self, result: CommandResult):
+            self.result = result
+            self.calls: list[list[str]] = []
+
+        def run(self, argv, *, timeout=120.0):
+            self.calls.append(argv)
+            return self.result
+
+    payload = {
+        "available": True,
+        "identity_model": "clip_vision",
+        "method": "clip_vision_cosine",
+        "identity_score": 0.83,
+        "samples": 3,
+    }
+    runner = Runner(CommandResult(0, json.dumps(payload) + "\n", ""))
+    monkeypatch.setenv("TELA_FACE_SWAP_PYTHON", "/py")
+    monkeypatch.setenv("TELA_FACE_SWAP_DETECTOR_PATH", "/models/face_yolov8m.pt")
+    monkeypatch.setenv("TELA_FACE_SWAP_CLIP_VISION_PATH", "/comfy/models/clip_vision/dino_v3_vit_h.safetensors")
+    monkeypatch.setenv("TELA_FACE_SWAP_COMFYUI_ROOT", "/comfy")
+    monkeypatch.setenv("TELA_FACE_SWAP_IDENTITY_DEVICE", "cpu")
+    tools = MediaTools(runner=runner, ffmpeg="ffmpeg", ffprobe="ffprobe")
+    scored, reason = tools.score_identity(ref, out, picks=[0, 52, 104], identity_model="clip_vision")
+    assert reason is None and scored is not None and scored["identity_score"] == 0.83
+    argv = runner.calls[-1]
+    assert argv[0] == "/py" and "identity_score.py" in argv[1]
+    assert "--reference" in argv and "--output" in argv and "--picks" in argv
+    assert argv[argv.index("--picks") + 1] == "0,52,104"
+    assert argv[argv.index("--model") + 1] == "clip_vision"
+    assert argv[argv.index("--detector") + 1] == "/models/face_yolov8m.pt"
+    assert argv[argv.index("--device") + 1] == "cpu"
+
+    # Explicit skip payload -> clear reason, no exception.
+    skipped = Runner(
+        CommandResult(0, json.dumps({"available": False, "reason": "clip_vision model weights not found"}) + "\n", "")
+    )
+    tools_skip = MediaTools(runner=skipped, ffmpeg="ffmpeg", ffprobe="ffprobe")
+    scored, reason = tools_skip.score_identity(ref, out, picks=[0])
+    assert scored is None and reason == "clip_vision model weights not found"
+
+    # Helper crash / missing Python env are non-blocking clear skips.
+    failing = Runner(CommandResult(2, "", "boom"))
+    tools_fail = MediaTools(runner=failing, ffmpeg="ffmpeg", ffprobe="ffprobe")
+    scored, reason = tools_fail.score_identity(ref, out, picks=[0])
+    assert scored is None and "exit 2" in reason
+    monkeypatch.delenv("TELA_FACE_SWAP_PYTHON", raising=False)
+    monkeypatch.delenv("TELA_FACE_SWAP_QA_PYTHON", raising=False)
+    monkeypatch.delenv("TELA_FACE_SWAP_SCENEDETECT_PYTHON", raising=False)
+    scored, reason = tools.score_identity(ref, out, picks=[0])
+    assert scored is None and "not configured" in reason
+
+
+def test_identity_score_helper_cosine_and_clear_skip(monkeypatch, tmp_path, capsys):
+    script = Path(__file__).resolve().parents[1] / "app" / "face_api" / "worker" / "identity_score.py"
+    spec = importlib.util.spec_from_file_location("face_identity_score_helper", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.cosine_similarity([1.0, 0.0], [1.0, 0.0]) == pytest.approx(1.0)
+    assert module.cosine_similarity([1.0, 0.0], [0.0, 1.0]) == pytest.approx(0.0)
+    assert module.cosine_similarity([1.0], []) is None
+    assert module.cosine_similarity([0.0, 0.0], [1.0, 0.0]) is None
+
+    for name in (
+        "TELA_FACE_SWAP_CLIP_VISION_PATH",
+        "TELA_FACE_SWAP_COMFYUI_ROOT",
+        "TELA_COMFYUI_ROOT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    code = module.main(
+        [
+            "--reference",
+            str(tmp_path / "ref.png"),
+            "--output",
+            str(tmp_path / "out.mp4"),
+            "--model-path",
+            str(tmp_path / "missing.safetensors"),
+            "--comfyui-root",
+            str(tmp_path / "no-comfyui"),
+        ]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["available"] is False
+    assert "clip_vision model weights not found" in payload["reason"]
+
+
+@real_ffmpeg
+def test_assemble_keeps_24fps_and_full_audio_with_real_ffmpeg(tmp_path):
+    """Regression: mkv intermediate + -shortest used to drift fps and cut audio."""
+
+    assert FFPROBE_BIN
+    # Source video: 48 frames @ 24 fps (2.0 s); audio: 2.10 s (slightly longer).
+    run_ffmpeg(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=24:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(tmp_path / "video_only.mp4"),
+        ]
+    )
+    run_ffmpeg(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=32000:duration=2.1",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            str(tmp_path / "audio_only.m4a"),
+        ]
+    )
+    source = tmp_path / "source.mp4"
+    run_ffmpeg(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(tmp_path / "video_only.mp4"),
+            "-i",
+            str(tmp_path / "audio_only.m4a"),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c",
+            "copy",
+            str(source),
+        ]
+    )
+    shots = []
+    for name in ("shot_01.mp4", "shot_02.mp4"):
+        shot = tmp_path / name
+        run_ffmpeg(
+            [
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=24:duration=1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                str(shot),
+            ]
+        )
+        shots.append(shot)
+    tools = MediaTools(ffmpeg="ffmpeg", ffprobe="ffprobe")
+    source_probe = tools.probe(source)
+    final = tools.assemble(
+        shots,
+        source,
+        tmp_path / "final.mp4",
+        tmp_path,
+        has_audio=True,
+        source_audio_codec="aac",
+    )
+    out_probe = tools.probe(final)
+    assert out_probe["fps"] == 24.0
+    assert out_probe["frame_count"] == 48
+    assert out_probe["has_audio"] is True
+    assert out_probe["audio_duration_ms"] >= source_probe["audio_duration_ms"] - 20.0
+    assert out_probe["video_duration_ms"] == pytest.approx(source_probe["video_duration_ms"], abs=5.0)
+
+    import subprocess
+
+    raw = subprocess.run(
+        [
+            FFPROBE_BIN,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=r_frame_rate,avg_frame_rate,nb_frames",
+            "-of",
+            "json",
+            str(final),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    stream = json.loads(raw.stdout)["streams"][0]
+    assert stream["r_frame_rate"] == "24/1"
+    assert stream["avg_frame_rate"] == "24/1"
+    assert stream["nb_frames"] == "48"

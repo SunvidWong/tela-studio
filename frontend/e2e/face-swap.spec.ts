@@ -61,7 +61,7 @@ test.describe('影片換臉 / 換人（Live；本地 ComfyUI H3 FaceRefine）', 
     await expect(page.getByText(/已上傳源視頻：twoshot\.mp4/)).toBeVisible();
 
     await page.getByLabel('模式').selectOption('swap');
-    await expect(page.getByLabel(/Denoise/)).toHaveValue('0.4');
+    await expect(page.getByLabel(/Denoise/)).toHaveValue('0.32');
     await uploadReference(page);
     await expect(page.getByText(/已上傳參考臉圖：ref\.png/)).toBeVisible();
 

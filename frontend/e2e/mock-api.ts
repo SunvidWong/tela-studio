@@ -939,7 +939,7 @@ function faceSwapStatusFixture(): Json {
       face_qa_script: { available: true, path: 'worker/qa_video.py' },
     },
     defaults: {
-      denoise: { refine: 0.18, swap: 0.4 },
+      denoise: { refine: 0.18, swap: 0.32 },
       steps: 8,
       canvas: 512,
       crop_factor: 2.5,
@@ -971,7 +971,7 @@ function faceSwapShots(job: Json, statusOf: (index: number) => string): Json[] {
   const bounds = faceSwapBounds(job);
   const refSource = job.reference_source ?? (job.mode === 'refine' ? 'self' : 'uploaded');
   const params = (job.params ?? {}) as Json;
-  const denoise = Number(params.denoise ?? (job.mode === 'swap' ? 0.4 : 0.18));
+  const denoise = Number(params.denoise ?? (job.mode === 'swap' ? 0.32 : 0.18));
   const shots: Json[] = [];
   for (let i = 0; i < bounds.length - 1; i += 1) {
     const status = statusOf(i);
@@ -1123,7 +1123,7 @@ function completeFaceSwapJobFixture(job: Json, libraryAssets: Json[]): void {
       },
       psnr_samples: [{ frame: 0, t: 0, psnr: 41.2 }],
       outside_diff_limit: 8,
-      identity_similarity: { available: false, reason: 'e2e fixture' },
+      identity_similarity: { available: false, identity_model: 'clip_vision', identity_score: null, reason: 'e2e fixture' },
     },
     face_check: { available: true, reason: null },
     warnings: [],
@@ -3392,7 +3392,7 @@ export class MockTelaApi {
           const cuts = Array.isArray(body?.cuts)
             ? (body.cuts as unknown[]).map(Number).filter((n) => Number.isFinite(n) && n > 0).sort((a, b) => a - b)
             : [];
-          const denoise = body?.denoise == null ? (mode === 'swap' ? 0.4 : 0.18) : Number(body.denoise);
+          const denoise = body?.denoise == null ? (mode === 'swap' ? 0.32 : 0.18) : Number(body.denoise);
           const job: Json = {
             id,
             kind: 'face_swap',
