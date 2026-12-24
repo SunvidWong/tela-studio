@@ -19,6 +19,7 @@ from .core.logging_config import configure_file_logging
 from .delivery import include_delivery_router
 from .face_api import include_face_router
 from .generation import GenerationRuntime, generation_router
+from .health import include_health_router
 from .image_api import include_image_router
 from .library import include_library_router
 from .library import ops as library_ops
@@ -274,6 +275,7 @@ def create_app(settings: Settings | None = None):
     # GET behaviour is preserved by the generation list handler.
     app.include_router(generation_router)
     app.include_router(router)
+    include_health_router(app)
     app.include_router(pipeline_router)
     app.include_router(reviews_router)
     app.include_router(qa_router)

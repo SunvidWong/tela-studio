@@ -208,6 +208,43 @@ export async function runSmoke(): Promise<{
     check(render.id === renders[0].id, 'mock render detail');
     const providers = await api.listProviders();
     check(providers.length >= 1, 'mock providers');
+    const projectHealth = await api.projectHealth();
+    check(projectHealth.schema === 'tela.health.project/1' && projectHealth.blocking.length === 0, 'mock project health');
+    check(projectHealth.ready.length >= 1 && projectHealth.next_steps.length >= 1, 'mock project health lists');
+    const setupDraft = await api.draftProviderSetup({ docs: 'Base URL: https://api.demo.example/v1\nModels: demo-chat' });
+    check(setupDraft.provider_id === 'demo-provider' && setupDraft.adapter.path.length > 0, 'mock setup draft');
+    const oneShotKey = 'smoke-' + 'one-shot-key';
+    const setupTest = await api.testProviderSetup({ base_url: 'https://api.demo.example/v1', api_key: oneShotKey });
+    check(setupTest.ok && setupTest.key_persisted === false && setupTest.models.length >= 1, 'mock setup test');
+    const setupSaved = await api.saveProviderSetup({
+      provider_id: setupDraft.provider_id,
+      name: setupDraft.name,
+      kind: setupDraft.kind,
+      base_url: setupDraft.base_url ?? 'https://api.demo.example/v1',
+      models: setupDraft.models,
+      default_model: setupDraft.default_model,
+      adapter: setupDraft.adapter,
+      env: setupDraft.env,
+      route: setupDraft.route,
+      source: setupDraft.source,
+    });
+    check(setupSaved.saved && setupSaved.setup.version === 1 && setupSaved.persisted_key === false, 'mock setup save');
+    check(JSON.stringify(setupSaved).includes(oneShotKey) === false, 'mock setup save must not persist key');
+    const setupStale = await api.saveProviderSetup({
+      provider_id: setupDraft.provider_id,
+      name: setupDraft.name,
+      kind: setupDraft.kind,
+      base_url: setupDraft.base_url ?? 'https://api.demo.example/v1',
+      models: setupDraft.models,
+      default_model: setupDraft.default_model,
+      adapter: setupDraft.adapter,
+      env: setupDraft.env,
+      route: setupDraft.route,
+      source: setupDraft.source,
+    }).then(() => false).catch((err) => err instanceof ApiError && err.status === 409 && err.code === 'stale_version');
+    check(setupStale === true, 'mock setup save stale_version without expected_version');
+    const setupList = await api.listProviderSetups();
+    check(setupList.count === 1 && setupList.setups[0].provider_id === setupDraft.provider_id, 'mock setup list');
     const routes = await api.listModelRoutes();
     check(routes.length >= 1, 'mock model routes');
     const usage = await api.getUsage();
@@ -1441,7 +1478,7 @@ export async function runSmoke(): Promise<{
   }
   check(!telaUi2FetchCalled, 'tela-ui2 mock checks must not call fetch');
   checks.push(
-    'tela-ui2 + tela-ui3 MockTelaApi OK (webhooks CRUD/test/deliveries/rotate/secret-once, daily report GET/generate+push, gpu lease acquire/release, blind review create/next/image/vote/aggregate/close, character similarity, artifact/render delete, system status/gpu history/c-scan history/openapi summary; 0 real HTTP)',
+    'tela-health-wizard MockTelaApi OK (project health, provider setup draft/test/save/list, webhooks CRUD/test/deliveries/rotate/secret-once, daily report GET/generate+push, gpu lease acquire/release, blind review create/next/image/vote/aggregate/close, character similarity, artifact/render delete, system status/gpu history/c-scan history/openapi summary; 0 real HTTP)',
   );
   {
     const realFetchForBlindPath = globalThis.fetch;

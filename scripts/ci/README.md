@@ -7,7 +7,8 @@ CI 的正式定義在 `.github/workflows/ci.yml`；本目錄放本機等效指�
 
 | Job | Runner | 內容 |
 | --- | --- | --- |
-| `backend` | ubuntu-latest（Python 3.12） | `cd backend`、`python -m pip install -e ".[mcp,test]"`＋`python -m pip install -e ../sdk`、`python -m ruff check . ../sdk ../scripts/adapters ../scripts/resolve`（gating lint）、`python -m compileall -q app tests ../sdk ../scripts/adapters ../scripts/resolve`、`python -m tela_studio --version`＋`tela-studio --version` smoke、`python -m pytest -q` |
+| `backend` | ubuntu-latest（Python 3.12） | `cd backend`、`python -m pip install -e ".[mcp,test]"`＋`python -m pip install -e ../sdk`、`python -m ruff check . ../sdk ../scripts/adapters ../scripts/resolve ../scripts/secret_scan.py`（gating lint）、`python -m compileall -q app tests ../sdk ../scripts/adapters ../scripts/resolve ../scripts/secret_scan.py`、`python -m tela_studio --version`＋`tela-studio --version` smoke、`python -m pytest -q` |
+| `secret-scan` | ubuntu-latest（Python 3.12） | `python scripts/secret_scan.py --scope tracked --no-local-env --root .`（掃 git 追蹤檔的硬編碼憑證／敏感檔名，見 `docs/SECRET_SCAN.md`） |
 | `frontend` | ubuntu-latest（Node 22） | `cd frontend`、`npm ci`、`npm run build`（先 `tsc --noEmit` 再 `vite build`） |
 | `detect-windows-scripts` | ubuntu-latest | 檢查 `scripts/windows` 是否已有追蹤的 `*.ps1`／`*.psm1`，輸出 `has_scripts` |
 | `windows-scripts` | windows-latest（條件執行） | 以 `[System.Management.Automation.Language.Parser]::ParseFile` 解析 `scripts/windows` 的 PowerShell 語法，並用 `scripts/ci/validate_yaml.py` 檢查 YAML；僅當 `detect-windows-scripts` 找到 PowerShell 檔才跑 |

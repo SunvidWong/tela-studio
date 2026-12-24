@@ -3831,3 +3831,172 @@ export interface FaceSwapStatusOut {
   warnings: Array<{ code: string; message: string }>;
   error: FaceSwapErrorOut | null;
 }
+
+/* ---------- 專案體檢（GET /health/project） ---------- */
+
+export interface ProjectHealthItemOut {
+  code: string;
+  area: string;
+  message: string;
+  suggestion?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface ProjectHealthNextStepOut {
+  code: string;
+  priority: string;
+  area?: string;
+  message: string;
+  reason?: string;
+}
+
+export interface ProjectHealthOut {
+  schema: string;
+  checked_at: string;
+  status: string;
+  ok: boolean;
+  ready: ProjectHealthItemOut[];
+  blocking: ProjectHealthItemOut[];
+  warnings: ProjectHealthItemOut[];
+  next_steps: ProjectHealthNextStepOut[];
+  summary: string;
+  scope: {
+    series_id?: string | null;
+    episode_id?: string | null;
+    series: string[];
+    episodes: string[];
+    shot_count: number;
+  };
+  counts: Record<string, unknown>;
+  last_failure: Record<string, unknown> | null;
+  config_diagnosis: Array<Record<string, unknown>>;
+  services: Record<string, unknown>;
+}
+
+/* ---------- 模型接入助手（/providers/setup*） ---------- */
+
+export interface ProviderSetupAdapterOut {
+  type: string;
+  path: string;
+  poll_url: string | null;
+  result_json_path: string | null;
+  models_path?: string | null;
+  auth_header?: string;
+  auth_prefix?: string;
+  field_placeholders?: Record<string, string>;
+  models_fetch?: Record<string, unknown>;
+  workflow_template?: string | null;
+  [key: string]: unknown;
+}
+
+export interface ProviderSetupDraftOut {
+  schema: string;
+  source: string;
+  kind: string;
+  provider_id: string;
+  name: string;
+  base_url: string | null;
+  models: string[];
+  default_model: string | null;
+  local: boolean;
+  adapter: ProviderSetupAdapterOut;
+  env: Record<string, unknown>;
+  route: Record<string, unknown> | null;
+  notes: string | null;
+  warnings: string[];
+  missing: string[];
+  user_actions: string[];
+  llm: {
+    used: boolean;
+    reason: string | null;
+    provider: string | null;
+    model: string | null;
+    error?: string | null;
+    latency_ms?: number;
+  };
+}
+
+export interface ProviderSetupDraftBody {
+  docs: string;
+  kind?: string;
+  provider_id?: string;
+  name?: string;
+  task?: string;
+  prefer_llm?: boolean;
+  provider?: string;
+  model?: string;
+}
+
+export interface ProviderSetupTestBody {
+  base_url: string;
+  models_path?: string;
+  auth_header?: string;
+  auth_prefix?: string;
+  api_key?: string;
+  timeout?: number;
+}
+
+export interface ProviderSetupTestOut {
+  schema: string;
+  ok: boolean;
+  status_code: number | null;
+  latency_ms: number | null;
+  url: string;
+  models: string[];
+  model_count: number;
+  warning: string | null;
+  error: { code: string; message: string } | null;
+  key_persisted: boolean;
+  tested_at: string;
+}
+
+export interface ProviderSetupSaveBody {
+  provider_id: string;
+  name: string;
+  kind: string;
+  base_url: string;
+  models: string[];
+  default_model?: string | null;
+  adapter: Record<string, unknown>;
+  env?: Record<string, unknown>;
+  route?: Record<string, unknown> | null;
+  notes?: string | null;
+  source?: string | null;
+  expected_version?: number | null;
+}
+
+export interface ProviderSetupRecordOut {
+  provider_id: string;
+  name: string;
+  kind: string;
+  base_url: string;
+  models: string[];
+  default_model: string | null;
+  adapter: Record<string, unknown>;
+  env: Record<string, unknown>;
+  route: Record<string, unknown> | null;
+  notes: string | null;
+  source: string | null;
+  created_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  version: number;
+}
+
+export interface ProviderSetupSaveOut {
+  saved: boolean;
+  setup: ProviderSetupRecordOut;
+  persisted_key: boolean;
+  env_snippet: {
+    api_key_env: string | null;
+    export_lines: string[];
+    env_vars: Record<string, string>;
+    note: string;
+  };
+  next_steps: string[];
+}
+
+export interface ProviderSetupListOut {
+  setups: ProviderSetupRecordOut[];
+  count: number;
+}

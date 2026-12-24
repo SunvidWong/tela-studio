@@ -11,6 +11,12 @@ from app.core.auth import Principal, require
 from app.core.errors import Error
 from app.engine.tela_messages import CATEGORIES, catalog, error_detail
 from app.engine.tela_serve import TelaServeError, TelaServeProfile
+from app.providers import setup as provider_setup
+from app.providers.setup_schemas import (
+    SetupConnectionTestRequest,
+    SetupDraftRequest,
+    SetupSaveRequest,
+)
 
 from .prompt_gate import enforce_render_prompt_gate
 from .schemas import (
@@ -264,6 +270,52 @@ def list_providers(request: Request, user: Reader):
         "providers": runtime.providers.list_providers(),
         "registration": runtime.providers.registration_status(),
     }
+
+
+@router.get("/providers/setup")
+def list_provider_setups(request: Request, user: Reader):
+    """Saved non-secret provider setup drafts (never includes API keys)."""
+
+    setups = provider_setup.list_setups(request.app.state.db)
+    return {"setups": setups, "count": len(setups)}
+
+
+@router.post("/providers/setup:draft")
+def provider_setup_draft(body: SetupDraftRequest, request: Request, user: ModelsOrAdmin):
+    """Parse pasted API docs into a provider/adapter draft (does not save)."""
+
+    runtime = _rt(request)
+    runtime.init()
+    return provider_setup.build_draft(
+        runtime.providers,
+        docs=body.docs,
+        kind=body.kind,
+        provider_id=body.provider_id,
+        name=body.name,
+        task=body.task,
+        prefer_llm=body.prefer_llm,
+        provider=body.provider,
+        model=body.model,
+    )
+
+
+@router.post("/providers/setup:test")
+def provider_setup_test(body: SetupConnectionTestRequest, request: Request, user: ModelsOrAdmin):
+    """One-shot connectivity/models probe for a draft; the key is never saved."""
+
+    transport = getattr(request.app.state, "provider_setup_transport", None)
+    return provider_setup.test_connection(body, transport=transport)
+
+
+@router.post("/providers/setup:save")
+def provider_setup_save(body: SetupSaveRequest, request: Request, user: ModelsOrAdmin):
+    """Persist a non-secret provider setup draft (API keys are never accepted)."""
+
+    return provider_setup.save_setup(
+        request.app.state.db,
+        body,
+        actor=user.agent,
+    )
 
 
 @router.get("/providers/{provider_id}/models")

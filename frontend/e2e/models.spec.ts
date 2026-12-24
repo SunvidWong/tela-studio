@@ -219,4 +219,56 @@ test.describe('模型與路由（Live）', () => {
     await expect(actionError).toContainText('stale_version');
     await expect(actionError).toContainText('目前版本：2');
   });
+
+  test('parses API docs into a setup draft, tests with a one-shot key and saves without the key', async ({ page, api }) => {
+    await gotoRoute(page, 'models');
+    await page.getByRole('tab', { name: /接入助手/ }).click();
+
+    await expect(page.locator('h2.panel-title', { hasText: '模型接入助手' })).toBeVisible();
+    expect(api.requests.some((r) => r.method === 'GET' && r.path === '/providers/setup')).toBe(true);
+
+    const docs = [
+      'Base URL: https://api.demo.example/v1/chat/completions',
+      'Models: demo-chat, demo-vl',
+      'POST /chat/completions',
+    ].join('\n');
+    await page.getByLabel('API 文件文字').fill(docs);
+    await page.getByRole('button', { name: /產生草稿/ }).click();
+
+    await expect(page.locator('.panel-title', { hasText: '草稿檢查：demo-provider' })).toBeVisible();
+    await expect(page.locator('.content')).toContainText('靜態模板');
+    await expect(page.locator('.content')).toContainText('demo-chat');
+    expect(
+      api.requests.some(
+        (r) => r.method === 'POST' && r.path === '/providers/setup:draft' && r.body?.docs === docs,
+      ),
+    ).toBe(true);
+
+    const oneShotKey = ['sk', 'one-shot', 'key', '1234567890'].join('-');
+    await page.getByLabel('接入測試 API key').fill(oneShotKey);
+    await page.getByRole('button', { name: /測試連線/ }).click();
+    await expect(page.getByText('測試連線 OK：2 個模型（key 只用於本次測試，不會保存）')).toBeVisible();
+    await expect(page.locator('.content')).toContainText('連線成功：HTTP 200');
+    await expect(page.locator('body')).not.toContainText(oneShotKey);
+    const testReq = api.requests.find(
+      (r) => r.method === 'POST' && r.path === '/providers/setup:test',
+    );
+    expect(testReq).toBeTruthy();
+    expect(testReq!.body).toMatchObject({ base_url: 'https://api.demo.example/v1', api_key: oneShotKey });
+
+    await page.getByRole('button', { name: /保存接入配置（不含 key）/ }).click();
+    await expect(page.getByText('已保存接入配置 demo-provider v1（不含 API key）')).toBeVisible();
+    const saveReq = api.requests.find(
+      (r) => r.method === 'POST' && r.path === '/providers/setup:save',
+    );
+    expect(saveReq).toBeTruthy();
+    expect(saveReq!.body.provider_id).toBe('demo-provider');
+    expect(saveReq!.body.base_url).toBe('https://api.demo.example/v1');
+    expect(saveReq!.body.expected_version).toBeUndefined();
+    expect(saveReq!.body.api_key).toBeUndefined();
+    expect(JSON.stringify(saveReq!.body)).not.toContain(oneShotKey);
+    await expect(page.locator('.content')).toContainText('TELA_DEMO_PROVIDER_API_KEY');
+    await expect(page.locator('tr', { hasText: 'demo-provider' })).toContainText('v1');
+    await expect(page.locator('body')).not.toContainText(oneShotKey);
+  });
 });

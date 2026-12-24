@@ -1784,6 +1784,8 @@ export class MockTelaApi {
     },
   ];
 
+  providerSetups: Json[] = [];
+
   routes: Json[] = [
     {
       task: 'prompt.write',
@@ -2545,6 +2547,40 @@ export class MockTelaApi {
 
     switch (seg[0]) {
       case 'health':
+        if (seg[1] === 'project' && method === 'GET') {
+          const seriesId = query.series_id ?? 'ollie';
+          const episodeId = query.episode_id ?? 'EP07';
+          return json({
+            schema: 'tela.health.project/1',
+            checked_at: T,
+            status: 'warning',
+            ok: true,
+            ready: [
+              { code: 'engine_available', area: 'service', message: '可用生成引擎：mock' },
+              { code: 'model_provider_available', area: 'service', message: '可用模型 provider：fake' },
+              { code: 'characters_have_images', area: 'asset', message: '2 個角色卡都有參考圖' },
+            ],
+            blocking: [],
+            warnings: [
+              { code: 'mock_engine_only', area: 'service', message: '目前只有 mock 引擎可用（適合本機測試，不會產生真實影片）', suggestion: '真實生成需要啟動 tela serve 或設定其他引擎' },
+              { code: 'no_model_routes', area: 'service', message: '尚未設定 model-routes（per-task 模型路由表為空）', suggestion: '用 POST /model-routes/{task} 建立路由' },
+              { code: 'comfyui_unreachable', area: 'service', message: 'ComfyUI 不可達（http://127.0.0.1:8188）', suggestion: '啟動本機 ComfyUI 並確認 TELA_COMFYUI_BASE_URL' },
+            ],
+            next_steps: [
+              { code: 'mock_engine_only', priority: 'warning', area: 'service', message: '真實生成需要啟動 tela serve 或設定其他引擎', reason: '目前只有 mock 引擎可用（適合本機測試，不會產生真實影片）' },
+              { code: 'no_model_routes', priority: 'warning', area: 'service', message: '用 POST /model-routes/{task} 建立路由', reason: '尚未設定 model-routes（per-task 模型路由表為空）' },
+            ],
+            summary: '沒有卡住項，有 3 項待處理',
+            scope: { series_id: seriesId, episode_id: episodeId, series: [seriesId], episodes: [episodeId], shot_count: 2 },
+            counts: { series: 1, episodes: 1, shots: 2, characters: 2, scenes: 1 },
+            last_failure: null,
+            config_diagnosis: [],
+            services: {
+              tela_serve: { state: 'stopped', ready: false, last_error: null },
+              comfyui: { ok: false, status: 'unreachable', base_url: 'http://127.0.0.1:8188' },
+            },
+          });
+        }
         return json({ status: 'ok' });
       case 'system': {
         if (seg[1] === 'host') return json({ system: 'Linux', machine: 'x86_64', python: '3.12.8' });
@@ -5363,6 +5399,112 @@ export class MockTelaApi {
         return null;
       }
       case 'providers': {
+        if (seg[1] === 'setup' && seg.length === 2 && method === 'GET') {
+          return json({ setups: this.providerSetups, count: this.providerSetups.length });
+        }
+        if (seg[1] === 'setup:draft' && method === 'POST') {
+          if (!String(body?.docs ?? '').trim()) return apiError(422, 'invalid_input', 'docs 必填');
+          const docs = String(body?.docs ?? '');
+          const urlMatch = docs.match(/https?:\/\/[^\s"'<>`]+/i);
+          const baseUrl = urlMatch ? urlMatch[0].replace(/\/(?:chat\/completions|images\/generations|models)\/?$/i, '') : null;
+          const kind = body?.kind ?? (/comfyui|class_type/i.test(docs) ? 'comfyui' : /images\/generations|生圖|生图/i.test(docs) ? 'image' : 'llm');
+          return json({
+            schema: 'tela.providers.setup/1',
+            source: 'template',
+            kind,
+            provider_id: 'demo-provider',
+            name: 'Demo Provider',
+            base_url: baseUrl,
+            models: kind === 'llm' ? ['demo-chat'] : kind === 'image' ? ['demo-image'] : [],
+            default_model: kind === 'llm' ? 'demo-chat' : kind === 'image' ? 'demo-image' : null,
+            local: false,
+            adapter: {
+              type: kind === 'image' ? 'openai-images' : kind === 'comfyui' ? 'comfyui-prompt' : 'openai-compatible',
+              path: kind === 'image' ? '/images/generations' : kind === 'comfyui' ? '/prompt' : '/chat/completions',
+              poll_url: kind === 'comfyui' ? '/history/{id}' : null,
+              result_json_path: kind === 'image' ? 'data.0.url' : kind === 'comfyui' ? 'outputs.*.images[0].filename' : 'choices.0.message.content',
+              models_path: '/models',
+              auth_header: 'Authorization',
+              auth_prefix: 'Bearer',
+              field_placeholders: { prompt: 'prompt', model: 'model' },
+            },
+            env: {
+              api_key_env: 'TELA_DEMO_PROVIDER_API_KEY',
+              export_lines: ["export TELA_DEMO_PROVIDER_API_KEY='<YOUR_API_KEY>'"],
+              env_vars: { TELA_DEMO_PROVIDER_API_KEY: '<YOUR_API_KEY>' },
+            },
+            route: { task: body?.task ?? 'script.generate', target: { provider: 'demo-provider', model: 'demo-chat' }, local_only: false },
+            notes: null,
+            warnings: baseUrl ? [] : ['文件裡找不到可用的 API base URL，請手動填寫'],
+            missing: baseUrl ? [] : ['base_url'],
+            user_actions: ['fill_api_key', 'test_connection', 'save_setup'],
+            llm: { used: false, reason: 'no_llm_provider', provider: null, model: null, error: null },
+          });
+        }
+        if (seg[1] === 'setup:test' && method === 'POST') {
+          const base = String(body?.base_url ?? '');
+          if (!/^https?:\/\//i.test(base)) return apiError(422, 'invalid_input', 'base_url 必須是 http(s) URL');
+          const cleanBase = base.replace(/\/+$/, '');
+          return json({
+            schema: 'tela.providers.setup.test/1',
+            ok: true,
+            status_code: 200,
+            latency_ms: 12.3,
+            url: `${cleanBase}${body?.models_path ?? '/models'}`,
+            models: ['demo-chat', 'demo-vl'],
+            model_count: 2,
+            warning: null,
+            error: null,
+            key_persisted: false,
+            tested_at: T,
+          });
+        }
+        if (seg[1] === 'setup:save' && method === 'POST') {
+          const existing = this.providerSetups.find((item) => item.provider_id === body?.provider_id);
+          if (existing) {
+            if (body?.expected_version === undefined || body?.expected_version === null || body.expected_version !== existing.version) {
+              return apiError(409, 'stale_version', '接入草稿版本已更新', { current_version: existing.version });
+            }
+          } else if (body?.expected_version !== undefined && body?.expected_version !== null && body.expected_version !== 0) {
+            return apiError(409, 'stale_version', '接入草稿版本已更新', { current_version: 0 });
+          }
+          const record = {
+            provider_id: body?.provider_id,
+            name: body?.name,
+            kind: body?.kind ?? 'custom',
+            base_url: String(body?.base_url ?? '').replace(/\/+$/, ''),
+            models: body?.models ?? [],
+            default_model: body?.default_model ?? null,
+            adapter: body?.adapter ?? {},
+            env: body?.env ?? {},
+            route: body?.route ?? null,
+            notes: body?.notes ?? null,
+            source: body?.source ?? null,
+            created_by: existing?.created_by ?? 'web-ui',
+            created_at: existing?.created_at ?? T,
+            updated_at: T2,
+            version: existing ? Number(existing.version) + 1 : 1,
+          };
+          if (existing) Object.assign(existing, record);
+          else this.providerSetups.push(record);
+          const apiKeyEnv = (body?.env?.api_key_env as string | undefined) ?? null;
+          return json({
+            saved: true,
+            setup: record,
+            persisted_key: false,
+            env_snippet: {
+              api_key_env: apiKeyEnv,
+              export_lines: body?.env?.export_lines ?? (apiKeyEnv ? [`export ${apiKeyEnv}='<YOUR_API_KEY>'`] : []),
+              env_vars: body?.env?.env_vars ?? {},
+              note: '尚未保存任何 API key；請在主機環境變數或 secrets 目錄設定 key，再重啟後端讓 provider 註冊',
+            },
+            next_steps: [
+              `在主機環境變數或 secrets 目錄設定 ${apiKeyEnv ?? 'API key'}`,
+              '重啟後端讓 provider auto-register（GET /api/v1/providers 確認）',
+              '需要 per-task 路由時用 POST /api/v1/model-routes/{task} 指向這個 provider/model',
+            ],
+          });
+        }
         if (seg.length === 1 && method === 'GET') {
           return json({
             providers: [

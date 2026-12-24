@@ -28,6 +28,16 @@ test.describe('總覽（Live）', () => {
     await expect(page.locator('.content')).toContainText('prompt.write');
     await expect(page.locator('.content')).toContainText('api_key.created');
 
+    // 專案體檢 compact panel (GET /health/project)
+    const healthPanel = page.locator('section.panel', {
+      has: page.locator('h2.panel-title', { hasText: '項目體檢（GET /health/project）' }),
+    });
+    await expect(healthPanel).toBeVisible();
+    await expect(healthPanel).toContainText('blocking 0');
+    await expect(healthPanel).toContainText('warnings 3');
+    await expect(healthPanel).toContainText('mock_engine_only');
+    expect(api.requests.some((r) => r.method === 'GET' && r.path === '/health/project')).toBe(true);
+
     // W4 Operations (read-only) tiles: disk / c-scan unknown / backups none / gpu leases
     await expect(statTile(page, '磁碟空間')).toContainText('free');
     await expect(statTile(page, 'C: 掃描 baseline').locator('.stat-value')).toHaveText('unknown');
