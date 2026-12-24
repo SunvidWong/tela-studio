@@ -4479,7 +4479,7 @@ function mockFaceSwapStatus(): FaceSwapStatusOut {
       face_qa_script: { available: true, path: 'worker/qa_video.py' },
     },
     defaults: {
-      denoise: { refine: 0.18, swap: 0.4 },
+      denoise: { refine: 0.18, swap: 0.32 },
       steps: 8,
       canvas: 512,
       crop_factor: 2.5,
@@ -4548,7 +4548,7 @@ function completeMockFaceSwapJob(job: FaceSwapJobOut, libraryAssets: LibraryAsse
   const cuts = job.cuts.length ? [...job.cuts].sort((a, b) => a - b) : [];
   const bounds = [0, ...cuts, 105];
   const refSource = job.reference_source ?? (job.mode === 'refine' ? 'self' : 'uploaded');
-  const denoise = Number(job.params.denoise ?? (job.mode === 'swap' ? 0.4 : 0.18));
+  const denoise = Number(job.params.denoise ?? (job.mode === 'swap' ? 0.32 : 0.18));
   const shots: FaceSwapShotOut[] = [];
   for (let i = 0; i < bounds.length - 1; i += 1) {
     shots.push({
@@ -4651,7 +4651,7 @@ function completeMockFaceSwapJob(job: FaceSwapJobOut, libraryAssets: LibraryAsse
       output: { width: 1376, height: 768, fps: 24, frame_count: 105, has_audio: true },
       face: { abs_diff_inside_facebox: 12.5, abs_diff_outside_facebox: 1.2, faces_in_output: [{ frame: 0, faces: 1 }] },
       psnr_samples: [{ frame: 0, t: 0, psnr: 41.2 }],
-      identity_similarity: { available: false, reason: 'mock' },
+      identity_similarity: { available: false, identity_model: 'clip_vision', identity_score: null, reason: 'mock' },
     },
     face_check: { available: true, reason: null },
     warnings: [],
@@ -6613,7 +6613,7 @@ class MockTelaApi implements TelaApiClient {
     this.faceSwapJobCounter += 1;
     const source = this.libraryAssets.find((item) => item.id === body.source_video);
     const mode = body.mode;
-    const denoise = body.denoise ?? (mode === 'swap' ? 0.4 : 0.18);
+    const denoise = body.denoise ?? (mode === 'swap' ? 0.32 : 0.18);
     const cuts = Array.isArray(body.cuts) ? body.cuts.filter((item) => Number.isFinite(item) && item > 0).sort((a, b) => a - b) : [];
     const job: FaceSwapJobOut = {
       id: `fswap_mock_${this.faceSwapJobCounter}`,

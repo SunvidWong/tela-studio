@@ -29,7 +29,7 @@ import { NoticeBar, useNotice } from '../../lib/useNotice';
 
 const MAX_POLLS = 2400;
 const POLL_INTERVAL_MS = 1200;
-const DEFAULT_DENOISE = { refine: '0.18', swap: '0.4' };
+const DEFAULT_DENOISE = { refine: '0.18', swap: '0.32' };
 const UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
 
 function isTerminalStatus(status: string): boolean {
@@ -255,6 +255,7 @@ function QaPanel({ job }: { job: FaceSwapJobOut }) {
   const qa = job.qa;
   if (!qa) return null;
   const face = (qa.metrics?.face ?? null) as Record<string, unknown> | null;
+  const identity = (qa.metrics?.identity_similarity ?? null) as Record<string, unknown> | null;
   return (
     <div className="result-box face-swap-qa" data-testid="face-swap-qa">
       <div className="inline-tags">
@@ -281,6 +282,9 @@ function QaPanel({ job }: { job: FaceSwapJobOut }) {
             <Kv k="臉框內差異" v={face.abs_diff_inside_facebox != null ? String(face.abs_diff_inside_facebox) : '—'} mono />
             <Kv k="臉框外差異" v={face.abs_diff_outside_facebox != null ? String(face.abs_diff_outside_facebox) : '—'} mono />
           </>
+        )}
+        {identity && qa.identity_score != null && (
+          <Kv k="身份相似度（clip_vision）" v={String(qa.identity_score)} mono />
         )}
       </div>
       {qa.warnings.length > 0 && (
@@ -459,7 +463,7 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
       reference_image: referenceAssetId || null,
       auto_shot_split: autoShotSplit,
       cuts: !autoShotSplit && parsedCuts.cuts.length > 0 ? parsedCuts.cuts : null,
-      denoise: num(denoise, mode === 'swap' ? 0.4 : 0.18),
+      denoise: num(denoise, mode === 'swap' ? 0.32 : 0.18),
       steps: Math.max(1, Math.min(50, Math.trunc(num(steps, 8)))),
       seed: Math.max(0, Math.min(4_294_967_295, Math.trunc(num(seed, 42)))),
       canvas: num(canvas, 512),
@@ -825,7 +829,7 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
                 onChange={(event) => changeMode(event.target.value as 'refine' | 'swap' | 'replace')}
               >
                 <option value="refine">修臉（refine：保留本人身份，denoise 0.15–0.20）</option>
-                <option value="swap">換臉（swap：換成參考臉身份，denoise 0.30–0.45）</option>
+                <option value="swap">換臉（swap：換成參考臉身份，denoise 0.30–0.36）</option>
                 <option value="replace" disabled>
                   換人（replace：即將上線，預留 501）
                 </option>
@@ -921,7 +925,7 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
 
           <div className="live-form-grid live-form-4">
             <label className="live-form-field" htmlFor="face-swap-denoise">
-              <span>Denoise（基線 {mode === 'swap' ? '0.30–0.45' : '0.15–0.20'}）</span>
+              <span>Denoise（基線 {mode === 'swap' ? '0.30–0.36' : '0.15–0.20'}）</span>
               <input
                 id="face-swap-denoise"
                 className="input"

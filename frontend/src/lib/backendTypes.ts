@@ -3699,6 +3699,7 @@ export interface FaceSwapCompareOut {
 export interface FaceSwapQaOut {
   status: string;
   verdict: string;
+  identity_score?: number | null;
   checks: Record<string, unknown>;
   metrics: Record<string, unknown>;
   face_check?: { available: boolean; reason?: string | null };

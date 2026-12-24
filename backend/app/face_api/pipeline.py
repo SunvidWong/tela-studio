@@ -10,8 +10,8 @@ Stages (one job at a time per process, shots strictly serial on ComfyUI):
    H3 FaceRefine API workflow for that shot, submit to ComfyUI, poll history
    (cancellable), download the rendered shot video, parse the tracker report
    (face count / found frames / lost frames) and record the shot durations.
-3. **compose** — concat shot videos through an mkv intermediate and mux the
-   original audio track back (copy when mp4-compatible).
+3. **compose** — concat shot videos through an mp4 intermediate and mux the
+   original audio track back (copy when mp4-compatible, full length).
 4. **qa** — ffprobe geometry/audio checks, optional cv2+YOLO QA helper
    (faces in output, diff inside/outside face box), global PSNR fallback,
    before/after comparison stills stored as library assets.
@@ -860,6 +860,9 @@ def _render_shots(ctx: JobContext) -> None:
                 report_text = extract_report_text(entry)
                 parsed = parse_face_report(report_text)
                 elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
+                lost_frames = parsed.get("lost_frames")
+                if lost_frames is None and parsed.get("found_frames") is not None:
+                    lost_frames = max(0, int(shot.get("frame_count", 0)) - int(parsed["found_frames"]))
                 shot.update(
                     {
                         "status": "completed",
@@ -871,7 +874,7 @@ def _render_shots(ctx: JobContext) -> None:
                         "report_parsed": parsed or None,
                         "face_count": parsed.get("faces_max"),
                         "faces_found_frames": parsed.get("found_frames"),
-                        "lost_frames": parsed.get("lost_frames"),
+                        "lost_frames": lost_frames,
                         "redrawn": parsed.get("has_faces") if parsed else None,
                         "error": None,
                         "_output_file": str(shot_out),
@@ -1196,12 +1199,45 @@ def _store_compare_frame(
     return stored
 
 
+def _score_identity(
+    ctx: JobContext, frames: list[int]
+) -> tuple[dict[str, Any] | None, str, str | None]:
+    """Best-effort CLIP-vision identity score (never blocks delivery)."""
+
+    model = str(ctx.params.get("identity_model") or "clip_vision")
+    mode = str(ctx.params.get("mode") or ctx.row.get("mode") or "refine")
+    if mode != "swap" or ctx.reference_path is None:
+        return None, model, "identity scoring skipped: refine/self reference has no external reference face image"
+    scorer = getattr(ctx.media, "score_identity", None)
+    if not callable(scorer):
+        return None, model, "identity scoring skipped: media adapter does not implement score_identity"
+    try:
+        payload, reason = scorer(
+            ctx.reference_path,
+            ctx.final_path,
+            picks=frames,
+            identity_model=model,
+        )
+    except MediaCommandError as exc:
+        return None, model, f"identity scoring skipped: {exc}"
+    except Exception as exc:  # pragma: no cover - defensive (identity score is non-blocking)
+        logger.warning("identity scoring failed for job %s: %s", ctx.job_id, exc)
+        return None, model, f"identity scoring skipped: {type(exc).__name__}: {exc}"
+    if not isinstance(payload, Mapping):
+        return None, model, reason or "identity scoring skipped"
+    return dict(payload), model, None
+
+
 def _build_qa(
     ctx: JobContext,
     out_probe: dict[str, Any],
     face_qa: dict[str, Any] | None,
     face_qa_reason: str | None,
     psnr_samples: list[dict[str, Any]],
+    *,
+    identity_payload: dict[str, Any] | None = None,
+    identity_model: str = "clip_vision",
+    identity_reason: str | None = None,
 ) -> dict[str, Any]:
     src = ctx.probe
     out = out_probe
@@ -1217,12 +1253,22 @@ def _build_qa(
         "TELA_FACE_SWAP_QA_OUTSIDE_MAX", OUTSIDE_DIFF_MAX_DEFAULT, minimum=0.0
     )
     frame_delta = int(out.get("frame_count") or 0) - int(src.get("frame_count") or 0)
+    audio_duration_delta_ms = None
+    if (
+        src.get("has_audio")
+        and out.get("has_audio")
+        and isinstance(src.get("audio_duration_ms"), (int, float))
+        and isinstance(out.get("audio_duration_ms"), (int, float))
+    ):
+        audio_duration_delta_ms = round(float(out["audio_duration_ms"]) - float(src["audio_duration_ms"]), 1)
     checks: dict[str, Any] = {
         "resolution_match": (out.get("width"), out.get("height")) == (src.get("width"), src.get("height")),
         "fps_match": abs(float(out.get("fps") or 0.0) - float(src.get("fps") or 0.0)) <= 0.05,
         "frame_count_match": frame_delta == 0,
         "frame_count_delta": frame_delta,
         "audio_preserved": bool(out.get("has_audio")) if src.get("has_audio") else not bool(out.get("has_audio")),
+        "audio_duration_ok": None if audio_duration_delta_ms is None else audio_duration_delta_ms >= -20.0,
+        "audio_duration_delta_ms": audio_duration_delta_ms,
         "inside_changed": None,
         "outside_diff_ok": None,
         "faces_detected_in_output": None,
@@ -1246,6 +1292,10 @@ def _build_qa(
         warnings.append(f"输出帧数与源片不一致（差 {frame_delta} 帧）")
     if not checks["audio_preserved"]:
         warnings.append("输出音轨与源片不一致")
+    if checks["audio_duration_ok"] is False:
+        warnings.append(
+            f"输出音轨比源片短 {-audio_duration_delta_ms:.1f} ms（音频尾部可能被截断）"
+        )
     if checks["outside_diff_ok"] is False:
         warnings.append(
             f"脸框外像素变化 {outside_diff} 超过阈值 {outside_limit}（可能被重新编码或遮罩外溢）"
@@ -1261,11 +1311,31 @@ def _build_qa(
         and checks["fps_match"]
         and checks["frame_count_match"]
         and checks["audio_preserved"]
+        and checks["audio_duration_ok"] is not False
     )
     verdict = "pass" if geometry_ok and checks["outside_diff_ok"] is not False and checks["inside_changed"] is not False else "warn"
+    identity_score = None
+    if isinstance(identity_payload, Mapping):
+        raw_score = identity_payload.get("identity_score", identity_payload.get("score"))
+        if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+            identity_score = round(float(raw_score), 4)
+        identity_similarity: dict[str, Any] = {
+            **dict(identity_payload),
+            "available": True,
+            "identity_model": identity_payload.get("identity_model") or identity_model,
+            "identity_score": identity_score,
+        }
+    else:
+        identity_similarity = {
+            "available": False,
+            "identity_model": identity_model,
+            "identity_score": None,
+            "reason": identity_reason or "identity scoring skipped",
+        }
     return {
         "status": "ok" if face_qa is not None else "partial",
         "verdict": verdict,
+        "identity_score": identity_score,
         "checks": checks,
         "metrics": {
             "source": {
@@ -1273,6 +1343,8 @@ def _build_qa(
                 "height": src.get("height"),
                 "fps": src.get("fps"),
                 "frame_count": src.get("frame_count"),
+                "duration_ms": src.get("duration_ms"),
+                "audio_duration_ms": src.get("audio_duration_ms"),
                 "has_audio": src.get("has_audio"),
             },
             "output": {
@@ -1280,15 +1352,14 @@ def _build_qa(
                 "height": out.get("height"),
                 "fps": out.get("fps"),
                 "frame_count": out.get("frame_count"),
+                "duration_ms": out.get("duration_ms"),
+                "audio_duration_ms": out.get("audio_duration_ms"),
                 "has_audio": out.get("has_audio"),
             },
             "face": face_qa,
             "psnr_samples": psnr_samples,
             "outside_diff_limit": outside_limit,
-            "identity_similarity": {
-                "available": False,
-                "reason": "clip_vision identity scoring is not implemented; review compare frames or run VLM review",
-            },
+            "identity_similarity": identity_similarity,
         },
         "face_check": {
             "available": face_qa is not None,
@@ -1325,6 +1396,7 @@ def _qa(ctx: JobContext) -> None:
         )
     except MediaCommandError as exc:
         face_qa_reason = str(exc)
+    identity_payload, identity_model, identity_reason = _score_identity(ctx, frames)
 
     compare_dir = ctx.workdir / "compare"
     compare_dir.mkdir(parents=True, exist_ok=True)
@@ -1361,7 +1433,16 @@ def _qa(ctx: JobContext) -> None:
                 "pair_filename": pair_asset["filename"],
             }
         )
-    ctx.qa = _build_qa(ctx, out_probe, face_qa, face_qa_reason, psnr_samples)
+    ctx.qa = _build_qa(
+        ctx,
+        out_probe,
+        face_qa,
+        face_qa_reason,
+        psnr_samples,
+        identity_payload=identity_payload,
+        identity_model=identity_model,
+        identity_reason=identity_reason,
+    )
     _update_job(
         ctx.app_state,
         ctx.job_id,

@@ -17,6 +17,7 @@ from .runner import CommandResult, CommandRunner, MediaCommandError, SubprocessR
 
 _PSNR_AVERAGE = re.compile(r"average:([0-9.]+|inf)")
 _QA_SCRIPT = Path(__file__).resolve().parent / "worker" / "qa_video.py"
+_IDENTITY_SCRIPT = Path(__file__).resolve().parent / "worker" / "identity_score.py"
 
 
 def _fraction_to_float(raw: Any) -> float:
@@ -45,11 +46,25 @@ def parse_probe(payload: Any) -> dict[str, Any]:
     video = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"), {})
     audio = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"), {})
     fps = _fraction_to_float(video.get("avg_frame_rate")) or _fraction_to_float(video.get("r_frame_rate"))
+
+    def _duration_ms(*raw_values: Any) -> float | None:
+        for raw in raw_values:
+            if raw is None or raw == "":
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return round(value * 1000, 1)
+        return None
+
     duration_raw = fmt.get("duration") or video.get("duration") or 0
     try:
         duration = float(duration_raw)
     except (TypeError, ValueError):
         duration = 0.0
+    audio_duration_ms = _duration_ms(audio.get("duration"), fmt.get("duration")) if audio else None
     frame_count = 0
     try:
         raw_frames = int(str(video.get("nb_frames") or "0").strip())
@@ -64,6 +79,8 @@ def parse_probe(payload: Any) -> dict[str, Any]:
         "fps": round(fps, 6),
         "frame_count": frame_count,
         "duration_ms": round(duration * 1000, 1),
+        "video_duration_ms": _duration_ms(video.get("duration"), fmt.get("duration")),
+        "audio_duration_ms": audio_duration_ms,
         "has_audio": bool(audio),
         "video_codec": video.get("codec_name"),
         "audio_codec": audio.get("codec_name"),
@@ -119,6 +136,7 @@ def local_prerequisites() -> dict[str, Any]:
             "env": "TELA_FACE_SWAP_PYTHON",
         },
         "face_qa_script": {"available": _QA_SCRIPT.is_file(), "path": str(_QA_SCRIPT)},
+        "identity_score_script": {"available": _IDENTITY_SCRIPT.is_file(), "path": str(_IDENTITY_SCRIPT)},
     }
 
 
@@ -215,7 +233,18 @@ class MediaTools:
         has_audio: bool,
         source_audio_codec: str | None = None,
     ) -> Path:
-        """Concatenate per-shot videos (mkv intermediate) and mux original audio."""
+        """Concatenate per-shot videos (mp4 intermediate) and mux original audio.
+
+        The intermediate used to be Matroska (``assembled.mkv``), whose 1 ms
+        timestamp resolution quantised 24 fps frames to 0/42/83/125 ms; the
+        final mp4 then reported ``avg_frame_rate=17500/729`` (~24.0055) instead
+        of 24/1.  Shot outputs are already H.264/MP4, so concatenating into an
+        mp4 intermediate keeps the exact 1/12288 time base.  The final mux also
+        no longer passes ``-shortest``: the source audio track is often slightly
+        longer than the video (e.g. 4.450 s vs 4.375 s) and ``-shortest`` used
+        to drop its last ~0.1 s.  Copying the full source audio keeps the
+        original length while the video stream stays bit-for-bit unchanged.
+        """
 
         if not shot_paths:
             raise MediaCommandError("no shot videos to assemble")
@@ -228,7 +257,7 @@ class MediaTools:
                 posix = Path(item).resolve().as_posix().replace("'", "'\\''")
                 lines.append(f"file '{posix}'")
             list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            video_input = workdir / "assembled.mkv"
+            video_input = workdir / "assembled.mp4"
             self._run(
                 [
                     self.ffmpeg,
@@ -272,7 +301,6 @@ class MediaTools:
             ]
             if not copy_audio:
                 argv += ["-b:a", "192k"]
-            argv += ["-shortest"]
         else:
             argv += ["-map", "0:v:0", "-c:v", "copy", "-an"]
         argv += ["-movflags", "+faststart", str(out)]
@@ -391,6 +419,95 @@ class MediaTools:
         except ValueError as exc:
             return None, f"face QA helper returned invalid JSON: {exc}"
         return (payload if isinstance(payload, dict) else None), None
+
+    def score_identity(
+        self,
+        reference_path: str | Path,
+        output_path: str | Path,
+        *,
+        picks: list[int],
+        identity_model: str = "clip_vision",
+        timeout: float | None = None,
+        python_exe: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Score output-vs-reference face identity with CLIP vision (optional).
+
+        Returns ``(payload, None)`` when the helper produced a score, or
+        ``(None, reason)`` when scoring is skipped/unavailable (missing Python
+        env, ComfyUI clip_vision loader, model weights, detector or no face in
+        the sampled frames).  Never raises for expected environment gaps.
+        """
+
+        if not _IDENTITY_SCRIPT.is_file():
+            return None, "identity score helper script missing"
+        interpreter = python_exe or helper_python()
+        if not interpreter:
+            return None, (
+                "identity scoring not configured (set TELA_FACE_SWAP_PYTHON to a Python with "
+                "cv2+numpy+torch and ComfyUI's clip_vision models)"
+            )
+        ref = Path(reference_path)
+        if not ref.is_file():
+            return None, f"reference face image missing: {ref.name}"
+        out = Path(output_path)
+        if not out.is_file():
+            return None, f"output video missing: {out.name}"
+        argv = [
+            interpreter,
+            str(_IDENTITY_SCRIPT),
+            "--reference",
+            str(ref),
+            "--output",
+            str(out),
+            "--picks",
+            ",".join(str(item) for item in picks),
+            "--model",
+            str(identity_model or "clip_vision"),
+        ]
+        detector = (os.getenv("TELA_FACE_SWAP_DETECTOR_PATH") or "").strip()
+        if detector:
+            argv += ["--detector", detector]
+        model_path = (os.getenv("TELA_FACE_SWAP_CLIP_VISION_PATH") or "").strip()
+        if model_path:
+            argv += ["--model-path", model_path]
+        comfyui_root = (os.getenv("TELA_FACE_SWAP_COMFYUI_ROOT") or "").strip()
+        if comfyui_root:
+            argv += ["--comfyui-root", comfyui_root]
+        device = (os.getenv("TELA_FACE_SWAP_IDENTITY_DEVICE") or "").strip()
+        if device:
+            argv += ["--device", device]
+        budget = timeout
+        if budget is None:
+            raw_timeout = (
+                os.getenv("TELA_FACE_SWAP_IDENTITY_TIMEOUT")
+                or os.getenv("TELA_FACE_SWAP_QA_TIMEOUT")
+                or "600"
+            )
+            try:
+                budget = float(raw_timeout)
+            except ValueError:
+                budget = 600.0
+        try:
+            result = self.runner.run(argv, timeout=budget)
+        except MediaCommandError as exc:
+            return None, f"identity score helper failed: {exc}"
+        if result.returncode != 0:
+            return None, f"identity score helper exit {result.returncode}: {_tail(result.stderr)}"
+        lines = [line for line in (result.stdout or "").strip().splitlines() if line.strip()]
+        if not lines:
+            return None, "identity score helper produced no output"
+        try:
+            payload = json.loads(lines[-1])
+        except ValueError as exc:
+            return None, f"identity score helper returned invalid JSON: {exc}"
+        if not isinstance(payload, dict):
+            return None, "identity score helper returned a non-object payload"
+        if payload.get("available") is False:
+            return None, str(payload.get("reason") or "identity scoring skipped")
+        score = payload.get("identity_score")
+        if not isinstance(score, (int, float)) or isinstance(score, bool):
+            return None, "identity score helper returned no numeric identity_score"
+        return payload, None
 
 
 __all__ = [

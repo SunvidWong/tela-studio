@@ -26,15 +26,16 @@ Tela Studio 的「影片換臉 / 換人」頁把主機已安裝的 **ComfyUI-H3-
 | `backend/app/face_api/workflow.py` | 每鏡 API-format 工作流 builder、`H3FaceTrackCrop` report 解析、模型預設 |
 | `backend/app/face_api/comfyui.py` | 沿用 `image_api.comfyui` 的 client/config/錯誤；加 `/upload/image`、VHS 輸出解析、report 解析、狀態 payload |
 | `backend/app/face_api/cuts.py` | 切點→鏡頭區間；PySceneDetect（in-process 或 `TELA_FACE_SWAP_PYTHON` 子行程），失敗退化為單鏡 |
-| `backend/app/face_api/media.py` | ffprobe/ffmpeg：探測、補靜音軌、mkv 中轉拼接＋原聲 remux、抽對比幀、PSNR、可選臉部 QA helper |
+| `backend/app/face_api/media.py` | ffprobe/ffmpeg：探測、補靜音軌、mp4 中轉拼接＋原聲 remux（保留全長音軌）、抽對比幀、PSNR、可選臉部 QA helper、可選 clip_vision 身份打分 |
 | `backend/app/face_api/runner.py` | 可注入的 subprocess runner（測試用 fake，不跑真 ffmpeg） |
 | `backend/app/face_api/worker/qa_video.py` | 用 cv2+numpy+ultralytics 的臉部 QA 腳本（輸出 JSON：輸出臉數／框內外差值／全域差值） |
+| `backend/app/face_api/worker/identity_score.py` | 可選 clip_vision 身份打分腳本（輸出成片臉框／參考臉的 embedding cosine；缺環境／權重時印 clear skip JSON） |
 | `backend/app/face_api/migrations.py` | `face_swap_job` 表與索引（idempotent，含 ALTER 補欄） |
 | `backend/app/main.py` | 掛載 `include_face_router(app)` |
 | `frontend/src/pages/FaceSwapPage.tsx`、`frontend/src/pages/live/LiveFaceSwapPage.tsx` | 前端頁（導覽「生成與審核」→「影片換臉 / 換人」，`#/face-swap`，第 17 頁） |
 | `frontend/src/lib/backendTypes.ts`、`frontend/src/lib/api.ts` | `FaceSwap*` 型別；`HttpTelaApi`／`MockTelaApi` 方法 |
 | `frontend/e2e/mock-api.ts`、`frontend/e2e/fixture-routes.json`、`frontend/e2e/face-swap.spec.ts` | E2E fixtures（+5 routes）與 5 條 Playwright 測試 |
-| `backend/tests/test_face_swap_units.py`、`backend/tests/test_face_swap_api.py` | 8＋10 條後端測試（mock ComfyUI／fake media／fake runtime） |
+| `backend/tests/test_face_swap_units.py`、`backend/tests/test_face_swap_api.py` | 12＋21 條後端測試（mock ComfyUI／fake media／fake runtime；含真 ffmpeg 24fps／音軌回歸測試） |
 
 ## 2. 流水線（`pipeline.py`）
 
@@ -48,10 +49,12 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
                 建 API workflow（skip_first_frames／frame_load_cap 切出該鏡）
                 POST /prompt → 輪詢 GET /history/{prompt_id}（可取消）→ GET /view 下載該鏡 mp4
                 解析 PreviewAny 的 H3FaceTrackCrop report（臉數／追蹤到幀數／丟幀）
-  composing : 逐鏡 mp4 經 concat demuxer 拼成 mkv 中轉 → 與原片 remux 保留原聲
-              （原音軌 aac/mp3 直接 copy，其餘轉 AAC 192k；無音軌來源輸出無音軌）
-  qa        : ffprobe 幾何／原聲比對；抽 3 幀（0／中／末）做原片、成片、並排 PNG 存成 library_asset；
-              可選臉部 QA helper（框內變化／框外偏差／輸出臉數）；ffmpeg psnr 全域後備；
+  composing : 逐鏡 mp4 經 concat demuxer 拼成 mp4 中轉（保留 1/12288 時間基）
+              → 與原片 remux 保留原聲全長（原音軌 aac/mp3 直接 copy，其餘轉 AAC 192k；
+              不傳 -shortest、不截短尾部；無音軌來源輸出無音軌）
+  qa        : ffprobe 幾何／原聲比對（含音軌時長差）；抽 3 幀（0／中／末）做原片、成片、並排 PNG 存成 library_asset；
+              可選臉部 QA helper（框內變化／框外偏差／輸出臉數）；可選 clip_vision 身份打分（不阻塞）；
+              ffmpeg psnr 全域後備；
               寫 qa_json（status=ok|partial、verdict=pass|warn、checks、metrics、warnings）
   finalize  : 成片存 <data_root>/library/videos/face_swap/<vid>.mp4 + library_asset(kind=video,
               source=face_swap, synthetic_face=true, metadata 含 params/cuts/shots/QA/consent_confirmed)
@@ -87,6 +90,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 - 輸出 `shots[]` 每鏡記錄：`name`、`start_frame`／`end_frame`／`frame_count`、`status`、`face_count`（report 的
   `faces: max N`）、`faces_found_frames`／`lost_frames`、`redrawn`（found>0）、`duration_ms`、
   `comfy_prompt_id`、`ref_source`（`self`／`uploaded`）、`params`、`report`。
+- `lost_frames` 不再恆 `null`：report 有 `lost: N` 句用該值，無丟幀句時用 `frames - face`（全追到＝`0`）。
 - 缺少 `PreviewAny` 時 workflow 仍可跑（狀態頁會把 `preview_any` 計入必要節點；真的缺就無法回報臉數）。
 
 ## 3. API（前綴 `/api/v1`）
@@ -94,7 +98,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 | Method | Path | Scope | 說明 |
 | --- | --- | --- | --- |
 | GET | `/face-swap/status` | read\|admin | ComfyUI 可用性＋節點／模型檢查＋模式可用性＋本地前置；ComfyUI 不可達仍回 200 `available=false`＋`error{code,message,details}`；非 loopback `base_url` 會加 `comfyui_remote_source_path` warning |
-| POST | `/face-swap/jobs` | produce\|admin（可帶 `Idempotency-Key`） | 驗證 → 建 `face_swap_job(queued)`（202）→ 背景單工佇列處理；同 key 同 body 回同一 job（不重複入隊），同 key 不同 body 409 `idempotency_conflict`；`replace` 回 **501 `mode_not_implemented`**；源視頻 404/422；換臉缺參考圖 422；`identity_track=true`／`identity_model≠clip_vision` 回 422 |
+| POST | `/face-swap/jobs` | produce\|admin（可帶 `Idempotency-Key`） | 驗證 → 建 `face_swap_job(queued)`（202）→ 背景單工佇列處理；同 key 同 body 回同一 job（不重複入隊），同 key 不同 body 409 `idempotency_conflict`；`replace` 回 **501 `mode_not_implemented`**；源視頻 404/422；換臉缺參考圖 422；`identity_track=true` 回 422（`identity_model` 只接受 `clip_vision`，其他值 422） |
 | GET | `/face-swap/jobs/{job_id}` | read\|admin | job 狀態、`progress{stage,percent,shot_index,shot_total,current_shot,current_shot_range,message}`、`shots[]`、`output`、`comparisons[]`、`qa`、`error` |
 | POST | `/face-swap/jobs/{job_id}/cancel` | produce\|admin | 取消未終態 job：只取消**自己的** ComfyUI prompt（pending→`POST /queue {"delete":[id]}`；只有自己的 prompt 是 `queue_running[0]` 才 `POST /interrupt`）；DB 立即標 `cancelled`、`cancel_requested=1`，worker 在下一個檢查點（輪詢間隔／鏡頭邊界）停止；若取消落在 submit 回傳與記錄 prompt_id 之間，worker 在 `except JobCancelled` 仍會取消該 prompt；取消/失敗後清 workdir 與未完成的 library_asset；已完成／失敗回 409 `job_not_cancellable`；重複取消回 200 |
 | GET | `/face-swap/history?limit=20&status=` | read\|admin | 最近 job（新到舊；limit 1–100；status 需在 `JOB_STATUSES` 內，否則 422） |
@@ -109,7 +113,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 | `auto_shot_split` | bool | true | 自動分鏡（手動 `cuts` 有值時以手動為準） |
 | `cuts` | int[] ≤500 | null | 手動切點幀號（>0；排序去重；超出幀數 → job failed `invalid_cuts`） |
 | `cut_threshold` | 1–100 | 27.0 | PySceneDetect ContentDetector 閾值 |
-| `denoise` | 0.05–0.95 | refine 0.18／swap 0.40 | 基線：修臉 0.15–0.20、換臉 0.30–0.45（0.40 為 proto 實測值，未接 PerFrameDenoise 屬偏強檔） |
+| `denoise` | 0.05–0.95 | refine 0.18／swap 0.32 | **swap 預設已由 0.40 下調至 0.32**（建議 0.30–0.36，大臉／近景過高會有網格偽影）；舊請求不傳 `denoise` 走新預設，仍可用 `denoise`／`shot_options[].denoise` 明確覆寫（0.40 仍接受，只是不再預設）；修臉維持 0.15–0.20 |
 | `steps` | 1–50 | 8 | 對應 turbo 8-step LoRA |
 | `seed` | 0–2³²−1 | 42 | 每鏡實際 seed = `seed + shot_index` |
 | `canvas` | 128–1344 且 32 倍數 | 512 | 512 省顯存（實測 163s／105 幀），768 顯存 ×2.25 |
@@ -120,7 +124,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 | `confidence` | 0.05–0.95 | 0.35 | 人臉偵測分數下限 |
 | `smooth_window`／`size_smooth_window` | 1–201 | 21／51 | 追蹤平滑視窗 |
 | `face_select` | `largest_face`…`detector_score`（8 種） | `largest_face` | 多臉選擇規則；`face_select_index` 0–15 取第 N 張 |
-| `identity_track`／`identity_model` | `false`／`clip_vision`（只接受此值） | false／`clip_vision` | 本版**未接** `identity_reference`／`CLIPVisionLoader`：`identity_track=true` 或 `identity_model` 非 `clip_vision`（如 `insightface` 非商用）→ **422** |
+| `identity_track`／`identity_model` | `false`／`clip_vision`（只接受此值） | false／`clip_vision` | workflow 追蹤仍未接 `identity_reference`／`CLIPVisionLoader`：`identity_track=true` 或 `identity_model` 非 `clip_vision`（如 `insightface` 非商用）→ **422**；`identity_model=clip_vision` 現用於 QA 身份打分（見 §7，缺環境／權重時 clear skip） |
 | `detector` | string | `face_yolov8m.pt` | H3FaceTrackCrop 的 detector |
 | `prompt` | string ≤8000 | null | 留空用內建 H3 FaceRefine 提示詞 |
 | `unet`／`lora`／`clip_name`／`video_vae`／`audio_vae` | string | proto 已驗證模型 | `lora` 傳 `""`／`off`／`none` 可關 LoRA |
@@ -139,7 +143,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
   "reference_source": "uploaded",
   "cuts": [64],
   "cuts_method": "pyscenedetect",
-  "params": { "mode": "swap", "denoise": 0.4, "steps": 8, "seed": 42, "canvas": 512, "…": "…" },
+  "params": { "mode": "swap", "denoise": 0.32, "steps": 8, "seed": 42, "canvas": 512, "…": "…" },
   "video": { "width": 1376, "height": 768, "fps": 24, "frame_count": 105, "has_audio": true },
   "progress": { "stage": "rendering", "percent": 46, "shot_index": 1, "shot_total": 2,
                 "current_shot": "shot_01", "current_shot_range": "0-64", "message": "…" },
@@ -147,7 +151,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
     { "index": 0, "name": "shot_01", "start_frame": 0, "end_frame": 64, "frame_count": 64,
       "status": "completed", "face_count": 1, "faces_found_frames": 64, "lost_frames": 0,
       "redrawn": true, "duration_ms": 163000, "ref_source": "uploaded",
-      "params": { "denoise": 0.4, "steps": 8, "seed": 42, "canvas": 512, "face_select": "largest_face",
+      "params": { "denoise": 0.32, "steps": 8, "seed": 42, "canvas": 512, "face_select": "largest_face",
                   "face_select_index": 0, "ref_source": "uploaded" },
       "comfy_prompt_id": "…", "report": "subject: …\nfaces: max 1 in one frame\n…" }
   ],
@@ -164,13 +168,16 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
       "pair_asset_id": "cmp_…", "pair_content_url": "/api/v1/library/assets/cmp_…/content" }
   ],
   "qa": {
-    "status": "ok", "verdict": "pass",
+    "status": "ok", "verdict": "pass", "identity_score": 0.78,
     "checks": { "resolution_match": true, "fps_match": true, "frame_count_match": true,
-                "frame_count_delta": 0, "audio_preserved": true, "inside_changed": true,
+                "frame_count_delta": 0, "audio_preserved": true, "audio_duration_ok": true,
+                "audio_duration_delta_ms": 0.0, "inside_changed": true,
                 "outside_diff_ok": true, "faces_detected_in_output": true },
     "metrics": { "face": { "abs_diff_inside_facebox": 12.5, "abs_diff_outside_facebox": 1.2 },
                  "psnr_samples": [{ "frame": 0, "t": 0.0, "psnr": 41.2 }],
-                 "identity_similarity": { "available": false, "reason": "clip_vision identity scoring is not implemented; …" } },
+                 "identity_similarity": { "available": true, "identity_model": "clip_vision",
+                                          "identity_score": 0.78, "method": "clip_vision_cosine",
+                                          "samples": 3, "frames": [ { "frame": 0, "score": 0.78 } ] } },
     "face_check": { "available": true, "reason": null },
     "warnings": []
   },
@@ -194,7 +201,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 - `resources.models`：`unets`／`loras`／`clips`／`vaes`／`detectors` 清單與 `defaults`（6 項預設模型可用性）／`missing_defaults`。
 - `modes.refine`／`swap`：節點／模型齊全才 `available=true`，否則 `reasons` 列缺什麼；`modes.replace` 固定
   `available=false, reserved=true, reason=…501…`。
-- `prerequisites`：`ffmpeg`／`ffprobe`／`helper_python`（`TELA_FACE_SWAP_PYTHON`）／`face_qa_script`。
+- `prerequisites`：`ffmpeg`／`ffprobe`／`helper_python`（`TELA_FACE_SWAP_PYTHON`）／`face_qa_script`／`identity_score_script`。
 - `defaults`：`denoise{refine,swap}`、`steps`、`canvas`、`crop_factor`、`feather`、`mask_dilation`、`models`。
 
 ### 3.4 錯誤碼
@@ -241,7 +248,7 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
 | H3 audio VAE | `minimax_h3_audio_vae_fp32.safetensors` | `…\Shared\models\vae\` |
 | 人臉偵測 | `face_yolov8m.pt` | `…\ComfyUI\models\ultralytics\bbox\` |
 | （可選）Fallback 人體偵測 | `person_yolov8m-seg.pt` | `…\models\ultralytics\segm\`（**目前缺**，本版 `fallback_detector=none` 不需要） |
-| （可選）clip_vision 認人 | `dino_v3_vit_h.safetensors` | `…\ComfyUI\models\clip_vision\`（本版 `identity_track=false` 未用） |
+| （可選）clip_vision 認人 | `dino_v3_vit_h.safetensors` | `…\ComfyUI\models\clip_vision\`（workflow 追蹤未用；QA 身份打分可用，需設 `TELA_FACE_SWAP_CLIP_VISION_PATH` 與 `TELA_FACE_SWAP_COMFYUI_ROOT`） |
 
 - 缺口（不阻塞主鏈，**未下載**）：`person_yolov8m-seg.pt`（~50 MB）、InsightFace `buffalo_l`（非商用＋主機只有 CPU EP，
   **建議不下載**）、`MiniMaxH3NativeAudioLock` 節點（口型鎖，可選）。詳細清單見 REPORT.md §2.2。
@@ -297,6 +304,10 @@ $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
 | `TELA_FACE_SWAP_CUT_TIMEOUT` | `120` | PySceneDetect 子行程逾時（秒） |
 | `TELA_FACE_SWAP_QA_TIMEOUT` | `600` | QA helper 逾時（秒） |
 | `TELA_FACE_SWAP_QA_OUTSIDE_MAX` | `8.0` | QA「框外保持」閾值（平均絕對差，0–255） |
+| `TELA_FACE_SWAP_CLIP_VISION_PATH` | 未設（可由 `TELA_FACE_SWAP_COMFYUI_ROOT` 推得 `models\clip_vision\dino_v3_vit_h.safetensors`） | 可選 clip_vision 身份打分用的模型權重檔（缺檔 → QA `identity_similarity` clear skip） |
+| `TELA_FACE_SWAP_COMFYUI_ROOT` | 未設（會嘗試由 helper Python 路徑推得） | ComfyUI 根目錄（含 `comfy/clip_vision.py`）；供身份打分腳本 import `comfy.clip_vision` |
+| `TELA_FACE_SWAP_IDENTITY_DEVICE` | `cpu` | 身份打分裝置（`cpu` 避免與換臉主流程搶 GPU；可設 `cuda`） |
+| `TELA_FACE_SWAP_IDENTITY_TIMEOUT` | 未設（用 `TELA_FACE_SWAP_QA_TIMEOUT`，預設 600s） | 身份打分 helper 逾時（秒） |
 | `TELA_FACE_SWAP_KEEP_WORKDIR` | 未設 | `1` 時完成後保留 `<data_root>/temp/face-swap/<job_id>` |
 | `TELA_FFMPEG`／`TELA_FFPROBE` | PATH 的 `ffmpeg`／`ffprobe` | 二進位路徑覆寫 |
 
@@ -340,7 +351,7 @@ $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
   - 參考臉圖 select（現有 image 資產）＋上傳；換臉未選時顯示提示且禁止提交；修臉可留空（本人臉 crop）。
   - `自動分鏡` checkbox；關閉後可填手動切點（逗號／空白分隔），下方即時顯示「切點 幀 N」列表／「整段視為 1 鏡」，
     非法 token 顯示警告並禁止提交。
-  - 參數：denoise（切換模式自動帶 0.18／0.4）、steps、seed（0–2^32−1）、canvas（512／768）、crop_factor、
+  - 參數：denoise（切換模式自動帶 0.18／0.32）、steps、seed（0–2^32−1）、canvas（512／768）、crop_factor、
     feather、mask_dilation、face_select（8 種）、face_select_index；進階可展開自訂 prompt。
   - 素材授權確認 checkbox（必須勾選才可提交；寫入 `consent_confirmed`）。
 - **進度**：提交後每 1.2s 輪詢 `GET /face-swap/jobs/{id}`；顯示 `StateBadge`、id、模式、來源、參考來源、切點列表、
@@ -351,15 +362,16 @@ $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
     「下載成片」`<a download>`、寬高／fps／幀數／原聲／大小／sha256。
   - 對比滑桿（`data-testid="face-compare-panel"`）：3 個抽查幀按鈕（0／中／末），原片圖為底、成片圖以
     `clip-path: inset(0 (100-pos)% 0 0)` 疊上，range slider `原片／成片對比滑桿`（`data-testid="face-compare-slider"`）。
-  - QA 面板（`data-testid="face-swap-qa"`）：verdict／status／臉部 QA 徽章、checks 列、框內／框外差異、warnings、完整 QA JSON。
+  - QA 面板（`data-testid="face-swap-qa"`）：verdict／status／臉部 QA 徽章、checks 列、框內／框外差異、有分數時顯示 clip_vision 身份相似度、warnings、完整 QA JSON。
 - **歷史**：`GET /face-swap/history?limit=20` 表格（時間／id、狀態、模式／來源、鏡頭／耗時、成片／QA），「載入結果」。
 - mock 模式（`VITE_API_MODE=mock`）由 `MockTelaApi` 產生示範 status／job／資產（不發 HTTP）；E2E 用
   `frontend/e2e/mock-api.ts` fixtures（不連真後端）。
 
 ## 7. QA 與驗收
 
-- **幾何／原聲**（永遠做）：輸出 vs 源的寬高、fps（±0.05）、幀數（差 0；差 ≤? 本版要求相等，否則 warn）、
-  有無音軌（源有音軌 → 輸出要有；源無音軌 → 輸出不可多出音軌）。
+- **幾何／原聲**（永遠做）：輸出 vs 源的寬高、fps（±0.05）、幀數（差 0；相應不等即 warn）、
+  有無音軌（源有音軌 → 輸出要有；源無音軌 → 輸出不可多出音軌）、**音軌時長**（有音軌且 probe 有長度時量
+  `audio_duration_ok`：輸出音軌 ≥ 源音軌 − 0.02s；短過 20ms 記 warning 且 verdict 不 pass）。
 - **臉部 QA helper**（可選，`TELA_FACE_SWAP_PYTHON` + `TELA_FACE_SWAP_DETECTOR_PATH`）：
   `worker/qa_video.py` 抽 `picks` 幀（0／中／末），輸出 `faces_in_output`、`abs_diff_inside_facebox`、
   `abs_diff_outside_facebox`、`mean_abs_diff_per_frame_avg`；`outside > TELA_FACE_SWAP_QA_OUTSIDE_MAX`（預設 8）→ warn；
@@ -367,8 +379,16 @@ $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
   並在 `warnings` 說明。
 - **全域 PSNR**（後備）：ffmpeg `psnr` filter，逐抽查幀記錄 `psnr_samples`。
 - **對比幀**：每抽查幀存 `source`／`output`／`pair`（hstack）三張 PNG 成 library_asset（source=face_swap_compare）。
-- **身份相似度**（可選 clip_vision／VLM）：本版**未實作**，`metrics.identity_similarity.available=false`；請看對比幀或走既有
-  VLM review 流程（後續可接 `clip_vision`／`dino_v3_vit_h` 對「輸出臉 vs 目標參考臉」打分）。
+- **身份相似度**（可選 `identity_model=clip_vision`，不阻塞交付）：swap 模式有參考臉圖時，背景 QA 用 helper Python 跑
+  `worker/identity_score.py`：抽樣成片幀（0／中／末）用 YOLO 取最大臉框（沒設 detector 則用整幀）＋參考臉圖，經 ComfyUI
+  `clip_vision`（`dino_v3_vit_h.safetensors`）取 embedding，算 cosine 相似度，平均後寫入
+  `qa.identity_score` 與 `qa.metrics.identity_similarity`（`available=true, identity_model="clip_vision",
+  method="clip_vision_cosine", identity_score, samples, frames[]`）。**分數只是 embedding cosine，不是校準後的身份機率**；
+  不會改變 `verdict`。缺 `TELA_FACE_SWAP_PYTHON`／torch／ComfyUI `clip_vision` 模組／模型權重／detector／抽樣幀無臉時
+  一律 `available=false`＋`reason` clear skip（例如 `clip_vision model weights not found`）；refine（自參考）沒有外部參考臉圖，
+  直接 skip。Windows 主機 建議設 §4.5 的 `TELA_FACE_SWAP_CLIP_VISION_PATH`／`TELA_FACE_SWAP_COMFYUI_ROOT`（helper Python =
+  ComfyUI `.venv`，模型見 §4.2）；預設 `TELA_FACE_SWAP_IDENTITY_DEVICE=cpu` 避免搶換臉 GPU。真機 E2E 報告所用的 cdb8c45
+  尚未含此打分（`available=false`）；本 PR 之後重跑才會有 `identity_score`。
 - 真機驗收建議：抽幀確認「臉框內變、框外幾乎不變、有原聲、分辨率／幀率／幀數一致」；檢查 `qa.verdict`；
   用肉眼對比 `comparisons`。
 
@@ -378,7 +398,7 @@ $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
 2. 一次 job 只追一個主體（一個鏡頭一次 FaceRefine）；多人逐一替換需串行多次（前次輸出當 `base_images`，本版未做 chain／pick UI）。
 3. `H3PerFrameDenoise`、`H3FaceMaskSAM`、`MiniMaxH3NativeAudioLock`（口型鎖）未接；denoise 太高（>0.45）可能換頭／漂移。
 4. 沒有逐鏡重跑／換 seed／重選臉 API（`shot_options` 可在提交時設定）；沒有 `needs_review` 狀態，QA warn 只在 `qa.verdict`。
-5. `identity_track` 本版**只接受 false**（`identity_track=true` 或 `identity_model≠clip_vision` 回 422）：workflow 未接 `CLIPVisionLoader`／`identity_clip_vision`；不使用非商用 insightface；身份認人／跨遮擋追蹤留待後續真正接線。
+5. `identity_track` 本版**只接受 false**（`identity_track=true` 或 `identity_model≠clip_vision` 回 422）：workflow 未接 `CLIPVisionLoader`／`identity_clip_vision`；`identity_model=clip_vision` 只用於 QA 身份打分（§7）；不使用非商用 insightface；身份認人／跨遮擋追蹤留待後續真正接線。
 6. 遠端 ComfyUI（非 loopback）只上傳參考臉圖，源視頻走 `VHS_LoadVideoPath` 絕對路徑 → 需 Tela 與 ComfyUI 同機／共享檔案系統；`GET /face-swap/status` 會對此加 `comfyui_remote_source_path` warning。
 7. 進程內單工佇列；**重啟孤兒 job 已由啟動 recovery 處理**（標 `failed`／`interrupted_by_restart` 並清 workdir／部分資產，可重提）；**Tela GPU lease 仍未整合**（未做，不假裝；生產啟用前需接 `gpu lease acquire/release` 或由調度端保證 GPU 空閒）；未自動停 ComfyUI；ComfyUI `output/Tela/faceswap/` 與 `input/tela_faceswap/` 累積檔不會自動清除。
 8. 源片無音軌時 pipeline 會複製一份補靜音軌的 `source_with_silence.mp4` 給 VHS；成片仍保持原片無音軌。來源音軌非 aac/mp3 時會轉 AAC 192k。
@@ -418,14 +438,16 @@ npm run typecheck && npm run build && npm run smoke
 npx playwright test e2e/face-swap.spec.ts
 ```
 
-- 後端 **27 tests passed**：
-  - `test_face_swap_units.py`（8）：shots/cuts 數學、PySceneDetect 子行程與 fallback、ffprobe／PSNR 解析、
-    `parse_face_report`、workflow builder（refine self=ImageFromBatch/swap=LoadImage、shot_options、seed+i、LoRA 關閉、缺參考錯誤）、
-    resources/model 檢查與 history 輸出解析、MediaTools（補靜音軌、mkv concat＋remux、AAC 轉碼、無音軌、PSNR、QA helper 子行程）。
-  - `test_face_swap_api.py`（19）：status（正常／缺節點／缺模型／不可達／401／remote warning）、
+- 後端 **33 tests passed**：
+  - `test_face_swap_units.py`（12）：shots/cuts 數學、PySceneDetect 子行程與 fallback、ffprobe／PSNR 解析（含音軌時長）、
+    `parse_face_report`（含無丟幀句 `lost_frames=0` 與部分追蹤 `frames-face` 兜底）、workflow builder（refine self=ImageFromBatch/swap=LoadImage、shot_options、seed+i、LoRA 關閉、缺參考錯誤）、
+    **swap denoise 新預設 0.32／refine 0.18／顯式覆寫**、resources/model 檢查與 history 輸出解析、MediaTools（補靜音軌、**mp4 中轉 concat＋remux 不用 -shortest**、AAC 轉碼、無音軌、PSNR、QA helper 子行程）、
+    **可選 clip_vision 身份打分 MediaTools（mock runner＋clear skip／缺 env）與 helper 腳本 cosine／skip 單測**、**真 ffmpeg 回歸測試（2 鏡 24fps＋2.1s 音軌：驗 r_frame_rate/avg_frame_rate=24/1、48 幀、音軌不被截短）**。
+  - `test_face_swap_api.py`（21）：status（正常／缺節點／缺模型／不可達／401／remote warning／預設 denoise 0.32）、
     建 job 驗證與 scope／501 replace／422 換臉缺參考／`identity_track=true`／`identity_model=insightface` 422／`Idempotency-Key` 重播與衝突／取消與冪等／409、完整 swap 流水線（mock ComfyUI HTTP：
     upload、2 鏡 prompt 切片、history 輪詢、view 下載、report 解析、2 鏡拼接呼叫、3 組對比幀、成片 library_asset 與 bytes、
-    QA pass、workdir 清理）、refine self＋手動切點／非法切點、錯誤映射（workflow submit 400、OOM、unavailable、timeout、
+    QA pass、**shots[].lost_frames=0 兜底**、**identity_similarity skip 清楚原因**、workdir 清理）、**swap 不傳 denoise 走 0.32／顯式 0.40 保留**、
+    **identity_score 有值時寫入 qa.identity_score 與 metrics.identity_similarity 且不影響 verdict**、refine self＋手動切點／非法切點、錯誤映射（workflow submit 400、OOM、unavailable、timeout、
     no_output）、取消執行中 prompt（`/interrupt` 只打自己的 prompt、shot 標 cancelled、workdir 清理）、**submit 後瞬間取消仍取消 prompt**、
     **`/history` 瞬時失敗 2 次後成功**、**持續失敗 4 次耗盡 → failed＋取消 prompt**、**QA 失敗／QA 中取消／QA 後 finalize 前取消 → 孤兒
     library_asset 與 workdir 清理**、**啟動 recovery 把 orphan job 標 `interrupted_by_restart`＋刪部分資產/workdir**、QA partial／warn（無臉部 helper＋
@@ -436,35 +458,75 @@ npx playwright test e2e/face-swap.spec.ts
   `fixture-routes.json` 新增 5 條 `/face-swap/*`，`test_frontend_e2e_fixture_contract.py` 加入 required families。
 - 全量回歸：以 repo 內 ruff／pytest 全量／Playwright 全量為準。
 
-### 10.2 Windows 主機 真機：**未跑**（GPU 忙碌）
+### 10.2 Windows 主機 真機 E2E（2026-12-24，main cdb8c45）：**已跑通（API 路線）**
 
-2026-12-23 本次工作時段以 SSH 檢查 Windows 主機（<host>）：
+2026-12-24 在 Windows 主機（RTX 6000D 85,651 MiB、ComfyUI 0.48.0、部署 main **cdb8c45**）走 **API 路線** 真跑換臉 / 修臉：
+`GET /api/v1/face-swap/status` 見 `available=true`、19/19 節點、6/6 預設模型、`modes.refine/swap.available=true`、
+`modes.replace.available=false`（501）、warnings []；源片 1376×768 / 24fps / 105 幀 / 2 鏡（`cuts=[64]`，PySceneDetect），
+swap（參考臉）與 refine（自參考）各 1 條 job 都 `completed`、`qa.verdict=pass`、8/8 checks 全 true。
 
-- `8188` 未監聽、無 ComfyUI 進程。
-- GPU0 RTX 6000D：**48,691 / 85,651 MiB、util 100%**；GPU1 GTX 1660 Ti：3,637 / 6,144 MiB、util 1%；
-  多個 python 進程在跑（Magi 重渲／並發 benchmark）。依約束**未啟動 ComfyUI、未跑任何 GPU 任務**。
-- 唯讀確認：`ComfyUI-H3-FaceRefine`（含 example_workflows／nodes.py）在位；`face_yolov8m.pt` 在位；
-  ComfyUI venv 可 import `scenedetect 0.7.1`、`ultralytics 8.4.184`、`cv2 5.0.0`；
-  `Shared/models/diffusion_models/H3`、`loras/H3`、`text_encoders`、`vae` 的預設模型檔在位。
+| 項 | swap（參考臉圖，denoise 0.40） | refine（自參考，denoise 0.18） |
+| --- | --- | --- |
+| 自動分鏡 | `cuts=[64]`（2 鏡：0–64 / 64–105） | 同左 |
+| 逐鏡耗時 | shot_01 64 幀 **51.5s** / shot_02 41 幀 **24.2s** | 48.8s / 24.2s |
+| job 總耗時（提交→completed） | **91.5s** | **88.1s** |
+| GPU 峰值 used（基線 0 MiB，Strata 未載） | **41,348 MiB（41.3 GB）** | 41,348 MiB |
+| 輸出 | 1376×768 / 105 幀 / aac 32k 立體聲 / 1,473,877 B | 1376×768 / 105 幀 / aac / 1,478,113 B |
+| Tela QA | verdict **pass**、status ok、warnings []、8/8 checks true | verdict **pass**、全 true |
+| QA 臉部（Tela helper，幀 0/52/104） | 框內差 **19.693** / 框外 **2.567**（閾值 8） | 框內 18.929 / 框外 2.333 |
+| 獨立複核（proto `compare_and_qa.py`，幀 0/32/64/90/104） | 框內 **16.953** / 框外 **2.096**；PSNR 37.5/36.4/27.5 | 框內 12.933 / 框外 1.764；PSNR 39.4/38.5/28.8 |
+| 逐鏡 report | shot_01 `frames=64 face=64 (100%) interpolated=0 dropout_runs=0`；shot_02 `frames=41 face=41 (100%)` | 同左 |
 
-**已備妥的真機驗證步驟（等 GPU 空或 owner 通知）**：
+**API 路線命令（driver 實際打的路徑／參數）**：
 
-1. 在 Windows 主機 起 ComfyUI（§4.3），確認 `/system_stats`。
-2. 設好 §4.4 env，以隔離 data root 起 Tela 後端（避免動部署），`GET /api/v1/face-swap/status` 應見
-   `available=true`、`modes.refine/swap.available=true`、nodes 19/19、models 6/6。
-3. 用 2 鏡短片（proto 的 `twoshot_av.mp4` 或我們自己的 2 鏡成片）：
-   `POST /library/uploads` 上傳源視頻＋參考臉圖 → `POST /api/v1/face-swap/jobs`
-   `{source_video, mode:"swap", reference_image, auto_shot_split:true, denoise:0.4, steps:8, canvas:512}`
-   （或 `mode:"refine"` 不帶 reference）；輪詢 `GET /jobs/{id}` 至 `completed`；記錄每鏡耗時、總耗時、`nvidia-smi` 峰值顯存。
-4. 下載 `output.content_url` 成片與 `comparisons` 對比幀，確認：臉框內有變化、框外幾乎不變（`qa.checks.outside_diff_ok`）、
-   有原聲（`has_audio`）、分辨率／fps／幀數與源片一致（`qa.checks.*`）、每幀仍檢到人臉（`faces_detected_in_output`）。
-5. 把樣例（成片、對比幀、job JSON、status JSON、nvidia-smi 輸出、耗時）存到
-   本地評估目錄（不隨 repo 發布），並更新 §10.2。
-6. **用完停 ComfyUI**（只停自己起的 `main.py`），清 temp data root，不改動 `<tela-root>\app` 部署。
+```sh
+# 前置 env（§4.4；後端起在 127.0.0.1:17860，admin token 由 127.0.0.1 使用）：
+#   TELA_COMFYUI_BASE_URL=http://127.0.0.1:8188
+#   TELA_FACE_SWAP_PYTHON=<ComfyUI venv python>
+#   TELA_FACE_SWAP_DETECTOR_PATH=<.../face_yolov8m.pt>
+#   TELA_FACE_SWAP_KEEP_WORKDIR=1  TELA_FACE_SWAP_POLL_INTERVAL=2
+GET  /api/v1/face-swap/status
+POST /api/v1/library/uploads          # 源片（video asset）與參考臉圖（image asset）
+POST /api/v1/face-swap/jobs           # 202，回 fswap_… job id
+  {"source_video":"asset_…","mode":"swap","reference_image":"asset_…",
+   "auto_shot_split":true,"cut_threshold":27,"denoise":0.40,"steps":8,"seed":42,
+   "canvas":512,"crop_factor":2.5,"feather":24,"mask_dilation":24,"consent_confirmed":true}
+GET  /api/v1/face-swap/jobs/{id}      # 每 ~3s 輪詢到 completed；同時採 nvidia-smi
+```
 
-> 風險提示（尚未真機確認的假設）：VHS_LoadVideoPath 的 `skip_first_frames`／`frame_load_cap` 在 2 鏡切片上的行為、
-> `PreviewAny` 的 `text` 是否出現在 `/history` outputs（若沒有 → `face_count` 為 null、`redrawn` null，但成片仍產生）、
-> `ref_image` 由 `ImageFromBatch(crops, mid)` 當修臉參考的效果、mkv concat＋原聲 remux 的幀數一致。真機跑完把所有偏離寫進報告並修正。
+- refine 同命令不帶 `reference_image`、`denoise:0.18`；本 PR 後可省略 `denoise` 走新預設（swap 0.32 / refine 0.18）。
+- 逐鏡模型走 §4.2 預設（ref2va UNET、turbo 8-step LoRA、Qwen3-VL CLIP、video/audio VAE）；每鏡 seed = `seed + index`。
+- 真機 driver 以 SSH 在 Windows 主機 起 ComfyUI（8188）＋ Tela 後端（17860），結束 taskkill 自己起的進程；驗證 8188/17860 釋放、
+  GPU 回 0 MiB；未改部署、未重啟主機、未下載模型、未動其他服務。
+
+**真機已驗證／排除的舊風險**：`VHS_LoadVideoPath(skip_first_frames=64, frame_load_cap=41)` 切 shot_02 準確、拼接 105 幀
+（delta 0）；`PreviewAny` report 正常出現在 `/history` outputs（19 節點、`report_parsed` 有值）；refine 不帶參考圖時不上傳，
+`ImageFromBatch(crops, mid)` 自參考 OK；`/library/uploads` 同內容重傳回 200 + 同 asset id（冪等去重）；
+`/api/v1/face-swap/status` 無 token 401；`mode=replace` 仍 501。
+
+**本次 E2E 發現與本 PR 收尾修正**：
+
+1. **swap denoise 預設**：E2E swap 用 denoise **0.40**，末幀（shot_02 臉高 208–240 px、大臉近景、未接 `H3PerFrameDenoise`）VLM 報
+   `NATURAL=no` + 網格／拼貼感偽影、該幀 PSNR 最低 27.5 → 預設已降為 **0.32**（建議 0.30–0.36，大臉／近景可再低）；
+   修臉維持 0.18；0.40 仍可明確傳入或用 `shot_options[].denoise` 逐鏡覆寫。
+2. **`shots[].lost_frames` 恆 null**：FaceRefine 無丟幀時 report 不寫 `lost:` 句 → `parse_face_report` 與 pipeline 改用
+   `frames - face` 兜底（全追到＝0），不再空白；E2E 兩 job 都是 0 丟幀。
+3. **mkv 中轉拼接品質**：舊鏈路 `concat → assembled.mkv`（Matroska 1 ms 時間基把 24fps 時間戳量化成 0/42/83/125 ms）＋
+   remux `-shortest` → 成片 `avg_frame_rate=17500/729≈24.0055`（`r_frame_rate` 仍 24/1）、音軌尾部被截成 4.352s（源 4.450s）。
+   本 PR 改用 **mp4 中轉**（保留 1/12288 時間基）並移除 `-shortest` → 本機真 ffmpeg 回歸測試見 `r_frame_rate=avg_frame_rate=24/1`、
+   48/48 幀、音軌全長；QA 新增 `checks.audio_duration_ok`（輸出音軌長度 ≥ 源音軌 − 0.02s，短過即 warning）。
+4. **clip_vision 身份打分**：E2E 跑的 cdb8c45 尚未實作（`identity_similarity.available=false`）；本 PR 已接可選
+   `identity_model=clip_vision`：swap 有參考臉圖時對成片抽樣幀與參考臉圖算 clip_vision embedding cosine，寫入
+   `qa.identity_score` 與 `qa.metrics.identity_similarity`（不阻塞 verdict）；主機缺 `TELA_FACE_SWAP_CLIP_VISION_PATH`／
+   `TELA_FACE_SWAP_COMFYUI_ROOT`／helper Python／權重時 clear skip（`available=false`＋`reason`）。E2E 報告的成片未重跑，
+   下次真機 job 才會有分數。
+5. **8B VLM 不能當身份判定**：本地 Ollama `qwen3-vl:8b` 對 swap 幀 0/52 判 `NEW_IDENTITY=yes / POSE_SAME=yes / ARTIFACTS=none`，
+   但對同一組臉 crop 換問法給矛盾答案（`SAME_IDENTITY=yes` 與 `SAME_PERSON_AS_REF=no` 並存）→ 只可作弱信號（看偽影／自然度），
+   身份是否到位請看 `comparisons` 對比幀或 clip_vision `identity_score`（仍非校準概率，必要時人看）。
+6. **GPU 節奏與顯存**：本次峰值 **41.3 GB**（逐鏡拆小 64/41 幀＋Strata 沒載模型，基線 0 MiB）；若 Strata 載了模型（~24–43 GB）估峰值
+   65–84 GB，跑前仍須確認 GPU 空（§5「串行不是 GPU 租約」）。本次結束時自起的 8188/17860 已停、GPU 回 0。
+7. **Windows 注意**：PowerShell 5.1 跑含非 ASCII 路徑的 `.ps1` 要 **UTF-8 with BOM**（否則 ParserError）；ComfyUI 不要用
+   `Start-Process -RedirectStandardOutput`（§11）；driver 用 Popen 直接寫 log 檔。
 
 ## 11. 故障排查
 

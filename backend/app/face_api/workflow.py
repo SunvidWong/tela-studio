@@ -33,7 +33,11 @@ DEFAULT_MODELS: dict[str, str] = {
 
 DEFAULT_DENOISE: dict[str, float] = {
     "refine": 0.18,
-    "swap": 0.40,
+    # Swap used to default to 0.40 (proto value). Real-host E2E showed
+    # glitter/mosaic artifacts on large faces / close-ups at 0.40, so the
+    # default is now 0.32 (recommended range 0.30-0.36; still overridable per
+    # request or per shot via shot_options[].denoise).
+    "swap": 0.32,
 }
 
 DEFAULT_PROMPT = (
@@ -78,6 +82,10 @@ def parse_face_report(text: str | None) -> dict[str, Any]:
         parsed["frames"] = frames
         parsed["found_frames"] = found
         parsed["face_found_pct"] = round((found / frames) * 100, 1) if frames else 0.0
+        # FaceRefine only emits a "lost: N frame(s)" line when frames were lost.
+        # Report the real count (frames - found) instead of leaving it null when
+        # the tracker found the face in every frame.
+        parsed["lost_frames"] = max(0, frames - found)
     match = _LOST_RE.search(raw)
     if match:
         parsed["lost_frames"] = int(match.group(1))
