@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 
 import pytest
@@ -308,12 +309,21 @@ def test_bridge_and_legacy_rows_never_expose_or_release_lease_token(lib):
 
     # Legacy row written by the old bridge (id == lease_token) is masked in
     # serialization and cannot be released via the HTTP endpoint.
-    legacy = manager.acquire(
-        GpuLeaseRequest(
-            job_type="render", target="legacy-render", vram_mb=14336, mode="shared"
+    # secrets.token_urlsafe() can start with "-" or "_" (~3%); the HTTP route
+    # rejects ids that fail the public-id regex with 404 before the legacy-row
+    # 403 check, so re-acquire until the legacy id is addressable.
+    for _ in range(20):
+        legacy = manager.acquire(
+            GpuLeaseRequest(
+                job_type="render", target="legacy-render", vram_mb=14336, mode="shared"
+            )
         )
-    )
-    legacy_token = legacy.lease_token
+        legacy_token = legacy.lease_token
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", legacy_token):
+            break
+        manager.release(legacy_token)
+    else:
+        pytest.fail("could not acquire a legacy lease id matching the public id regex")
     with lib.app.state.db.write() as db:
         db.execute(
             """INSERT INTO gpu_lease(id,job_type,target,vram_mb,mode,preemptible,

@@ -24,9 +24,9 @@ import os
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
+from app.core.config import default_workbench_root
 from app.core.errors import Error
 from app.engine.base import (
     CapabilityReport,
@@ -42,13 +42,20 @@ from app.engine.tela import TelaAdapter
 from .util import redact, safe_error
 
 DEFAULT_TELA_URL = TELA_DEFAULT_URL  # http://127.0.0.1:8765
-DEFAULT_TELA_DOCTOR_EXECUTABLE = str(
-    Path(os.getenv("TELA_WORKBENCH_ROOT", str(Path.home() / "TelaStudio")))
-    / "tools"
-    / "tela"
-    / "bin"
-    / "tela.exe"
-)
+
+
+def default_tela_doctor_executable() -> str:
+    """Default ``tela doctor`` binary under the configured workbench root.
+
+    Uses :func:`app.core.config.default_workbench_root` so the default follows
+    the same ``TELA_WORKBENCH_ROOT`` / ``TELA_DATA_ROOT`` override and
+    ``D:/TelaStudio`` (Windows) default as the rest of the backend.
+    """
+
+    return str(default_workbench_root() / "tools" / "tela" / "bin" / "tela.exe")
+
+
+DEFAULT_TELA_DOCTOR_EXECUTABLE = default_tela_doctor_executable()
 TELA_PROVISIONAL_NOTE = (
     "provisional: tela 0.5.20 surface follows the adapter probe; run an "
     "enabled probe on the RTX 6000D host to verify models and payload schemas"
@@ -198,7 +205,7 @@ class EngineManager:
                     "doctor_executable",
                 )
                 or (
-                    DEFAULT_TELA_DOCTOR_EXECUTABLE
+                    default_tela_doctor_executable()
                     if os.name == "nt"
                     else None
                 )
