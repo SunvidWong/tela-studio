@@ -8,9 +8,22 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.core.auth import provision
-from app.core.config import Settings
-from app.main import create_app
+# Host-level workbench/data-root env (required by the real Windows deployment)
+# must not leak into the suite.  Clear them before ``app`` is imported so
+# import-time defaults (``generation.engines.DEFAULT_TELA_DOCTOR_EXECUTABLE``,
+# ``audio.timeline.DEFAULT_OUTPUT_ROOTS``) resolve to the generic defaults,
+# exactly as on a clean developer machine.
+_HOST_ROOT_ENV_VARS = (
+    "TELA_WORKBENCH_ROOT",
+    "TELA_DATA_ROOT",
+    "TELA_PATH_ALIAS_ROOT",
+)
+for _name in _HOST_ROOT_ENV_VARS:
+    os.environ.pop(_name, None)
+
+from app.core.auth import provision  # noqa: E402
+from app.core.config import Settings  # noqa: E402
+from app.main import create_app  # noqa: E402
 
 
 def _snapshot_anchor_names(directory: Path) -> set[str] | None:
@@ -147,9 +160,11 @@ def ascii_tmp():
 
 # Machine/service env vars set by scripts/windows/env.ps1 (or a Windows launcher)
 # that would otherwise leak into tests on the real host (e.g. running pytest after
-# dot-sourcing env.ps1 enables the real Whisper/voice-clone adapters).  Tests set
-# the vars they need with monkeypatch; the conftest keeps each test hermetic.
+# dot-sourcing env.ps1 enables the real Whisper/voice-clone adapters).  The
+# host workbench/data-root vars are included too.  Tests set the vars they need
+# with monkeypatch; the conftest keeps each test hermetic.
 _HOST_FEATURE_ENV_VARS = (
+    *_HOST_ROOT_ENV_VARS,
     "TELA_WHISPER_CMD",
     "TELA_WHISPER_TIMEOUT",
     "TELA_WHISPER_MODEL",

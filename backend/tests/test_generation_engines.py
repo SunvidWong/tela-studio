@@ -10,7 +10,7 @@ from test_generation_support import admin_env, env  # noqa: F401 (fixtures)
 from app.engine.base import HealthReport
 from app.engine.mock import MockEngine
 from app.engine.tela import TelaAdapter
-from app.generation.engines import EngineManager
+from app.generation.engines import EngineManager, default_tela_doctor_executable
 
 SECRET = "sk-secret123456789"
 TELA_SECRET = "sk-tela-super-secret-987654321"
@@ -295,6 +295,10 @@ def test_engine_manager_tela_default_8765_env_and_config_override(monkeypatch):
         assert isinstance(adapter, TelaAdapter)
         assert adapter.base_url == "http://127.0.0.1:8765"
         assert adapter.allow_legacy_render is False
+        # engines.py derives the Windows default from default_workbench_root()
+        # (D:/TelaStudio after #124, overridable via TELA_WORKBENCH_ROOT /
+        # TELA_DATA_ROOT).  The hermetic test env has no override, and POSIX
+        # never registers a default doctor binary.
         if os.name == "nt":
             assert adapter._doctor_executable == r"D:\TelaStudio\tools\tela\bin\tela.exe"
         else:
@@ -328,6 +332,19 @@ def test_engine_manager_tela_default_8765_env_and_config_override(monkeypatch):
     assert (
         EngineManager(tela_url="http://127.0.0.1:19999", config=Config()).tela_url
         == "http://127.0.0.1:19999"
+    )
+
+
+def test_default_tela_doctor_executable_follows_workbench_root(monkeypatch, tmp_path):
+    root = tmp_path / "workbench"
+    monkeypatch.setenv("TELA_WORKBENCH_ROOT", str(root))
+    assert default_tela_doctor_executable() == str(
+        root / "tools" / "tela" / "bin" / "tela.exe"
+    )
+    monkeypatch.delenv("TELA_WORKBENCH_ROOT", raising=False)
+    monkeypatch.setenv("TELA_DATA_ROOT", str(root))
+    assert default_tela_doctor_executable() == str(
+        root / "tools" / "tela" / "bin" / "tela.exe"
     )
 
 
