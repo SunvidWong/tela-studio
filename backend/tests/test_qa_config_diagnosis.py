@@ -1168,3 +1168,330 @@ def test_get_job_diagnosis_finds_runner_qa_reports_under_projects_qa(env):
     assert body["reported_attempts"] == 2
     assert body["consecutive_failures"] == 2
     assert body["stop_retrying"] is True
+
+
+def _silent_audio_report():
+    return {
+        "status": "fail",
+        "checks": [
+            {
+                "id": "silence",
+                "layer": "L1",
+                "status": "warn",
+                "hard_fail": False,
+                "message": "2 silent segment(s) detected",
+                "actual": {
+                    "segments": [{"duration_sec": 0.9}, {"duration_sec": 1.0}],
+                    "total_duration_sec": 1.9,
+                },
+            },
+            {
+                "id": "loudness_lufs",
+                "layer": "L1",
+                "status": "fail",
+                "hard_fail": True,
+                "message": "integrated loudness -37.4 LUFS",
+                "actual": {"integrated_lufs": -37.4, "true_peak_db": -14.9},
+                "expected": {"target_lufs": -16.0},
+            },
+        ],
+        "measurements": {
+            "loudness": {"integrated_lufs": -37.4, "true_peak_db": -14.9},
+            "silence_segments": [{"duration_sec": 0.9}, {"duration_sec": 1.0}],
+        },
+    }
+
+
+def _write_preset_file(data_root, name, text):
+    path = data_root / "config" / "tela-presets" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf8")
+    return path
+
+
+def _write_preset_sidecar(
+    env,
+    body,
+    *,
+    preset,
+    attribution,
+    report,
+    lora=None,
+    observed_lora=None,
+):
+    render_id = body["render_id"]
+    sidecar = {
+        "schema": "tela.render.sidecar/1",
+        "render_id": render_id,
+        "job_id": body["job_id"],
+        "status": "succeeded",
+        "engine": {"id": "tela", "type": "tela"},
+        "preset": preset,
+        "checkpoint": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "lora": lora,
+        "observed_lora": observed_lora,
+        "attribution_source": attribution,
+        "sampling": {"size": "1376x768"},
+        "frames": 294,
+        "fps": 24,
+        "audio_mode": "generate",
+        "audio_present": True,
+        "output": str(env.runtime.output_dir / f"{render_id}.mp4"),
+        "qa_report": report,
+    }
+    path = env.runtime.output_dir / f"{render_id}.sidecar.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(sidecar), encoding="utf8")
+    return path
+
+
+def test_job_diagnosis_uses_job_preset_not_process_env(env, monkeypatch):
+    data_root = env.runtime.settings.data_root
+    preset_a = _write_preset_file(
+        data_root,
+        "m0-fasth3-8step-3dsrx.txt",
+        "checkpoint=minimax_h3_fl2va_pruned_int8_convrot.safetensors\n"
+        "lora=3dsrx_3d_animation_style_h3.safetensors:1\n"
+        "steps=8\n",
+    )
+    _write_preset_file(
+        data_root,
+        "qfix-fl2va-s6.txt",
+        "checkpoint=minimax_h3_fl2va_pruned_int8_convrot.safetensors\n"
+        "lora=none\n"
+        "steps=6\n",
+    )
+    # Simulate a backend process started with TELA_SERVE_PRESET pointing at
+    # another preset than the historical job actually used.
+    monkeypatch.setenv("TELA_SERVE_PRESET", str(preset_a))
+    env.runtime.tela_serve_preset = str(preset_a)
+    assert env.runtime.tela_serve_preset == str(preset_a)
+
+    video = _free_render_video(
+        "integrated_multimodal_description: [Shot 1] Della counts coins by the window. "
+        "overall_soundscape: room tone. non_diegetic_music: quiet melody.",
+        seed=47,
+        first_frame=FIRST_FRAME_A,
+    )
+    first = env.post("writer", "/renders", key="preset-env-1", json=video)
+    second = env.post(
+        "writer", "/renders", key="preset-env-2", json={**video, "seed": 48}
+    )
+    for response in (first, second):
+        assert response.status_code == 202, response.text
+        _write_preset_sidecar(
+            env,
+            response.json(),
+            preset="qfix-fl2va-s6.txt",
+            attribution={
+                "preset": "serve_preset",
+                "checkpoint": "engine",
+                "lora": "serve_preset",
+            },
+            report=_silent_audio_report(),
+            lora=[],
+            observed_lora=[],
+        )
+
+    diagnosis = env.get(
+        "models", f"/jobs/{second.json()['job_id']}/diagnosis"
+    )
+    assert diagnosis.status_code == 200, diagnosis.text
+    body = diagnosis.json()
+    codes = [item["code"] for item in body["config_suspicion"]]
+    assert "audio_near_silent" in codes
+    assert "audio_silence_gaps" in codes
+    # The env preset's 3dsrx LoRA / 8 steps must not leak into this job.
+    assert "lora_not_loaded" not in codes
+    assert "lora_trigger_word_missing" not in codes
+    assert "preset_steps_not_applied" not in codes
+    assert body["preset"] == "qfix-fl2va-s6.txt"
+    assert body["preset_source"] == "sidecar:serve_preset"
+    assert body["next_step"] == "fix_audio_or_prompt"
+    assert body["stop_retrying"] is True
+    assert body["reported_attempts"] == 2
+
+
+def test_job_diagnosis_preset_fallback_and_source_labels(env, monkeypatch):
+    data_root = env.runtime.settings.data_root
+    preset_a = _write_preset_file(
+        data_root,
+        "env-default-8step.txt",
+        "checkpoint=minimax_h3_fl2va_pruned_int8_convrot.safetensors\n"
+        "lora=3dsrx_3d_animation_style_h3.safetensors:1\n"
+        "steps=8\n",
+    )
+    monkeypatch.setenv("TELA_SERVE_PRESET", str(preset_a))
+    env.runtime.tela_serve_preset = str(preset_a)
+
+    # 1) Job recorded no preset at all -> fall back to the runtime env preset.
+    video_env = _free_render_video(
+        "integrated_multimodal_description: [Shot 1] An empty room with no preset record. "
+        "overall_soundscape: room tone. non_diegetic_music: quiet melody.",
+        seed=42,
+        first_frame=FIRST_FRAME_A,
+    )
+    env_job = env.post("writer", "/renders", key="preset-fallback-env", json=video_env)
+    assert env_job.status_code == 202, env_job.text
+    _write_preset_sidecar(
+        env,
+        env_job.json(),
+        preset=None,
+        attribution={"preset": "unknown", "checkpoint": "unknown", "lora": "unknown"},
+        report=_failed_report(),
+    )
+    env_body = env.get("models", f"/jobs/{env_job.json()['job_id']}/diagnosis").json()
+    assert env_body["preset_source"] == "runtime_env"
+    assert env_body["preset"] == "env-default-8step.txt"
+
+    # 2) Nothing recorded anywhere -> default (no preset), not a stale env leak.
+    env.runtime.tela_serve_preset = None
+    video_default = _free_render_video(
+        "integrated_multimodal_description: [Shot 1] Another room without preset records. "
+        "overall_soundscape: room tone. non_diegetic_music: quiet melody.",
+        seed=42,
+        first_frame=FIRST_FRAME_A,
+    )
+    default_job = env.post(
+        "writer", "/renders", key="preset-fallback-default", json=video_default
+    )
+    assert default_job.status_code == 202, default_job.text
+    _write_preset_sidecar(
+        env,
+        default_job.json(),
+        preset=None,
+        attribution={"preset": "unknown", "checkpoint": "unknown", "lora": "unknown"},
+        report=_failed_report(),
+    )
+    default_body = env.get(
+        "models", f"/jobs/{default_job.json()['job_id']}/diagnosis"
+    ).json()
+    assert default_body["preset_source"] == "default"
+    assert default_body["preset"] is None
+
+    # 3) Sidecar recorded no preset, but the render row recorded the request preset.
+    env.runtime.tela_serve_preset = str(preset_a)
+    video_render = _free_render_video(
+        "integrated_multimodal_description: [Shot 1] A room that records a render preset. "
+        "overall_soundscape: room tone. non_diegetic_music: quiet melody.",
+        seed=42,
+        first_frame=FIRST_FRAME_A,
+    )
+    video_render["preset"] = "render-recorded-s12.txt"
+    render_job = env.post(
+        "writer", "/renders", key="preset-fallback-render", json=video_render
+    )
+    assert render_job.status_code == 202, render_job.text
+    _write_preset_sidecar(
+        env,
+        render_job.json(),
+        preset=None,
+        attribution={"preset": "unknown", "checkpoint": "unknown", "lora": "unknown"},
+        report=_failed_report(),
+    )
+    render_body = env.get(
+        "models", f"/jobs/{render_job.json()['job_id']}/diagnosis"
+    ).json()
+    assert render_body["preset_source"] == "render:preset"
+    assert render_body["preset"] == "render-recorded-s12.txt"
+
+    # 4) Explicit checkpoint-only serve_profile is a job record (no preset):
+    #    the current env preset must not be substituted for it.
+    video_profile = _free_render_video(
+        "integrated_multimodal_description: [Shot 1] A room served by a checkpoint-only profile. "
+        "overall_soundscape: room tone. non_diegetic_music: quiet melody.",
+        seed=42,
+        first_frame=FIRST_FRAME_A,
+    )
+    profile_job = env.post(
+        "writer", "/renders", key="preset-fallback-profile", json=video_profile
+    )
+    assert profile_job.status_code == 202, profile_job.text
+    _write_preset_sidecar(
+        env,
+        profile_job.json(),
+        preset=None,
+        attribution={
+            "preset": "serve_profile",
+            "checkpoint": "serve_profile",
+            "lora": "serve_profile",
+        },
+        report=_failed_report(),
+        lora=[],
+        observed_lora=[],
+    )
+    profile_body = env.get(
+        "models", f"/jobs/{profile_job.json()['job_id']}/diagnosis"
+    ).json()
+    assert profile_body["preset_source"] == "sidecar:serve_profile"
+    assert profile_body["preset"] is None
+    assert "lora_not_loaded" not in [
+        item["code"] for item in profile_body["config_suspicion"]
+    ]
+
+
+def test_preset_for_job_never_substitutes_different_named_env_preset():
+    from app.qa.router import _preset_for_job
+
+    class _Runtime:
+        settings = type("_S", (), {"data_root": "/tmp/tela-no-data-root"})()
+
+        def __init__(self, active):
+            self.tela_serve_preset = active
+
+    runtime = _Runtime("/tmp/other/preset-a.txt")
+    render = {"preset": None, "observed_preset": None}
+    sidecar = {
+        "preset": "preset-b.txt",
+        "observed_preset": "preset-b.txt",
+        "attribution_source": {"preset": "serve_preset"},
+    }
+    # Recorded preset file is missing; a differently named env preset must
+    # never be used as a substitute.
+    value, source = _preset_for_job(runtime, render, sidecar)
+    assert value == "preset-b.txt"
+    assert source == "sidecar:serve_preset"
+
+    # Same basename may reuse the active path for file loading.
+    class _RuntimeSame(_Runtime):
+        def __init__(self):
+            self.tela_serve_preset = __file__
+
+    same_name = __import__("pathlib").Path(__file__).name
+    value2, source2 = _preset_for_job(
+        _RuntimeSame(),
+        render,
+        {
+            "preset": same_name,
+            "attribution_source": {"preset": "serve_preset"},
+        },
+    )
+    assert value2 == __file__
+    assert source2 == "sidecar:serve_preset"
+
+    # Job result attribution is consulted when sidecar/render recorded nothing.
+    value3, source3 = _preset_for_job(
+        _Runtime(None),
+        render,
+        None,
+        {
+            "result": {
+                "attribution": {
+                    "preset": "result-preset.txt",
+                    "source": {"preset": "serve_preset"},
+                }
+            }
+        },
+    )
+    assert value3 == "result-preset.txt"
+    assert source3 == "job_result:serve_preset"
+
+    # No job record at all: runtime env is the fallback, then default.
+    value4, source4 = _preset_for_job(
+        _Runtime("/tmp/other/runtime-preset.txt"), render, None
+    )
+    assert value4 == "/tmp/other/runtime-preset.txt"
+    assert source4 == "runtime_env"
+    value5, source5 = _preset_for_job(_Runtime(None), render, None)
+    assert value5 is None
+    assert source5 == "default"

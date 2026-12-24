@@ -533,24 +533,162 @@ def _request_from_render(render: dict[str, Any], sidecar: dict[str, Any] | None)
     return request
 
 
-def _preset_for_job(runtime, render: dict[str, Any], sidecar: dict[str, Any] | None) -> Any:
-    if sidecar:
-        sources = sidecar.get("attribution_source") or {}
-        preset_name = sidecar.get("preset") or sidecar.get("observed_preset")
-        if (
-            isinstance(sources, dict)
-            and sources.get("preset") in ("serve_preset", "serve_profile")
-            and preset_name
+_JOB_PRESET_ATTRIBUTION_SOURCES = frozenset(
+    {"engine", "serve_preset", "serve_profile", "request"}
+)
+
+
+def _preset_label(value: Any) -> str | None:
+    """Display name for a preset path/name/mapping (never preset text)."""
+
+    if isinstance(value, dict):
+        name = value.get("name")
+        return str(name) if isinstance(name, str) and name.strip() else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or "=" in text or "\n" in text:
+            return None
+        return Path(text.replace("\\", "/")).name or text
+    return None
+
+
+def _resolve_recorded_preset(value: Any, data_root: Any) -> Any:
+    """Resolve a recorded preset path/name to a readable preset file.
+
+    Only the recorded value (or a same-named file under the data root) is
+    considered; a different preset configured in the current process must
+    never substitute for it.
+    """
+
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text:
+        return None
+    if "=" in text or "\n" in text:
+        return text
+    try:
+        if Path(text).expanduser().is_file():
+            return str(Path(text).expanduser())
+    except OSError:
+        pass
+    if data_root is not None and "/" not in text and "\\" not in text:
+        root = Path(str(data_root))
+        for candidate in (
+            root / "config" / "tela-presets" / text,
+            root / "tools" / "tela" / "presets" / text,
+            root / text,
         ):
-            active = getattr(runtime, "tela_serve_preset", None)
             try:
-                if active and Path(str(active)).is_file():
-                    return str(active)
+                if candidate.is_file():
+                    return str(candidate)
             except OSError:
-                pass
-        if preset_name:
-            return preset_name
-    return render.get("preset")
+                continue
+    return text
+
+
+def _job_preset_record(
+    render: dict[str, Any],
+    sidecar: dict[str, Any] | None,
+    detail: dict[str, Any] | None = None,
+) -> tuple[Any, str] | None:
+    """Preset recorded by the job itself, with its provenance label."""
+
+    sidecar_map = sidecar if isinstance(sidecar, dict) else {}
+    sources = sidecar_map.get("attribution_source")
+    attr_source = sources.get("preset") if isinstance(sources, dict) else None
+    if (
+        isinstance(attr_source, str)
+        and attr_source.strip().lower() in _JOB_PRESET_ATTRIBUTION_SOURCES
+    ):
+        attr_source = attr_source.strip().lower()
+        recorded = sidecar_map.get("preset")
+        if recorded is None:
+            recorded = sidecar_map.get("observed_preset")
+        if recorded is None:
+            recorded = sidecar_map.get("requested_preset")
+        # Explicit attribution is authoritative even when no preset name was
+        # recorded (e.g. a checkpoint-only serve_profile).
+        return recorded, f"sidecar:{attr_source}"
+    for key in ("preset", "observed_preset", "requested_preset"):
+        recorded = sidecar_map.get(key)
+        if isinstance(recorded, dict) and recorded:
+            return recorded, f"sidecar:{key}"
+        if isinstance(recorded, str) and recorded.strip():
+            return recorded, f"sidecar:{key}"
+    for key in ("observed_preset", "requested_preset", "preset"):
+        recorded = render.get(key)
+        if isinstance(recorded, dict) and recorded:
+            return recorded, f"render:{key}"
+        if isinstance(recorded, str) and recorded.strip():
+            return recorded, f"render:{key}"
+    result = detail.get("result") if isinstance(detail, dict) else None
+    attribution = result.get("attribution") if isinstance(result, dict) else None
+    if isinstance(attribution, dict):
+        recorded = attribution.get("preset")
+        if isinstance(recorded, str) and recorded.strip():
+            source = attribution.get("source")
+            attr = source.get("preset") if isinstance(source, dict) else None
+            return recorded, f"job_result:{attr or 'attribution'}"
+    return None
+
+
+def _preset_for_job(
+    runtime,
+    render: dict[str, Any],
+    sidecar: dict[str, Any] | None,
+    detail: dict[str, Any] | None = None,
+) -> tuple[Any, str]:
+    """Resolve the preset to diagnose a stored job with its provenance.
+
+    The job's own sidecar / render row / job result is authoritative so a
+    historical render is never diagnosed with a preset that the current
+    process happens to serve.  ``runtime.tela_serve_preset`` (active serve
+    profile or ``TELA_SERVE_PRESET``/config/env) is used only when the job
+    recorded nothing at all.
+    """
+
+    settings = getattr(runtime, "settings", None)
+    data_root = getattr(settings, "data_root", None)
+    record = _job_preset_record(render, sidecar, detail)
+    if record is not None:
+        recorded, source = record
+        if recorded is None:
+            return None, source
+        resolved = _resolve_recorded_preset(recorded, data_root)
+        if (
+            isinstance(recorded, str)
+            and isinstance(resolved, str)
+            and resolved.strip() == recorded.strip()
+            and "=" not in recorded
+            and "\n" not in recorded
+        ):
+            # The recorded preset file is not present under the data root.
+            # Reuse the active path only when it is the same preset name.
+            active = getattr(runtime, "tela_serve_preset", None)
+            if (
+                isinstance(active, str)
+                and active.strip()
+                and _preset_label(active) == _preset_label(recorded)
+            ):
+                try:
+                    if Path(active).is_file():
+                        resolved = active
+                except OSError:
+                    pass
+        return resolved, source
+    active = getattr(runtime, "tela_serve_preset", None)
+    if isinstance(active, str) and active.strip():
+        manager = getattr(runtime, "tela_serve", None)
+        profile = (
+            getattr(manager, "active_profile", None) if manager is not None else None
+        )
+        if profile is not None and getattr(profile, "preset", None):
+            source = "runtime_serve_profile"
+        else:
+            source = "runtime_env"
+        return _resolve_recorded_preset(active, data_root), source
+    return None, "default"
 
 
 @router.get("/jobs/{job_id}/diagnosis")
@@ -656,10 +794,13 @@ def job_diagnosis(
         if isinstance(candidate, dict) and ("checks" in candidate or "nonpass" in candidate):
             current_report = candidate
 
+    preset_value, preset_source = _preset_for_job(
+        runtime, render or {}, sidecar, detail
+    )
     diagnosis = diagnose_config(
         qa_report=current_report,
         sidecar=sidecar,
-        preset=_preset_for_job(runtime, render or {}, sidecar),
+        preset=preset_value,
         request=_request_from_render(render or {}, sidecar),
         prompt=(sidecar or {}).get("prompt") or (render or {}).get("prompt"),
         attempts=attempts or None,
@@ -674,6 +815,8 @@ def job_diagnosis(
             "sidecar_found": sidecar is not None,
             "qa_report_found": current_report is not None,
             "reported_attempts": len(attempts),
+            "preset": _preset_label(preset_value),
+            "preset_source": preset_source,
         }
     )
     return diagnosis
