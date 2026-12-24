@@ -13,6 +13,7 @@ from typing import Any, Protocol, runtime_checkable
 from pydantic import ValidationError
 
 from ..core.errors import Error
+from ..prompts import shot_qa as shot_qa_template
 from . import repository
 from .models import (
     CheckStatus,
@@ -80,16 +81,24 @@ def _shadow_tags(checks: list[VlmCheckResult]) -> list[str]:
 def _effective_request(
     ctx: repository.SubjectContext, request: VlmReviewRequest
 ) -> VlmReviewRequest:
-    return request.model_copy(
-        update={
-            "context": {
-                **dict(request.context or {}),
-                "render_path": ctx.path,
-                "series_id": ctx.series_id,
-                "expected_version": ctx.expected_version,
-            }
+    updates: dict[str, Any] = {
+        "context": {
+            **dict(request.context or {}),
+            "render_path": ctx.path,
+            "series_id": ctx.series_id,
+            "expected_version": ctx.expected_version,
         }
+    }
+    profile = shot_qa_template.normalize_qa_profile(
+        request.qa_profile or (request.context or {}).get("qa_profile")
     )
+    if (
+        profile == shot_qa_template.SHOT_QA_PROFILE
+        and not request.checklist
+    ):
+        updates["checklist"] = list(shot_qa_template.SHOT_QA_CHECKLIST)
+        updates["qa_profile"] = shot_qa_template.SHOT_QA_PROFILE
+    return request.model_copy(update=updates)
 
 
 def _safe_message(exc: Exception) -> str:
