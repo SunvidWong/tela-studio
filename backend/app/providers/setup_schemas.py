@@ -38,6 +38,9 @@ class SetupConnectionTestRequest(BaseModel):
     auth_prefix: str = Field(default="Bearer", max_length=32)
     api_key: str | None = Field(default=None, max_length=4096)
     timeout: float = Field(default=10.0, ge=0.5, le=60.0)
+    # Private/loopback targets are blocked by default (SSRF protection); an
+    # admin must opt in for local Ollama/ComfyUI-style endpoints.
+    allow_private: bool = False
 
     @field_validator("auth_header")
     @classmethod

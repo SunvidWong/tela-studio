@@ -219,3 +219,30 @@ def test_repository_tracked_files_are_clean():
     )
     assert result["ok"] is True, result["findings"][:10]
     assert result["scanned_files"] > 500
+
+
+def test_allowlist_is_narrow_and_does_not_suppress_realistic_keys(tmp_path):
+    allowlist = secret_scan._load_allowlist(
+        REPO_ROOT / "scripts" / "secret_scan_allowlist.json"
+    )
+    realistic_key = "sk-proj-" + "Z9x8Y7w6V5u4T3s2R1q0P9o8"
+    pem_line = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    synthetic_key = "sk-" + "unit-secret-value"
+    _write(
+        tmp_path,
+        "backend/tests/fake/test_leak.py",
+        f"KEY = '{realistic_key}'\nPEM = '{pem_line}'\nSAFE = '{synthetic_key}'\n",
+    )
+    result = secret_scan.scan(
+        tmp_path,
+        scope="workspace",
+        allowlist=allowlist,
+        include_local_env_leaks=False,
+    )
+    assert result["ok"] is False
+    hits = {(item["rule"], item["line"]) for item in result["findings"]}
+    assert ("openai_key", 1) in hits
+    assert ("private_key", 2) in hits
+    # The synthetic test secret matching the narrowed value_pattern is allowed.
+    assert ("openai_key", 3) not in hits
+    assert result["allowlisted"] == 1

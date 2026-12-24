@@ -4,7 +4,7 @@
 
 - 腳本：`scripts/secret_scan.py`
 - 白名單：`scripts/secret_scan_allowlist.json`
-- 測試：`backend/tests/test_secret_scan.py`（6 tests，全部以暫存目錄／合成字串測試）
+- 測試：`backend/tests/test_secret_scan.py`（7 tests，全部以暫存目錄／合成字串測試）
 - CI：`.github/workflows/ci.yml` 的 `secret-scan` job（`python scripts/secret_scan.py --scope tracked --no-local-env --root .`）；`backend` job 的 ruff／compileall 也包含 `../scripts/secret_scan.py`。
 
 ## 1. 指令
@@ -74,13 +74,14 @@ Exit code：`0` 無發現；`1` 有發現；`2` 參數／白名單／root 錯誤
     {
       "path": "backend/tests/**",
       "rule": "openai_key",
-      "reason": "backend tests assert credential redaction using synthetic sk-... values"
+      "value_pattern": "^sk-(?:[A-Za-z0-9_-]*secret[A-Za-z0-9_-]*|abcdefghijklmnopqrst)$",
+      "reason": "backend tests assert credential redaction using synthetic sk-... values containing 'secret'"
     },
     {
       "path": "backend/tests/**",
       "rule": "url_credentials",
-      "value_pattern": "^https?://user:pass@",
-      "reason": "tests assert credentials embedded in URLs are rejected"
+      "value_pattern": "^https?://user:pass@127\\.0\\.0\\.1(?::\\d+)?(?:/.*)?$",
+      "reason": "tests assert credentials embedded in loopback URLs are rejected"
     }
   ]
 }
@@ -88,10 +89,14 @@ Exit code：`0` 無發現；`1` 有發現；`2` 參數／白名單／root 錯誤
 
 - `path`：以 `fnmatch` 比對 repo 相對路徑（`*` 可跨 `/`，例如 `backend/tests/**`、`src/*.ts`）。
 - `rule`：規則 id 或 `*`。
-- 可選 `line_pattern`（對整行 regex）與 `value_pattern`（對命中值 regex）收窄範圍。
-- `reason` 為必填說明；新增白名單請只放**合成測試資料**（`backend/tests/**` 目前 4 條），不要放寬到產品碼目錄。
+- 可選 `line_pattern`（對整行 regex）與 `value_pattern`（對命中值 regex）收窄範圍；**PR #121 複核後已全部收窄**（見下）。
+- `reason` 為必填說明；新增白名單請只放**合成測試資料**，不要放寬到產品碼目錄。
 
-目前白名單 4 條都限定 `backend/tests/**`：測試用合成 `sk-...`、private key 字串、`user:pass@` URL 與 adapter 測試 key。
+目前白名單 4 條都限定 `backend/tests/**` 並帶 `value_pattern`／`line_pattern`（實際檔案見 `scripts/secret_scan_allowlist.json`）：
+- `openai_key`：只接受 `sk-` 內含 `secret` 的合成值或一個固定的 21 字元字母序列 assertion fixture；其它看起來真實的隨機 key（回歸測試以合成 `sk-proj-...` 字串驗證）仍會被報。
+- `private_key`：只接受 `assert find_secret_fields(` 行上的單行 RSA private-key header fixture（value regex 以 `(?:RSA )?` 書寫，避免白名單檔自身命中）。
+- `url_credentials`：只接受 `user:pass@127.0.0.1` 的 loopback 拒收測試 URL。
+- `literal_credential`：只接受 `a = adapter(h, api_key=...)` 行的固定 `sk-secret-key-123`。
 
 ### 3.2 行內忽略
 

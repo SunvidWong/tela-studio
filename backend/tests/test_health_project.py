@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import threading
+import time
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 from test_generation_support import admin_env, env  # noqa: F401 (fixtures)
 
-from app.core.auth import provision
+from app.core.auth import Principal, provision
 from app.core.config import Settings
+from app.health.service import build_project_health
 from app.main import create_app
 from app.providers.fake import FakeProvider
 
@@ -80,6 +85,7 @@ def test_project_health_fresh_app_shape_and_static_fallback(tmp_path):
         assert "no_model_provider" in warning_codes
         assert "no_model_routes" in warning_codes
         assert "comfyui_unreachable" in warning_codes
+        assert "schema_not_migrated" in warning_codes
         assert all(
             {"code", "area", "message"} <= set(item) for item in body["warnings"]
         )
@@ -102,10 +108,12 @@ def test_project_health_fresh_app_shape_and_static_fallback(tmp_path):
 
 def test_project_health_services_assets_episode_queue_and_diagnosis(env):
     env.app.state.image_comfy_client = _StubComfy(ok=True)
+    # Initialize module schemas through their own endpoints (health never migrates).
+    assert env.get("reader", "/series").status_code == 200
+    assert env.get("reader", "/library/characters").status_code == 200
+    assert env.get("reader", "/reviews/queue").status_code == 200
+    assert env.get("reader", "/providers").status_code == 200
     env.runtime.providers.register(FakeProvider("strata", ["strata-chat"], local=True))
-    # First call lazily applies module schemas (same as other routers' ensure_ready).
-    warm = env.get("reader", "/health/project", params={"probe_services": "false"})
-    assert warm.status_code == 200
 
     # seed library cards (one missing reference image) + pending review + draft cut
     with env.app.state.db.write() as db:
@@ -240,3 +248,110 @@ def test_project_health_scope_validation(env):
     assert forbidden.status_code == 403
     ok = env.get("other", "/health/project", params={"series_id": "b"})
     assert ok.status_code == 200 and ok.json()["scope"]["series"] == ["b"]
+
+
+def _direct_request(app):
+    return SimpleNamespace(app=SimpleNamespace(state=app.state))
+
+
+def test_project_health_never_writes_or_migrates_schema(tmp_path):
+    app = create_app(Settings(data_root=tmp_path / "tela"))
+    with TestClient(app):
+        with app.state.db.connect() as db:
+            before = {
+                row[0]
+                for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+        write_calls = 0
+
+        def forbidden_write():
+            nonlocal write_calls
+            write_calls += 1
+            raise AssertionError("health must not call Database.write()")
+
+        app.state.db.write = forbidden_write  # type: ignore[method-assign]
+        principal = Principal("id", "reader", None, frozenset({"read"}))
+        report = build_project_health(
+            _direct_request(app), principal, probe_services=False
+        )
+        assert write_calls == 0
+        assert report["schema"] == "tela.health.project/1"
+        codes = _codes(report["warnings"])
+        assert "schema_not_migrated" in codes
+        with app.state.db.connect() as db:
+            after = {
+                row[0]
+                for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+        assert after == before
+        assert "library_character" not in after
+        assert "library_scene" not in after
+        assert "script_version" not in after
+
+
+def test_project_health_does_not_block_on_concurrent_writer(tmp_path):
+    app = create_app(Settings(data_root=tmp_path / "tela"))
+    with TestClient(app):
+        principal = Principal("id", "reader", None, frozenset({"read"}))
+        holder = sqlite3.connect(app.state.db.path, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        result: dict[str, object] = {}
+
+        def run() -> None:
+            try:
+                result["report"] = build_project_health(
+                    _direct_request(app), principal, probe_services=False
+                )
+            except Exception as exc:  # pragma: no cover - failure path assertion
+                result["error"] = exc
+
+        started = time.monotonic()
+        thread = threading.Thread(target=run)
+        try:
+            thread.start()
+            thread.join(timeout=3.0)
+            elapsed = time.monotonic() - started
+            assert not thread.is_alive(), "health read blocked behind a writer lock"
+            assert "error" not in result, result.get("error")
+            assert result["report"]["schema"] == "tela.health.project/1"
+            assert elapsed < 2.5
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+
+
+def test_project_health_provider_probes_are_bounded_and_parallel(env):
+    env.app.state.image_comfy_client = _StubComfy(ok=True)
+
+    class SlowProvider(FakeProvider):
+        def __init__(self, provider_id: str):
+            super().__init__(provider_id, [f"{provider_id}-model"], local=True)
+            self.release = threading.Event()
+
+        def list_models(self):
+            self.release.wait(5.0)
+            return super().list_models()
+
+    slow = SlowProvider("slow-provider")
+    env.runtime.providers.register(slow)
+    started = time.monotonic()
+    try:
+        response = env.get("reader", "/health/project", params={"series_id": "a"})
+    finally:
+        slow.release.set()
+    elapsed = time.monotonic() - started
+    assert response.status_code == 200, response.text
+    assert elapsed < 4.0, f"provider probes exceeded budget: {elapsed:.2f}s"
+    report = response.json()
+    providers = {item["id"]: item for item in report["services"]["providers"]}
+    assert providers["slow-provider"]["ok"] is False
+    assert providers["slow-provider"]["error"] == "probe_timeout"
+    assert providers["slow-provider"]["probe_timed_out"] is True
+    assert "provider_probe_timeout" in _codes(report["warnings"])
+    assert "provider_unhealthy" not in _codes(report["warnings"])
+    # A timed-out provider is unknown (not treated as a blocking route outage).
+    assert report["blocking"] == []

@@ -303,8 +303,13 @@ def provider_setup_draft(body: SetupDraftRequest, request: Request, user: Models
 def provider_setup_test(body: SetupConnectionTestRequest, request: Request, user: ModelsOrAdmin):
     """One-shot connectivity/models probe for a draft; the key is never saved."""
 
+    if body.allow_private and not user.has_scope("admin"):
+        raise Error("forbidden", 403, reason="allow_private_requires_admin")
     transport = getattr(request.app.state, "provider_setup_transport", None)
-    return provider_setup.test_connection(body, transport=transport)
+    resolver = getattr(request.app.state, "provider_setup_resolver", None)
+    return provider_setup.test_connection(
+        body, transport=transport, resolver=resolver
+    )
 
 
 @router.post("/providers/setup:save")

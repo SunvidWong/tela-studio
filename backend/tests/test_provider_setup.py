@@ -189,6 +189,14 @@ def test_setup_draft_uses_registered_llm_and_merges(admin_env):
     assert disabled["source"] == "template" and disabled["llm"]["reason"] == "prefer_llm_disabled"
 
 
+def _public_resolver(host: str, port: int) -> list[str]:
+    mapping = {
+        "api.example.com": "93.184.216.34",
+        "down.example.net": "93.184.216.35",
+    }
+    return [mapping.get(host, "93.184.216.34")]
+
+
 def test_setup_connection_test_endpoint_never_persists_or_echoes_key(admin_env):
     env = admin_env
     seen: list[dict] = []
@@ -197,6 +205,9 @@ def test_setup_connection_test_endpoint_never_persists_or_echoes_key(admin_env):
         seen.append(
             {
                 "path": request.url.path,
+                "host": request.url.host,
+                "host_header": request.headers.get("host"),
+                "sni": request.extensions.get("sni_hostname"),
                 "auth": request.headers.get("authorization"),
                 "key_header": request.headers.get("x-api-key"),
             }
@@ -211,6 +222,7 @@ def test_setup_connection_test_endpoint_never_persists_or_echoes_key(admin_env):
         raise httpx.ConnectError("refused")
 
     env.app.state.provider_setup_transport = httpx.MockTransport(handler)
+    env.app.state.provider_setup_resolver = _public_resolver
     secret = _fake_secret()
 
     ok = env.post(
@@ -231,6 +243,10 @@ def test_setup_connection_test_endpoint_never_persists_or_echoes_key(admin_env):
     assert body["models"] == ["qwen-max", "qwen-vl-max"] and body["model_count"] == 2
     assert body["key_persisted"] is False
     assert seen[0]["path"] == "/v1/models" and seen[0]["auth"] == "Bearer " + secret
+    # SSRF pinning: request goes to the validated IP with the original Host/SNI.
+    assert seen[0]["host"] == "93.184.216.34"
+    assert seen[0]["host_header"] == "api.example.com"
+    assert seen[0]["sni"] == "api.example.com"
     assert secret not in ok.text
 
     custom = env.post(
@@ -346,3 +362,106 @@ def test_setup_draft_missing_url_returns_template_with_missing(admin_env):
     assert body["base_url"] is None
     assert "base_url" in body["missing"]
     assert any("base URL" in text for text in body["warnings"])
+
+
+def test_setup_connection_test_blocks_ssrf_targets(admin_env):
+    env = admin_env
+    env.app.state.provider_setup_resolver = _public_resolver
+    env.app.state.provider_setup_transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"data": [{"id": "should-not-run"}]})
+    )
+    blocked = [
+        ("http://169.254.169.254/latest/meta-data", "link_local_or_metadata"),
+        ("http://[fd00:ec2::254]/latest/meta-data", "link_local_or_metadata"),
+        ("http://127.0.0.1:11434", "loopback_blocked"),
+        ("http://[::1]:8188", "loopback_blocked"),
+        ("http://10.0.0.5:8000", "private_network_blocked"),
+        ("http://192.168.1.10/v1", "private_network_blocked"),
+        ("http://[fe80::1]/v1", "link_local_or_metadata"),
+    ]
+    for base_url, reason in blocked:
+        response = env.post(
+            "admin",
+            "/providers/setup:test",
+            json={"base_url": base_url, "api_key": _fake_secret()},
+        )
+        assert response.status_code == 422, (base_url, response.text)
+        body = response.json()
+        assert body["code"] == "ssrf_blocked", (base_url, body)
+        assert body["details"]["reason"] == reason, (base_url, body)
+        assert _fake_secret() not in response.text
+
+    # A hostname resolving to a private IP is rejected too.
+    env.app.state.provider_setup_resolver = lambda host, port: ["10.1.2.3"]
+    private_dns = env.post(
+        "models", "/providers/setup:test", json={"base_url": "https://internal.example/v1"}
+    )
+    assert private_dns.status_code == 422
+    assert private_dns.json()["code"] == "ssrf_blocked"
+
+    # Mixed DNS answers: one public + one private/link-local rejects the whole host.
+    for answers in (
+        ["93.184.216.34", "10.1.2.3"],
+        ["93.184.216.34", "169.254.169.254"],
+    ):
+        env.app.state.provider_setup_resolver = lambda host, port, answers=answers: answers
+        mixed = env.post(
+            "admin", "/providers/setup:test", json={"base_url": "https://mixed.example/v1"}
+        )
+        assert mixed.status_code == 422 and mixed.json()["code"] == "ssrf_blocked"
+
+    # allow_private is admin-only; models-only tokens get 403.
+    env.app.state.provider_setup_resolver = _public_resolver
+    forbidden = env.post(
+        "models",
+        "/providers/setup:test",
+        json={"base_url": "http://127.0.0.1:11434", "allow_private": True},
+    )
+    assert forbidden.status_code == 403
+    assert forbidden.json()["details"]["reason"] == "allow_private_requires_admin"
+
+    # Admin may explicitly opt in to loopback/private, but link-local/metadata stays blocked.
+    seen_hosts: list[str] = []
+
+    def local_handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(f"{request.url.host}|{request.headers.get('host')}")
+        if request.url.path == "/redirect/models":
+            return httpx.Response(302, headers={"location": "http://169.254.169.254/latest/meta-data"})
+        return httpx.Response(200, json={"data": [{"id": "local-model"}]})
+
+    env.app.state.provider_setup_transport = httpx.MockTransport(local_handler)
+    allowed = env.post(
+        "admin",
+        "/providers/setup:test",
+        json={"base_url": "http://127.0.0.1:11434", "allow_private": True},
+    )
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()["ok"] is True and allowed.json()["models"] == ["local-model"]
+    assert seen_hosts[-1] == "127.0.0.1|127.0.0.1:11434"
+    assert allowed.json()["warning"] == "已允許私有/本機位址（admin allow_private）"
+    still_blocked = env.post(
+        "admin",
+        "/providers/setup:test",
+        json={"base_url": "http://169.254.169.254", "allow_private": True},
+    )
+    assert still_blocked.status_code == 422
+    assert still_blocked.json()["details"]["reason"] == "link_local_or_metadata"
+
+    # Redirects are never followed and reported distinctly.
+    env.app.state.provider_setup_resolver = lambda host, port: ["93.184.216.34"]
+    redirect = env.post(
+        "admin", "/providers/setup:test", json={"base_url": "http://93.184.216.34/redirect"}
+    )
+    assert redirect.status_code == 200, redirect.text
+    assert redirect.json()["ok"] is False
+    assert redirect.json()["error"]["code"] == "redirect_blocked"
+    assert len(seen_hosts) == 2  # local allowed request + redirect request only
+
+    # Unresolvable host returns a structured error, not a crash.
+    env.app.state.provider_setup_resolver = lambda host, port: []
+    dns_fail = env.post(
+        "models", "/providers/setup:test", json={"base_url": "https://nx.example/v1"}
+    )
+    assert dns_fail.status_code == 200
+    assert dns_fail.json()["ok"] is False
+    assert dns_fail.json()["error"]["code"] == "dns_resolution_failed"

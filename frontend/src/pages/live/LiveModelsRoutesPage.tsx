@@ -77,6 +77,7 @@ export function LiveModelsRoutesPage({ onNavigate }: PageProps) {
   const [setupAuthHeader, setSetupAuthHeader] = useState('Authorization');
   const [setupAuthPrefix, setSetupAuthPrefix] = useState('Bearer');
   const [setupApiKey, setSetupApiKey] = useState('');
+  const [setupAllowPrivate, setSetupAllowPrivate] = useState(false);
   const [setupTestResult, setSetupTestResult] = useState<ProviderSetupTestOut | null>(null);
   const [setupSaveResult, setSetupSaveResult] = useState<string[] | null>(null);
 
@@ -260,6 +261,7 @@ export function LiveModelsRoutesPage({ onNavigate }: PageProps) {
         auth_header: setupAuthHeader.trim() || 'Authorization',
         auth_prefix: setupAuthPrefix,
         api_key: setupApiKey.trim() || undefined,
+        allow_private: setupAllowPrivate,
       }),
     );
     if (result) {
@@ -816,6 +818,15 @@ export function LiveModelsRoutesPage({ onNavigate }: PageProps) {
                   <input className="input mono" value={setupAuthPrefix} onChange={(e) => setSetupAuthPrefix(e.target.value)} />
                 </label>
               </div>
+              <label className="live-form-field" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={setupAllowPrivate}
+                  onChange={(e) => setSetupAllowPrivate(e.target.checked)}
+                  aria-label="允許本機與內網位址"
+                />
+                <span>允許本機／內網位址（admin，SSRF 防護；預設封鎖 loopback／私有網段／metadata）</span>
+              </label>
               <label className="live-form-field">
                 <span>API key（只用於本次測試；不保存、不寫 log、不出現在回應）</span>
                 <input

@@ -3934,6 +3934,7 @@ export interface ProviderSetupTestBody {
   auth_prefix?: string;
   api_key?: string;
   timeout?: number;
+  allow_private?: boolean;
 }
 
 export interface ProviderSetupTestOut {

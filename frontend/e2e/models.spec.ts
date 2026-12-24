@@ -254,7 +254,7 @@ test.describe('模型與路由（Live）', () => {
       (r) => r.method === 'POST' && r.path === '/providers/setup:test',
     );
     expect(testReq).toBeTruthy();
-    expect(testReq!.body).toMatchObject({ base_url: 'https://api.demo.example/v1', api_key: oneShotKey });
+    expect(testReq!.body).toMatchObject({ base_url: 'https://api.demo.example/v1', api_key: oneShotKey, allow_private: false });
 
     await page.getByRole('button', { name: /保存接入配置（不含 key）/ }).click();
     await expect(page.getByText('已保存接入配置 demo-provider v1（不含 API key）')).toBeVisible();
@@ -270,5 +270,31 @@ test.describe('模型與路由（Live）', () => {
     await expect(page.locator('.content')).toContainText('TELA_DEMO_PROVIDER_API_KEY');
     await expect(page.locator('tr', { hasText: 'demo-provider' })).toContainText('v1');
     await expect(page.locator('body')).not.toContainText(oneShotKey);
+  });
+
+  test('surfaces SSRF-blocked private/metadata targets and allows admin opt-in for loopback', async ({ page, api }) => {
+    await gotoRoute(page, 'models');
+    await page.getByRole('tab', { name: /接入助手/ }).click();
+    await page.getByLabel('API 文件文字').fill('Base URL: https://api.demo.example/v1\nModels: demo-chat');
+    await page.getByRole('button', { name: /產生草稿/ }).click();
+
+    const baseUrl = page.getByLabel('base_url', { exact: true });
+    await baseUrl.fill('http://169.254.169.254/latest/meta-data');
+    await page.getByRole('button', { name: /測試連線/ }).click();
+    const errorBlock = page.locator('.live-error', { hasText: '接入助手操作失敗' });
+    await expect(errorBlock).toBeVisible();
+    await expect(errorBlock).toContainText('ssrf_blocked');
+    await expect(errorBlock).toContainText('link_local_or_metadata');
+    await expect(errorBlock).toContainText('SSRF 防護');
+
+    await baseUrl.fill('http://127.0.0.1:11434');
+    await page.getByRole('button', { name: /測試連線/ }).click();
+    await expect(errorBlock).toContainText('loopback_blocked');
+
+    await page.getByLabel('允許本機與內網位址').check();
+    await page.getByRole('button', { name: /測試連線/ }).click();
+    await expect(page.getByText('測試連線 OK：2 個模型（key 只用於本次測試，不會保存）')).toBeVisible();
+    const lastTest = [...api.requests].reverse().find((r) => r.method === 'POST' && r.path === '/providers/setup:test');
+    expect(lastTest?.body).toMatchObject({ base_url: 'http://127.0.0.1:11434', allow_private: true });
   });
 });

@@ -11,9 +11,12 @@ and the save endpoint persists only non-secret configuration.
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import re
+import socket
 import time
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -1049,12 +1052,127 @@ def _extract_models_from_json(payload: Any) -> list[str]:
     return found[:100]
 
 
+Resolver = Callable[[str, int], Iterable[str]]
+METADATA_ADDRESSES = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("fd00:ec2::254"),
+        ipaddress.ip_address("100.100.100.200"),
+    }
+)
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+    except ValueError:
+        return False
+    return True
+
+
+def _resolve_host(host: str, port: int, resolver: Resolver | None) -> list[str]:
+    """Resolve ``host`` to every candidate IP (injectable for tests)."""
+
+    if _is_ip_literal(host):
+        return [host.strip("[]").split("%", 1)[0]]
+    if resolver is not None:
+        try:
+            values = resolver(host, port)
+        except OSError:
+            return []
+        return [str(item).strip("[]").split("%", 1)[0] for item in values if str(item).strip()]
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return []
+    addresses: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw = str(sockaddr[0]).strip("[]").split("%", 1)[0]
+        if raw and raw not in addresses:
+            addresses.append(raw)
+    return addresses
+
+
+def _validate_target_ips(
+    host: str,
+    raw_ips: list[str],
+    *,
+    allow_private: bool,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Validate every resolved address; reject mixed/private/metadata targets.
+
+    Link-local (``169.254.0.0/16`` / ``fe80::/10``, including the cloud metadata
+    address ``169.254.169.254``), multicast, unspecified and reserved addresses
+    are always blocked.  Loopback/private/non-global addresses require an
+    explicit admin opt-in (``allow_private=true``) for local Ollama/ComfyUI use.
+    Any disallowed address rejects the whole host (DNS rebinding / mixed-record
+    protection).
+    """
+
+    validated: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for raw in raw_ips:
+        try:
+            ip = ipaddress.ip_address(str(raw).strip("[]").split("%", 1)[0])
+        except ValueError as exc:
+            raise Error("invalid_input", 422, fields=["base_url"], message="invalid resolved address") from exc
+        reason: str | None = None
+        if ip in METADATA_ADDRESSES or ip.is_link_local:
+            reason = "link_local_or_metadata"
+        elif ip.is_multicast or ip.is_unspecified:
+            reason = "disallowed_address"
+        elif ip.is_loopback:
+            if not allow_private:
+                reason = "loopback_blocked"
+        elif ip.is_private:
+            if not allow_private:
+                reason = "private_network_blocked"
+        elif ip.is_reserved or not ip.is_global:
+            if not allow_private:
+                reason = "disallowed_address"
+        if reason is not None:
+            raise Error(
+                "ssrf_blocked",
+                422,
+                host=host,
+                address=str(ip),
+                reason=reason,
+                message="target address is blocked by the SSRF policy",
+            )
+        validated.append(ip)
+    if not validated:
+        raise Error("invalid_input", 422, fields=["base_url"], message="host resolved to no addresses")
+    return validated
+
+
+def _pinned_url(url: httpx.URL, address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    """Rewrite the URL host to a validated IP while keeping path/port."""
+
+    ip_text = str(address)
+    if isinstance(address, ipaddress.IPv6Address):
+        ip_text = f"[{ip_text}]"
+    netloc = ip_text
+    if url.port is not None:
+        netloc = f"{netloc}:{url.port}"
+    path = url.path or "/"
+    return f"{url.scheme}://{netloc}{path}"
+
+
 def test_connection(
     body: SetupConnectionTestRequest,
     *,
     transport: httpx.BaseTransport | None = None,
+    resolver: Resolver | None = None,
 ) -> dict[str, Any]:
-    """One-shot reachability/models probe for a draft; never persists the key."""
+    """One-shot reachability/models probe for a draft; never persists the key.
+
+    SSRF policy: only http(s), no redirects, DNS results validated (every IP),
+    request pinned to the validated IP with the original Host/SNI preserved.
+    Loopback/private targets require ``allow_private=true`` (admin only);
+    link-local/metadata targets are always rejected.
+    """
 
     base_url = _safe_url(body.base_url)
     if not base_url:
@@ -1062,32 +1180,50 @@ def test_connection(
     models_path = (body.models_path or "/models").strip()
     if not models_path.startswith("/") or "://" in models_path or ".." in models_path:
         raise Error("invalid_input", 422, fields=["models_path"])
-    url = base_url.rstrip("/") + models_path
-    headers: dict[str, str] = {"Accept": "application/json"}
-    if body.api_key:
-        header = body.auth_header.strip() or "Authorization"
-        prefix = body.auth_prefix.strip()
-        headers[header] = f"{prefix} {body.api_key}".strip() if prefix else body.api_key
-    host = _url_host(base_url)
-    warning = (
-        "明文 HTTP 連到非本機位址"
-        if base_url.startswith("http://") and host and not is_local_host(host)
-        else None
-    )
+    url_text = base_url.rstrip("/") + models_path
+    try:
+        parsed = httpx.URL(url_text)
+    except (TypeError, ValueError) as exc:
+        raise Error("invalid_input", 422, fields=["base_url"]) from exc
+    host = parsed.host
+    if not host:
+        raise Error("invalid_input", 422, fields=["base_url"])
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    resolved = _resolve_host(host, port, resolver)
     started = time.monotonic()
     result: dict[str, Any] = {
         "schema": "tela.providers.setup.test/1",
         "ok": False,
         "status_code": None,
         "latency_ms": None,
-        "url": url,
+        "url": url_text,
         "models": [],
         "model_count": 0,
-        "warning": warning,
+        "warning": None,
         "error": None,
         "key_persisted": False,
         "tested_at": _now_iso(),
     }
+    if not resolved:
+        result["latency_ms"] = round((time.monotonic() - started) * 1000, 1)
+        result["error"] = {"code": "dns_resolution_failed", "message": "無法解析主機名稱"}
+        return result
+    addresses = _validate_target_ips(host, resolved, allow_private=body.allow_private)
+    # Pin the connection to the first validated IP; preserve Host/SNI for TLS.
+    connect_url = _pinned_url(parsed, addresses[0])
+    host_header = parsed.netloc.decode("ascii")
+    headers: dict[str, str] = {"Accept": "application/json", "Host": host_header}
+    if body.api_key:
+        header = body.auth_header.strip() or "Authorization"
+        prefix = body.auth_prefix.strip()
+        headers[header] = f"{prefix} {body.api_key}".strip() if prefix else body.api_key
+    warning = None
+    if base_url.startswith("http://") and not is_local_host(_url_host(base_url)):
+        warning = "明文 HTTP 連到非本機位址"
+    elif body.allow_private:
+        warning = "已允許私有/本機位址（admin allow_private）"
+    result["warning"] = warning
+    extensions = {"sni_hostname": host} if parsed.scheme == "https" else None
     try:
         with httpx.Client(
             transport=transport,
@@ -1095,9 +1231,15 @@ def test_connection(
             trust_env=False,
             follow_redirects=False,
         ) as client:
-            response = client.get(url, headers=headers)
+            response = client.get(connect_url, headers=headers, extensions=extensions)
         result["latency_ms"] = round((time.monotonic() - started) * 1000, 1)
         result["status_code"] = response.status_code
+        if 300 <= response.status_code < 400:
+            result["error"] = {
+                "code": "redirect_blocked",
+                "message": f"HTTP {response.status_code}：重定向不被跟隨（SSRF 防護）",
+            }
+            return result
         if response.status_code in (401, 403):
             result["error"] = {
                 "code": "auth_failed",

@@ -6,14 +6,14 @@
 
 - 後端：`backend/app/providers/setup.py`、`backend/app/providers/setup_schemas.py`、端點在 `backend/app/generation/router.py`
 - 前端：`frontend/src/pages/live/LiveModelsRoutesPage.tsx` 新增「接入助手」分頁；型別在 `frontend/src/lib/backendTypes.ts`、client 在 `frontend/src/lib/api.ts`
-- 測試：`backend/tests/test_provider_setup.py`（6 tests）、`frontend/e2e/models.spec.ts` 新 test、`frontend/src/smoke.tsx` MockTelaApi 檢查
+- 測試：`backend/tests/test_provider_setup.py`（7 tests）、`frontend/e2e/models.spec.ts` 新 tests、`frontend/src/smoke.tsx` MockTelaApi 檢查
 
 ## 1. 端點
 
 | Method | Path | Scope | 說明 |
 | --- | --- | --- | --- |
 | POST | `/api/v1/providers/setup:draft` | models\|admin | 文件 → 草稿 JSON（不落 DB、不呼叫任何生成 API；可能呼叫已註冊 LLM 做抽取） |
-| POST | `/api/v1/providers/setup:test` | models\|admin | 用草稿的 `base_url`／`models_path`／auth 欄位做一次 GET；可帶一次性 `api_key`（只在記憶體，不保存、不 echo） |
+| POST | `/api/v1/providers/setup:test` | models\|admin | 用草稿的 `base_url`／`models_path`／auth 欄位做一次 GET；可帶一次性 `api_key`（只在記憶體，不保存、不 echo）；**SSRF 防護**：預設封鎖 loopback／私有網段／link-local／cloud metadata，admin 可明確帶 `allow_private=true` 才允許本機／內網 |
 | POST | `/api/v1/providers/setup:save` | models\|admin | 保存非機密 provider 設定到 `provider_setup` 表（optimistic lock `expected_version`）；不接受 `api_key`（`extra=forbid` 回 422） |
 | GET | `/api/v1/providers/setup` | read | 列出已保存的接入配置（不含任何 key） |
 
@@ -107,12 +107,18 @@ Request（`extra=forbid`）：
   "auth_header": "Authorization",
   "auth_prefix": "Bearer",
   "api_key": "sk-one-shot-only",
-  "timeout": 10.0
+  "timeout": 10.0,
+  "allow_private": false
 }
 ```
 
-回應（`schema: tela.providers.setup.test/1`）：`ok`、`status_code`、`latency_ms`、`url`、`models[]`、`model_count`、`warning`、`error`（`{code,message}`，401/403 → `auth_failed`、逾時 `timeout`、連線失敗 `unreachable`）、`key_persisted: false`、`tested_at`。
+回應（`schema: tela.providers.setup.test/1`）：`ok`、`status_code`、`latency_ms`、`url`、`models[]`、`model_count`、`warning`、`error`（`{code,message}`，401/403 → `auth_failed`、逾時 `timeout`、連線失敗 `unreachable`、DNS 失敗 `dns_resolution_failed`、3xx `redirect_blocked`）、`key_persisted: false`、`tested_at`。
 
+- **SSRF 防護（P1-1）**：
+  - 只允許 `http`/`https`，`_safe_url` 已拒絕 userinfo／query／fragment；
+  - 解析 hostname 取得**所有** IP（`socket.getaddrinfo`；測試可注入 `app.state.provider_setup_resolver`），**逐一**以 `ipaddress` 分類：link-local（`169.254.0.0/16`、`fe80::/10`）、已知 cloud metadata（`169.254.169.254`、`fd00:ec2::254`、`100.100.100.200`）**永遠封鎖**（`ssrf_blocked` 422，details 含 `host/address/reason`）；multicast／unspecified 封鎖；loopback／private／非 global 位址預設封鎖（`loopback_blocked`／`private_network_blocked`／`non_public_address_blocked`），只有帶 `allow_private=true` **且 token 具 admin scope**（否則 403 `forbidden`／`reason=allow_private_requires_admin`）才允許 loopback/private；混合 DNS 記錄（例如一個 public + 一個 private/metadata）整批拒絕（DNS rebinding 防護）。
+  - 連線 URL 會**釘選到已驗證的 IP**（`http://<validated-ip>:port/path`），同時保留原 `Host` header 並透過 `extensions={"sni_hostname": host}` 保留 TLS SNI；不跟隨重定向（`follow_redirects=False`，3xx 回 `redirect_blocked`）。
+  - 提醒：admin `allow_private=true` 允許內網目標（供 Ollama／ComfyUI 測試），使用時 response `warning` 會標示；metadata/link-local 即使 admin 也拒絕。
 - 用 `httpx.Client` 一次 GET（不重試、不 follow redirect、`trust_env=False`）；`base_url` 非 http(s) 或 `models_path` 非相對路徑回 422；不合法 header／prefix／key 有換行回 422。
 - 模型列表抽取：`data[].id`、`models[].name`、`list[str]` 等常見形狀，最多 100 個。
 - `api_key` 只存在本次請求的 local header；不寫 DB、不寫 log、不出現在 response／error；`app.state.provider_setup_transport` 可注入 `httpx.MockTransport` 供測試（零網路）。
@@ -135,7 +141,7 @@ Request（`extra=forbid`，所以頂層帶 `api_key` 直接 422）：`provider_i
 3. 在 password 欄位填 API key（只存在瀏覽器記憶體與本次請求，重新整理即消失）→「測試連線」；成功可把回傳模型帶入 `models`。
 4. 「保存接入配置（不含 key）」→ 顯示版本與 `export_lines`（`<YOUR_API_KEY>` 佔位）與主機下一步；下方列表顯示已保存配置（GET `/providers/setup`）。
 
-e2e：`frontend/e2e/models.spec.ts` 覆蓋此流程並斷言 save request 沒有 `api_key`、頁面不出現一次性 key。
+e2e：`frontend/e2e/models.spec.ts` 覆蓋此流程並斷言 save request 沒有 `api_key`、頁面不出現一次性 key；另有 SSRF 測試覆蓋 metadata／loopback 被拒與 admin 勾選「允許本機／內網位址」後 loopback 可測。`backend/tests/test_provider_setup.py` 7 tests（含 SSRF 各類位址、混合 DNS、redirect、admin opt-in、DNS 失敗）。
 
 ## 3. 限制與後續
 

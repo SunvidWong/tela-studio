@@ -719,7 +719,10 @@ export function describeApiError(err: unknown): ApiErrorInfo {
     return {
       title: '403 權限不足',
       message: 'Token scope 不足、系列受限，或 admin token 嘗試從非本機呼叫。',
-      hint: '請確認 token 具備所需 scope（read／produce／review／models／train／voice／admin）與系列限制：聲音卡／同意管理需 voice、訓練與外部匯出需 train、審批決定需 admin（且只允許本機 REST）。',
+      hint:
+        err.code === 'allow_private_requires_admin'
+          ? 'allow_private 需要本機 admin token（SSRF 防護）；請改用 admin token 或關閉 allow_private。'
+          : '請確認 token 具備所需 scope（read／produce／review／models／train／voice／admin）與系列限制：聲音卡／同意管理需 voice、訓練與外部匯出需 train、審批決定需 admin（且只允許本機 REST）。',
       status: 403,
       code: err.code,
       auth: true,
@@ -769,7 +772,10 @@ export function describeApiError(err: unknown): ApiErrorInfo {
     return {
       title: `422 校驗失敗（${err.code}）`,
       message: err.message || '輸入資料或校驗未通過。',
-      hint: '請修正下列問題後重送；422 不會建立任務。',
+      hint:
+        err.code === 'ssrf_blocked'
+          ? 'SSRF 防護拒絕此連線目標：link-local／cloud metadata 位址永遠封鎖；loopback／私有網段需 admin token 明確勾選 allow_private。'
+          : '請修正下列問題後重送；422 不會建立任務。',
       status: 422,
       code: err.code,
       auth: false,
@@ -5784,6 +5790,25 @@ class MockTelaApi implements TelaApiClient {
   async testProviderSetup(body: ProviderSetupTestBody): Promise<ProviderSetupTestOut> {
     await delay(140);
     if (!/^https?:\/\//i.test(body.base_url)) this.fail(422, 'invalid_input', 'base_url 必須是 http(s) URL');
+    const hostMatch = body.base_url.match(/^https?:\/\/(?:\[([^\]]+)\]|([^/:]+))/i);
+    const host = (hostMatch?.[1] ?? hostMatch?.[2] ?? '').toLowerCase();
+    if (/^169\.254\.|^fd00:ec2::254$/i.test(host)) {
+      throw new ApiError(422, 'ssrf_blocked', 'ssrf blocked', { details: { reason: 'link_local_or_metadata', host } });
+    }
+    const isPrivate =
+      host === 'localhost' ||
+      host === '::1' ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^fd[0-9a-f]{2}:/i.test(host) ||
+      /^fe80:/i.test(host);
+    if (isPrivate && body.allow_private !== true) {
+      throw new ApiError(422, 'ssrf_blocked', 'ssrf blocked', { details: { reason: 'loopback_blocked', host } });
+    }
+    if (isPrivate && body.allow_private === true) {
+      throw new ApiError(403, 'forbidden', 'forbidden', { details: { reason: 'allow_private_requires_admin' } });
+    }
     const base = body.base_url.replace(/\/+$/, '');
     return {
       schema: 'tela.providers.setup.test/1',

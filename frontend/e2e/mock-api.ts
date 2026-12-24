@@ -1260,6 +1260,9 @@ export class MockTelaApi {
   unhandled: string[] = [];
   failures: Failure[] = [];
   persistentFailures: Failure[] = [];
+  /** When true, GET /health/project returns a blocked report (tests may set before goto). */
+  projectHealthBlocked = false;
+
   /** Current token principal returned by GET /system/principal (tests may override). */
   principal: Json = {
     agent: 'e2e-admin',
@@ -2550,6 +2553,46 @@ export class MockTelaApi {
         if (seg[1] === 'project' && method === 'GET') {
           const seriesId = query.series_id ?? 'ollie';
           const episodeId = query.episode_id ?? 'EP07';
+          if (this.projectHealthBlocked) {
+            return json({
+              schema: 'tela.health.project/1',
+              checked_at: T,
+              status: 'blocked',
+              ok: false,
+              ready: [],
+              blocking: [
+                {
+                  code: 'no_engine_available',
+                  area: 'service',
+                  message: '沒有可用的生成引擎（tela serve 未啟動或健康檢查失敗）',
+                  suggestion: '先啟動 tela serve（POST /engines/tela/serve/start）或檢查引擎設定',
+                  details: { enabled: [], disabled: ['mock', 'tela'] },
+                },
+              ],
+              warnings: [],
+              next_steps: [
+                {
+                  code: 'no_engine_available',
+                  priority: 'blocking',
+                  area: 'service',
+                  message: '先啟動 tela serve（POST /engines/tela/serve/start）或檢查引擎設定',
+                  reason: '沒有可用的生成引擎（tela serve 未啟動或健康檢查失敗）',
+                },
+              ],
+              summary: '有 1 項卡住、0 項待處理',
+              scope: { series_id: seriesId, episode_id: episodeId, series: [seriesId], episodes: [episodeId], shot_count: 2 },
+              counts: { series: 1, episodes: 1, shots: 2, characters: 2, scenes: 1 },
+              last_failure: null,
+              config_diagnosis: [],
+              services: {
+                engines: [
+                  { id: 'mock', enabled: false, health: { ok: false, status: 'disabled' } },
+                  { id: 'tela', enabled: false, health: { ok: false, status: 'disabled' } },
+                ],
+                tela_serve: { state: 'stopped', ready: false, last_error: 'engine start failed' },
+              },
+            });
+          }
           return json({
             schema: 'tela.health.project/1',
             checked_at: T,
@@ -5444,6 +5487,19 @@ export class MockTelaApi {
         if (seg[1] === 'setup:test' && method === 'POST') {
           const base = String(body?.base_url ?? '');
           if (!/^https?:\/\//i.test(base)) return apiError(422, 'invalid_input', 'base_url 必須是 http(s) URL');
+          const hostMatch = base.match(/^https?:\/\/(?:\[([^\]]+)\]|([^/:]+))/i);
+          const host = (hostMatch?.[1] ?? hostMatch?.[2] ?? '').toLowerCase();
+          const isMetadata = /^169\.254\.|^fd00:ec2::254$/i.test(host);
+          const isPrivate = host === 'localhost' || host === '::1' || /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host) || /^fd[0-9a-f]{2}:/i.test(host) || /^fe80:/i.test(host);
+          if (isMetadata) {
+            return apiError(422, 'ssrf_blocked', 'ssrf blocked', { reason: 'link_local_or_metadata', host });
+          }
+          if (isPrivate && body?.allow_private !== true) {
+            return apiError(422, 'ssrf_blocked', 'ssrf blocked', { reason: 'loopback_blocked', host });
+          }
+          if (isPrivate && body?.allow_private === true && !this.principal.admin) {
+            return apiError(403, 'forbidden', 'forbidden', { reason: 'allow_private_requires_admin' });
+          }
           const cleanBase = base.replace(/\/+$/, '');
           return json({
             schema: 'tela.providers.setup.test/1',
