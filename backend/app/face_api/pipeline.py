@@ -6,10 +6,12 @@ Stages (one job at a time per process, shots strictly serial on ComfyUI):
    (resolution / fps / frame count / audio), add a silent track when the source
    has no audio (VHS_LoadVideoPath/VHS_VideoCombine need one), detect cuts with
    PySceneDetect (or use manual cuts) and build the shot spans.
-2. **render** — for each shot: upload the reference face (if any), build the
-   H3 FaceRefine API workflow for that shot, submit to ComfyUI, poll history
-   (cancellable), download the rendered shot video, parse the tracker report
-   (face count / found frames / lost frames) and record the shot durations.
+2. **render** — upload the reference face (and, for ``character_swap``, the
+   source video into ComfyUI's input dir), then either build the H3 FaceRefine
+   API workflow per shot or the official character-swap workflow, submit to
+   ComfyUI, poll history (cancellable), download the rendered video, parse the
+   tracker report (face count / found frames / lost frames) and record shot
+   durations.
 3. **compose** — concat shot videos through an mp4 intermediate and mux the
    original audio track back (copy when mp4-compatible, full length).
 4. **qa** — ffprobe geometry/audio checks, optional cv2+YOLO QA helper
@@ -51,6 +53,7 @@ from .character_swap import (
     snap_dimension,
 )
 from .comfyui import (
+    UPLOAD_VIDEO_EXTENSIONS,
     ComfyUIError,
     FaceComfyClient,
     extract_output_files,
@@ -118,6 +121,7 @@ class JobContext:
     progress: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     uploaded_reference_name: str | None = None
+    uploaded_source_video_name: str | None = None
     reference_source: str | None = None
     final_path: Path | None = None
     output: dict[str, Any] | None = None
@@ -817,6 +821,55 @@ def _prepare_reference_for_render(ctx: JobContext, client: Any) -> None:
         raise JobFailure("invalid_input", "swap / character_swap mode requires a reference image")
 
 
+def _source_upload_filename(path: str | Path) -> str:
+    """Stable, whitelisted filename for the source video inside the job's input subfolder."""
+
+    suffix = Path(str(path)).suffix.lower()
+    if suffix not in UPLOAD_VIDEO_EXTENSIONS:
+        suffix = ".mp4"
+    return f"source{suffix}"
+
+
+def _prepare_source_video_for_render(ctx: JobContext, client: Any) -> str:
+    """Upload the character-swap source clip to ComfyUI's input dir.
+
+    ``VHS_LoadVideoFFmpeg`` only resolves paths inside ComfyUI's input
+    directory, so the source video is uploaded through the same
+    ``/upload/image`` helper used for the reference face image and node 9
+    receives the input-relative name instead of an absolute host path.
+    """
+
+    if not ctx.render_source_path:
+        raise JobFailure(
+            "source_content_missing",
+            "source video path is missing for character_swap upload",
+            details={"job_id": ctx.job_id},
+        )
+    source_path = Path(str(ctx.render_source_path))
+    if not source_path.is_file():
+        raise JobFailure(
+            "source_content_missing",
+            "source video file is missing for character_swap upload",
+            details={"job_id": ctx.job_id},
+        )
+    _set_progress(
+        ctx,
+        stage="rendering",
+        status="rendering",
+        percent=13,
+        message="上传源视频到 ComfyUI input 目录…",
+    )
+    upload = client.upload_video(
+        _source_upload_filename(source_path),
+        source_path.read_bytes(),
+        subfolder=f"tela_faceswap/{ctx.job_id}",
+        content_type=str((ctx.source_asset or {}).get("content_type") or "video/mp4"),
+    )
+    name = str(upload["load_name"])
+    ctx.uploaded_source_video_name = name
+    return name
+
+
 def _env_positive_int(name: str, default: int) -> int:
     raw = (os.getenv(name) or "").strip()
     if not raw:
@@ -874,6 +927,7 @@ def _render_character_swap(ctx: JobContext, client: Any) -> None:
     """Render the whole clip with the official H3 character-swap v1.1 workflow."""
 
     _enforce_character_swap_limits(ctx)
+    source_video_name = _prepare_source_video_for_render(ctx, client)
     _set_progress(
         ctx,
         stage="rendering",
@@ -894,7 +948,7 @@ def _render_character_swap(ctx: JobContext, client: Any) -> None:
     try:
         workflow, effective = build_character_swap_workflow(
             ctx.params,
-            source_video_path=str(ctx.render_source_path),
+            source_video_name=source_video_name,
             reference_image_name=ctx.uploaded_reference_name,
             filename_prefix=f"Tela/character_swap/{ctx.job_id}/final",
             fps=float(ctx.probe.get("fps") or 24.0),
@@ -930,6 +984,7 @@ def _render_character_swap(ctx: JobContext, client: Any) -> None:
             "swap_lora_strength",
             "guide_frame_idx",
             "prompt",
+            "source_video_input",
         )
     }
     for shot in ctx.shots:
@@ -1438,6 +1493,7 @@ def _store_output_video(ctx: JobContext, out_probe: dict[str, Any]) -> dict[str,
                 "guide_frame_idx",
                 "timeline",
                 "prompt",
+                "source_video_input",
             )
         }
     try:

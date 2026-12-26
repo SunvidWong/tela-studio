@@ -3,7 +3,8 @@
 Reuses the image API's HTTP client/config/error mapping (``app.image_api.comfyui``)
 and adds:
 
-* multipart reference-image upload (``POST /upload/image``);
+* multipart upload into the ComfyUI input dir (``POST /upload/image``) for
+  reference images and character-swap source videos;
 * VHS/VideoCombine output extraction (``outputs[node].gifs``) and report text
   extraction (``PreviewAny`` ``text``);
 * face-edit resource discovery (H3 FaceRefine / H3 / VHS nodes + model lists);
@@ -12,6 +13,7 @@ and adds:
 
 from __future__ import annotations
 
+import re
 import time
 import urllib.parse
 from collections.abc import Mapping
@@ -132,6 +134,58 @@ MODE_REQUIRED_NODES: dict[str, tuple[str, ...]] = {
 def _iso_now(now: float | None = None) -> str:
     stamp = time.time() if now is None else now
     return datetime.fromtimestamp(stamp, UTC).isoformat()
+
+
+UPLOAD_VIDEO_EXTENSIONS: tuple[str, ...] = (".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi")
+_UPLOAD_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_UPLOAD_DOTS_RE = re.compile(r"\.{2,}")
+
+
+def sanitize_upload_subfolder(subfolder: str | None) -> str:
+    """Normalize a ComfyUI input subfolder; reject traversal and unsafe segments."""
+
+    raw = str(subfolder or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    if raw.startswith("/") or "\x00" in raw or ".." in raw:
+        raise ValueError(f"unsafe upload subfolder: {subfolder!r}")
+    cleaned: list[str] = []
+    for part in raw.split("/"):
+        if not part:
+            continue
+        if part in (".", "..") or ".." in part:
+            raise ValueError(f"unsafe upload subfolder: {subfolder!r}")
+        name = _UPLOAD_NAME_RE.sub("_", part).strip("._-")
+        if not name:
+            raise ValueError(f"unsafe upload subfolder: {subfolder!r}")
+        cleaned.append(name)
+    return "/".join(cleaned)
+
+
+def sanitize_upload_filename(
+    filename: str | None,
+    *,
+    fallback: str = "upload.bin",
+    allowed_extensions: tuple[str, ...] | None = None,
+) -> str:
+    """Return a safe single-segment filename for ComfyUI multipart uploads.
+
+    Path separators and ``..`` segments never reach ComfyUI: only a whitelisted
+    ``[A-Za-z0-9._-]`` basename is kept, with a deterministic fallback when the
+    input is empty, unsafe or has a non-whitelisted extension.
+    """
+
+    raw = urllib.parse.unquote(str(filename or "")).strip().replace("\\", "/")
+    base = raw.rsplit("/", 1)[-1].replace("\x00", "")
+    base = _UPLOAD_NAME_RE.sub("_", base)
+    base = _UPLOAD_DOTS_RE.sub(".", base).strip("._-")
+    if not base or base in (".", "..") or ".." in base:
+        base = fallback
+    if allowed_extensions and not base.lower().endswith(
+        tuple(ext.lower() for ext in allowed_extensions)
+    ):
+        base = f"{base}{allowed_extensions[0]}"
+    return base
 
 
 def _norm_name(value: str | None) -> str:
@@ -385,9 +439,10 @@ def status_payload(
             {
                 "code": "comfyui_remote_source_path",
                 "message": (
-                    "ComfyUI base_url is not loopback: VHS_LoadVideoPath reads source videos by absolute "
-                    "path on the ComfyUI host, so Tela and ComfyUI must share the same filesystem; only "
-                    "the reference face image is uploaded via /upload/image"
+                    "ComfyUI base_url is not loopback: refine/swap VHS_LoadVideoPath reads source videos by "
+                    "absolute path on the ComfyUI host, so Tela and ComfyUI must share the same filesystem "
+                    "for those modes; reference images and character_swap source videos are uploaded into "
+                    "the ComfyUI input dir via /upload/image"
                 ),
             }
         )
@@ -427,9 +482,9 @@ def status_payload(
 
 
 class FaceComfyClient(ComfyUIClient):
-    """ComfyUI client with multipart upload for reference images."""
+    """ComfyUI client with multipart upload into the input directory."""
 
-    def upload_image(
+    def upload_input_file(
         self,
         filename: str,
         data: bytes,
@@ -437,15 +492,22 @@ class FaceComfyClient(ComfyUIClient):
         subfolder: str = "tela_faceswap",
         content_type: str = "application/octet-stream",
         overwrite: bool = True,
+        fallback_name: str = "upload.bin",
+        allowed_extensions: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
-        """Upload a file into ComfyUI's input dir and return its LoadImage name."""
+        """Upload any file into ComfyUI's input dir and return its input-relative name."""
 
-        safe_name = urllib.parse.unquote(filename.split("/")[-1].split("\\")[-1])
+        safe_name = sanitize_upload_filename(
+            filename,
+            fallback=fallback_name,
+            allowed_extensions=allowed_extensions,
+        )
+        safe_subfolder = sanitize_upload_subfolder(subfolder)
         try:
             response = self._client.post(
                 "/upload/image",
                 data={
-                    "subfolder": subfolder,
+                    "subfolder": safe_subfolder,
                     "overwrite": "true" if overwrite else "false",
                     "type": "input",
                 },
@@ -471,7 +533,7 @@ class FaceComfyClient(ComfyUIClient):
                 details={"path": "/upload/image"},
             )
         name = str(payload["name"])
-        sub = str(payload.get("subfolder") or subfolder or "").strip("/\\")
+        sub = str(payload.get("subfolder") or safe_subfolder or "").strip("/\\")
         load_name = f"{sub}/{name}" if sub else name
         return {
             "name": name,
@@ -479,6 +541,47 @@ class FaceComfyClient(ComfyUIClient):
             "type": payload.get("type") or "input",
             "load_name": load_name,
         }
+
+    def upload_image(
+        self,
+        filename: str,
+        data: bytes,
+        *,
+        subfolder: str = "tela_faceswap",
+        content_type: str = "application/octet-stream",
+        overwrite: bool = True,
+    ) -> dict[str, Any]:
+        """Upload a reference image into ComfyUI's input dir and return its LoadImage name."""
+
+        return self.upload_input_file(
+            filename,
+            data,
+            subfolder=subfolder,
+            content_type=content_type,
+            overwrite=overwrite,
+            fallback_name="ref.png",
+        )
+
+    def upload_video(
+        self,
+        filename: str,
+        data: bytes,
+        *,
+        subfolder: str = "tela_faceswap",
+        content_type: str = "video/mp4",
+        overwrite: bool = True,
+    ) -> dict[str, Any]:
+        """Upload a source video into ComfyUI's input dir for VHS_LoadVideoFFmpeg."""
+
+        return self.upload_input_file(
+            filename,
+            data,
+            subfolder=subfolder,
+            content_type=content_type,
+            overwrite=overwrite,
+            fallback_name="source.mp4",
+            allowed_extensions=UPLOAD_VIDEO_EXTENSIONS,
+        )
 
 
 def extract_output_files(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -560,6 +663,7 @@ __all__ = [
     "MODE_REQUIRED_NODES",
     "OPTIONAL_NODES",
     "REQUIRED_NODES",
+    "UPLOAD_VIDEO_EXTENSIONS",
     "ComfyUIError",
     "ComfyUITimeout",
     "ComfyUIUnavailable",
@@ -570,6 +674,8 @@ __all__ = [
     "extract_report_text",
     "parse_face_resources",
     "pick_video_output",
+    "sanitize_upload_filename",
+    "sanitize_upload_subfolder",
     "status_payload",
     "validate_base_url",
 ]

@@ -10,7 +10,7 @@ The graph mirrors the official native ``character_swap`` workflow
       -> ModelAttentionBackend("comfy kitchen attention")
       -> LoraLoaderModelOnly(pika_h3_flex_ref2va_v1_bf16, strength 1.0)
       -> LoraLoaderModelOnly(H3\\minimax_h3_character_swap_v1.1_ref2va_fro, strength 1.0)
-    VHS_LoadVideoFFmpeg(source) + LoadImage(reference)
+    VHS_LoadVideoFFmpeg(input-relative uploaded source) + LoadImage(reference)
     EmptyMiniMaxH3LatentAV(width, height, length=17n+5)
       -> MiniMaxH3ReferenceToVideo(prompt=body_swap template, ref_image_0=ref)
       -> MiniMaxH3AddGuide(positive, latent, image=guide video, audio=guide audio, frame_idx=0)
@@ -28,6 +28,7 @@ slot for the observed motion / timeline description.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 DEFAULT_MODELS: dict[str, str] = {
@@ -63,6 +64,11 @@ ENV_POLL_TIMEOUT = "TELA_FACE_SWAP_CS_POLL_TIMEOUT"
 
 # Official Pika-H3-Flex-Turbo 6-step LCM sigmas (native workflow "Pika Turbo sigmas").
 PIKA_TURBO_SIGMAS_6 = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+
+# VHS_LoadVideoFFmpeg only reads files inside ComfyUI's input directory (the
+# upstream validation rejects absolute paths with HTTP 400).  The pipeline
+# uploads the source clip via /upload/image first and passes this relative name.
+_INPUT_VIDEO_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,240}$")
 
 # Official body_swap prompt template pieces (workflow nodes 878/879/885).
 _BODY_SWAP_PREFIX = "body_swap: subject_definitions: <Subject 1> is the "
@@ -160,6 +166,26 @@ def align_frame_count_17n5(frame_count: int) -> int:
         return 5
     n = math.ceil((count - 5) / 17)
     return 17 * n + 5
+
+
+def normalize_source_video_input(source_video_name: str | None) -> str:
+    """Validate the ComfyUI input-dir relative path used by node 9.
+
+    Absolute paths, drive letters, URLs and ``..`` traversal are rejected with
+    ``ValueError`` so a bad workflow never reaches ``POST /prompt``.
+    """
+
+    raw = str(source_video_name or "").strip().replace("\\", "/")
+    if not raw:
+        raise ValueError("character_swap requires an uploaded source video input name")
+    if "\x00" in raw or raw.startswith("/") or "://" in raw or (len(raw) >= 2 and raw[1] == ":"):
+        raise ValueError("source video must be a path relative to the ComfyUI input directory")
+    parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("source video input path must not contain empty or parent segments")
+    if not _INPUT_VIDEO_NAME_RE.fullmatch(raw):
+        raise ValueError("source video input path contains unsupported characters")
+    return raw
 
 
 def snap_dimension(width: int, height: int) -> tuple[int, int]:
@@ -272,7 +298,7 @@ def _shots_timeline(shots: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
 def build_character_swap_workflow(
     params: dict[str, Any],
     *,
-    source_video_path: str,
+    source_video_name: str,
     reference_image_name: str | None,
     filename_prefix: str,
     fps: float,
@@ -281,10 +307,16 @@ def build_character_swap_workflow(
     frame_count: int,
     shots: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Build the API-format workflow for a full character-swap clip and the effective params."""
+    """Build the API-format workflow for a full character-swap clip and the effective params.
+
+    ``source_video_name`` is the input-dir relative path returned by the
+    ``/upload/image`` upload (e.g. ``tela_faceswap/<job>/source.mp4``);
+    ``VHS_LoadVideoFFmpeg`` resolves it under ComfyUI's input directory.
+    """
 
     if not reference_image_name:
         raise ValueError("character_swap requires a reference image")
+    source_video_input = normalize_source_video_input(source_video_name)
     effective = resolve_character_swap_params(params)
     if not effective.get("swap_lora"):
         raise ValueError("character_swap requires the character-swap LoRA (swap_lora=off is not supported)")
@@ -372,7 +404,7 @@ def build_character_swap_workflow(
             "9": {
                 "class_type": "VHS_LoadVideoFFmpeg",
                 "inputs": {
-                    "video": str(source_video_path),
+                    "video": source_video_input,
                     "force_rate": frame_rate,
                     "custom_width": 0,
                     "custom_height": 0,
@@ -555,6 +587,7 @@ def build_character_swap_workflow(
             "auto_details": auto_details,
             "sigmas": sigmas_value,
             "timeline": timeline,
+            "source_video_input": source_video_input,
             "reference_image_name": reference_image_name,
             "filename_prefix": filename_prefix,
             "workflow_node_count": len(workflow),
@@ -588,6 +621,7 @@ __all__ = [
     "build_body_swap_prompt",
     "build_character_swap_workflow",
     "default_action",
+    "normalize_source_video_input",
     "resolve_character_swap_params",
     "snap_dimension",
 ]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import email
 import json
 import threading
 import time
@@ -67,6 +68,30 @@ def object_info_payload() -> dict:
     return info
 
 
+def _parse_upload_fields(request: httpx.Request) -> dict:
+    """Extract multipart form fields + file part from a /upload/image request."""
+
+    content_type = request.headers.get("content-type", "")
+    message = email.message_from_bytes(
+        b"Content-Type: " + content_type.encode("latin-1") + b"\r\nMIME-Version: 1.0\r\n\r\n" + request.content
+    )
+    fields: dict = {}
+    for part in message.walk():
+        if part.get_content_maintype() == "multipart":
+            continue
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        payload = part.get_payload(decode=True) or b""
+        if name == "image":
+            fields["filename"] = part.get_filename() or ""
+            fields["data"] = payload
+            fields["content_type"] = part.get_content_type()
+        else:
+            fields[str(name)] = payload.decode("utf-8", "replace")
+    return fields
+
+
 class FakeFaceComfy:
     """In-memory ComfyUI double for the face swap workflow."""
 
@@ -86,12 +111,14 @@ class FakeFaceComfy:
         self.history: dict[str, dict] = {}
         self.images: dict[str, bytes] = {}
         self.uploads: list[bytes] = []
+        self.uploaded_files: list[dict] = []
         self.interrupts = 0
         self.cancelled: list[str] = []
         self.queue_running: list[str] = []
         self.queue_pending: list[str] = []
         self.auto_complete = True
         self.fail_connect = False
+        self.upload_error: int | None = None
         self.submit_error: dict | None = None
         self.skip_video_output = False
         self.history_fail_remaining = 0
@@ -153,8 +180,19 @@ class FakeFaceComfy:
             return httpx.Response(200, json=self.object_info)
         if path == "/upload/image" and request.method == "POST":
             self.uploads.append(request.content)
-            subfolder = "tela_faceswap/job"
-            name = "ref.png"
+            if self.upload_error is not None:
+                return httpx.Response(self.upload_error, text="upload rejected")
+            fields = _parse_upload_fields(request)
+            name = fields.get("filename") or "ref.png"
+            subfolder = fields.get("subfolder") or ""
+            self.uploaded_files.append(
+                {
+                    "name": name,
+                    "subfolder": subfolder,
+                    "data": fields.get("data", b""),
+                    "content_type": fields.get("content_type", ""),
+                }
+            )
             return httpx.Response(200, json={"name": name, "subfolder": subfolder, "type": "input"})
         if path == "/prompt" and request.method == "POST":
             payload = json.loads(request.content.decode("utf-8"))
@@ -623,7 +661,7 @@ def test_full_pipeline_swap_with_mock_comfyui(ctx):
     assert wf1["1"]["inputs"]["skip_first_frames"] == 64
     assert wf1["1"]["inputs"]["frame_load_cap"] == 41
     assert wf0["3"]["class_type"] == "LoadImage"
-    assert wf0["3"]["inputs"]["image"] == "tela_faceswap/job/ref.png"
+    assert wf0["3"]["inputs"]["image"] == f"tela_faceswap/{job_id}/ref.png"
     assert wf0["2"]["inputs"]["cut_detection"] == "none"
     assert wf0["17"]["inputs"]["feather"] == 24
     assert wf0["12"]["inputs"]["denoise"] == 0.35

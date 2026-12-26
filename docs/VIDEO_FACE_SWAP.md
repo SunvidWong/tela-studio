@@ -216,7 +216,9 @@ POST /face-swap/jobs → 短事務插入 face_swap_job(status=queued) → 單工
   `SamplerCustomAdvanced`、`VAEDecode`、`PreviewAny`），另加 character-swap 節點（`VHS_LoadVideoFFmpeg`、
   `MiniMaxH3AddGuide`、`MiniMaxH3SigmaShift`、`ModelAttentionBackend`、`CFGGuider`、`ManualSigmas`、
   `LTXVSeparateAVLatent`、`VAEDecodeAudio`、`EmptyMiniMaxH3LatentAV`、`ImageFromBatch`、`RepeatImageBatch`、
-  `ImageBatch`（guide 尾幀 padding））；`optional_nodes` 另列 `H3PerFrameDenoise`、
+  `ImageBatch`（guide 尾幀 padding））；`character_swap` 用既有 `VHS_LoadVideoFFmpeg`（源片先經 `/upload/image`
+  傳入 ComfyUI input 目錄，節點只收 input 相對路徑，不要求額外安裝 `VHS_LoadVideoFFmpegPath`），所以節點需求不變。
+  `optional_nodes` 另列 `H3PerFrameDenoise`、
   `MiniMaxH3Director`、`SwapStudioAnalyzePeople`、`SwapStudioCompositePerson`、`TextGenerateV2`、`StringConcatenate`。
 - `resources.models`：`unets`／`loras`／`clips`／`vaes`／`detectors` 清單；`defaults`／`missing_defaults`
   （FaceRefine 6 項預設模型）；`character_swap_defaults`／`missing_character_swap_defaults`（`unet`／`turbo_lora`／
@@ -316,8 +318,10 @@ $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
 # 可選：TELA_FACE_SWAP_POLL_TIMEOUT=1800、TELA_FACE_SWAP_POLL_INTERVAL=2、TELA_FACE_SWAP_CLIENT_ID?（沿用 TELA_COMFYUI_CLIENT_ID）
 ```
 
-> 後端需與 ComfyUI **同機共享檔案系統**：`VHS_LoadVideoPath` 直接吃源視頻的絕對路徑（`<data_root>/library/uploads/...`）。
-> 跨機部署（`TELA_COMFYUI_ALLOW_REMOTE=1`）目前不支援影片上傳路徑對映（只上傳參考臉圖），建議先在 Windows 主機 本機跑。
+> refine／swap 後端需與 ComfyUI **同機共享檔案系統**：`VHS_LoadVideoPath` 直接吃源視頻的絕對路徑（`<data_root>/library/uploads/...`）。
+> `character_swap` 則把參考臉圖及源視頻都經 `/upload/image` 傳進 ComfyUI input 目錄（`tela_faceswap/<job>/ref.png`／
+> `source.mp4`），節點只收 input 相對路徑，支援跨機部署（`TELA_COMFYUI_ALLOW_REMOTE=1`）；仍需 Tela 與 ComfyUI
+> 可互通 HTTP，且 ComfyUI `--max-upload-size`（預設 100 MB）要容得下來源影片。
 > Tela 的 `TELA_COMFYUI_*`（base URL／timeout／poll timeout／loopback 限制）沿用 `image_api` 的設定。
 
 ### 4.5 環境變數
@@ -446,8 +450,8 @@ $env:TELA_COMFYUI_BASE_URL = 'http://127.0.0.1:8188'
 3. `H3PerFrameDenoise`、`H3FaceMaskSAM`、`MiniMaxH3NativeAudioLock`（口型鎖）未接；denoise 太高（>0.45）可能換頭／漂移。
 4. 沒有逐鏡重跑／換 seed／重選臉 API（`shot_options` 可在提交時設定）；沒有 `needs_review` 狀態，QA warn 只在 `qa.verdict`。
 5. `identity_track` 本版**只接受 false**（`identity_track=true` 或 `identity_model≠clip_vision` 回 422）：workflow 未接 `CLIPVisionLoader`／`identity_clip_vision`；`identity_model=clip_vision` 只用於 QA 身份打分（§7）；不使用非商用 insightface；身份認人／跨遮擋追蹤留待後續真正接線。
-6. 遠端 ComfyUI（非 loopback）只上傳參考臉圖，源視頻走 `VHS_LoadVideoPath` 絕對路徑 → 需 Tela 與 ComfyUI 同機／共享檔案系統；`GET /face-swap/status` 會對此加 `comfyui_remote_source_path` warning。
-7. 進程內單工佇列；**重啟孤兒 job 已由啟動 recovery 處理**（標 `failed`／`interrupted_by_restart` 並清 workdir／部分資產，可重提）；**Tela GPU lease 仍未整合**（未做，不假裝；生產啟用前需接 `gpu lease acquire/release` 或由調度端保證 GPU 空閒）；未自動停 ComfyUI；ComfyUI `output/Tela/faceswap/` 與 `input/tela_faceswap/` 累積檔不會自動清除。
+6. 遠端 ComfyUI（非 loopback）：refine／swap 只上傳參考臉圖，源視頻走 `VHS_LoadVideoPath` 絕對路徑 → 仍需 Tela 與 ComfyUI 同機／共享檔案系統，`GET /face-swap/status` 會對此加 `comfyui_remote_source_path` warning；`character_swap` 的參考臉圖及源視頻都會經 `/upload/image` 上傳，不受此限制。
+7. 進程內單工佇列；**重啟孤兒 job 已由啟動 recovery 處理**（標 `failed`／`interrupted_by_restart` 並清 workdir／部分資產，可重提）；**Tela GPU lease 仍未整合**（未做，不假裝；生產啟用前需接 `gpu lease acquire/release` 或由調度端保證 GPU 空閒）；未自動停 ComfyUI；ComfyUI `output/Tela/faceswap/` 與 `input/tela_faceswap/` 累積檔（含 character_swap 上傳的 `source.mp4`）不會自動清除。
 8. 源片無音軌時 pipeline 會複製一份補靜音軌的 `source_with_silence.mp4` 給 VHS；成片仍保持原片無音軌。來源音軌非 aac/mp3 時會轉 AAC 192k。
 9. 成功／失敗／取消都會清 temp 工作目錄並刪除未完成的 library_asset；`TELA_FACE_SWAP_KEEP_WORKDIR=1` 才保留 workdir 供排查；啟動 recovery 也會清 orphan workdir／部分資產。
 10. `VHS_LoadVideoPath` 以 `skip_first_frames`／`frame_load_cap` 載入整片再切幀；超長片每鏡仍需解碼前段，長片建議先在外部切段或等後續最佳化。
@@ -585,6 +589,7 @@ GET  /api/v1/face-swap/jobs/{id}      # 每 ~3s 輪詢到 completed；同時採 
 | job failed `comfyui_out_of_memory` | 改 `canvas:512`、減少單鏡幀數（先切段／減 `cuts` 間隔）、關掉其他 GPU 任務（Strata／Magi／其他 worker）；不要同時並發多個換臉 job |
 | job failed `comfyui_timeout` | 單鏡超過 `TELA_COMFYUI_POLL_TIMEOUT`（1800s）；可調 `TELA_FACE_SWAP_POLL_TIMEOUT` 或縮短單鏡；看 ComfyUI console 是否卡在模型載入 |
 | job failed `comfyui_workflow_error` | details `errors`／`node_errors` 看哪個節點：常見是模型名不在 `/object_info`、`VHS_LoadVideoPath` 路徑不存在、源片無音軌（本 pipeline 會補靜音軌，但若外部 workflow 直跑要注意） |
+| job failed `comfyui_upstream_error`（`details.path=/upload/image`）或 `VHS_LoadVideoFFmpeg` 報 invalid video file | 參考臉圖／源視頻上傳被 ComfyUI 拒絕：檢查 `input` 目錄可寫、磁碟空間、檔案是否大過 ComfyUI `--max-upload-size`（預設 100 MB，可先切段或調高）；`VHS_LoadVideoFFmpeg` 只認 ComfyUI input 目錄內相對路徑，若 details 見絕對路徑即為舊版 workflow bug（現由 `/upload/image` 上傳到 `tela_faceswap/<job>/source.mp4`） |
 | 自動分鏡只有 1 鏡／warning `PySceneDetect unavailable` | 設 `TELA_FACE_SWAP_PYTHON` 指 ComfyUI `.venv` Python（有 `scenedetect`），或手動關 `auto_shot_split` 填 `cuts`；不要用 ffmpeg `scdet`（H3 片上有噪聲誤檢） |
 | QA 一直 `partial`／`face_check.available=false` | 未設 `TELA_FACE_SWAP_PYTHON`／`TELA_FACE_SWAP_DETECTOR_PATH`；設好後重跑；`warnings` 會寫原因 |
 | QA `warn`（框外差值超閾值） | 通常是重編碼差或遮罩外溢；調低 `mask_dilation`／`feather`，或檢查是否源片有字幕／濾鏡被重繪；對比幀肉眼確認 |
@@ -616,7 +621,8 @@ create_job 先做幀數／像素上限檢查（超限 422），避免長片或�
 6  ModelAttentionBackend("comfy kitchen attention")
 7  LoraLoaderModelOnly(pika_h3_flex_ref2va_v1_bf16, strength=1.0)              # turbo LoRA（可關）
 8  LoraLoaderModelOnly(H3\minimax_h3_character_swap_v1.1_ref2va_fro, 1.0)     # 官方 v1.1 核心 LoRA
-9  VHS_LoadVideoFFmpeg(source_video_path, force_rate=源 fps, frame_load_cap=0)
+9  VHS_LoadVideoFFmpeg(tela_faceswap/<job>/source.mp4, force_rate=源 fps, frame_load_cap=0)
+   # 源片先經 POST /upload/image 寫入 ComfyUI input 目錄；節點只收 input 相對路徑
 10 LoadImage(reference_image_name)                                            # 上傳到 input/tela_faceswap/<job>/
 11 EmptyMiniMaxH3LatentAV(width, height, length=17n+5)                       # 例：105 幀 → 107
 23 ImageFromBatch(node9, batch_index=source_frames-1, length=1)               # 最後一幀（僅 padding>0 時）
@@ -645,6 +651,12 @@ create_job 先做幀數／像素上限檢查（超限 422），避免長片或�
   QA `checks.frame_count_expected`＝源片幀數、
   `checks.aligned_frame_count`／`guide_padding_frames` 記錄對齊資訊，`frame_alignment_ok` 比對 trim 後輸出。
 - **timeout**：`TELA_FACE_SWAP_CS_POLL_TIMEOUT` 可覆寫整片輪詢逾時；未設時用基數 `× max(1, aligned_frames/64)` 放大。
+- **源片／參考圖上傳**：`_prepare_reference_for_render` 與 `_prepare_source_video_for_render` 重用同一個
+  `FaceComfyClient.upload_input_file`（`POST /upload/image`，subfolder `tela_faceswap/<job>`），上傳的檔名經白名單
+  sanitize（只保留 `[A-Za-z0-9._-]`，拒 `..`／路徑分隔符／絕對路徑；影片副檔名限 mp4／webm／mkv／mov／m4v／avi）；
+  builder 亦用 `normalize_source_video_input` 再驗 node 9 的 `video` 必須是 input 相對路徑，遇到絕對路徑／drive letter／
+  `..` 直接 ValueError（轉 job `invalid_input`，唔會送 ComfyUI 400）。`effective.source_video_input` 記錄相對路徑，
+  方便排查。
 - **`auto_details`（可選）**：設定 `auto_details=true` 且不提供 `details` 時，builder 加官方
   `TextGenerateV2`（`prompt_clip_name`＝`qwen3.5_9b_w4a8_gptq.safetensors`，官方 V7 anatomy system prompt）＋
   `StringConcatenate` 自動由參考圖寫 `{details}`；需額外 prompt CLIP 模型與 `TextGenerateV2` 節點。
@@ -735,10 +747,10 @@ python -m pytest -q tests/test_face_swap_character_swap.py \
   tests/test_face_swap_units.py tests/test_face_swap_api.py
 ```
 
-- `tests/test_face_swap_character_swap.py`（21）：17n+5 對齊、解析度 snap／上限 422、幀數上限 422（create_job preflight＋
+- `tests/test_face_swap_character_swap.py`（24）：17n+5 對齊、解析度 snap／上限 422、幀數上限 422（create_job preflight＋
   worker 再檢查）、guide padding 節點與
   尾幀補齊、`body_swap` 模板／2 鏡 timeline、
-  `resolve_params` defaults／驗證、workflow builder（22+ 節點、LoRA strength 1.0、guide-latent `frame_idx=0`、
+  `resolve_params` defaults／驗證、workflow builder（22+ 節點、node 9 用 input 相對路徑、LoRA strength 1.0、guide-latent `frame_idx=0`、
   `body_swap` prompt 含 `{details}`、`ManualSigmas` 6 步（turbo on）／`BasicScheduler` 自訂步數或 turbo off、
   `auto_details` TextGenerateV2 鏈、
   自訂 LoRA／解析度／seed）、`parse_face_resources`＋`_mode_availability`（缺 swap_lora／AddGuide 令
@@ -747,7 +759,8 @@ python -m pytest -q tests/test_face_swap_character_swap.py \
   完整 mock ComfyUI pipeline（單一 prompt、guide padding、shots timeline、音軌 remux＋trim `max_frames`、
   output metadata＋QA marker、QA pass）、
   identity fail／source SSIM fail／identity unavailable `incomplete` + metadata marker／trim 後幀數不符 fail、
-  submit error／no output／unreachable／cancel 路徑、**真 ffmpeg 回歸（107→105 幀 trim 後音軌保持 ~4.45s 唔會短過源片 20ms）**；
+  submit error／no output／unreachable／cancel 路徑、源片／參考圖上傳與檔名 sanitize、錯誤路徑（絕對路徑／`..`／drive letter／
+  非法字元）builder 拒絕、upload 400 失敗路徑、**真 ffmpeg 回歸（107→105 幀 trim 後音軌保持 ~4.45s 唔會短過源片 20ms）**；
   其餘 mock HTTP／fake media，不佔 GPU（真 ffmpeg 測試在 CI 有 ffmpeg 時執行，冇就 skip）。
 - 限制：官方 workflow 屬 experimental，長片／遮擋／快動作可能 drift；多臉只評最大臉；
   `qa_identity.py` 為 CPU 全幀評分（105 幀約十數秒），helper Python 需 `cv2`＋`numpy`＋`onnxruntime`；

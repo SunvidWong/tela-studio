@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import email
 import importlib.util
 import json
 import threading
@@ -43,10 +44,16 @@ from app.face_api.character_swap import (
     BODY_SWAP_PROMPT_TEMPLATE,
     PIKA_TURBO_SIGMAS_6,
     default_action,
+    normalize_source_video_input,
     snap_dimension,
 )
 from app.face_api.character_swap import DEFAULT_MODELS as CS_MODELS
-from app.face_api.comfyui import REQUIRED_NODES
+from app.face_api.comfyui import (
+    REQUIRED_NODES,
+    UPLOAD_VIDEO_EXTENSIONS,
+    sanitize_upload_filename,
+    sanitize_upload_subfolder,
+)
 from app.face_api.media import MediaTools
 from app.face_api.runner import CommandResult, MediaCommandError
 from app.face_api.schemas import FaceSwapJobRequest
@@ -352,7 +359,7 @@ def test_build_character_swap_workflow_official_nodes():
     ]
     workflow, effective = build_character_swap_workflow(
         params,
-        source_video_path="C:/data/twoshot.mp4",
+        source_video_name="tela_faceswap/job/source.mp4",
         reference_image_name="tela_faceswap/job/ref.png",
         filename_prefix="Tela/character_swap/job/final",
         fps=24.0,
@@ -400,7 +407,8 @@ def test_build_character_swap_workflow_official_nodes():
     assert workflow["8"]["inputs"]["strength_model"] == 1.0
     # guide-latent AddGuide(frame_idx=0) with guide video + audio
     assert workflow["9"]["class_type"] == "VHS_LoadVideoFFmpeg"
-    assert workflow["9"]["inputs"]["video"] == "C:/data/twoshot.mp4"
+    assert workflow["9"]["inputs"]["video"] == "tela_faceswap/job/source.mp4"
+    assert not workflow["9"]["inputs"]["video"].startswith(("/", "C:", "\\\\"))
     assert workflow["10"] == {"class_type": "LoadImage", "inputs": {"image": "tela_faceswap/job/ref.png"}}
     assert workflow["11"]["class_type"] == "EmptyMiniMaxH3LatentAV"
     assert workflow["11"]["inputs"] == {"width": 1376, "height": 768, "length": 107}
@@ -480,7 +488,7 @@ def test_build_character_swap_workflow_configurable_and_autodetails():
     )
     workflow, effective = build_character_swap_workflow(
         params,
-        source_video_path="/data/src.mp4",
+        source_video_name="tela_faceswap/job/source.mp4",
         reference_image_name="ref.png",
         filename_prefix="p",
         fps=23.976,
@@ -516,7 +524,7 @@ def test_build_character_swap_workflow_configurable_and_autodetails():
     )
     wf6, eff6 = build_character_swap_workflow(
         no_turbo_six,
-        source_video_path="/data/src.mp4",
+        source_video_name="tela_faceswap/job/source.mp4",
         reference_image_name="ref.png",
         filename_prefix="p",
         fps=24.0,
@@ -541,7 +549,7 @@ def test_build_character_swap_workflow_configurable_and_autodetails():
     )
     wf_auto, eff_auto = build_character_swap_workflow(
         auto,
-        source_video_path="/data/src.mp4",
+        source_video_name="tela_faceswap/job/source.mp4",
         reference_image_name="ref.png",
         filename_prefix="p",
         fps=24.0,
@@ -562,7 +570,7 @@ def test_build_character_swap_workflow_configurable_and_autodetails():
     with pytest.raises(ValueError):
         build_character_swap_workflow(
             auto,
-            source_video_path="/data/src.mp4",
+            source_video_name="tela_faceswap/job/source.mp4",
             reference_image_name=None,
             filename_prefix="p",
             fps=24.0,
@@ -570,6 +578,116 @@ def test_build_character_swap_workflow_configurable_and_autodetails():
             height=768,
             frame_count=105,
         )
+
+
+def test_build_character_swap_workflow_rejects_bad_source_paths():
+    params = resolve_params(
+        FaceSwapJobRequest(
+            source_video="asset_src",
+            mode="character_swap",
+            reference_image="asset_ref",
+            details="young man",
+        )
+    )
+    base = {
+        "params": params,
+        "reference_image_name": "ref.png",
+        "filename_prefix": "p",
+        "fps": 24.0,
+        "width": 1376,
+        "height": 768,
+        "frame_count": 105,
+    }
+    assert normalize_source_video_input("tela_faceswap/job/source.mp4") == "tela_faceswap/job/source.mp4"
+    assert normalize_source_video_input("tela_faceswap\\job\\source.mp4") == "tela_faceswap/job/source.mp4"
+    for bad in (
+        "",
+        "   ",
+        "/Users/mini/src.mp4",
+        "C:/Users/mini/src.mp4",
+        "C:\\Users\\mini\\src.mp4",
+        "file:///tmp/src.mp4",
+        "https://example.test/src.mp4",
+        "../source.mp4",
+        "tela_faceswap/../source.mp4",
+        "tela_faceswap//source.mp4",
+        "tela_faceswap/./source.mp4",
+        "tela_faceswap/job/source.mp4\x00",
+        "tela faceswap/source.mp4",
+    ):
+        with pytest.raises(ValueError):
+            normalize_source_video_input(bad)
+        with pytest.raises(ValueError):
+            build_character_swap_workflow(source_video_name=bad, **base)
+
+
+def test_upload_video_helper_sanitizes_names_and_posts_to_input_dir():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        fields = _parse_upload_request(request)
+        return httpx.Response(
+            200,
+            json={"name": fields["filename"], "subfolder": fields["subfolder"], "type": "input"},
+        )
+
+    client = FaceComfyClient(
+        ComfyUIConfig(base_url="http://127.0.0.1:8188", poll_timeout=5.0),
+        transport=httpx.MockTransport(handler),
+    )
+    upload = client.upload_video(
+        "../../source.MP4",
+        b"video-bytes",
+        subfolder="tela_faceswap/fswap_job",
+        content_type="video/mp4",
+    )
+    assert upload["name"] == "source.MP4"
+    assert upload["subfolder"] == "tela_faceswap/fswap_job"
+    assert upload["load_name"] == "tela_faceswap/fswap_job/source.MP4"
+    request = seen[-1]
+    assert request.url.path == "/upload/image"
+    fields = _parse_upload_request(request)
+    assert fields["filename"] == "source.MP4"
+    assert fields["subfolder"] == "tela_faceswap/fswap_job"
+    assert fields["type"] == "input"
+    assert fields["overwrite"] == "true"
+    assert fields["data"] == b"video-bytes"
+    assert fields["content_type"] == "video/mp4"
+
+    # Unknown / unsafe names are reduced to a safe whitelisted video basename.
+    assert sanitize_upload_filename("../../etc/passwd", fallback="source.mp4", allowed_extensions=UPLOAD_VIDEO_EXTENSIONS) == "passwd.mp4"
+    assert sanitize_upload_filename("..", fallback="source.mp4", allowed_extensions=UPLOAD_VIDEO_EXTENSIONS) == "source.mp4"
+    assert sanitize_upload_filename("clip mkv.mkv", fallback="source.mp4", allowed_extensions=UPLOAD_VIDEO_EXTENSIONS) == "clip_mkv.mkv"
+    assert sanitize_upload_filename("clip.avi", fallback="source.mp4", allowed_extensions=UPLOAD_VIDEO_EXTENSIONS) == "clip.avi"
+    assert sanitize_upload_filename("clip.exe", fallback="source.mp4", allowed_extensions=UPLOAD_VIDEO_EXTENSIONS) == "clip.exe.mp4"
+    assert sanitize_upload_subfolder("tela_faceswap/fswap_abc") == "tela_faceswap/fswap_abc"
+    assert sanitize_upload_subfolder("") == ""
+    for bad_subfolder in ("../escape", "/abs", "tela/../x", "a//../b"):
+        with pytest.raises(ValueError):
+            sanitize_upload_subfolder(bad_subfolder)
+
+
+def _parse_upload_request(request: httpx.Request) -> dict:
+    content_type = request.headers.get("content-type", "")
+    message = email.message_from_bytes(
+        b"Content-Type: " + content_type.encode("latin-1") + b"\r\nMIME-Version: 1.0\r\n\r\n" + request.content
+    )
+    fields: dict = {}
+    for part in message.walk():
+        if part.get_content_maintype() == "multipart":
+            continue
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        payload = part.get_payload(decode=True) or b""
+        if name == "image":
+            fields["filename"] = part.get_filename() or ""
+            fields["data"] = payload
+            fields["content_type"] = part.get_content_type()
+        else:
+            fields[str(name)] = payload.decode("utf-8", "replace")
+    return fields
 
 
 def test_parse_face_resources_character_swap_status_data():
@@ -1025,6 +1143,17 @@ def test_character_swap_pipeline_success_and_qa(ctx):
     # single ComfyUI prompt for the whole clip, official guide-latent workflow
     assert len(ctx.fake.prompts) == 1
     workflow = ctx.fake.prompts[0]["workflow"]
+    expected_source_input = f"tela_faceswap/{job_id}/source.mp4"
+    assert workflow["9"]["class_type"] == "VHS_LoadVideoFFmpeg"
+    assert workflow["9"]["inputs"]["video"] == expected_source_input
+    assert workflow["10"]["inputs"]["image"] == f"tela_faceswap/{job_id}/ref.png"
+    assert job["shots"][0]["params"]["source_video_input"] == expected_source_input
+    # reference image + source video uploaded into the job's input subfolder
+    uploaded_by_name = {item["name"]: item for item in ctx.fake.uploaded_files}
+    assert set(uploaded_by_name) == {"ref.png", "source.mp4"}
+    assert uploaded_by_name["source.mp4"]["subfolder"] == f"tela_faceswap/{job_id}"
+    assert uploaded_by_name["source.mp4"]["content_type"] == "video/mp4"
+    assert uploaded_by_name["source.mp4"]["data"].startswith(b"fake-source-")
     assert workflow["13"]["class_type"] == "MiniMaxH3AddGuide"
     assert workflow["13"]["inputs"]["frame_idx"] == 0
     assert workflow["13"]["inputs"]["image"] == ["25", 0]
@@ -1081,6 +1210,7 @@ def test_character_swap_pipeline_success_and_qa(ctx):
     assert metadata["character_swap"]["guide_padding_frames"] == 2
     assert metadata["character_swap"]["swap_lora_strength"] == 1.0
     assert metadata["character_swap"]["steps"] == 6
+    assert metadata["character_swap"]["source_video_input"] == expected_source_input
     assert metadata["qa_verdict"] == "pass"
     assert metadata["qa_status"] == "ok"
     assert metadata["qa_identity_available"] is True
@@ -1091,6 +1221,33 @@ def test_character_swap_pipeline_success_and_qa(ctx):
     }
     assert "character_swap" in json.loads(row["tags_json"])
     assert not (ctx.tmp_path / "temp" / "face-swap" / job_id).exists()
+
+
+def test_character_swap_source_upload_error_and_no_absolute_path(ctx):
+    # ComfyUI rejecting /upload/image surfaces as a structured job failure
+    # without submitting any prompt.
+    ctx.fake.upload_error = 400
+    job_id = create_job(ctx, _body(ctx)).json()["id"]
+    run_job(ctx.app.state, job_id)
+    job = ctx.client.get(BASE + f"/face-swap/jobs/{job_id}", headers=auth(ctx, "reader")).json()
+    assert job["status"] == "failed"
+    assert job["error"]["code"] == "comfyui_upstream_error"
+    assert job["error"]["details"]["path"] == "/upload/image"
+    assert ctx.fake.prompts == []
+    assert not (ctx.tmp_path / "temp" / "face-swap" / job_id).exists()
+    ctx.fake.upload_error = None
+
+    # Uploaded source must be addressed by an input-relative name, never the
+    # Tela-side absolute library path (the VHS_LoadVideoFFmpeg 400 bug).
+    job_id2 = create_job(ctx, _body(ctx)).json()["id"]
+    run_job(ctx.app.state, job_id2)
+    job2 = ctx.client.get(BASE + f"/face-swap/jobs/{job_id2}", headers=auth(ctx, "reader")).json()
+    assert job2["status"] == "completed", job2.get("error")
+    workflow = ctx.fake.prompts[-1]["workflow"]
+    video_input = workflow["9"]["inputs"]["video"]
+    assert video_input == f"tela_faceswap/{job_id2}/source.mp4"
+    assert not video_input.startswith("/")
+    assert str(ctx.tmp_path) not in video_input
 
 
 def test_character_swap_qa_fail_on_identity_and_source_similarity(ctx):
