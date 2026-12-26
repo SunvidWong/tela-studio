@@ -640,8 +640,9 @@ create_job 先做幀數／像素上限檢查（超限 422），避免長片或�
   （105 → 107、64 → 73）；對齊後幀數 > `TELA_FACE_SWAP_CS_MAX_FRAMES`（預設 124）→ 422
   `clip_too_long_for_character_swap`（本 workflow 無 `ContextWindows`，長片要先切段）。builder 會將 guide batch
   用最後一幀重複 padding 到對齊長度（`ImageFromBatch`→`RepeatImageBatch`→`ImageBatch`），令 `AddGuide` 用齊所有
-  源幀（否則 105 幀會被 crop 成 90 幀，最後 ~15 幀冇 guide）；compose remux 時以 ffmpeg `-frames:v <source_frames>`
-  將 17n+5 對齊多出的 2 幀 trim 回源片幀數。QA `checks.frame_count_expected`＝源片幀數、
+  源幀（否則 105 幀會被 crop 成 90 幀，最後 ~15 幀冇 guide）；compose 先用 ffmpeg `-an -c:v copy -frames:v <source_frames>`
+  做純視頻 stream-copy trim（兩步：trim 完再同源片原聲 mux，唔會截短音軌），將 17n+5 對齊多出的 2 幀 trim 回源片幀數。
+  QA `checks.frame_count_expected`＝源片幀數、
   `checks.aligned_frame_count`／`guide_padding_frames` 記錄對齊資訊，`frame_alignment_ok` 比對 trim 後輸出。
 - **timeout**：`TELA_FACE_SWAP_CS_POLL_TIMEOUT` 可覆寫整片輪詢逾時；未設時用基數 `× max(1, aligned_frames/64)` 放大。
 - **`auto_details`（可選）**：設定 `auto_details=true` 且不提供 `details` 時，builder 加官方
@@ -734,7 +735,8 @@ python -m pytest -q tests/test_face_swap_character_swap.py \
   tests/test_face_swap_units.py tests/test_face_swap_api.py
 ```
 
-- `tests/test_face_swap_character_swap.py`（19）：17n+5 對齊、解析度 snap／上限 422、幀數上限 422、guide padding 節點與
+- `tests/test_face_swap_character_swap.py`（21）：17n+5 對齊、解析度 snap／上限 422、幀數上限 422（create_job preflight＋
+  worker 再檢查）、guide padding 節點與
   尾幀補齊、`body_swap` 模板／2 鏡 timeline、
   `resolve_params` defaults／驗證、workflow builder（22+ 節點、LoRA strength 1.0、guide-latent `frame_idx=0`、
   `body_swap` prompt 含 `{details}`、`ManualSigmas` 6 步（turbo on）／`BasicScheduler` 自訂步數或 turbo off、
@@ -745,7 +747,8 @@ python -m pytest -q tests/test_face_swap_character_swap.py \
   完整 mock ComfyUI pipeline（單一 prompt、guide padding、shots timeline、音軌 remux＋trim `max_frames`、
   output metadata＋QA marker、QA pass）、
   identity fail／source SSIM fail／identity unavailable `incomplete` + metadata marker／trim 後幀數不符 fail、
-  submit error／no output／unreachable／cancel 路徑。全部 mock HTTP／fake media，不佔 GPU。
+  submit error／no output／unreachable／cancel 路徑、**真 ffmpeg 回歸（107→105 幀 trim 後音軌保持 ~4.45s 唔會短過源片 20ms）**；
+  其餘 mock HTTP／fake media，不佔 GPU（真 ffmpeg 測試在 CI 有 ffmpeg 時執行，冇就 skip）。
 - 限制：官方 workflow 屬 experimental，長片／遮擋／快動作可能 drift；多臉只評最大臉；
   `qa_identity.py` 為 CPU 全幀評分（105 幀約十數秒），helper Python 需 `cv2`＋`numpy`＋`onnxruntime`；
   QA 為 gate v2 子集（無 flicker／時序 dropout／VLM advisory；需要時外部跑獨立 gate）；`details` 質素直接影響相似度，

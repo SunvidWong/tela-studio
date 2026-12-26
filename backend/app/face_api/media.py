@@ -288,6 +288,32 @@ class MediaTools:
                 ],
                 timeout=600,
             )
+        if max_frames is not None and int(max_frames) > 0:
+            # Trim video-only first with stream copy; applying -frames:v on the
+            # final mux would also stop the audio stream early (e.g. 107->105
+            # frames cut audio 4450ms -> 4352ms).  The final mux below then
+            # keeps the full source audio track.
+            trimmed = workdir / f"{Path(out_path).stem}_trimmed.mp4"
+            self._run(
+                [
+                    self.ffmpeg,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(video_input),
+                    "-map",
+                    "0:v:0",
+                    "-c:v",
+                    "copy",
+                    "-an",
+                    "-frames:v",
+                    str(int(max_frames)),
+                    str(trimmed),
+                ],
+                timeout=600,
+            )
+            video_input = trimmed
         out = Path(out_path)
         argv = [
             self.ffmpeg,
@@ -314,10 +340,6 @@ class MediaTools:
                 argv += ["-b:a", "192k"]
         else:
             argv += ["-map", "0:v:0", "-c:v", "copy", "-an"]
-        if max_frames is not None and int(max_frames) > 0:
-            # Stream-copy trim (e.g. drop 17n+5 latent padding frames back to the
-            # source frame count).
-            argv += ["-frames:v", str(int(max_frames))]
         argv += ["-movflags", "+faststart", str(out)]
         self._run(argv, timeout=600)
         return out

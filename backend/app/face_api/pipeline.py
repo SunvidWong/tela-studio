@@ -40,7 +40,16 @@ from typing import Any
 
 from ..image_api.comfyui import load_comfy_config
 from ..library import paths as library_paths
-from .character_swap import ENV_POLL_TIMEOUT, align_frame_count_17n5, build_character_swap_workflow
+from .character_swap import (
+    DEFAULT_MAX_FRAMES,
+    DEFAULT_MAX_PIXELS,
+    ENV_MAX_FRAMES,
+    ENV_MAX_PIXELS,
+    ENV_POLL_TIMEOUT,
+    align_frame_count_17n5,
+    build_character_swap_workflow,
+    snap_dimension,
+)
 from .comfyui import (
     ComfyUIError,
     FaceComfyClient,
@@ -808,9 +817,63 @@ def _prepare_reference_for_render(ctx: JobContext, client: Any) -> None:
         raise JobFailure("invalid_input", "swap / character_swap mode requires a reference image")
 
 
+def _env_positive_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _enforce_character_swap_limits(ctx: JobContext) -> None:
+    """Re-check clip-length/pixel caps in the worker (create_job preflight can fail open)."""
+
+    frames = int(ctx.probe.get("frame_count") or 0)
+    if frames <= 0:
+        return
+    aligned = align_frame_count_17n5(frames)
+    max_frames = _env_positive_int(ENV_MAX_FRAMES, DEFAULT_MAX_FRAMES)
+    if aligned > max_frames:
+        raise JobFailure(
+            "clip_too_long_for_character_swap",
+            f"character_swap 對齊後 {aligned} 幀超過上限 {max_frames} 幀",
+            details={
+                "job_id": ctx.job_id,
+                "source_frames": frames,
+                "aligned_frames": aligned,
+                "max_frames": max_frames,
+                "env": ENV_MAX_FRAMES,
+            },
+        )
+    raw_width = ctx.params.get("width") if ctx.params.get("width") is not None else ctx.probe.get("width")
+    raw_height = ctx.params.get("height") if ctx.params.get("height") is not None else ctx.probe.get("height")
+    try:
+        width, height = snap_dimension(int(raw_width or 0), int(raw_height or 0))
+    except ValueError:
+        return
+    max_pixels = _env_positive_int(ENV_MAX_PIXELS, DEFAULT_MAX_PIXELS)
+    if width * height > max_pixels:
+        raise JobFailure(
+            "resolution_too_large_for_character_swap",
+            f"character_swap 輸出解析度 {width}x{height}（{width * height} pixels）超過上限 {max_pixels} pixels",
+            details={
+                "job_id": ctx.job_id,
+                "width": width,
+                "height": height,
+                "pixels": width * height,
+                "max_pixels": max_pixels,
+                "env": ENV_MAX_PIXELS,
+            },
+        )
+
+
 def _render_character_swap(ctx: JobContext, client: Any) -> None:
     """Render the whole clip with the official H3 character-swap v1.1 workflow."""
 
+    _enforce_character_swap_limits(ctx)
     _set_progress(
         ctx,
         stage="rendering",

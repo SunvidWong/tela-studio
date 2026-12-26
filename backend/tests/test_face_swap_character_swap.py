@@ -24,6 +24,7 @@ from test_face_swap_api import (
     create_job,
     wait_for,
 )
+from test_qa_support import FFMPEG_BIN, FFPROBE_BIN, real_ffmpeg, run_ffmpeg
 
 from app.core.auth import provision
 from app.core.config import Settings
@@ -47,7 +48,7 @@ from app.face_api.character_swap import (
 from app.face_api.character_swap import DEFAULT_MODELS as CS_MODELS
 from app.face_api.comfyui import REQUIRED_NODES
 from app.face_api.media import MediaTools
-from app.face_api.runner import CommandResult
+from app.face_api.runner import CommandResult, MediaCommandError
 from app.face_api.schemas import FaceSwapJobRequest
 from app.face_api.workflow import DEFAULT_MODELS as FACE_REFINE_MODELS
 from app.image_api.comfyui import ComfyUIConfig
@@ -121,6 +122,13 @@ class FakeCharacterMedia(FakeFaceMedia):
         self.score_identity_arcface_calls: list[dict] = []
         self.arcface_payload: dict | None = copy.deepcopy(PASSING_IDENTITY)
         self.arcface_reason: str | None = None
+        self.probe_fail_remaining = 0
+
+    def probe(self, path):
+        if self.probe_fail_remaining > 0:
+            self.probe_fail_remaining -= 1
+            raise MediaCommandError("ffprobe failed (simulated preflight fail-open)")
+        return super().probe(path)
 
     def assemble(self, shot_paths, source_path, out_path, workdir, *, has_audio, source_audio_codec=None, max_frames=None):
         target = super().assemble(
@@ -673,12 +681,109 @@ def test_media_assemble_max_frames_flag(tmp_path):
     shot = tmp_path / "character_swap.mp4"
     shot.write_bytes(b"x")
     tools.assemble([shot], tmp_path / "src.mp4", tmp_path / "out.mp4", tmp_path, has_audio=False, max_frames=105)
-    argv = runner.calls[-1]
-    assert "-frames:v" in argv
-    assert argv[argv.index("-frames:v") + 1] == "105"
+    # trim is a separate video-only stream-copy pass so the final mux keeps full audio
+    assert len(runner.calls) == 2
+    trim_argv = runner.calls[0]
+    assert "-frames:v" in trim_argv and trim_argv[trim_argv.index("-frames:v") + 1] == "105"
+    assert "-an" in trim_argv and str(tmp_path / "out_trimmed.mp4") in trim_argv
+    mux_argv = runner.calls[1]
+    assert "-frames:v" not in mux_argv
+    assert str(tmp_path / "out_trimmed.mp4") in mux_argv
     # no flag when max_frames is omitted
+    before = len(runner.calls)
     tools.assemble([shot], tmp_path / "src.mp4", tmp_path / "out2.mp4", tmp_path, has_audio=False)
+    assert len(runner.calls) == before + 1
     assert "-frames:v" not in runner.calls[-1]
+
+
+@real_ffmpeg
+def test_assemble_max_frames_keeps_full_audio_with_real_ffmpeg(tmp_path):
+    """Regression P1-2: trimming 107 -> 105 frames must not truncate source audio."""
+
+    assert FFPROBE_BIN and FFMPEG_BIN
+    video107 = tmp_path / "video107.mp4"
+    run_ffmpeg(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=24",
+            "-frames:v",
+            "107",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(video107),
+        ]
+    )
+    audio = tmp_path / "audio.m4a"
+    run_ffmpeg(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=32000:duration=4.45",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            str(audio),
+        ]
+    )
+    source = tmp_path / "source.mp4"
+    run_ffmpeg(
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(video107),
+            "-i",
+            str(audio),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c",
+            "copy",
+            str(source),
+        ]
+    )
+    tools = MediaTools(ffmpeg=FFMPEG_BIN, ffprobe=FFPROBE_BIN)
+    source_probe = tools.probe(source)
+    assert source_probe["frame_count"] == 107
+    assert source_probe["has_audio"] is True
+    assert source_probe["audio_duration_ms"] >= 4400.0
+
+    final = tmp_path / "final.mp4"
+    tools.assemble(
+        [video107],
+        source,
+        final,
+        tmp_path,
+        has_audio=True,
+        source_audio_codec="aac",
+        max_frames=105,
+    )
+    out_probe = tools.probe(final)
+    assert out_probe["frame_count"] == 105
+    assert out_probe["fps"] == 24.0
+    assert out_probe["has_audio"] is True
+    # QA audio_duration_ok: output audio must not be more than 20ms shorter than source
+    assert out_probe["audio_duration_ms"] >= source_probe["audio_duration_ms"] - 20.0
+    assert out_probe["audio_duration_ms"] - source_probe["audio_duration_ms"] >= -20.0
 
 
 def test_qa_identity_helper_stats_and_clear_skip(monkeypatch, tmp_path, capsys):
@@ -867,6 +972,36 @@ def test_character_swap_rejects_clip_too_long_and_too_many_pixels(ctx, monkeypat
     assert guide_payload["details"]["reason"] == "guide_frame_idx_out_of_range"
     assert guide_payload["details"]["aligned_frames"] == 107
     assert guide_payload["details"]["max_guide_frame_idx"] == 102
+
+
+def test_character_swap_pipeline_rechecks_limits_when_preflight_fails_open(ctx, monkeypatch):
+    monkeypatch.delenv("TELA_FACE_SWAP_CS_MAX_FRAMES", raising=False)
+    ctx.media.source_probe = {**ctx.media.source_probe, "frame_count": 125}
+    # simulate create_job preflight probe failure (fail-open) -> job queued (202)
+    ctx.media.probe_fail_remaining = 1
+    response = create_job(ctx, _body(ctx))
+    assert response.status_code == 202, response.text
+    job_id = response.json()["id"]
+    run_job(ctx.app.state, job_id)
+    job = ctx.client.get(BASE + f"/face-swap/jobs/{job_id}", headers=auth(ctx, "reader")).json()
+    assert job["status"] == "failed"
+    assert job["error"]["code"] == "clip_too_long_for_character_swap"
+    assert job["error"]["details"]["aligned_frames"] == 141
+    assert job["error"]["details"]["max_frames"] == 124
+    assert ctx.fake.prompts == []  # rejected before submitting to ComfyUI
+
+    # pixel cap is also enforced in the worker on override width/height
+    ctx.media.source_probe = {**SOURCE_PROBE_107}
+    ctx.media.probe_fail_remaining = 1
+    response2 = create_job(ctx, _body(ctx, extra={"width": 2048, "height": 1088}))
+    assert response2.status_code == 202, response2.text
+    job_id2 = response2.json()["id"]
+    run_job(ctx.app.state, job_id2)
+    job2 = ctx.client.get(BASE + f"/face-swap/jobs/{job_id2}", headers=auth(ctx, "reader")).json()
+    assert job2["status"] == "failed"
+    assert job2["error"]["code"] == "resolution_too_large_for_character_swap"
+    assert job2["error"]["details"]["pixels"] == 2048 * 1088
+    assert ctx.fake.prompts == []
 
 
 def test_character_swap_pipeline_success_and_qa(ctx):
