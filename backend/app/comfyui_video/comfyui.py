@@ -240,7 +240,7 @@ def _to_mb(value: Any) -> int | None:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number <= 0:
+    if number != number or number in (float("inf"), float("-inf")) or number < 0:
         return None
     # Real ComfyUI /system_stats reports VRAM in bytes; fixtures/MiB totals are
     # below ~200k.  Anything above 1e6 is bytes.
@@ -255,15 +255,19 @@ def _gpu_payload(system: Mapping[str, Any]) -> dict[str, Any]:
     for raw in devices:
         if not isinstance(raw, Mapping):
             continue
+        total = _to_mb(raw.get("vram_total"))
+        if total is None:
+            total = _to_mb(raw.get("torch_vram_total"))
+        free = _to_mb(raw.get("vram_free"))
+        if free is None:
+            free = _to_mb(raw.get("torch_vram_free"))
         normalized.append(
             {
                 "name": raw.get("name"),
                 "type": raw.get("type"),
                 "index": raw.get("index"),
-                "vram_total_mb": _to_mb(raw.get("vram_total"))
-                or _to_mb(raw.get("torch_vram_total")),
-                "vram_free_mb": _to_mb(raw.get("vram_free"))
-                or _to_mb(raw.get("torch_vram_free")),
+                "vram_total_mb": total,
+                "vram_free_mb": free,
             }
         )
     first = normalized[0] if normalized else {}

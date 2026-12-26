@@ -458,6 +458,25 @@ def test_status_resources_gpu_and_lease_policy(ctx):
     assert item["nodes"]["11"]["class_type"] == "MiniMaxH3TimelinePlanner"
 
 
+def test_zero_free_vram_is_preserved_and_blocks_submission(ctx):
+    asset_id = upload_image(ctx)
+    ctx.fake.system_stats["devices"][0].update(vram_free=0, torch_vram_free=0)
+    status = ctx.client.get(BASE + "/comfyui-video/status", headers=auth(ctx, "reader"))
+    assert status.status_code == 200
+    assert status.json()["gpu"]["free_vram_mb"] == 0
+    blocked = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=8),
+        headers=auth(ctx, "producer"),
+    )
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["code"] == "gpu_busy"
+    assert blocked.json()["details"]["reason"] == "insufficient_free_vram"
+    assert blocked.json()["details"]["free_vram_mb"] == 0
+    assert active_leases(ctx) == []
+    assert ctx.fake.prompts == []
+
+
 def test_workflow_template_and_builder(tmp_path):
     template = load_template("singularityv3")
     assert sorted(template["workflow"]) == ["1", "11", "13", "2", "29", "3", "30", "8", "9"]
@@ -1476,6 +1495,56 @@ def test_background_lease_keeper_renews_and_releases_without_polling(ctx):
     assert done.status_code == 200, done.text
     assert done.json()["status"] == "completed"
     assert done.json()["output"] is not None
+
+
+def test_reacquire_lease_serializes_and_reuses_restored_token(ctx):
+    from app.comfyui_video import service as video_service
+
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=54),
+        headers=auth(ctx, "producer"),
+    ).json()
+    with ctx.app.state.db.connect() as db:
+        stale_row = dict(
+            db.execute(
+                "SELECT * FROM comfyui_video_job WHERE id=?", (job["id"],)
+            ).fetchone()
+        )
+    ctx.app.state.generation.gpu_manager.active.clear()
+    config = ctx.app.state.comfyui_video_config
+    results: list[bool] = []
+
+    def run_reacquire() -> None:
+        results.append(video_service._reacquire_lease(ctx.app.state, stale_row, config))
+
+    threads = [threading.Thread(target=run_reacquire) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+    assert results == [True, True]
+    # Exactly one replacement lease exists (the loser reuses the restored token).
+    assert len(active_leases(ctx)) == 1
+    assert len(ctx.app.state.generation.gpu_manager.active) == 1
+    with ctx.app.state.db.connect() as db:
+        row = dict(
+            db.execute(
+                "SELECT status,gpu_lease_id FROM comfyui_video_job WHERE id=?", (job["id"],)
+            ).fetchone()
+        )
+        active_rows = db.execute(
+            "SELECT id FROM gpu_lease WHERE state='active' AND job_type='comfyui_video'"
+        ).fetchall()
+    assert row["status"] == "submitted"
+    assert len(active_rows) == 1
+    assert active_rows[0]["id"] == row["gpu_lease_id"]
+    ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert active_leases(ctx) == []
 
 
 def test_recover_interrupted_jobs_marks_failed_and_releases_lease(ctx):

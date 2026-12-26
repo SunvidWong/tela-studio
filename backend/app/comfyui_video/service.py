@@ -70,6 +70,7 @@ logger = logging.getLogger("tela.comfyui_video")
 TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 JOB_STATUSES = ("queued", "submitted", "running", "completed", "failed", "cancelled")
 DEFAULT_KEEPER_INTERVAL_SEC = 30.0
+_LEASE_LOCK = threading.RLock()
 
 
 def now_iso() -> str:
@@ -831,31 +832,32 @@ def _acquire_lease(
     actor: str,
     video_config: VideoRuntimeConfig,
 ) -> dict[str, Any]:
-    with state.db.write() as db:
-        entry = library_ops.acquire_gpu_lease(
-            state,
-            db,
-            job_type="comfyui_video",
-            target=job_id,
-            vram_mb=video_config.vram_mb,
-            mode="shared",
-            preemptible=False,
-            ttl_sec=video_config.lease_ttl_sec,
-            gpu_index=video_config.gpu_index,
-            actor=actor,
-        )
-        lease_id = entry.get("id")
-        token = None
-        if lease_id:
-            row = db.execute(
-                "SELECT lease_token FROM gpu_lease WHERE id=?", (lease_id,)
-            ).fetchone()
-            token = row["lease_token"] if row is not None else None
-        db.execute(
-            "UPDATE comfyui_video_job SET gpu_lease_id=?, gpu_lease_token=?, updated_at=? WHERE id=?",
-            (lease_id, token, now_iso(), job_id),
-        )
-        return entry
+    with _LEASE_LOCK:
+        with state.db.write() as db:
+            entry = library_ops.acquire_gpu_lease(
+                state,
+                db,
+                job_type="comfyui_video",
+                target=job_id,
+                vram_mb=video_config.vram_mb,
+                mode="shared",
+                preemptible=False,
+                ttl_sec=video_config.lease_ttl_sec,
+                gpu_index=video_config.gpu_index,
+                actor=actor,
+            )
+            lease_id = entry.get("id")
+            token = None
+            if lease_id:
+                row = db.execute(
+                    "SELECT lease_token FROM gpu_lease WHERE id=?", (lease_id,)
+                ).fetchone()
+                token = row["lease_token"] if row is not None else None
+            db.execute(
+                "UPDATE comfyui_video_job SET gpu_lease_id=?, gpu_lease_token=?, updated_at=? WHERE id=?",
+                (lease_id, token, now_iso(), job_id),
+            )
+            return entry
 
 
 def _reacquire_lease(
@@ -865,46 +867,68 @@ def _reacquire_lease(
 ) -> bool:
     """Replace a lost lease (e.g. after Tela restart) when the GPU is free."""
 
-    job_id = str(row["id"])
-    with state.db.connect() as db:
-        current = _fetch_job(db, job_id)
-    if current is None or current["status"] in TERMINAL_STATUSES:
-        return False
-    actor = str(row.get("created_by") or "comfyui_video")
-    try:
-        if row.get("gpu_lease_id"):
-            _release_lease_for_job(state, job_id, actor=actor)
-        _acquire_lease(state, job_id, actor, video_config)
-        return True
-    except Error:
-        return False
+    with _LEASE_LOCK:
+        job_id = str(row["id"])
+        with state.db.connect() as db:
+            current = _fetch_job(db, job_id)
+        if current is None or current["status"] in TERMINAL_STATUSES:
+            return False
+        manager = getattr(getattr(state, "generation", None), "gpu_manager", None)
+        token = current.get("gpu_lease_token")
+        if manager is not None and token:
+            # A concurrent GET/keeper may already have restored the lease; if
+            # the current token is alive, keep it instead of replacing it.
+            try:
+                grant = manager.heartbeat(str(token))
+            except Error:
+                grant = None
+            if grant is not None:
+                try:
+                    with state.db.write() as db:
+                        db.execute(
+                            "UPDATE gpu_lease SET state='active', lease_expires_at=?, heartbeat_at=? "
+                            "WHERE id=?",
+                            (grant.expires_at, time.time(), current.get("gpu_lease_id")),
+                        )
+                except Exception:  # pragma: no cover - defensive
+                    pass
+                return True
+        actor = str(current.get("created_by") or "comfyui_video")
+        try:
+            if current.get("gpu_lease_id"):
+                _release_lease_for_job(state, job_id, actor=actor)
+            _acquire_lease(state, job_id, actor, video_config)
+            return True
+        except Error:
+            return False
 
 
 def _release_lease_for_job(state: Any, job_id: str, *, actor: str = "comfyui_video") -> None:
-    with state.db.connect() as db:
-        row = _fetch_job(db, job_id)
-    if row is None:
-        return
-    lease_id = row.get("gpu_lease_id")
-    if not lease_id:
-        return
-    try:
-        with state.db.write() as db:
-            try:
-                library_ops.release_gpu_lease(state, db, str(lease_id), actor=actor, is_admin=True)
-            except Error as exc:
-                logger.warning("gpu lease release failed for %s: %s", lease_id, exc.code)
-            except Exception as exc:  # pragma: no cover - defensive
-                logger.warning("gpu lease release failed for %s: %s", lease_id, exc)
-            db.execute(
-                "UPDATE comfyui_video_job SET gpu_lease_token=NULL, updated_at=? WHERE id=?",
-                (now_iso(), job_id),
-            )
-    except Exception:  # pragma: no cover - defensive
-        logger.exception("could not release GPU lease for job %s", job_id)
+    with _LEASE_LOCK:
+        with state.db.connect() as db:
+            row = _fetch_job(db, job_id)
+        if row is None:
+            return
+        lease_id = row.get("gpu_lease_id")
+        if not lease_id:
+            return
+        try:
+            with state.db.write() as db:
+                try:
+                    library_ops.release_gpu_lease(state, db, str(lease_id), actor=actor, is_admin=True)
+                except Error as exc:
+                    logger.warning("gpu lease release failed for %s: %s", lease_id, exc.code)
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.warning("gpu lease release failed for %s: %s", lease_id, exc)
+                db.execute(
+                    "UPDATE comfyui_video_job SET gpu_lease_token=NULL, updated_at=? WHERE id=?",
+                    (now_iso(), job_id),
+                )
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("could not release GPU lease for job %s", job_id)
 
 
-def _heartbeat_lease(state: Any, row: Mapping[str, Any]) -> bool:
+def _heartbeat_lease_unlocked(state: Any, row: Mapping[str, Any]) -> bool:
     lease_id = row.get("gpu_lease_id")
     if not lease_id:
         return True
@@ -936,6 +960,11 @@ def _heartbeat_lease(state: Any, row: Mapping[str, Any]) -> bool:
     except Exception:  # pragma: no cover - defensive
         logger.warning("failed to persist GPU lease heartbeat for %s", lease_id)
     return True
+
+
+def _heartbeat_lease(state: Any, row: Mapping[str, Any]) -> bool:
+    with _LEASE_LOCK:
+        return _heartbeat_lease_unlocked(state, row)
 
 
 def _retain_lease(
