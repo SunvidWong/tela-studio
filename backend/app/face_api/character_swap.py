@@ -52,6 +52,15 @@ DEFAULT_SAMPLER = "euler"
 DEFAULT_GUIDE_FRAME_IDX = 0
 DEFAULT_CRF = 19
 
+# Whole-clip single-prompt safety caps (aligned 17n+5 frames / effective output pixels).
+# 124 = 17*7+5 (~5.17s at 24fps), matching the official native workflow default latent
+# length / context window.  Raise via env after benchmarking the target GPU.
+DEFAULT_MAX_FRAMES = 124
+DEFAULT_MAX_PIXELS = 1920 * 1088
+ENV_MAX_FRAMES = "TELA_FACE_SWAP_CS_MAX_FRAMES"
+ENV_MAX_PIXELS = "TELA_FACE_SWAP_CS_MAX_PIXELS"
+ENV_POLL_TIMEOUT = "TELA_FACE_SWAP_CS_POLL_TIMEOUT"
+
 # Official Pika-H3-Flex-Turbo 6-step LCM sigmas (native workflow "Pika Turbo sigmas").
 PIKA_TURBO_SIGMAS_6 = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
 
@@ -357,6 +366,7 @@ def build_character_swap_workflow(
         },
     }
     model_node = "8"
+    padding_frames = aligned_frames - source_frames
     workflow.update(
         {
             "9": {
@@ -378,6 +388,28 @@ def build_character_swap_workflow(
             },
         }
     )
+    guide_image: Any = ["9", 0]
+    if padding_frames > 0:
+        # Pad the guide batch to the aligned 17n+5 latent length by repeating the
+        # last source frame.  AddGuide otherwise crops 105 -> 90 frames (17*5+5),
+        # leaving the final ~15 frames without a guide.
+        workflow["23"] = {
+            "class_type": "ImageFromBatch",
+            "inputs": {
+                "image": ["9", 0],
+                "batch_index": max(0, source_frames - 1),
+                "length": 1,
+            },
+        }
+        workflow["24"] = {
+            "class_type": "RepeatImageBatch",
+            "inputs": {"image": ["23", 0], "amount": padding_frames},
+        }
+        workflow["25"] = {
+            "class_type": "ImageBatch",
+            "inputs": {"image1": ["9", 0], "image2": ["24", 0]},
+        }
+        guide_image = ["25", 0]
     if prompt_text is None:
         # Optional official TextGenerateV2 auto-details chain (uses the prompt-enhancer CLIP).
         workflow["30"] = {
@@ -448,7 +480,7 @@ def build_character_swap_workflow(
                     "latent": ["11", 0],
                     "vae": ["3", 0],
                     "audio_vae": ["4", 0],
-                    "image": ["9", 0],
+                    "image": guide_image,
                     "audio": ["9", 2],
                     "frame_idx": int(effective["guide_frame_idx"]),
                 },
@@ -466,7 +498,7 @@ def build_character_swap_workflow(
             "16": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": str(effective["sampler"])}},
         }
     )
-    if steps == 6:
+    if steps == 6 and turbo_lora:
         workflow["17"] = {"class_type": "ManualSigmas", "inputs": {"sigmas": PIKA_TURBO_SIGMAS_6}}
         sigmas_value: Any = PIKA_TURBO_SIGMAS_6
     else:
@@ -511,6 +543,8 @@ def build_character_swap_workflow(
         {
             "source_frame_count": source_frames,
             "aligned_frame_count": aligned_frames,
+            "guide_padding_frames": padding_frames,
+            "guide_total_frames": aligned_frames,
             "width": canvas_width,
             "height": canvas_height,
             "fps": frame_rate,
@@ -536,6 +570,8 @@ __all__ = [
     "DEFAULT_CFG",
     "DEFAULT_CRF",
     "DEFAULT_GUIDE_FRAME_IDX",
+    "DEFAULT_MAX_FRAMES",
+    "DEFAULT_MAX_PIXELS",
     "DEFAULT_MODELS",
     "DEFAULT_SAMPLER",
     "DEFAULT_SEED",
@@ -544,6 +580,9 @@ __all__ = [
     "DEFAULT_STEPS",
     "DEFAULT_SWAP_LORA_STRENGTH",
     "DEFAULT_TURBO_LORA_STRENGTH",
+    "ENV_MAX_FRAMES",
+    "ENV_MAX_PIXELS",
+    "ENV_POLL_TIMEOUT",
     "PIKA_TURBO_SIGMAS_6",
     "align_frame_count_17n5",
     "build_body_swap_prompt",

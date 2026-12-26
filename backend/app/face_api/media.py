@@ -242,6 +242,7 @@ class MediaTools:
         *,
         has_audio: bool,
         source_audio_codec: str | None = None,
+        max_frames: int | None = None,
     ) -> Path:
         """Concatenate per-shot videos (mp4 intermediate) and mux original audio.
 
@@ -313,6 +314,10 @@ class MediaTools:
                 argv += ["-b:a", "192k"]
         else:
             argv += ["-map", "0:v:0", "-c:v", "copy", "-an"]
+        if max_frames is not None and int(max_frames) > 0:
+            # Stream-copy trim (e.g. drop 17n+5 latent padding frames back to the
+            # source frame count).
+            argv += ["-frames:v", str(int(max_frames))]
         argv += ["-movflags", "+faststart", str(out)]
         self._run(argv, timeout=600)
         return out

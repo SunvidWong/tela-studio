@@ -10,6 +10,7 @@ import random
 import shutil
 import threading
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,12 +25,21 @@ from ..library import migrations as library_migrations
 from ..library import paths as library_paths
 from . import migrations
 from .character_swap import (
+    DEFAULT_MAX_FRAMES,
+    DEFAULT_MAX_PIXELS,
+    ENV_MAX_FRAMES,
+    ENV_MAX_PIXELS,
+    align_frame_count_17n5,
+    snap_dimension,
+)
+from .character_swap import (
     DEFAULT_MODELS as CHARACTER_SWAP_MODELS,
 )
 from .character_swap import (
     DEFAULT_STEPS as CHARACTER_SWAP_STEPS,
 )
 from .comfyui import ComfyUIError, status_payload
+from .media import MediaCommandError, MediaTools
 from .pipeline import (
     JOB_STATUSES,
     TERMINAL_STATUSES,
@@ -362,6 +372,100 @@ def _asset_for_source(data_root: Path, db, asset_id: str, field: str, kind: str)
     return asset
 
 
+def _env_positive_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _character_swap_preflight(
+    request: Request,
+    data_root: Path,
+    source_asset: Mapping[str, Any],
+    params: Mapping[str, Any],
+) -> None:
+    """Reject whole-clip character-swap requests that exceed safe GPU limits.
+
+    The official workflow renders the entire clip in one prompt (no context
+    windows), so cap the aligned 17n+5 frame count and effective output pixels
+    before queueing a job.  Probe failures are left for the pipeline analyze
+    stage to report (invalid_video / media_error).
+    """
+
+    source_path = library_paths.existing_file(data_root, source_asset.get("path"), field="path")
+    if source_path is None:
+        return
+    state = request.app.state
+    media = getattr(state, "face_swap_media", None) or MediaTools(
+        runner=getattr(state, "face_swap_command_runner", None)
+    )
+    try:
+        probe = media.probe(source_path)
+    except MediaCommandError:
+        return
+    frames = int(probe.get("frame_count") or 0)
+    if frames <= 0:
+        return
+    aligned = align_frame_count_17n5(frames)
+    max_frames = _env_positive_int(ENV_MAX_FRAMES, DEFAULT_MAX_FRAMES)
+    if aligned > max_frames:
+        raise Error(
+            "clip_too_long_for_character_swap",
+            422,
+            fields=["source_video"],
+            reason="clip_too_long_for_character_swap",
+            source_frames=frames,
+            aligned_frames=aligned,
+            max_frames=max_frames,
+            env=ENV_MAX_FRAMES,
+            hint=(
+                f"character_swap 一次渲染整段片：對齊後 {aligned} 幀超過上限 {max_frames} 幀"
+                f"（約 {max_frames / 24:.1f}s @24fps）；請先切段，或調高 {ENV_MAX_FRAMES}"
+            ),
+        )
+    raw_width = params.get("width") if params.get("width") is not None else probe.get("width")
+    raw_height = params.get("height") if params.get("height") is not None else probe.get("height")
+    try:
+        width, height = snap_dimension(int(raw_width or 0), int(raw_height or 0))
+    except ValueError:
+        return
+    max_pixels = _env_positive_int(ENV_MAX_PIXELS, DEFAULT_MAX_PIXELS)
+    if width * height > max_pixels:
+        overridden = params.get("width") is not None or params.get("height") is not None
+        raise Error(
+            "resolution_too_large_for_character_swap",
+            422,
+            fields=["width", "height"] if overridden else ["source_video"],
+            reason="resolution_too_large_for_character_swap",
+            width=width,
+            height=height,
+            pixels=width * height,
+            max_pixels=max_pixels,
+            env=ENV_MAX_PIXELS,
+            hint=(
+                f"character_swap 輸出解析度 {width}x{height}（{width * height} pixels）超過上限 "
+                f"{max_pixels} pixels；請調低 width/height 或先縮小源片／調高 {ENV_MAX_PIXELS}"
+            ),
+        )
+    guide_idx = int(params.get("guide_frame_idx") or 0)
+    max_guide_idx = max(0, aligned - 5)
+    if guide_idx > max_guide_idx:
+        raise Error(
+            "invalid_input",
+            422,
+            fields=["guide_frame_idx"],
+            reason="guide_frame_idx_out_of_range",
+            guide_frame_idx=guide_idx,
+            aligned_frames=aligned,
+            max_guide_frame_idx=max_guide_idx,
+        )
+
+
 def create_job(
     request: Request,
     user: Principal,
@@ -397,6 +501,8 @@ def create_job(
             if body.reference_image
             else None
         )
+    if body.mode == "character_swap":
+        _character_swap_preflight(request, data_root, source_asset, params)
     content = ["POST", "/api/v1/face-swap/jobs", body.model_dump(mode="json")]
     job_id = "fswap_" + uuid.uuid4().hex
     stamp = now_iso()

@@ -444,6 +444,22 @@ def evaluate_identity(
             "threshold": identity_cfg["contrast_median_min"],
             "pass": contrast_median >= float(identity_cfg["contrast_median_min"]),
         }
+    else:
+        if not contrast_applicable:
+            reason = "not_applicable_source_ref_same_identity"
+            contrast_pass = True
+        elif not source_present:
+            reason = "source_not_provided"
+            contrast_pass = False
+        else:
+            reason = "source_faces_unavailable"
+            contrast_pass = False
+        identity_checks["contrast_vs_source"] = {
+            "value": None,
+            "threshold": identity_cfg["contrast_mean_min"],
+            "pass": contrast_pass,
+            "reason": reason,
+        }
     if not any(info["n"] > 0 for info in strata_report.values()):
         identity_checks["usable_face_embeddings"] = {"value": 0, "threshold": 1, "pass": False}
     identity_pass = bool(identity_checks) and all(check["pass"] for check in identity_checks.values())
@@ -482,6 +498,7 @@ def evaluate_identity(
         "strata": strata_report,
         "identity_pass": identity_pass,
         "source_changed": source_changed,
+        "gate_scope": "identity_contrast_source_ssim_subset_of_qa_gate_v2",
         "checks": checks,
         "pass": bool(identity_pass and source_changed),
         "identity_score": s_ref.get("mean"),

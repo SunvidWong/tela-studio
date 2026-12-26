@@ -40,7 +40,7 @@ from typing import Any
 
 from ..image_api.comfyui import load_comfy_config
 from ..library import paths as library_paths
-from .character_swap import align_frame_count_17n5, build_character_swap_workflow
+from .character_swap import ENV_POLL_TIMEOUT, align_frame_count_17n5, build_character_swap_workflow
 from .comfyui import (
     ComfyUIError,
     FaceComfyClient,
@@ -195,6 +195,22 @@ def _poll_timeout(app_state: Any, client: Any) -> float:
     if value:
         return float(value)
     return DEFAULT_POLL_TIMEOUT
+
+
+def _character_swap_poll_timeout(ctx: JobContext, client: Any, aligned_frames: int) -> float:
+    """Whole-clip character_swap poll timeout (env override, else frames-scaled)."""
+
+    raw = (os.getenv(ENV_POLL_TIMEOUT) or "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = 0.0
+        if value > 0:
+            return value
+    base = _poll_timeout(ctx.app_state, client)
+    scale = max(1.0, float(max(int(aligned_frames), 1)) / 64.0)
+    return base * scale
 
 
 def _fetch_job(db, job_id: str) -> dict[str, Any] | None:
@@ -679,8 +695,15 @@ def _comfy_error_dict(exc: ComfyUIError, **extra: Any) -> dict[str, Any]:
     return {"code": code, "message": message, "details": details}
 
 
-def _wait_for_prompt(ctx: JobContext, client: Any, prompt_id: str, shot: dict[str, Any]) -> dict[str, Any]:
-    timeout = _poll_timeout(ctx.app_state, client)
+def _wait_for_prompt(
+    ctx: JobContext,
+    client: Any,
+    prompt_id: str,
+    shot: dict[str, Any],
+    *,
+    timeout_override: float | None = None,
+) -> dict[str, Any]:
+    timeout = timeout_override if timeout_override is not None else _poll_timeout(ctx.app_state, client)
     interval = _poll_interval(ctx.app_state)
     retry_limit = _history_retry_limit(ctx.app_state)
     started = time.monotonic()
@@ -805,17 +828,24 @@ def _render_character_swap(ctx: JobContext, client: Any) -> None:
         shot["started_at"] = now_iso()
     _save_shots(ctx)
     t0 = time.monotonic()
-    workflow, effective = build_character_swap_workflow(
-        ctx.params,
-        source_video_path=str(ctx.render_source_path),
-        reference_image_name=ctx.uploaded_reference_name,
-        filename_prefix=f"Tela/character_swap/{ctx.job_id}/final",
-        fps=float(ctx.probe.get("fps") or 24.0),
-        width=int(ctx.probe.get("width") or 0),
-        height=int(ctx.probe.get("height") or 0),
-        frame_count=int(ctx.probe.get("frame_count") or 0),
-        shots=ctx.shots,
-    )
+    try:
+        workflow, effective = build_character_swap_workflow(
+            ctx.params,
+            source_video_path=str(ctx.render_source_path),
+            reference_image_name=ctx.uploaded_reference_name,
+            filename_prefix=f"Tela/character_swap/{ctx.job_id}/final",
+            fps=float(ctx.probe.get("fps") or 24.0),
+            width=int(ctx.probe.get("width") or 0),
+            height=int(ctx.probe.get("height") or 0),
+            frame_count=int(ctx.probe.get("frame_count") or 0),
+            shots=ctx.shots,
+        )
+    except ValueError as exc:
+        raise JobFailure(
+            "invalid_input",
+            f"character_swap workflow build failed: {exc}",
+            details={"job_id": ctx.job_id, "reason": str(exc)},
+        ) from exc
     ctx.character_swap_effective = effective
     shared_params = {
         key: effective.get(key)
@@ -830,6 +860,7 @@ def _render_character_swap(ctx: JobContext, client: Any) -> None:
             "height",
             "aligned_frame_count",
             "source_frame_count",
+            "guide_padding_frames",
             "turbo_lora",
             "turbo_lora_strength",
             "swap_lora",
@@ -860,7 +891,13 @@ def _render_character_swap(ctx: JobContext, client: Any) -> None:
             shot["comfy_prompt_id"] = prompt_id
         _update_job(ctx.app_state, ctx.job_id, {"comfy_prompt_id": prompt_id}, only_active=False)
         _save_shots(ctx)
-        entry = _wait_for_prompt(ctx, client, prompt_id, {"index": 0, "name": "character_swap"})
+        entry = _wait_for_prompt(
+            ctx,
+            client,
+            prompt_id,
+            {"index": 0, "name": "character_swap"},
+            timeout_override=_character_swap_poll_timeout(ctx, client, effective["aligned_frame_count"]),
+        )
         files = extract_output_files(entry)
         video_file = pick_video_output(files)
         if video_file is None:
@@ -1101,7 +1138,8 @@ def _compose(ctx: JobContext) -> None:
     _set_progress(ctx, stage="composing", status="composing", percent=90, message="拼接镜头并保留原声…")
     if ctx.params.get("mode") == "character_swap":
         # The native workflow renders the whole clip (all shots) in one prompt; remux
-        # only to normalise the audio track with the original source audio.
+        # to normalise the audio track with the original source audio and trim the
+        # 17n+5 latent padding frames back to the source frame count.
         if (
             ctx.character_swap_output is None
             or not ctx.character_swap_output.is_file()
@@ -1109,6 +1147,7 @@ def _compose(ctx: JobContext) -> None:
         ):
             raise JobFailure("shot_missing", "character_swap produced no rendered output")
         final_path = ctx.workdir / "final.mp4"
+        source_frames = int(ctx.probe.get("frame_count") or 0)
         ctx.media.assemble(
             [ctx.character_swap_output],
             ctx.source_path,
@@ -1116,6 +1155,7 @@ def _compose(ctx: JobContext) -> None:
             ctx.workdir,
             has_audio=bool(ctx.probe.get("has_audio")),
             source_audio_codec=ctx.probe.get("audio_codec"),
+            max_frames=source_frames if source_frames > 0 else None,
         )
         if not final_path.is_file() or final_path.stat().st_size <= 0:
             raise MediaCommandError("assembled output video is missing or empty")
@@ -1327,6 +1367,7 @@ def _store_output_video(ctx: JobContext, out_probe: dict[str, Any]) -> dict[str,
                 "height",
                 "source_frame_count",
                 "aligned_frame_count",
+                "guide_padding_frames",
                 "turbo_lora",
                 "turbo_lora_strength",
                 "swap_lora",
@@ -1493,6 +1534,46 @@ def _source_face_ssim_mean(payload: Mapping[str, Any]) -> float | None:
     return None
 
 
+def _annotate_output_qa(ctx: JobContext, qa: Mapping[str, Any]) -> None:
+    """Persist QA verdict/gate markers on the output library asset metadata."""
+
+    output = ctx.output if isinstance(ctx.output, Mapping) else {}
+    asset_id = output.get("asset_id")
+    if not asset_id:
+        return
+    checks = qa.get("checks") if isinstance(qa.get("checks"), Mapping) else {}
+    try:
+        with ctx.app_state.db.write() as db:
+            row = db.execute(
+                "SELECT metadata_json FROM library_asset WHERE id=?", (asset_id,)
+            ).fetchone()
+            if row is None:
+                return
+            metadata = loads(row["metadata_json"], {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            metadata.update(
+                {
+                    "qa_verdict": qa.get("verdict"),
+                    "qa_status": qa.get("status"),
+                    "qa_gate": {
+                        key: checks.get(key)
+                        for key in ("identity_available", "identity_match", "source_changed")
+                        if key in checks
+                    },
+                    "qa_identity_available": checks.get("identity_available"),
+                    "qa_frame_count_expected": checks.get("frame_count_expected"),
+                    "qa_frame_alignment_ok": checks.get("frame_alignment_ok"),
+                }
+            )
+            db.execute(
+                "UPDATE library_asset SET metadata_json=?, updated_at=? WHERE id=?",
+                (dumps(metadata), now_iso(), asset_id),
+            )
+    except Exception:  # pragma: no cover - metadata annotation is best effort
+        logger.exception("failed to annotate QA metadata for output asset %s", asset_id)
+
+
 def _build_qa(
     ctx: JobContext,
     out_probe: dict[str, Any],
@@ -1524,11 +1605,14 @@ def _build_qa(
     expected_frame_count = src_frame_count
     expected_width = src.get("width")
     expected_height = src.get("height")
+    aligned_frame_count = None
     if mode == "character_swap":
-        expected_frame_count = int(
+        aligned_frame_count = int(
             ctx.character_swap_effective.get("aligned_frame_count")
             or (align_frame_count_17n5(src_frame_count) if src_frame_count > 0 else 0)
         )
+        # compose trims the 17n+5 latent padding back to the source frame count
+        expected_frame_count = src_frame_count
         if ctx.character_swap_effective:
             expected_width = ctx.character_swap_effective.get("width") or expected_width
             expected_height = ctx.character_swap_effective.get("height") or expected_height
@@ -1561,6 +1645,8 @@ def _build_qa(
     if mode == "character_swap":
         checks["frame_count_expected"] = expected_frame_count
         checks["frame_alignment_ok"] = frame_count_match
+        checks["aligned_frame_count"] = aligned_frame_count
+        checks["guide_padding_frames"] = ctx.character_swap_effective.get("guide_padding_frames")
         checks["resolution_expected"] = [expected_width, expected_height]
     if inside_diff is not None:
         checks["inside_changed"] = float(inside_diff) >= 0.2
@@ -1582,8 +1668,8 @@ def _build_qa(
     if not checks["frame_count_match"]:
         if mode == "character_swap":
             warnings.append(
-                f"输出帧数与 17n+5 对齐帧数不一致：{out_frame_count} vs {expected_frame_count}"
-                f"（源片 {src_frame_count} 帧）"
+                f"输出帧数与源片不一致（character_swap 应 trim 回源片帧数）：{out_frame_count} vs "
+                f"{expected_frame_count}（latent 17n+5 对齐 {aligned_frame_count} 帧）"
             )
         else:
             warnings.append(f"输出帧数与源片不一致（差 {frame_delta} 帧）")
@@ -1673,10 +1759,10 @@ def _build_qa(
                 verdict = "fail"
         else:
             warnings.append(
-                "character_swap 身份 QA 不可用（fail-closed，verdict 不会 pass）："
+                "character_swap 身份 QA 不可用（fail-closed，verdict=incomplete，不会 pass）："
                 + str(identity_similarity.get("reason") or "identity QA unavailable")
             )
-            verdict = "warn"
+            verdict = "incomplete"
     else:
         verdict = "pass" if base_ok else "warn"
     return {
@@ -1723,6 +1809,7 @@ def _build_qa(
                             "height",
                             "source_frame_count",
                             "aligned_frame_count",
+                            "guide_padding_frames",
                             "turbo_lora",
                             "turbo_lora_strength",
                             "swap_lora",
@@ -1821,6 +1908,7 @@ def _qa(ctx: JobContext) -> None:
         identity_model=identity_model,
         identity_reason=identity_reason,
     )
+    _annotate_output_qa(ctx, ctx.qa)
     _update_job(
         ctx.app_state,
         ctx.job_id,

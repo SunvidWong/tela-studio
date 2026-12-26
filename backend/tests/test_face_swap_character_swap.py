@@ -117,10 +117,22 @@ class FakeCharacterMedia(FakeFaceMedia):
     def __init__(self):
         super().__init__()
         self.source_probe = dict(SOURCE_PROBE_107)
-        self.output_probe = {**SOURCE_PROBE_107, "frame_count": 107, "duration_ms": 4458.0}
+        self.output_probe = {**SOURCE_PROBE_107, "frame_count": 105, "duration_ms": 4375.0}
         self.score_identity_arcface_calls: list[dict] = []
         self.arcface_payload: dict | None = copy.deepcopy(PASSING_IDENTITY)
         self.arcface_reason: str | None = None
+
+    def assemble(self, shot_paths, source_path, out_path, workdir, *, has_audio, source_audio_codec=None, max_frames=None):
+        target = super().assemble(
+            shot_paths,
+            source_path,
+            out_path,
+            workdir,
+            has_audio=has_audio,
+            source_audio_codec=source_audio_codec,
+        )
+        self.assemble_calls[-1]["max_frames"] = max_frames
+        return target
 
     def score_identity_arcface(self, reference_path, source_path, output_path, *, timeout=None, python_exe=None):
         self.score_identity_arcface_calls.append(
@@ -392,12 +404,25 @@ def test_build_character_swap_workflow_official_nodes():
     assert "short black hair, beige jacket shown in <Picture 1>" in prompt_text
     assert "Shot 1 (frames 0-64)" in prompt_text and "Shot 2 (frames 64-105)" in prompt_text
     assert "detailed_description:" in prompt_text and "flicker." in prompt_text
+    # guide batch padded 105 -> 107 (repeat last frame) so AddGuide uses all frames
+    assert workflow["23"] == {
+        "class_type": "ImageFromBatch",
+        "inputs": {"image": ["9", 0], "batch_index": 104, "length": 1},
+    }
+    assert workflow["24"] == {
+        "class_type": "RepeatImageBatch",
+        "inputs": {"image": ["23", 0], "amount": 2},
+    }
+    assert workflow["25"] == {
+        "class_type": "ImageBatch",
+        "inputs": {"image1": ["9", 0], "image2": ["24", 0]},
+    }
     guide = workflow["13"]
     assert guide["class_type"] == "MiniMaxH3AddGuide"
     assert guide["inputs"]["frame_idx"] == 0
     assert guide["inputs"]["positive"] == ["12", 0]
     assert guide["inputs"]["latent"] == ["11", 0]
-    assert guide["inputs"]["image"] == ["9", 0]
+    assert guide["inputs"]["image"] == ["25", 0]
     assert guide["inputs"]["audio"] == ["9", 2]
     assert guide["inputs"]["vae"] == ["3", 0] and guide["inputs"]["audio_vae"] == ["4", 0]
     assert workflow["14"]["class_type"] == "CFGGuider"
@@ -421,6 +446,7 @@ def test_build_character_swap_workflow_official_nodes():
     assert combine["inputs"]["format"] == "video/h264-mp4"
     assert effective["aligned_frame_count"] == 107
     assert effective["source_frame_count"] == 105
+    assert effective["guide_padding_frames"] == 2
     assert effective["width"] == 1376 and effective["height"] == 768
     assert effective["prompt_source"] == "details"
     assert effective["steps"] == 6 and effective["seed"] == 42
@@ -462,9 +488,40 @@ def test_build_character_swap_workflow_configurable_and_autodetails():
     assert workflow["17"]["inputs"] == {"model": ["8", 0], "scheduler": "simple", "steps": 8, "denoise": 1.0}
     assert workflow["11"]["inputs"] == {"width": 640, "height": 384, "length": 73}
     assert workflow["13"]["inputs"]["frame_idx"] == 5
+    assert workflow["13"]["inputs"]["image"] == ["25", 0]
+    assert workflow["24"]["inputs"]["amount"] == 9
     assert workflow["22"]["inputs"]["frame_rate"] == 23.976
     assert effective["steps"] == 8 and effective["seed"] == 43
     assert effective["aligned_frame_count"] == 73
+    assert effective["guide_padding_frames"] == 9
+
+    # turbo LoRA off + steps=6 must not use the Pika turbo ManualSigmas schedule
+    no_turbo_six = resolve_params(
+        FaceSwapJobRequest(
+            source_video="asset_src",
+            mode="character_swap",
+            reference_image="asset_ref",
+            details="young man",
+            steps=6,
+            turbo_lora="off",
+        )
+    )
+    wf6, eff6 = build_character_swap_workflow(
+        no_turbo_six,
+        source_video_path="/data/src.mp4",
+        reference_image_name="ref.png",
+        filename_prefix="p",
+        fps=24.0,
+        width=1376,
+        height=768,
+        frame_count=107,
+    )
+    assert "7" not in wf6
+    assert wf6["17"]["class_type"] == "BasicScheduler"
+    assert wf6["17"]["inputs"]["steps"] == 6 and wf6["17"]["inputs"]["model"] == ["8", 0]
+    assert wf6["13"]["inputs"]["image"] == ["9", 0]  # already aligned: no padding nodes
+    assert "23" not in wf6 and "24" not in wf6 and "25" not in wf6
+    assert eff6["sigmas"] == "simple/6"
 
     auto = resolve_params(
         FaceSwapJobRequest(
@@ -602,6 +659,28 @@ def test_media_score_identity_arcface_runner(monkeypatch, tmp_path):
     assert payload4 is None and "not configured" in reason4
 
 
+def test_media_assemble_max_frames_flag(tmp_path):
+    class Runner:
+        def __init__(self):
+            self.calls: list[list[str]] = []
+
+        def run(self, argv, *, timeout=120.0):
+            self.calls.append(argv)
+            return CommandResult(0, "", "")
+
+    runner = Runner()
+    tools = MediaTools(runner=runner, ffmpeg="ffmpeg", ffprobe="ffprobe")
+    shot = tmp_path / "character_swap.mp4"
+    shot.write_bytes(b"x")
+    tools.assemble([shot], tmp_path / "src.mp4", tmp_path / "out.mp4", tmp_path, has_audio=False, max_frames=105)
+    argv = runner.calls[-1]
+    assert "-frames:v" in argv
+    assert argv[argv.index("-frames:v") + 1] == "105"
+    # no flag when max_frames is omitted
+    tools.assemble([shot], tmp_path / "src.mp4", tmp_path / "out2.mp4", tmp_path, has_audio=False)
+    assert "-frames:v" not in runner.calls[-1]
+
+
 def test_qa_identity_helper_stats_and_clear_skip(monkeypatch, tmp_path, capsys):
     script = Path(__file__).resolve().parents[1] / "app" / "face_api" / "worker" / "qa_identity.py"
     spec = importlib.util.spec_from_file_location("face_qa_identity_helper", script)
@@ -638,8 +717,21 @@ def test_qa_identity_helper_stats_and_clear_skip(monkeypatch, tmp_path, capsys):
     assert failing["checks"]["stratum.large_face.cos_mean"]["pass"] is False
     assert failing["checks"]["source_face_ssim_max"]["pass"] is False
 
-    no_source = module.evaluate_identity(g6_frames, thresholds, source_present=False)
+    no_source_frames = [
+        frame(i, 150 if i >= 64 else 100, 0.62 if i >= 64 else 0.31, None, None, None) for i in range(107)
+    ]
+    no_source = module.evaluate_identity(no_source_frames, thresholds, source_present=False)
     assert no_source["source_changed"] is False and no_source["pass"] is False
+    assert no_source["checks"]["contrast_vs_source"]["pass"] is False
+    assert no_source["checks"]["contrast_vs_source"]["reason"] == "source_not_provided"
+    no_src_faces = module.evaluate_identity(
+        no_source_frames,
+        thresholds,
+        source_present=True,
+    )
+    assert no_src_faces["checks"]["contrast_vs_source"]["pass"] is False
+    assert no_src_faces["checks"]["contrast_vs_source"]["reason"] == "source_faces_unavailable"
+    assert no_src_faces["pass"] is False
 
     for name in (
         "TELA_FACE_SWAP_IDENTITY_ARCFACE_PATH",
@@ -726,6 +818,57 @@ def test_character_swap_job_validation(ctx):
     assert "character_swap" in response.json()["details"]["available_modes"]
 
 
+def test_character_swap_rejects_clip_too_long_and_too_many_pixels(ctx, monkeypatch):
+    monkeypatch.delenv("TELA_FACE_SWAP_CS_MAX_FRAMES", raising=False)
+    monkeypatch.delenv("TELA_FACE_SWAP_CS_MAX_PIXELS", raising=False)
+    source_id = upload_asset(ctx, "long.mp4", "video/mp4", b"long-src")
+    ref_id = upload_asset(ctx, "ref.png", "image/png", b"ref")
+    base = {
+        "source_video": source_id,
+        "mode": "character_swap",
+        "reference_image": ref_id,
+        "details": "young east asian man, short black hair",
+    }
+    # 125 source frames align to 17n+5 = 141 > default cap 124 -> 422
+    ctx.media.source_probe = {**ctx.media.source_probe, "frame_count": 125}
+    response = create_job(ctx, base)
+    assert response.status_code == 422, response.text
+    payload = response.json()
+    assert payload["code"] == "clip_too_long_for_character_swap"
+    assert payload["details"]["aligned_frames"] == 141
+    assert payload["details"]["max_frames"] == 124
+    assert payload["details"]["env"] == "TELA_FACE_SWAP_CS_MAX_FRAMES"
+    # raising the env limit allows the same request
+    monkeypatch.setenv("TELA_FACE_SWAP_CS_MAX_FRAMES", "200")
+    assert create_job(ctx, base).status_code == 202
+    monkeypatch.delenv("TELA_FACE_SWAP_CS_MAX_FRAMES", raising=False)
+    ctx.media.source_probe = {**SOURCE_PROBE_107}
+
+    # explicit output override above default pixel cap (1920x1088) -> 422
+    over = create_job(ctx, {**base, "width": 2048, "height": 1088})
+    assert over.status_code == 422, over.text
+    over_payload = over.json()
+    assert over_payload["code"] == "resolution_too_large_for_character_swap"
+    assert over_payload["details"]["width"] == 2048 and over_payload["details"]["height"] == 1088
+    assert over_payload["details"]["pixels"] == 2048 * 1088
+    assert over_payload["details"]["max_pixels"] == 1920 * 1088
+    assert over_payload["details"]["env"] == "TELA_FACE_SWAP_CS_MAX_PIXELS"
+    # 1920x1080 source snaps to 1920x1088 (exactly at the default cap) -> accepted
+    ctx.media.source_probe = {**SOURCE_PROBE_107, "width": 1920, "height": 1080}
+    assert create_job(ctx, base).status_code == 202
+    ctx.media.source_probe = {**SOURCE_PROBE_107}
+
+    # guide_frame_idx must leave at least 5 guide frames inside the aligned length
+    guide_over = create_job(ctx, {**base, "guide_frame_idx": 103})
+    assert guide_over.status_code == 422
+    guide_payload = guide_over.json()
+    assert guide_payload["code"] == "invalid_input"
+    assert guide_payload["details"]["fields"] == ["guide_frame_idx"]
+    assert guide_payload["details"]["reason"] == "guide_frame_idx_out_of_range"
+    assert guide_payload["details"]["aligned_frames"] == 107
+    assert guide_payload["details"]["max_guide_frame_idx"] == 102
+
+
 def test_character_swap_pipeline_success_and_qa(ctx):
     response = create_job(ctx, _body(ctx))
     assert response.status_code == 202, response.text
@@ -749,6 +892,8 @@ def test_character_swap_pipeline_success_and_qa(ctx):
     workflow = ctx.fake.prompts[0]["workflow"]
     assert workflow["13"]["class_type"] == "MiniMaxH3AddGuide"
     assert workflow["13"]["inputs"]["frame_idx"] == 0
+    assert workflow["13"]["inputs"]["image"] == ["25", 0]
+    assert workflow["24"]["inputs"]["amount"] == 2
     assert workflow["11"]["inputs"]["length"] == 107
     assert workflow["17"]["class_type"] == "ManualSigmas"
     assert workflow["8"]["inputs"]["lora_name"] == CS_MODELS["swap_lora"]
@@ -762,6 +907,7 @@ def test_character_swap_pipeline_success_and_qa(ctx):
     assert len(ctx.media.assemble_calls) == 1
     assert ctx.media.assemble_calls[0]["has_audio"] is True
     assert ctx.media.assemble_calls[0]["audio_codec"] == "aac"
+    assert ctx.media.assemble_calls[0]["max_frames"] == 105  # trim 17n+5 padding
 
     # identity QA ran with reference + source + output and passed
     assert len(ctx.media.score_identity_arcface_calls) == 1
@@ -775,7 +921,9 @@ def test_character_swap_pipeline_success_and_qa(ctx):
     assert checks["identity_available"] is True
     assert checks["identity_match"] is True
     assert checks["source_changed"] is True
-    assert checks["frame_count_expected"] == 107
+    assert checks["frame_count_expected"] == 105
+    assert checks["aligned_frame_count"] == 107
+    assert checks["guide_padding_frames"] == 2
     assert checks["frame_alignment_ok"] is True
     assert checks["frame_count_match"] is True
     identity = qa["metrics"]["identity_similarity"]
@@ -795,8 +943,17 @@ def test_character_swap_pipeline_success_and_qa(ctx):
     metadata = json.loads(row["metadata_json"])
     assert metadata["mode"] == "character_swap"
     assert metadata["character_swap"]["aligned_frame_count"] == 107
+    assert metadata["character_swap"]["guide_padding_frames"] == 2
     assert metadata["character_swap"]["swap_lora_strength"] == 1.0
     assert metadata["character_swap"]["steps"] == 6
+    assert metadata["qa_verdict"] == "pass"
+    assert metadata["qa_status"] == "ok"
+    assert metadata["qa_identity_available"] is True
+    assert metadata["qa_gate"] == {
+        "identity_available": True,
+        "identity_match": True,
+        "source_changed": True,
+    }
     assert "character_swap" in json.loads(row["tags_json"])
     assert not (ctx.tmp_path / "temp" / "face-swap" / job_id).exists()
 
@@ -843,13 +1000,21 @@ def test_character_swap_qa_fail_closed_when_identity_unavailable(ctx):
     assert job["status"] == "completed"
     qa = job["qa"]
     assert qa["verdict"] != "pass"
-    assert qa["verdict"] == "warn"
+    assert qa["verdict"] == "incomplete"
     assert qa["checks"]["identity_available"] is False
     assert qa["checks"]["identity_match"] is None
     assert qa["checks"]["source_changed"] is None
     assert qa["metrics"]["identity_similarity"]["available"] is False
     assert "identity model paths not configured" in qa["metrics"]["identity_similarity"]["reason"]
     assert any("fail-closed" in warning for warning in qa["warnings"])
+    with ctx.app.state.db.connect() as db:
+        row = db.execute(
+            "SELECT metadata_json FROM library_asset WHERE id=?", (job["output"]["asset_id"],)
+        ).fetchone()
+    metadata = json.loads(row["metadata_json"])
+    assert metadata["qa_verdict"] == "incomplete"
+    assert metadata["qa_identity_available"] is False
+    assert metadata["qa_gate"]["identity_available"] is False
 
     # helper reports available=false explicitly -> still fail-closed
     ctx.media.arcface_payload = {"available": False, "reason": "arcface model file missing"}
@@ -857,17 +1022,18 @@ def test_character_swap_qa_fail_closed_when_identity_unavailable(ctx):
     job_id2 = create_job(ctx, _body(ctx)).json()["id"]
     run_job(ctx.app.state, job_id2)
     job2 = ctx.client.get(BASE + f"/face-swap/jobs/{job_id2}", headers=auth(ctx, "reader")).json()
-    assert job2["qa"]["verdict"] == "warn"
+    assert job2["qa"]["verdict"] == "incomplete"
     assert "arcface model file missing" in job2["qa"]["metrics"]["identity_similarity"]["reason"]
 
 
 def test_character_swap_qa_frame_alignment_mismatch(ctx):
-    ctx.media.output_probe = {**ctx.media.output_probe, "frame_count": 105}
+    ctx.media.output_probe = {**ctx.media.output_probe, "frame_count": 107}
     job_id = create_job(ctx, _body(ctx)).json()["id"]
     run_job(ctx.app.state, job_id)
     job = ctx.client.get(BASE + f"/face-swap/jobs/{job_id}", headers=auth(ctx, "reader")).json()
     qa = job["qa"]
-    assert qa["checks"]["frame_count_expected"] == 107
+    assert qa["checks"]["frame_count_expected"] == 105
+    assert qa["checks"]["aligned_frame_count"] == 107
     assert qa["checks"]["frame_count_match"] is False
     assert qa["checks"]["frame_alignment_ok"] is False
     assert qa["verdict"] == "fail"
@@ -877,7 +1043,7 @@ def test_character_swap_qa_frame_alignment_mismatch(ctx):
 def test_character_swap_qa_snapped_and_overridden_resolution(ctx):
     # source 1920x1080 -> builder snaps to 1920x1088; QA compares against the effective size
     ctx.media.source_probe = {**ctx.media.source_probe, "width": 1920, "height": 1080}
-    ctx.media.output_probe = {**ctx.media.output_probe, "width": 1920, "height": 1088, "frame_count": 107}
+    ctx.media.output_probe = {**ctx.media.output_probe, "width": 1920, "height": 1088, "frame_count": 105}
     job_id = create_job(ctx, _body(ctx)).json()["id"]
     run_job(ctx.app.state, job_id)
     job = ctx.client.get(BASE + f"/face-swap/jobs/{job_id}", headers=auth(ctx, "reader")).json()
@@ -890,7 +1056,7 @@ def test_character_swap_qa_snapped_and_overridden_resolution(ctx):
 
     # explicit width/height override is also accepted by QA geometry
     ctx.media.source_probe = {**ctx.media.source_probe, "width": 1376, "height": 768}
-    ctx.media.output_probe = {**ctx.media.output_probe, "width": 640, "height": 384, "frame_count": 107}
+    ctx.media.output_probe = {**ctx.media.output_probe, "width": 640, "height": 384, "frame_count": 105}
     job_id2 = create_job(ctx, _body(ctx, extra={"width": 640, "height": 384})).json()["id"]
     run_job(ctx.app.state, job_id2)
     job2 = ctx.client.get(BASE + f"/face-swap/jobs/{job_id2}", headers=auth(ctx, "reader")).json()

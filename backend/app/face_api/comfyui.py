@@ -66,6 +66,8 @@ REQUIRED_NODES: dict[str, str] = {
     "ltxv_separate_av_latent": "LTXVSeparateAVLatent",
     "vaedecode_audio": "VAEDecodeAudio",
     "empty_minimax_h3_latent_av": "EmptyMiniMaxH3LatentAV",
+    "repeat_image_batch": "RepeatImageBatch",
+    "image_batch": "ImageBatch",
 }
 
 OPTIONAL_NODES: dict[str, str] = {
@@ -120,6 +122,9 @@ MODE_REQUIRED_NODES: dict[str, tuple[str, ...]] = {
         "unet_loader",
         "lora_loader",
         "load_image",
+        "image_from_batch",
+        "repeat_image_batch",
+        "image_batch",
     ),
 }
 
