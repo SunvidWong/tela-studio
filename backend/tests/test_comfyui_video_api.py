@@ -6,6 +6,7 @@ import base64
 import json
 import re
 import struct
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -122,6 +123,7 @@ class FakeVideoComfy:
         self.auto_queue_state = "running"
         self.fail_connect = False
         self.submit_error: dict | None = None
+        self.submit_hook = None
         self.history_error: dict | None = None
         self.view_error: int | None = None
 
@@ -191,6 +193,8 @@ class FakeVideoComfy:
                 self.queue_running.append(prompt_id)
             elif self.auto_queue_state == "pending":
                 self.queue_pending.append(prompt_id)
+            if self.submit_hook is not None:
+                self.submit_hook(prompt_id)
             return httpx.Response(
                 200,
                 json={
@@ -1110,6 +1114,77 @@ def test_cancel_failure_keeps_job_pending_and_retains_gpu_lease_until_confirmed(
     )
     assert recovered.status_code == 200, recovered.text
     assert recovered.json()["status"] == "cancelled"
+    assert active_leases(ctx) == []
+
+
+def test_cancel_during_inflight_submit_retains_lease_and_persists_prompt_id(ctx):
+    asset_id = upload_image(ctx)
+    started = threading.Event()
+    release = threading.Event()
+
+    def hook(_prompt_id: str) -> None:
+        started.set()
+        release.wait(5)
+
+    ctx.fake.submit_hook = hook
+    result: dict = {}
+
+    def do_submit() -> None:
+        response = ctx.client.post(
+            BASE + "/comfyui-video/jobs",
+            json=submit_body(ctx, asset_id, seed=61),
+            headers=headers(ctx, "producer", "inflight-cancel"),
+        )
+        result["status"] = response.status_code
+        result["body"] = response.json()
+
+    thread = threading.Thread(target=do_submit)
+    thread.start()
+    assert started.wait(5), "submit hook was not reached"
+    with ctx.app.state.db.connect() as db:
+        row = db.execute(
+            "SELECT id FROM comfyui_video_job ORDER BY created_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+    job_id = row["id"]
+    assert len(active_leases(ctx)) == 1
+
+    # Cancel arrives while POST /prompt is still blocked in flight and upstream cancel will fail.
+    ctx.fake.interrupt_error_status = 500
+    pending = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job_id}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert pending.status_code == 200, pending.text
+    pending_body = pending.json()
+    assert pending_body["status"] == "queued"
+    assert pending_body["cancel_requested"] is True
+    assert pending_body["progress"]["stage"] == "cancelling"
+    assert pending_body["error"] is None
+    assert len(active_leases(ctx)) == 1
+
+    release.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert result["status"] == 202, result
+    submitted = result["body"]
+    # submission resolved: prompt id persisted, job still non-terminal (cancel unconfirmed), lease held
+    assert submitted["comfy_prompt_id"] == "vpid-1"
+    assert submitted["status"] == "submitted"
+    assert submitted["cancel_requested"] is True
+    assert submitted["error"] is None
+    assert submitted["progress"]["stage"] == "cancelling"
+    assert len(active_leases(ctx)) == 1
+    assert len(ctx.app.state.generation.gpu_manager.active) == 1
+
+    # Once ComfyUI accepts /interrupt, the next poll terminalizes as cancelled and releases the lease.
+    ctx.fake.interrupt_error_status = None
+    ctx.fake.submit_hook = None
+    done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job_id}", headers=auth(ctx, "reader"))
+    assert done.status_code == 200, done.text
+    cancelled = done.json()
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["comfy_prompt_id"] == "vpid-1"
+    assert cancelled["error"]["code"] == "cancelled"
     assert active_leases(ctx) == []
 
 

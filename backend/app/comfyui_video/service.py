@@ -753,11 +753,33 @@ def _store_workflow(state: Any, job_id: str, workflow: dict[str, Any]) -> None:
         )
 
 
-def _terminal_payload(state: Any, job_id: str) -> dict[str, Any] | None:
+def _pre_submit_cancel_payload(
+    state: Any,
+    job_id: str,
+    *,
+    cancelled_by: str,
+) -> dict[str, Any] | None:
+    """Handle a cancel (or terminal state) observed before POST /prompt."""
+
     with state.db.connect() as db:
         row = _fetch_job(db, job_id)
-    if row is not None and row["status"] in TERMINAL_STATUSES:
+    if row is None:
+        return None
+    if row["status"] in TERMINAL_STATUSES:
         return serialize_job(row)
+    if row.get("cancel_requested"):
+        updated = _mark_cancelled(
+            state,
+            job_id,
+            {
+                "cancelled": True,
+                "method": "before_submit",
+                "prompt_id": None,
+                "cancelled_by": cancelled_by,
+            },
+        )
+        if updated is not None:
+            return serialize_job(updated)
     return None
 
 
@@ -902,6 +924,28 @@ def _complete_submit(
         if current is None:
             raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
         if current["status"] in TERMINAL_STATUSES:
+            # Persist the prompt id even for the rare case where the job
+            # terminalized while POST /prompt was in flight, so follow-up
+            # requests can still target this prompt.
+            if not current.get("comfy_prompt_id"):
+                result_payload = loads(current.get("result_json"), {})
+                if not isinstance(result_payload, dict):
+                    result_payload = {}
+                result_payload.update(
+                    {
+                        "params": loads(current.get("params_json"), {}),
+                        "submit_ms": submit_ms,
+                        "comfy_prompt_id": prompt_id,
+                        "comfy_number": submit.get("number"),
+                    }
+                )
+                db.execute(
+                    "UPDATE comfyui_video_job SET comfy_prompt_id=?, result_json=?, updated_at=? "
+                    "WHERE id=?",
+                    (prompt_id, dumps(result_payload), now_iso(), job_id),
+                )
+                current = _fetch_job(db, job_id)
+                assert current is not None
             return serialize_job(current), 202
         result_payload = loads(current.get("result_json"), {})
         if not isinstance(result_payload, dict):
@@ -993,8 +1037,12 @@ def create_job(
             except ValueError as exc:
                 raise Error("invalid_input", 422, message=str(exc)) from None
             _store_workflow(state, job_id, workflow)
-            if (terminal := _terminal_payload(state, job_id)) is not None:
-                return terminal, 202
+            if (
+                cancelled_before_submit := _pre_submit_cancel_payload(
+                    state, job_id, cancelled_by=user.agent
+                )
+            ) is not None:
+                return cancelled_before_submit, 202
 
             # The shared GPU lease is the primary admission gate: if a Tela
             # engine render / training / another video job owns the GPU, fail
@@ -1014,9 +1062,13 @@ def create_job(
             queue_payload = client.queue()
             if _queue_busy(queue_payload):
                 raise Error("comfyui_busy", 409, reason="comfyui_queue_not_empty")
-            if (terminal := _terminal_payload(state, job_id)) is not None:
+            if (
+                cancelled_before_submit := _pre_submit_cancel_payload(
+                    state, job_id, cancelled_by=user.agent
+                )
+            ) is not None:
                 _release_lease_for_job(state, job_id)
-                return terminal, 202
+                return cancelled_before_submit, 202
 
             submit_started = time.perf_counter()
             submit = client.submit(workflow)
@@ -1031,14 +1083,29 @@ def create_job(
                 prompt_id=prompt_id,
                 submit_ms=submit_ms,
             )
-            if payload.get("status") == "cancelled":
-                # The user cancelled while POST /prompt was in flight: stop the
-                # prompt we just created and give the GPU lease back.
+            if payload.get("cancel_requested") or payload.get("status") in TERMINAL_STATUSES:
+                # The user cancelled while POST /prompt was in flight: the
+                # prompt id is now persisted by _complete_submit; try to stop
+                # this prompt immediately.  If ComfyUI does not confirm, the
+                # job stays submitted/cancel_requested and the next GET
+                # retries while retaining the GPU lease.
                 try:
-                    client.cancel_prompt(prompt_id)
-                except ComfyUIError:
-                    pass
-                _release_lease_for_job(state, job_id)
+                    post_submit_cancel = client.cancel_prompt(prompt_id)
+                except ComfyUIError as exc:
+                    post_submit_cancel = {
+                        "cancelled": False,
+                        "method": "error",
+                        "prompt_id": prompt_id,
+                        "error": exc.to_dict(),
+                    }
+                updated = _apply_cancel_attempt(
+                    state,
+                    job_id,
+                    post_submit_cancel,
+                    cancelled_by=user.agent,
+                )
+                if updated is not None:
+                    return serialize_job(updated), 202
             return payload, status
     except ComfyUIError as exc:
         elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
@@ -1195,6 +1262,60 @@ def _mark_cancelled(
     if release_lease:
         _release_lease_for_job(state, job_id)
     return updated
+
+
+def _record_cancel_pending(
+    state: Any,
+    job_id: str,
+    cancel_result: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Keep a non-terminal job pending cancellation and retain its GPU lease."""
+
+    stamp = now_iso()
+    with state.db.write() as db:
+        current = _fetch_job(db, job_id)
+        if current is None:
+            return None
+        if current["status"] == "cancelled":
+            return current
+        if current["status"] in TERMINAL_STATUSES:
+            return current
+        duration_ms = _elapsed_ms(current)
+        progress = loads(current.get("progress_json"), {})
+        if not isinstance(progress, dict):
+            progress = {}
+        progress.update(
+            {
+                "stage": "cancelling",
+                "message": "取消等待 ComfyUI 確認（保留 GPU lease）",
+                "cancel": dict(cancel_result),
+                "elapsed_ms": duration_ms,
+                "updated_at": stamp,
+            }
+        )
+        db.execute(
+            "UPDATE comfyui_video_job SET cancel_requested=1, progress_json=?, updated_at=? "
+            "WHERE id=? AND status NOT IN ('completed','failed','cancelled')",
+            (dumps(progress), stamp, job_id),
+        )
+        return _fetch_job(db, job_id)
+
+
+def _apply_cancel_attempt(
+    state: Any,
+    job_id: str,
+    cancel_result: Mapping[str, Any],
+    *,
+    cancelled_by: str,
+) -> dict[str, Any] | None:
+    confirmed = bool(cancel_result.get("cancelled")) or bool(cancel_result.get("finished"))
+    if confirmed:
+        return _mark_cancelled(
+            state,
+            job_id,
+            {**cancel_result, "cancelled_by": cancelled_by},
+        )
+    return _record_cancel_pending(state, job_id, cancel_result)
 
 
 def _write_under_root(data_root: Path, relative: str, data: bytes) -> Path:
@@ -1843,72 +1964,42 @@ def cancel_job(request: Request, job_id: str, user: Principal) -> dict[str, Any]
             job_status=row["status"],
         )
     prompt_id = row.get("comfy_prompt_id")
-    cancel_result: dict[str, Any] = {
-        "cancelled": False,
-        "method": "no_prompt",
-        "prompt_id": prompt_id,
-    }
-    if prompt_id:
-        with comfy_client_for_state(state) as client:
-            try:
-                cancel_result = client.cancel_prompt(str(prompt_id))
-            except ComfyUIError as exc:
-                cancel_result = {
-                    "cancelled": False,
-                    "method": "error",
-                    "prompt_id": str(prompt_id),
-                    "error": exc.to_dict(),
-                }
-    confirmed = (
-        not prompt_id
-        or bool(cancel_result.get("cancelled"))
-        or bool(cancel_result.get("finished"))
-    )
-    if not confirmed:
-        # ComfyUI did not confirm termination yet (unreachable, /interrupt
-        # rejected, or another prompt is running): keep the job non-terminal
-        # and retain its GPU lease so a Tela engine render/training cannot
-        # start while our prompt may still be using the GPU.  The next poll
-        # retries the cancellation.
-        stamp = now_iso()
-        with state.db.write() as db:
-            current = _fetch_job(db, job_id)
-            if current is None:
-                raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
-            if current["status"] == "cancelled":
-                return serialize_job(current)
-            if current["status"] in TERMINAL_STATUSES:
-                raise Error(
-                    "job_not_cancellable",
-                    409,
-                    job_id=job_id,
-                    job_status=current["status"],
-                )
-            duration_ms = _elapsed_ms(current)
-            progress = loads(current.get("progress_json"), {})
-            if not isinstance(progress, dict):
-                progress = {}
-            progress.update(
-                {
-                    "stage": "cancelling",
-                    "message": "取消等待 ComfyUI 確認（保留 GPU lease）",
-                    "cancel": cancel_result,
-                    "elapsed_ms": duration_ms,
-                    "updated_at": stamp,
-                }
+    if not prompt_id:
+        # Submission is still in flight (or never started): record the
+        # cancellation intent without releasing the lease.  create_job()
+        # resolves it before submit, or after POST /prompt returns it calls
+        # _apply_cancel_attempt with the persisted prompt id; polling retries
+        # until ComfyUI confirms.
+        updated = _record_cancel_pending(
+            state,
+            job_id,
+            {"cancelled": False, "method": "awaiting_submit", "prompt_id": None},
+        )
+        if updated is None:
+            raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
+        if updated["status"] in TERMINAL_STATUSES and updated["status"] != "cancelled":
+            raise Error(
+                "job_not_cancellable",
+                409,
+                job_id=job_id,
+                job_status=updated["status"],
             )
-            db.execute(
-                "UPDATE comfyui_video_job SET cancel_requested=1, progress_json=?, updated_at=? "
-                "WHERE id=? AND status NOT IN ('completed','failed','cancelled')",
-                (dumps(progress), stamp, job_id),
-            )
-            current = _fetch_job(db, job_id)
-        assert current is not None
-        return serialize_job(current)
-    updated = _mark_cancelled(
+        return serialize_job(updated)
+    with comfy_client_for_state(state) as client:
+        try:
+            cancel_result = client.cancel_prompt(str(prompt_id))
+        except ComfyUIError as exc:
+            cancel_result = {
+                "cancelled": False,
+                "method": "error",
+                "prompt_id": str(prompt_id),
+                "error": exc.to_dict(),
+            }
+    updated = _apply_cancel_attempt(
         state,
         job_id,
-        {**cancel_result, "cancelled_by": user.agent},
+        cancel_result,
+        cancelled_by=user.agent,
     )
     if updated is None:
         raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
