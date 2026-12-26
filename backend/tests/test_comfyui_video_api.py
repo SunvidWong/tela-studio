@@ -477,6 +477,32 @@ def test_zero_free_vram_is_preserved_and_blocks_submission(ctx):
     assert ctx.fake.prompts == []
 
 
+def test_device_vram_units_inferred_from_total_for_small_byte_free(ctx):
+    asset_id = upload_image(ctx)
+    ctx.fake.system_stats["devices"][0] = {
+        "name": "cuda:0 NVIDIA RTX 6000D",
+        "type": "cuda",
+        "index": 0,
+        "vram_total": 85700 * 1024 * 1024,
+        "vram_free": 524288,  # 512 KiB in bytes, must not be read as 524288 MiB
+    }
+    status = ctx.client.get(BASE + "/comfyui-video/status", headers=auth(ctx, "reader"))
+    assert status.status_code == 200
+    gpu = status.json()["gpu"]
+    assert gpu["total_vram_mb"] == 85700
+    assert gpu["free_vram_mb"] == 0
+    blocked = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=9),
+        headers=auth(ctx, "producer"),
+    )
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["details"]["reason"] == "insufficient_free_vram"
+    assert blocked.json()["details"]["free_vram_mb"] == 0
+    assert active_leases(ctx) == []
+    assert ctx.fake.prompts == []
+
+
 def test_workflow_template_and_builder(tmp_path):
     template = load_template("singularityv3")
     assert sorted(template["workflow"]) == ["1", "11", "13", "2", "29", "3", "30", "8", "9"]

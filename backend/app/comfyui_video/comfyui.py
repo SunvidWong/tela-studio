@@ -233,18 +233,42 @@ def parse_video_resources(
     }
 
 
-def _to_mb(value: Any) -> int | None:
-    """Normalize a ComfyUI VRAM number to MiB (accepts bytes or MiB)."""
-
+def _vram_number(value: Any) -> float | None:
     try:
         number = float(value)
     except (TypeError, ValueError):
         return None
     if number != number or number in (float("inf"), float("-inf")) or number < 0:
         return None
-    # Real ComfyUI /system_stats reports VRAM in bytes; fixtures/MiB totals are
-    # below ~200k.  Anything above 1e6 is bytes.
-    if number > 1_000_000:
+    return number
+
+
+def _device_reports_bytes(raw: Mapping[str, Any]) -> bool:
+    """Decide one VRAM unit for the whole device from its total counter.
+
+    Real ComfyUI ``/system_stats`` reports bytes; test fixtures / some builds
+    report MiB (totals below ~200k).  Decide from the device total and apply
+    the same unit to free memory so a small byte free counter (e.g. 512 KiB)
+    is never mistaken for MiB.
+    """
+
+    for key in ("vram_total", "torch_vram_total"):
+        total = _vram_number(raw.get(key))
+        if total is not None and total > 0:
+            return total > 1_000_000
+    for key in ("vram_free", "torch_vram_free"):
+        free = _vram_number(raw.get(key))
+        if free is not None and free > 0:
+            return free > 1_000_000
+    # No usable counter: follow the ComfyUI API contract (bytes).
+    return True
+
+
+def _vram_to_mb(value: Any, *, bytes_unit: bool) -> int | None:
+    number = _vram_number(value)
+    if number is None:
+        return None
+    if bytes_unit:
         number = number / (1024 * 1024)
     return round(number)
 
@@ -255,12 +279,13 @@ def _gpu_payload(system: Mapping[str, Any]) -> dict[str, Any]:
     for raw in devices:
         if not isinstance(raw, Mapping):
             continue
-        total = _to_mb(raw.get("vram_total"))
+        bytes_unit = _device_reports_bytes(raw)
+        total = _vram_to_mb(raw.get("vram_total"), bytes_unit=bytes_unit)
         if total is None:
-            total = _to_mb(raw.get("torch_vram_total"))
-        free = _to_mb(raw.get("vram_free"))
+            total = _vram_to_mb(raw.get("torch_vram_total"), bytes_unit=bytes_unit)
+        free = _vram_to_mb(raw.get("vram_free"), bytes_unit=bytes_unit)
         if free is None:
-            free = _to_mb(raw.get("torch_vram_free"))
+            free = _vram_to_mb(raw.get("torch_vram_free"), bytes_unit=bytes_unit)
         normalized.append(
             {
                 "name": raw.get("name"),
