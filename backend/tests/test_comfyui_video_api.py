@@ -117,6 +117,7 @@ class FakeVideoComfy:
         self.files: dict[str, bytes] = {}
         self.queue_running: list[str] = []
         self.queue_pending: list[str] = []
+        self.queue_error_status: int | None = None
         self.interrupts = 0
         self.interrupt_error_status: int | None = None
         self.deleted: list[str] = []
@@ -242,6 +243,8 @@ class FakeVideoComfy:
                 return httpx.Response(404, text="not found")
             return httpx.Response(200, content=data, headers={"Content-Type": "video/mp4"})
         if path == "/queue" and request.method == "GET":
+            if self.queue_error_status is not None:
+                return httpx.Response(self.queue_error_status, json={"error": "queue failed"})
             return httpx.Response(
                 200,
                 json={
@@ -1064,6 +1067,19 @@ def test_unknown_submit_outcome_retains_lease_and_reconciles_accepted_prompt(ctx
     assert submitted_client_id == f"tela-video-{job_id}"
     assert len(active_leases(ctx)) == 1
 
+    # A failed /queue probe must not be mistaken for "prompt absent".
+    ctx.fake.queue_error_status = 500
+    probe_failed = ctx.client.get(
+        BASE + f"/comfyui-video/jobs/{job_id}", headers=auth(ctx, "reader")
+    )
+    assert probe_failed.status_code == 200, probe_failed.text
+    still_pending = probe_failed.json()
+    assert still_pending["status"] == "queued"
+    assert still_pending["progress"]["stage"] == "submit_unknown"
+    assert still_pending["error"] is None
+    assert len(active_leases(ctx)) == 1
+    ctx.fake.queue_error_status = None
+
     # same idempotency key replay must not submit a second prompt
     replay = ctx.client.post(
         BASE + "/comfyui-video/jobs",
@@ -1334,17 +1350,27 @@ def test_completed_history_is_finalized_even_after_lease_ttl_expired(ctx):
     assert finished["output"]["asset_id"].startswith("vid_")
     assert active_leases(ctx) == []
 
-    # Still running with an expired lease still fails safely (and releases the lease row).
+    # Still running with an expired/lost lease re-acquires the lease when the GPU is free
+    # and keeps the job alive instead of aborting a generation that is still progressing.
     job2 = ctx.client.post(
         BASE + "/comfyui-video/jobs",
         json=submit_body(ctx, asset_id, seed=52),
         headers=auth(ctx, "producer"),
     ).json()
     ctx.app.state.generation.gpu_manager.active.clear()
-    lost = ctx.client.get(BASE + f"/comfyui-video/jobs/{job2['id']}", headers=auth(ctx, "reader"))
-    assert lost.status_code == 200, lost.text
-    assert lost.json()["status"] == "failed"
-    assert lost.json()["error"]["code"] == "gpu_lease_lost"
+    continued = ctx.client.get(
+        BASE + f"/comfyui-video/jobs/{job2['id']}", headers=auth(ctx, "reader")
+    )
+    assert continued.status_code == 200, continued.text
+    assert continued.json()["status"] in ("submitted", "running")
+    assert continued.json()["error"] is None
+    assert len(active_leases(ctx)) == 1
+    assert len(ctx.app.state.generation.gpu_manager.active) == 1
+    ctx.fake.complete(job2["comfy_prompt_id"])
+    done2 = ctx.client.get(BASE + f"/comfyui-video/jobs/{job2['id']}", headers=auth(ctx, "reader"))
+    assert done2.status_code == 200, done2.text
+    assert done2.json()["status"] == "completed"
+    assert done2.json()["output"] is not None
     assert active_leases(ctx) == []
 
 
@@ -1363,17 +1389,75 @@ def test_recover_interrupted_jobs_marks_failed_and_releases_lease(ctx):
             (job["id"],),
         )
         recovered = recover_interrupted_jobs(db)
-    assert recovered == 1
+    # Job has an upstream prompt id: preserved for /history reconciliation, not failed.
+    assert recovered == 0
     with ctx.app.state.db.connect() as db:
         row = db.execute(
-            "SELECT status,error_json FROM comfyui_video_job WHERE id=?", (job["id"],)
+            "SELECT status,error_json,progress_json FROM comfyui_video_job WHERE id=?",
+            (job["id"],),
         ).fetchone()
         lease = db.execute(
             "SELECT state,lease_token FROM gpu_lease WHERE id=?", (job["gpu_lease_id"],)
         ).fetchone()
-    assert row["status"] == "failed"
-    assert json.loads(row["error_json"])["code"] == "interrupted_by_restart"
-    assert lease["state"] == "released"
+    assert row["status"] == "running"
+    assert row["error_json"] is None
+    assert json.loads(row["progress_json"])["stage"] == "recovering"
+    assert lease["state"] == "active"
+
+    # ComfyUI completed while Tela was down: next poll downloads/registers output.
+    ctx.fake.complete(job["comfy_prompt_id"])
+    done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert done.status_code == 200, done.text
+    assert done.json()["status"] == "completed"
+    assert done.json()["output"] is not None
+    assert active_leases(ctx) == []
+
+    # Still running after a restart (manager lost its in-memory token): lease is re-acquired.
+    job2 = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=33),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.app.state.generation.gpu_manager.active.clear()
+    with ctx.app.state.db.write() as db:
+        assert recover_interrupted_jobs(db) == 0
+    still_running = ctx.client.get(
+        BASE + f"/comfyui-video/jobs/{job2['id']}", headers=auth(ctx, "reader")
+    )
+    assert still_running.status_code == 200, still_running.text
+    assert still_running.json()["status"] in ("submitted", "running")
+    assert len(active_leases(ctx)) == 1
+    assert len(ctx.app.state.generation.gpu_manager.active) == 1
+    ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job2['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert active_leases(ctx) == []
+
+    # A job that never reached upstream submission is still failed + lease released.
+    orphan = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=34),
+        headers=auth(ctx, "producer"),
+    ).json()
+    with ctx.app.state.db.write() as db:
+        db.execute(
+            "UPDATE comfyui_video_job SET comfy_prompt_id=NULL, status='queued', "
+            "progress_json='{}', result_json='{}' WHERE id=?",
+            (orphan["id"],),
+        )
+        recovered_failed = recover_interrupted_jobs(db)
+    assert recovered_failed == 1
+    with ctx.app.state.db.connect() as db:
+        orphan_row = db.execute(
+            "SELECT status,error_json FROM comfyui_video_job WHERE id=?", (orphan["id"],)
+        ).fetchone()
+        orphan_lease = db.execute(
+            "SELECT state FROM gpu_lease WHERE id=?", (orphan["gpu_lease_id"],)
+        ).fetchone()
+    assert orphan_row["status"] == "failed"
+    assert json.loads(orphan_row["error_json"])["code"] == "interrupted_by_restart"
+    assert orphan_lease["state"] == "released"
 
 
 def test_template_file_has_no_internal_paths():

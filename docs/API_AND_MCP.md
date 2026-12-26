@@ -400,6 +400,7 @@
 
 - 請求欄位（`VideoGenerateRequest`，`extra=forbid`）：`template`（預設 `singularityv3`）、`prompt`／`segment_prompts[]`（數量須等於段數）／`global_prompt`、`seed`（0..2^32-1；省略隨機）、`input_image`（library_asset id，kind=image）或 `input_image_name`（ComfyUI input 相對路徑，可選 `input_image_width/height`）、`resolution` 或 `width`+`height`（64..4096，對齊 16）、`segment_count`（1..8；預設 2 → `[0–192]/[187–396]`）／`overlap_frames`（5；顯式覆寫時即使預設 2 段亦重算實際段邊界）／`fps`（24）、`unet_name`／`clip_name`／`video_vae`／`audio_vae`、`steps`（8）／`denoise`（1.0）／`scheduler`（simple）／`sampler`（euler）、`second_pass`（true）／`second_pass_model`／`second_pass_high_steps`（2）、`video_audio_enabled`／`continue_audio_latent`／`ref_image_size`、`filename_prefix`（`video/SingularityV3`）。
 - 環境變數：沿用 `TELA_COMFYUI_*`；新增 `TELA_COMFYUI_VIDEO_POLL_TIMEOUT`（7200）、`TELA_COMFYUI_VIDEO_VRAM_MB`（66092）、`TELA_COMFYUI_VIDEO_MIN_FREE_VRAM_MB`（66092；0 關）、`TELA_COMFYUI_VIDEO_LEASE_TTL_SEC`（3600）、`TELA_COMFYUI_VIDEO_GPU_INDEX`、`TELA_VIDEO_WORKFLOW_DIR`。
+- 重啟回收：`recover_interrupted_jobs` 保留有 `comfy_prompt_id`／`result.submit_pending` 的非終態 job（`progress.stage=recovering`，不即時 failed），等下次 GET 對 `/history`／`/queue` 核對；只在跑且 lease 遺失時嘗試重新申請（GPU 空閒）或 `gpu_lease_lost`；從未提交上游的殘留 job 才標 `failed: interrupted_by_restart`＋釋放 lease 行。
 - 模板：`config/video-workflows/singularityv3.json`（9 節點 API workflow：`UNETLoader`／`CLIPLoader`／`VAELoader`×2／`BasicScheduler`／`MiniMaxH3TimelinePlanner`／`KSamplerSelect`／`SaveVideo`／`MiniMaxH3FiniteSegmentVideoSampler`）。完整文件見 [`COMFYUI_VIDEO_GENERATION.md`](COMFYUI_VIDEO_GENERATION.md)。
 
 ### 4.8 訓練 Skill 工坊（`backend/app/training/router.py`）

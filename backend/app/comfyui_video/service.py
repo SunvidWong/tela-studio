@@ -788,7 +788,7 @@ def _pre_submit_cancel_payload(
 def _acquire_lease(
     state: Any,
     job_id: str,
-    user: Principal,
+    actor: str,
     video_config: VideoRuntimeConfig,
 ) -> dict[str, Any]:
     with state.db.write() as db:
@@ -802,7 +802,7 @@ def _acquire_lease(
             preemptible=False,
             ttl_sec=video_config.lease_ttl_sec,
             gpu_index=video_config.gpu_index,
-            actor=user.agent,
+            actor=actor,
         )
         lease_id = entry.get("id")
         token = None
@@ -816,6 +816,24 @@ def _acquire_lease(
             (lease_id, token, now_iso(), job_id),
         )
         return entry
+
+
+def _reacquire_lease(
+    state: Any,
+    row: Mapping[str, Any],
+    video_config: VideoRuntimeConfig,
+) -> bool:
+    """Replace a lost lease (e.g. after Tela restart) when the GPU is free."""
+
+    job_id = str(row["id"])
+    actor = str(row.get("created_by") or "comfyui_video")
+    try:
+        if row.get("gpu_lease_id"):
+            _release_lease_for_job(state, job_id, actor=actor)
+        _acquire_lease(state, job_id, actor, video_config)
+        return True
+    except Error:
+        return False
 
 
 def _release_lease_for_job(state: Any, job_id: str, *, actor: str = "comfyui_video") -> None:
@@ -874,6 +892,18 @@ def _heartbeat_lease(state: Any, row: Mapping[str, Any]) -> bool:
     except Exception:  # pragma: no cover - defensive
         logger.warning("failed to persist GPU lease heartbeat for %s", lease_id)
     return True
+
+
+def _retain_lease(
+    state: Any,
+    row: Mapping[str, Any],
+    video_config: VideoRuntimeConfig,
+) -> bool:
+    """Heartbeat the lease, re-acquiring it after a Tela restart if needed."""
+
+    if _heartbeat_lease(state, row):
+        return True
+    return _reacquire_lease(state, row, video_config)
 
 
 def _fail_submit(
@@ -1049,7 +1079,7 @@ def create_job(
             # The shared GPU lease is the primary admission gate: if a Tela
             # engine render / training / another video job owns the GPU, fail
             # early with gpu_busy before touching ComfyUI's queue.
-            _acquire_lease(state, job_id, user, video_config)
+            _acquire_lease(state, job_id, user.agent, video_config)
 
             system = client.system_stats()
             allowed, gpu = check_free_vram(system, video_config.min_free_vram_mb)
@@ -1817,7 +1847,7 @@ def _reconcile_submit_unknown(
         lookup_error = exc
 
     if lookup_error is not None:
-        if not _heartbeat_lease(state, row):
+        if not _retain_lease(state, row, video_config):
             error = _error_dict(
                 "gpu_lease_lost",
                 "GPU lease expired while reconciling the submission outcome",
@@ -1890,7 +1920,7 @@ def _reconcile_submit_unknown(
         updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
         assert updated is not None
         return serialize_job(updated)
-    if not _heartbeat_lease(state, row):
+    if not _retain_lease(state, row, video_config):
         try:
             client.cancel_prompt(prompt_id)
         except ComfyUIError:
@@ -1999,7 +2029,7 @@ def _advance_job(
     try:
         history = client.history(prompt_id)
     except ComfyUIError as exc:
-        if not _heartbeat_lease(state, row):
+        if not _retain_lease(state, row, video_config):
             try:
                 client.cancel_prompt(prompt_id)
             except ComfyUIError:
@@ -2065,7 +2095,7 @@ def _advance_job(
             # keeping the failed job would release the GPU lease while the
             # prompt may still be running.  Keep the job non-terminal, retain
             # the lease and retry cancellation on the next poll.
-            if not _heartbeat_lease(state, row):
+            if not _retain_lease(state, row, video_config):
                 error = _error_dict(
                     "gpu_lease_lost",
                     "GPU lease expired before the video job finished",
@@ -2110,7 +2140,7 @@ def _advance_job(
         # History has no completion yet: only now is an expired lease a
         # failure.  A job that finished while Tela was closed is finalized
         # above even if the lease TTL elapsed in the meantime.
-        if not _heartbeat_lease(state, row):
+        if not _retain_lease(state, row, video_config):
             try:
                 client.cancel_prompt(prompt_id)
             except ComfyUIError:
@@ -2363,11 +2393,15 @@ def templates_payload(request: Request) -> dict[str, Any]:
 
 
 def recover_interrupted_jobs(db, *, data_root: Path | str | None = None) -> int:
-    """Mark non-terminal video jobs from a previous process as failed.
+    """Recover non-terminal video jobs left by a previous Tela process.
 
-    Called from the app lifespan after ``db.init()`` (same pattern as face
-    swap / lipsync recovery).  Leases owned by those rows are marked released
-    so a crashed Tela process does not leave an active GPU lease behind.
+    ComfyUI runs independently of Tela, so a job with an upstream prompt id
+    (or an in-flight submit client id) may still be running or may have
+    finished while Tela was down.  Those rows are preserved (progress stage
+    ``recovering``) so the next poll can reach ``/history``/``/queue`` and
+    finalize or re-acquire a GPU lease; only jobs that never reached upstream
+    submission are marked ``failed: interrupted_by_restart`` (and their lease
+    rows released).
     """
 
     row = db.execute(
@@ -2384,10 +2418,31 @@ def recover_interrupted_jobs(db, *, data_root: Path | str | None = None) -> int:
     if not rows:
         return 0
     stamp = now_iso()
+    failed = 0
+    preserved = 0
     for item in rows:
+        result_payload = loads(item.get("result_json"), {})
+        has_external = bool(item.get("comfy_prompt_id")) or (
+            isinstance(result_payload, dict) and bool(result_payload.get("submit_pending"))
+        )
         progress = loads(item.get("progress_json"), {})
         if not isinstance(progress, dict):
             progress = {}
+        if has_external:
+            progress.update(
+                {
+                    "stage": "recovering",
+                    "message": "Tela 重啟，等待向 ComfyUI 核對結果（保留 GPU lease）",
+                    "updated_at": stamp,
+                }
+            )
+            db.execute(
+                "UPDATE comfyui_video_job SET progress_json=?, updated_at=? WHERE id=? AND "
+                "status NOT IN ('completed','failed','cancelled')",
+                (dumps(progress), stamp, item.get("id")),
+            )
+            preserved += 1
+            continue
         progress.update(
             {
                 "stage": "failed",
@@ -2420,7 +2475,13 @@ def recover_interrupted_jobs(db, *, data_root: Path | str | None = None) -> int:
                     "UPDATE gpu_lease SET state='released', heartbeat_at=? WHERE id=? AND state='active'",
                     (stamp, lease_id),
                 )
-    return len(rows)
+        failed += 1
+    if preserved:
+        logger.info(
+            "preserved %s ComfyUI video job(s) for upstream reconciliation after restart",
+            preserved,
+        )
+    return failed
 
 
 __all__ = [

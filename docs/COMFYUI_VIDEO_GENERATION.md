@@ -51,10 +51,10 @@ Tela Studio 的「ComfyUI 視頻」頁把本地 ComfyUI 的 SingularityV3 9 節�
    - 以 `/system_stats` 檢查可用顯存 ≥ 門檻（避免搶佔每天英語／Strata／其他外部 GPU 任務），不足回 `409 gpu_busy`；
    - 檢查 ComfyUI `/queue` 必須為空（`comfyui_busy`），避免與外部 prompt 交錯；
    - `POST /prompt` 提交；失敗即釋放 lease 並刪除冪等鍵（可用同 key 重試）。
-   - 若 `POST /prompt` 屬**不確定結果**（逾時、連線中斷、無效／缺 `prompt_id` 回應，ComfyUI 可能已接受），job 保持非終態（`progress.stage=submit_unknown`）並保留 lease，**不**刪冪等鍵；每次 `GET /jobs/{id}` 以每 job 唯一 `client_id`（`tela-video-<job_id>`）核對 `/queue`＋`/history`：找到 → 持久化 `comfy_prompt_id` 回到 `submitted` 並繼續；ComfyUI 可達但找不到 → `failed: comfyui_submit_unknown`（或已請求取消則 `cancelled`）＋釋放 lease＋清冪等鍵以便重試；ComfyUI 仍不可達 → 保持待核對＋heartbeat 保留 lease。
+   - 若 `POST /prompt` 屬**不確定結果**（逾時、連線中斷、無效／缺 `prompt_id` 回應，ComfyUI 可能已接受），job 保持非終態（`progress.stage=submit_unknown`）並保留 lease，**不**刪冪等鍵；每次 `GET /jobs/{id}` 以每 job 唯一 `client_id`（`tela-video-<job_id>`）核對 `/queue`＋`/history`（`/queue` 用嚴格探測，非 200／無效 JSON 即當查詢失敗，唔會誤判不存在）：找到 → 持久化 `comfy_prompt_id` 回到 `submitted` 並繼續；兩個探測都成功但找不到 → `failed: comfyui_submit_unknown`（或已請求取消則 `cancelled`）＋釋放 lease＋清冪等鍵以便重試；任何探測失敗（ComfyUI 仍不可達）→ 保持待核對＋heartbeat 保留 lease。
    - 若提交在途期間收到取消（`cancel_requested=1`，job 尚未有 prompt id），job 保持 `queued` 並保留 lease；`POST /prompt` 返回後先持久化 `comfy_prompt_id`，再嘗試取消：ComfyUI 確認才 `cancelled`＋釋放 lease，未確認則保持 `submitted`/`cancel_requested=1` 待下次輪詢重試。若取消在提交前已到達（尚未 `POST /prompt`），直接 `cancelled`（`details.method=before_submit`）並釋放 lease。
 3. **進度／釋放**：每次 `GET /comfyui-video/jobs/{job_id}` 先查 ComfyUI `/history`；若已有完成結果會先下載落庫（即使 lease TTL 在沒人輪詢期間過期，也不會誤判 `gpu_lease_lost`），尚未完成才 heartbeat lease；完成、失敗、上游確認取消、逾時或 `gpu_lease_lost` 時立即釋放 lease（`gpu_lease` 表記 `released` 並寫 audit event）。取消未獲上游確認時 job 保持非終態並保留 lease。lease token 不會出現在任何 API 回應或日誌。
-4. **重啟回收**：Tela 啟動時 `recover_interrupted_jobs` 會把上次進程殘留的非終態 `comfyui_video_job` 標 `failed`（`interrupted_by_restart`），並把其 active lease 標 `released`。
+4. **重啟回收**：ComfyUI 獨立於 Tela 運行，所以 Tela 啟動時 `recover_interrupted_jobs` 會保留有上游追蹤（有 `comfy_prompt_id` 或 `submit_pending`）的非終態 job（`progress.stage=recovering`、lease 行保留），等下次 `GET /jobs/{id}` 先查 `/history`：已完成即下載落庫；仍在跑而 in-memory lease 因重啟遺失時，若 GPU 空閒會自動重新申請 lease 繼續（否則 `gpu_lease_lost`）。只有從未提交到上游（無 prompt id／非 `submit_pending`）的殘留 job 才標 `failed: interrupted_by_restart` 並釋放 lease 行。
 5. **不干擾主機**：本模組不啟動／停止 ComfyUI、Tela 引擎、Strata 或每天英語；重活請安排在既有重活窗（例如使用主機既有 `gpu_lease.ps1 -Job heavy` 流程），並以 `TELA_COMFYUI_VIDEO_MIN_FREE_VRAM_MB` 作第二道顯存閘。
 
 ## 4. API 端點（`/api/v1`）

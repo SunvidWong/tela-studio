@@ -456,7 +456,20 @@ class VideoComfyClient(ComfyUIClient):
                 and str(prompt_obj.get("client_id") or "") == client_id
             )
 
-        queue = self.queue()
+        # Strict queue probe: the inherited queue() helper silently maps HTTP
+        # errors/invalid JSON to {}, which would make a still-running prompt
+        # look absent and wrongly release its lease during reconciliation.
+        queue_response = self._request(
+            "GET",
+            "/queue",
+            timeout=timeout if timeout is not None else self.config.request_timeout,
+        )
+        if queue_response.status_code != 200:
+            raise ComfyUIUpstreamError(
+                f"ComfyUI /queue returned HTTP {queue_response.status_code}",
+                details={"path": "/queue", "status": queue_response.status_code},
+            )
+        queue = self._json(queue_response, path="/queue")
         for key in ("queue_running", "queue_pending"):
             items = queue.get(key) if isinstance(queue, Mapping) else None
             if not isinstance(items, list):
