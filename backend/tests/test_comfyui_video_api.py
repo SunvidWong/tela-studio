@@ -115,6 +115,7 @@ class FakeVideoComfy:
         self.queue_running: list[str] = []
         self.queue_pending: list[str] = []
         self.interrupts = 0
+        self.interrupt_error_status: int | None = None
         self.deleted: list[str] = []
         self.progress_payload: dict | None = None
         self.auto_complete = False
@@ -230,6 +231,8 @@ class FakeVideoComfy:
             self.queue_running = [pid for pid in self.queue_running if pid not in deleted]
             return httpx.Response(200, json={})
         if path == "/interrupt":
+            if self.interrupt_error_status is not None:
+                return httpx.Response(self.interrupt_error_status, json={"error": "busy"})
             self.interrupts += 1
             for pid in list(self.queue_running):
                 self.queue_running.remove(pid)
@@ -522,6 +525,43 @@ def test_workflow_template_and_builder():
     one_timeline = json.loads(one_wf["11"]["inputs"]["timeline_data"])
     assert one_timeline["segmentConfig"]["count"] == 1
     assert one_timeline["secondPass"] is False
+
+    # Explicit overlap_frames overrides must change the default two-segment layout too.
+    no_overlap_body = VideoGenerateRequest(
+        prompt="no overlap",
+        segment_count=2,
+        overlap_frames=0,
+        input_image_name="ref.png",
+    )
+    no_overlap = resolve_params(template, no_overlap_body)
+    assert no_overlap["overlap_frames"] == 0
+    assert no_overlap["segments"] == [
+        {"start_frame": 0, "end_frame": 198},
+        {"start_frame": 198, "end_frame": 396},
+    ]
+    wide_overlap_body = VideoGenerateRequest(
+        prompt="wide overlap",
+        segment_count=2,
+        overlap_frames=30,
+        input_image_name="ref.png",
+    )
+    wide_overlap = resolve_params(template, wide_overlap_body)
+    assert wide_overlap["overlap_frames"] == 30
+    assert wide_overlap["segments"] == [
+        {"start_frame": 0, "end_frame": 198},
+        {"start_frame": 168, "end_frame": 396},
+    ]
+    assert wide_overlap["segments"][0]["end_frame"] - wide_overlap["segments"][1]["start_frame"] == 30
+    wide_wf = build_workflow(
+        template,
+        wide_overlap,
+        input_image={"file": "ref.png", "name": "ref.png", "width": 64, "height": 64},
+    )
+    wide_timeline = json.loads(wide_wf["11"]["inputs"]["timeline_data"])
+    assert [
+        (seg["startFrame"], seg["endFrame"])
+        for seg in wide_timeline["segmentConfig"]["segments"]
+    ] == [(0, 198), (168, 396)]
 
     with pytest.raises(Exception):
         VideoGenerateRequest(prompt="x", width=1920)
@@ -976,6 +1016,100 @@ def test_timeout_marks_failed_cancels_prompt_and_releases_lease(ctx):
     assert body["status"] == "failed"
     assert body["error"]["code"] == "comfyui_timeout"
     assert ctx.fake.interrupts == 1
+    assert active_leases(ctx) == []
+
+
+def test_cancel_failure_keeps_job_pending_and_retains_gpu_lease_until_confirmed(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=41),
+        headers=auth(ctx, "producer"),
+    ).json()
+    assert len(active_leases(ctx)) == 1
+
+    # /interrupt rejected -> cancellation is NOT confirmed; job stays active and lease retained
+    ctx.fake.interrupt_error_status = 500
+    pending = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert pending.status_code == 200, pending.text
+    body = pending.json()
+    assert body["status"] in ("submitted", "running")
+    assert body["cancel_requested"] is True
+    assert body["progress"]["stage"] == "cancelling"
+    assert body["progress"]["cancel"]["method"] == "interrupt_failed"
+    assert body["error"] is None
+    assert len(active_leases(ctx)) == 1
+    assert len(ctx.app.state.generation.gpu_manager.active) == 1
+
+    # next poll retries the cancel; once /interrupt succeeds the job terminalizes + releases lease
+    ctx.fake.interrupt_error_status = None
+    done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert done.status_code == 200, done.text
+    cancelled = done.json()
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["error"]["code"] == "cancelled"
+    assert cancelled["error"]["details"]["method"] == "interrupt"
+    assert active_leases(ctx) == []
+    assert ctx.app.state.generation.gpu_manager.active == {}
+
+    # ComfyUI unreachable during cancel -> also pending + lease retained; recovered poll confirms
+    job2 = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=42),
+        headers=auth(ctx, "producer"),
+    ).json()
+    assert len(active_leases(ctx)) == 1
+    ctx.fake.fail_connect = True
+    pending2 = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job2['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert pending2.status_code == 200
+    assert pending2.json()["status"] != "cancelled"
+    assert pending2.json()["cancel_requested"] is True
+    assert pending2.json()["progress"]["cancel"]["method"] == "error"
+    assert len(active_leases(ctx)) == 1
+    ctx.fake.fail_connect = False
+    recovered = ctx.client.get(
+        BASE + f"/comfyui-video/jobs/{job2['id']}", headers=auth(ctx, "reader")
+    )
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["status"] == "cancelled"
+    assert active_leases(ctx) == []
+
+
+def test_completed_history_is_finalized_even_after_lease_ttl_expired(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=51),
+        headers=auth(ctx, "producer"),
+    ).json()
+    # Simulate the lease TTL elapsing while nobody polled Tela (ComfyUI kept running).
+    ctx.app.state.generation.gpu_manager.active.clear()
+    ctx.fake.complete(job["comfy_prompt_id"])
+    done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert done.status_code == 200, done.text
+    finished = done.json()
+    assert finished["status"] == "completed", finished
+    assert finished["output"] is not None
+    assert finished["output"]["asset_id"].startswith("vid_")
+    assert active_leases(ctx) == []
+
+    # Still running with an expired lease still fails safely (and releases the lease row).
+    job2 = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=52),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.app.state.generation.gpu_manager.active.clear()
+    lost = ctx.client.get(BASE + f"/comfyui-video/jobs/{job2['id']}", headers=auth(ctx, "reader"))
+    assert lost.status_code == 200, lost.text
+    assert lost.json()["status"] == "failed"
+    assert lost.json()["error"]["code"] == "gpu_lease_lost"
     assert active_leases(ctx) == []
 
 

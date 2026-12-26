@@ -324,12 +324,10 @@ def split_segments(total_frames: int, count: int, overlap_frames: int) -> list[d
     bounds = [round(index * total / count) for index in range(count + 1)]
     segments: list[dict[str, int]] = []
     for index in range(count):
-        start = bounds[index]
+        # Extend each segment backwards by ``overlap`` frames so adjacent
+        # segments overlap by exactly ``overlap_frames`` (not twice that).
+        start = max(0, bounds[index] - (overlap if index > 0 else 0))
         end = bounds[index + 1]
-        if index > 0:
-            start = max(0, start - overlap)
-        if index < count - 1:
-            end = min(total, end + overlap)
         if end <= start:
             raise ValueError("segment layout produced an empty segment")
         segments.append({"start_frame": start, "end_frame": end})

@@ -345,7 +345,11 @@ export function LiveComfyVideoPage({ onNavigate }: PageProps) {
     if (result) {
       setJob(result);
       setPollError(null);
-      pushNotice(`已取消視頻任務：${result.id}`);
+      if (result.status === 'cancelled') {
+        pushNotice(`已取消視頻任務：${result.id}`);
+      } else {
+        pushNotice(`已送出取消請求（等待 ComfyUI 確認，GPU lease 保留）：${result.id}`);
+      }
       historyRes.reload();
     }
   };

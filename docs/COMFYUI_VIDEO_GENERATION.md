@@ -28,7 +28,7 @@ Tela Studio 的「ComfyUI 視頻」頁把本地 ComfyUI 的 SingularityV3 9 節�
 
 - **TimelinePlanner 2 段（預設）**：`segmentConfig.count=2`、`segments=[{startFrame:0,endFrame:192},{startFrame:187,endFrame:396}]`（重疊 5 幀；`endFrame=396`、24fps → 16.5s；預設 `generation_seconds=(396-187)/24=8.708333…`、`selection.start=187/24`）。
 - **SelfLift**：`secondPass=true`（高解析度第二段，`minimax_h3_latent_upscaler_3d_bf16.safetensors`、`secondPassHighSteps=2`）；`second_pass=false` 可關。
-- **參數化**：`prompt`（同一提示詞套所有段）或 `segment_prompts[]`（每段一個，長度必須等於段數）、`global_prompt`、`seed`、`input_image`（library_asset id）或 `input_image_name`（ComfyUI input 相對路徑）、`resolution`／`width`+`height`、`segment_count`（1..8；2 段維持模板預設 `[0–192]/[187–396]`，其他段數按總幀數平均切分＋`overlap_frames` 重疊）、模型名、`steps`／`denoise`／`sampler`／`scheduler`、`filename_prefix`。
+- **參數化**：`prompt`（同一提示詞套所有段）或 `segment_prompts[]`（每段一個，長度必須等於段數）、`global_prompt`、`seed`、`input_image`（library_asset id）或 `input_image_name`（ComfyUI input 相對路徑）、`resolution`／`width`+`height`、`segment_count`（1..8；2 段維持模板預設 `[0–192]/[187–396]`，其他段數按總幀數平均切分＋`overlap_frames` 重疊；顯式覆寫 `overlap_frames`（如 `0`／`30`）時，即使 2 段亦重算實際段邊界並套用到 workflow）、模型名、`steps`／`denoise`／`sampler`／`scheduler`、`filename_prefix`。
 
 ## 2. 環境變數
 
@@ -51,7 +51,7 @@ Tela Studio 的「ComfyUI 視頻」頁把本地 ComfyUI 的 SingularityV3 9 節�
    - 以 `/system_stats` 檢查可用顯存 ≥ 門檻（避免搶佔每天英語／Strata／其他外部 GPU 任務），不足回 `409 gpu_busy`；
    - 檢查 ComfyUI `/queue` 必須為空（`comfyui_busy`），避免與外部 prompt 交錯；
    - `POST /prompt` 提交；失敗即釋放 lease 並刪除冪等鍵（可用同 key 重試）。
-3. **進度／釋放**：每次 `GET /comfyui-video/jobs/{job_id}` 都 heartbeat lease；完成、失敗、取消、逾時或 `gpu_lease_lost` 時立即釋放 lease（`gpu_lease` 表記 `released` 並寫 audit event）。lease token 不會出現在任何 API 回應或日誌。
+3. **進度／釋放**：每次 `GET /comfyui-video/jobs/{job_id}` 先查 ComfyUI `/history`；若已有完成結果會先下載落庫（即使 lease TTL 在沒人輪詢期間過期，也不會誤判 `gpu_lease_lost`），尚未完成才 heartbeat lease；完成、失敗、上游確認取消、逾時或 `gpu_lease_lost` 時立即釋放 lease（`gpu_lease` 表記 `released` 並寫 audit event）。取消未獲上游確認時 job 保持非終態並保留 lease。lease token 不會出現在任何 API 回應或日誌。
 4. **重啟回收**：Tela 啟動時 `recover_interrupted_jobs` 會把上次進程殘留的非終態 `comfyui_video_job` 標 `failed`（`interrupted_by_restart`），並把其 active lease 標 `released`。
 5. **不干擾主機**：本模組不啟動／停止 ComfyUI、Tela 引擎、Strata 或每天英語；重活請安排在既有重活窗（例如使用主機既有 `gpu_lease.ps1 -Job heavy` 流程），並以 `TELA_COMFYUI_VIDEO_MIN_FREE_VRAM_MB` 作第二道顯存閘。
 
@@ -62,9 +62,9 @@ Tela Studio 的「ComfyUI 視頻」頁把本地 ComfyUI 的 SingularityV3 9 節�
 | GET | `/comfyui-video/status` | read\|admin | ComfyUI 可用性、`/system_stats`（版本／GPU 顯存，bytes 會換算 MiB）、`/object_info`（8 類必要節點／9 節點、unets/clips/vaes/upscalers、預設模型檢查、缺失清單）、`lease_policy`、`resolutions`／`defaults`、`prerequisites`（ffmpeg/ffprobe）、`templates`；不可達仍回 200 `available=false`＋結構化 `error` |
 | GET | `/comfyui-video/templates` | read\|admin | 視頻工作流模板清單（id／name／defaults／resolutions／models／nodes 說明／node_count） |
 | POST | `/comfyui-video/jobs` | produce\|admin（`Idempotency-Key` 可帶） | 參數驗證（`extra=forbid`）→ 上傳參考圖 → 建 9 節點 workflow → 申請 GPU lease → 顯存／queue 檢查 → `POST /prompt`；**202** 回 job（`id`／`comfy_prompt_id`／params／`workflow_api`／`gpu_lease_id`）；重複 key 同內容重播同 job，不同內容 409 `idempotency_conflict` |
-| GET | `/comfyui-video/jobs/{job_id}` | read\|admin | 進度：`/history/{prompt_id}`＋best-effort `GET /progress?prompt_id=…`＋`GET /queue`；完成時下載 mp4 到 `<data_root>/library/videos/comfyui_video/`、ffprobe、ffmpeg 抽縮圖到 `<data_root>/library/images/comfyui_video/`，寫入 `library_asset` 並回 `output`（`asset_id`／`path`／`mp4_path`／`content_url`／`thumbnail_url`／`thumbnail_path`／寬高／fps／幀數／時長／音軌）；status `queued`\|`submitted`\|`running`\|`completed`\|`failed`\|`cancelled` |
+| GET | `/comfyui-video/jobs/{job_id}` | read\|admin | 進度：先查 `/history/{prompt_id}`（已完成即下載落庫，即使 lease TTL 過期也不誤判），未完成才 heartbeat GPU lease＋best-effort `GET /progress?prompt_id=…`＋`GET /queue`；完成時下載 mp4 到 `<data_root>/library/videos/comfyui_video/`、ffprobe、ffmpeg 抽縮圖到 `<data_root>/library/images/comfyui_video/`，寫入 `library_asset` 並回 `output`（`asset_id`／`path`／`mp4_path`／`content_url`／`thumbnail_url`／`thumbnail_path`／寬高／fps／幀數／時長／音軌）；status `queued`\|`submitted`\|`running`\|`completed`\|`failed`\|`cancelled` |
 | GET | `/comfyui-video/jobs/{job_id}/progress` | read\|admin | 與 `GET /jobs/{job_id}` 相同（顯式進度輪詢別名） |
-| POST | `/comfyui-video/jobs/{job_id}/cancel` | produce\|admin | 只取消自己的 ComfyUI prompt：pending → `POST /queue {"delete":[prompt_id]}`；只在 `queue_running[0]` 是自己時 `POST /interrupt`；標 `cancelled`、釋放 lease；已終態回 409 `job_not_cancellable`；重複取消回 200 |
+| POST | `/comfyui-video/jobs/{job_id}/cancel` | produce\|admin | 只取消自己的 ComfyUI prompt：pending → `POST /queue {"delete":[prompt_id]}`；只在 `queue_running[0]` 是自己時 `POST /interrupt`；上游確認終止（`cancelled` 或 `finished`）→ 標 `cancelled` 並釋放 lease；若 ComfyUI 暫時不可達／`/interrupt` 被拒／别的 prompt 正在跑 → **不**標終態、**保留 GPU lease**，記 `cancel_requested=1`、`progress.stage=cancelling`，下次輪詢重試取消（確認後才 `cancelled`＋釋放 lease）；已終態回 409 `job_not_cancellable`；重複取消回 200 |
 | GET | `/comfyui-video/history?limit=20&status=` | read\|admin | 最近 job（新到舊；limit 1–100；status 需在狀態清單內）；每筆含 `output`（mp4 相對路徑／縮圖 URL）、`params`（模型／seed／提示詞／段範圍／SelfLift 等）與 `progress`；不含 `workflow_api` |
 
 ### 4.1 `POST /comfyui-video/jobs` 欄位
@@ -79,7 +79,7 @@ Tela Studio 的「ComfyUI 視頻」頁把本地 ComfyUI 的 SingularityV3 9 節�
 | `input_image_name`／`input_image_width`／`input_image_height` | string／int | 已存在於 ComfyUI input 的相對路徑（寬高可選） |
 | `resolution` | string | 模板 resolutions（`landscape_16_9` 1920×1088、`portrait_9_16`、`square_1_1`、`landscape_16_9_720`）或 `WxH` |
 | `width`／`height` | int | 自訂寬高（64..4096，成對；對齊 16 倍數） |
-| `segment_count` | int | 段數 1..8（預設 2 → 模板 `[0–192]/[187–396]`）；`overlap_frames` 預設 5 |
+| `segment_count` | int | 段數 1..8（預設 2 → 模板 `[0–192]/[187–396]`）；`overlap_frames` 預設 5；顯式覆寫 `overlap_frames`（如 `0`／`30`）時，即使 2 段亦按總幀數重算實際段邊界並套用到 workflow |
 | `fps` | int | 預設 24（1..60） |
 | `seed` | int | 0..2^32-1；省略＝隨機 |
 | `unet_name`／`clip_name`／`video_vae`／`audio_vae` | string | 覆寫預設模型 |

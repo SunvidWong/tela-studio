@@ -219,7 +219,9 @@ def resolve_params(template: dict[str, Any], body: VideoGenerateRequest) -> dict
         if body.overlap_frames is not None
         else defaults.get("overlap_frames", 5)
     )
-    if default_segments and segment_count == len(default_segments):
+    default_overlap = int(defaults.get("overlap_frames", 5))
+    overlap_override = body.overlap_frames is not None and overlap_frames != default_overlap
+    if default_segments and segment_count == len(default_segments) and not overlap_override:
         segments = [dict(item) for item in default_segments]
     else:
         segments = split_segments(total_frames, segment_count, overlap_frames)
@@ -1152,6 +1154,49 @@ def _mark_failed(
     return updated
 
 
+def _mark_cancelled(
+    state: Any,
+    job_id: str,
+    details: Mapping[str, Any],
+    *,
+    release_lease: bool = True,
+) -> dict[str, Any] | None:
+    stamp = now_iso()
+    error = {
+        "code": "cancelled",
+        "message": "Cancelled by user",
+        "details": dict(details),
+    }
+    with state.db.write() as db:
+        current = _fetch_job(db, job_id)
+        if current is None:
+            return None
+        if current["status"] in TERMINAL_STATUSES:
+            return current
+        duration_ms = _elapsed_ms(current)
+        progress = loads(current.get("progress_json"), {})
+        if not isinstance(progress, dict):
+            progress = {}
+        progress.update(
+            {
+                "stage": "cancelled",
+                "message": "已取消",
+                "elapsed_ms": duration_ms,
+                "updated_at": stamp,
+            }
+        )
+        db.execute(
+            "UPDATE comfyui_video_job SET status='cancelled', cancel_requested=1, error_json=?, "
+            "progress_json=?, finished_at=?, updated_at=?, duration_ms=? WHERE id=? AND status NOT "
+            "IN ('completed','failed','cancelled')",
+            (dumps(error), dumps(progress), stamp, stamp, duration_ms, job_id),
+        )
+        updated = _fetch_job(db, job_id)
+    if release_lease:
+        _release_lease_for_job(state, job_id)
+    return updated
+
+
 def _write_under_root(data_root: Path, relative: str, data: bytes) -> Path:
     root = data_root.resolve()
     target = (root / relative).resolve()
@@ -1520,21 +1565,6 @@ def _advance_job(
     elapsed_ms = _elapsed_ms(row)
     prompt_id = str(row.get("comfy_prompt_id") or "")
 
-    if prompt_id:
-        if not _heartbeat_lease(state, row):
-            try:
-                client.cancel_prompt(prompt_id)
-            except ComfyUIError:
-                pass
-            error = _error_dict(
-                "gpu_lease_lost",
-                "GPU lease expired before the video job finished",
-                {"job_id": job_id, "comfy_prompt_id": prompt_id},
-            )
-            updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
-            assert updated is not None
-            return serialize_job(updated)
-
     if not prompt_id:
         if elapsed_ms / 1000.0 > timeout:
             error = _error_dict(
@@ -1552,10 +1582,43 @@ def _advance_job(
     try:
         history = client.history(prompt_id)
     except ComfyUIError as exc:
+        if not _heartbeat_lease(state, row):
+            try:
+                client.cancel_prompt(prompt_id)
+            except ComfyUIError:
+                pass
+            error = _error_dict(
+                "gpu_lease_lost",
+                "GPU lease expired before the video job finished",
+                {"job_id": job_id, "comfy_prompt_id": prompt_id},
+            )
+            updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+            assert updated is not None
+            return serialize_job(updated)
         raise _raise_comfy(exc, job_id=job_id) from exc
     entry = history.get(prompt_id) if isinstance(history, dict) else None
 
     if not isinstance(entry, dict):
+        if row.get("cancel_requested"):
+            # A previous cancel could not be confirmed upstream: retry it
+            # before anything else, and keep the GPU lease while pending.
+            try:
+                cancel_result = client.cancel_prompt(prompt_id)
+            except ComfyUIError as exc:
+                cancel_result = {
+                    "cancelled": False,
+                    "method": "error",
+                    "prompt_id": prompt_id,
+                    "error": exc.to_dict(),
+                }
+            if cancel_result.get("cancelled") or cancel_result.get("finished"):
+                updated = _mark_cancelled(
+                    state,
+                    job_id,
+                    {**cancel_result, "cancelled_by": row.get("created_by") or "system"},
+                )
+                assert updated is not None
+                return serialize_job(updated)
         if elapsed_ms / 1000.0 > timeout:
             try:
                 client.cancel_prompt(prompt_id)
@@ -1570,6 +1633,22 @@ def _advance_job(
                     "poll_timeout": timeout,
                     "elapsed_ms": elapsed_ms,
                 },
+            )
+            updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+            assert updated is not None
+            return serialize_job(updated)
+        # History has no completion yet: only now is an expired lease a
+        # failure.  A job that finished while Tela was closed is finalized
+        # above even if the lease TTL elapsed in the meantime.
+        if not _heartbeat_lease(state, row):
+            try:
+                client.cancel_prompt(prompt_id)
+            except ComfyUIError:
+                pass
+            error = _error_dict(
+                "gpu_lease_lost",
+                "GPU lease expired before the video job finished",
+                {"job_id": job_id, "comfy_prompt_id": prompt_id},
             )
             updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
             assert updated is not None
@@ -1592,7 +1671,11 @@ def _advance_job(
             "queue_state": queue_state,
             "position": queue_info.get("position"),
             "queue_length": queue_info.get("queue_length"),
-            "message": "ComfyUI 运行中" if stage == "running" else "ComfyUI 排队中",
+            "message": (
+                "取消等待 ComfyUI 確認"
+                if row.get("cancel_requested")
+                else ("ComfyUI 运行中" if stage == "running" else "ComfyUI 排队中")
+            ),
         }
         new_status = "running" if stage == "running" else "submitted"
         updated = _update_progress(
@@ -1723,47 +1806,67 @@ def cancel_job(request: Request, job_id: str, user: Principal) -> dict[str, Any]
                     "prompt_id": str(prompt_id),
                     "error": exc.to_dict(),
                 }
-    stamp = now_iso()
-    error = {
-        "code": "cancelled",
-        "message": "Cancelled by user",
-        "details": {**cancel_result, "cancelled_by": user.agent},
-    }
-    with state.db.write() as db:
-        current = _fetch_job(db, job_id)
-        if current is None:
-            raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
-        if current["status"] == "cancelled":
-            return serialize_job(current)
-        if current["status"] in TERMINAL_STATUSES:
-            raise Error(
-                "job_not_cancellable",
-                409,
-                job_id=job_id,
-                job_status=current["status"],
+    confirmed = (
+        not prompt_id
+        or bool(cancel_result.get("cancelled"))
+        or bool(cancel_result.get("finished"))
+    )
+    if not confirmed:
+        # ComfyUI did not confirm termination yet (unreachable, /interrupt
+        # rejected, or another prompt is running): keep the job non-terminal
+        # and retain its GPU lease so a Tela engine render/training cannot
+        # start while our prompt may still be using the GPU.  The next poll
+        # retries the cancellation.
+        stamp = now_iso()
+        with state.db.write() as db:
+            current = _fetch_job(db, job_id)
+            if current is None:
+                raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
+            if current["status"] == "cancelled":
+                return serialize_job(current)
+            if current["status"] in TERMINAL_STATUSES:
+                raise Error(
+                    "job_not_cancellable",
+                    409,
+                    job_id=job_id,
+                    job_status=current["status"],
+                )
+            duration_ms = _elapsed_ms(current)
+            progress = loads(current.get("progress_json"), {})
+            if not isinstance(progress, dict):
+                progress = {}
+            progress.update(
+                {
+                    "stage": "cancelling",
+                    "message": "取消等待 ComfyUI 確認（保留 GPU lease）",
+                    "cancel": cancel_result,
+                    "elapsed_ms": duration_ms,
+                    "updated_at": stamp,
+                }
             )
-        duration_ms = _elapsed_ms(current)
-        progress = loads(current.get("progress_json"), {})
-        if not isinstance(progress, dict):
-            progress = {}
-        progress.update(
-            {
-                "stage": "cancelled",
-                "message": "已取消",
-                "elapsed_ms": duration_ms,
-                "updated_at": stamp,
-            }
+            db.execute(
+                "UPDATE comfyui_video_job SET cancel_requested=1, progress_json=?, updated_at=? "
+                "WHERE id=? AND status NOT IN ('completed','failed','cancelled')",
+                (dumps(progress), stamp, job_id),
+            )
+            current = _fetch_job(db, job_id)
+        assert current is not None
+        return serialize_job(current)
+    updated = _mark_cancelled(
+        state,
+        job_id,
+        {**cancel_result, "cancelled_by": user.agent},
+    )
+    if updated is None:
+        raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
+    if updated["status"] in TERMINAL_STATUSES and updated["status"] != "cancelled":
+        raise Error(
+            "job_not_cancellable",
+            409,
+            job_id=job_id,
+            job_status=updated["status"],
         )
-        db.execute(
-            "UPDATE comfyui_video_job SET status='cancelled', cancel_requested=1, error_json=?, "
-            "progress_json=?, finished_at=?, updated_at=?, duration_ms=? WHERE id=? AND status NOT "
-            "IN ('completed','failed','cancelled')",
-            (dumps(error), dumps(progress), stamp, stamp, duration_ms, job_id),
-        )
-        current = _fetch_job(db, job_id)
-    _release_lease_for_job(state, job_id)
-    assert current is not None
-    return serialize_job(current)
+    return serialize_job(updated)
 
 
 def list_history(
