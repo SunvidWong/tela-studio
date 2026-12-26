@@ -1019,6 +1019,38 @@ def test_timeout_marks_failed_cancels_prompt_and_releases_lease(ctx):
     assert active_leases(ctx) == []
 
 
+def test_timeout_with_unconfirmed_cancel_retains_lease_until_prompt_stops(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=22),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.app.state.comfyui_video_poll_timeout = 0.05
+    ctx.fake.interrupt_error_status = 500
+    time.sleep(0.08)
+    poll = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert poll.status_code == 200, poll.text
+    pending = poll.json()
+    assert pending["status"] not in ("completed", "failed", "cancelled")
+    assert pending["error"] is None
+    assert pending["progress"]["stage"] == "timeout_pending_cancel"
+    assert pending["progress"]["cancel"]["method"] == "interrupt_failed"
+    assert len(active_leases(ctx)) == 1
+    assert len(ctx.app.state.generation.gpu_manager.active) == 1
+
+    # Next poll retries cancellation; once /interrupt succeeds, timeout fails and lease releases
+    ctx.fake.interrupt_error_status = None
+    done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert done.status_code == 200, done.text
+    failed = done.json()
+    assert failed["status"] == "failed"
+    assert failed["error"]["code"] == "comfyui_timeout"
+    assert failed["error"]["details"]["cancel"]["method"] == "interrupt"
+    assert active_leases(ctx) == []
+    assert ctx.app.state.generation.gpu_manager.active == {}
+
+
 def test_cancel_failure_keeps_job_pending_and_retains_gpu_lease_until_confirmed(ctx):
     asset_id = upload_image(ctx)
     job = ctx.client.post(

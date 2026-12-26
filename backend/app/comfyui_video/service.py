@@ -1621,22 +1621,75 @@ def _advance_job(
                 return serialize_job(updated)
         if elapsed_ms / 1000.0 > timeout:
             try:
-                client.cancel_prompt(prompt_id)
-            except ComfyUIError:
-                pass
-            error = _error_dict(
-                "comfyui_timeout",
-                f"ComfyUI video job did not finish within {timeout:g}s",
+                timeout_cancel = client.cancel_prompt(prompt_id)
+            except ComfyUIError as exc:
+                timeout_cancel = {
+                    "cancelled": False,
+                    "method": "error",
+                    "prompt_id": prompt_id,
+                    "error": exc.to_dict(),
+                }
+            if timeout_cancel.get("cancelled") or timeout_cancel.get("finished"):
+                error = _error_dict(
+                    "comfyui_timeout",
+                    f"ComfyUI video job did not finish within {timeout:g}s",
+                    {
+                        "job_id": job_id,
+                        "comfy_prompt_id": prompt_id,
+                        "poll_timeout": timeout,
+                        "elapsed_ms": elapsed_ms,
+                        "cancel": timeout_cancel,
+                    },
+                )
+                updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+                assert updated is not None
+                return serialize_job(updated)
+            # Timeout reached but upstream termination is NOT confirmed:
+            # keeping the failed job would release the GPU lease while the
+            # prompt may still be running.  Keep the job non-terminal, retain
+            # the lease and retry cancellation on the next poll.
+            if not _heartbeat_lease(state, row):
+                error = _error_dict(
+                    "gpu_lease_lost",
+                    "GPU lease expired before the video job finished",
+                    {
+                        "job_id": job_id,
+                        "comfy_prompt_id": prompt_id,
+                        "timeout_cancel": timeout_cancel,
+                    },
+                )
+                updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+                assert updated is not None
+                return serialize_job(updated)
+            stamp = now_iso()
+            timeout_progress = loads(row.get("progress_json"), {})
+            if not isinstance(timeout_progress, dict):
+                timeout_progress = {}
+            timeout_progress.update(
                 {
-                    "job_id": job_id,
-                    "comfy_prompt_id": prompt_id,
-                    "poll_timeout": timeout,
+                    "stage": "timeout_pending_cancel",
+                    "message": "已逾時，等待 ComfyUI 確認終止（保留 GPU lease）",
+                    "cancel": timeout_cancel,
                     "elapsed_ms": elapsed_ms,
-                },
+                    "updated_at": stamp,
+                }
             )
-            updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
-            assert updated is not None
-            return serialize_job(updated)
+            with state.db.write() as db:
+                current = _fetch_job(db, job_id)
+                if current is None:
+                    raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
+                if current["status"] in TERMINAL_STATUSES:
+                    return serialize_job(current)
+                db.execute(
+                    "UPDATE comfyui_video_job SET progress_json=?, updated_at=? WHERE id=? "
+                    "AND status NOT IN ('completed','failed','cancelled')",
+                    (dumps(timeout_progress), stamp, job_id),
+                )
+                current = _fetch_job(db, job_id)
+            assert current is not None
+            payload = serialize_job(current)
+            payload["elapsed_ms"] = elapsed_ms
+            return payload
         # History has no completion yet: only now is an expired lease a
         # failure.  A job that finished while Tela was closed is finalized
         # above even if the lease TTL elapsed in the meantime.
