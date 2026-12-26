@@ -2503,14 +2503,18 @@ def _advance_job(
                 client=client,
             )
             return serialize_job(updated)
+        cancel_attempted = False
+        cancel_confirmed = False
+        cancel_result: dict[str, Any] | None = None
         if row.get("cancel_requested"):
             # A previous cancel could not be confirmed upstream: retry it
             # before anything else, and keep the GPU lease while pending.
             cancel_raw = _safe_cancel_prompt(client, prompt_id)
-            confirmed, cancel_result = _cancel_confirmed(
+            cancel_confirmed, cancel_result = _cancel_confirmed(
                 client, prompt_id, cancel_raw
             )
-            if confirmed:
+            cancel_attempted = True
+            if cancel_confirmed:
                 updated = _mark_cancelled(
                     state,
                     job_id,
@@ -2520,10 +2524,16 @@ def _advance_job(
                 assert updated is not None
                 return serialize_job(updated)
         if elapsed_sec > timeout:
-            timeout_cancel_raw = _safe_cancel_prompt(client, prompt_id)
-            confirmed, timeout_cancel = _cancel_confirmed(
-                client, prompt_id, timeout_cancel_raw
-            )
+            if cancel_attempted and cancel_result is not None:
+                # Reuse this poll's already-attempted cancel result instead of
+                # firing a duplicate /interrupt or /queue delete immediately.
+                confirmed = cancel_confirmed
+                timeout_cancel = cancel_result
+            else:
+                timeout_cancel_raw = _safe_cancel_prompt(client, prompt_id)
+                confirmed, timeout_cancel = _cancel_confirmed(
+                    client, prompt_id, timeout_cancel_raw
+                )
             if confirmed:
                 error = _error_dict(
                     "comfyui_timeout",
