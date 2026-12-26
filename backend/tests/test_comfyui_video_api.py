@@ -1440,6 +1440,44 @@ def test_completed_history_is_finalized_even_after_lease_ttl_expired(ctx):
     assert active_leases(ctx) == []
 
 
+def test_background_lease_keeper_renews_and_releases_without_polling(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=53),
+        headers=auth(ctx, "producer"),
+    ).json()
+    keeper = ctx.app.state.comfyui_video_lease_keeper
+    assert keeper is not None
+    assert keeper.interval >= 1.0
+    assert len(active_leases(ctx)) == 1
+
+    # Keeper heartbeats the active lease without any frontend GET/poll.
+    counts = keeper.renew_once()
+    assert counts["checked"] == 1 and counts["heartbeat"] == 1
+    assert len(active_leases(ctx)) == 1
+    assert len(ctx.app.state.generation.gpu_manager.active) == 1
+
+    # After a restart drops in-memory tokens (no browser poll), keeper re-acquires the lease.
+    ctx.app.state.generation.gpu_manager.active.clear()
+    counts = keeper.renew_once()
+    assert counts["reacquired"] == 1
+    assert len(active_leases(ctx)) == 1
+    assert len(ctx.app.state.generation.gpu_manager.active) == 1
+
+    # Once ComfyUI finishes, keeper releases the GPU reservation without waiting for a poll;
+    # the next GET still finalizes the completed output.
+    ctx.fake.complete(job["comfy_prompt_id"])
+    counts = keeper.renew_once()
+    assert counts["finished"] == 1
+    assert active_leases(ctx) == []
+    assert ctx.app.state.generation.gpu_manager.active == {}
+    done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert done.status_code == 200, done.text
+    assert done.json()["status"] == "completed"
+    assert done.json()["output"] is not None
+
+
 def test_recover_interrupted_jobs_marks_failed_and_releases_lease(ctx):
     asset_id = upload_image(ctx)
     job = ctx.client.post(

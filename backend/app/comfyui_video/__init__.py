@@ -30,6 +30,7 @@ from .media import VideoMedia, media_prerequisites
 from .router import router
 from .schemas import VideoGenerateRequest, VideoMaxSeed
 from .service import (
+    ComfyVideoLeaseKeeper,
     cancel_job,
     comfyui_status,
     create_job,
@@ -66,6 +67,7 @@ __all__ = [
     "BUILTIN_TEMPLATE",
     "DEFAULT_TEMPLATE_ID",
     "VIDEO_MAX_SEED",
+    "ComfyVideoLeaseKeeper",
     "TemplateNotFound",
     "VideoComfyClient",
     "VideoGenerateRequest",

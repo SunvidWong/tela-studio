@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .admin_api import cors_origins, include_admin_router
 from .api.routes import router
 from .audio_api import include_audio_router
-from .comfyui_video import include_comfyui_video_router
+from .comfyui_video import ComfyVideoLeaseKeeper, include_comfyui_video_router
 from .core import events as core_events
 from .core.config import Settings, load_settings
 from .core.db import Database
@@ -248,8 +248,14 @@ def create_app(settings: Settings | None = None):
                     ),
                     name="tela-gpu-history",
                 )
+            app.state.comfyui_video_lease_keeper = ComfyVideoLeaseKeeper(app.state)
+            app.state.comfyui_video_lease_keeper.start()
             yield
         finally:
+            keeper = getattr(app.state, "comfyui_video_lease_keeper", None)
+            if keeper is not None:
+                keeper.stop()
+                app.state.comfyui_video_lease_keeper = None
             task = app.state.event_cleanup_task
             if task is not None:
                 task.cancel()

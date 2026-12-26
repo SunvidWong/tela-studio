@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import random
+import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
@@ -68,6 +69,7 @@ logger = logging.getLogger("tela.comfyui_video")
 
 TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 JOB_STATUSES = ("queued", "submitted", "running", "completed", "failed", "cancelled")
+DEFAULT_KEEPER_INTERVAL_SEC = 30.0
 
 
 def now_iso() -> str:
@@ -864,6 +866,10 @@ def _reacquire_lease(
     """Replace a lost lease (e.g. after Tela restart) when the GPU is free."""
 
     job_id = str(row["id"])
+    with state.db.connect() as db:
+        current = _fetch_job(db, job_id)
+    if current is None or current["status"] in TERMINAL_STATUSES:
+        return False
     actor = str(row.get("created_by") or "comfyui_video")
     try:
         if row.get("gpu_lease_id"):
@@ -2494,6 +2500,144 @@ def templates_payload(request: Request) -> dict[str, Any]:
     return {"count": len(items), "templates": items}
 
 
+def _keeper_interval(state: Any) -> float:
+    override = getattr(state, "comfyui_video_keeper_interval", None)
+    raw = override if override is not None else os.getenv("TELA_COMFYUI_VIDEO_KEEPER_INTERVAL_SEC")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_KEEPER_INTERVAL_SEC
+    if value != value or value < 1.0:
+        return DEFAULT_KEEPER_INTERVAL_SEC
+    return value
+
+
+class ComfyVideoLeaseKeeper:
+    """Background server-side lease renewal for active ComfyUI video jobs.
+
+    Frontend polling is not guaranteed (the user may close the page while
+    ComfyUI keeps generating for up to ``TELA_COMFYUI_VIDEO_POLL_TIMEOUT``), so
+    this daemon thread heartbeats/re-acquires active video leases every
+    ``TELA_COMFYUI_VIDEO_KEEPER_INTERVAL_SEC`` seconds (default 30).  When
+    ``/history`` confirms the upstream prompt finished/failed, the GPU
+    reservation is released immediately so Tela engines are not blocked while
+    the output waits for the next GET to download it.
+    """
+
+    def __init__(self, state: Any, *, interval: float | None = None):
+        self.state = state
+        self.interval = max(1.0, float(interval if interval is not None else _keeper_interval(state)))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._loop, name="tela-comfyui-video-lease", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._thread = None
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval):
+            try:
+                self.renew_once()
+            except Exception:  # pragma: no cover - defensive daemon loop
+                logger.exception("ComfyUI video lease keeper sweep failed")
+
+    @staticmethod
+    def _prompt_finished(client: Any, prompt_id: str) -> bool:
+        if client is None or not prompt_id:
+            return False
+        try:
+            history = client.history(prompt_id, timeout=5.0)
+        except ComfyUIError:
+            return False
+        return isinstance(history, dict) and bool(history.get(prompt_id))
+
+    def renew_once(self) -> dict[str, int]:
+        state = self.state
+        counts = {"checked": 0, "heartbeat": 0, "reacquired": 0, "finished": 0, "missed": 0}
+        try:
+            with state.db.connect() as db:
+                exists = db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='comfyui_video_job'"
+                ).fetchone()
+                if exists is None:
+                    return counts
+                rows = [
+                    dict(row)
+                    for row in db.execute(
+                        f"{_JOB_SELECT} WHERE status NOT IN ('completed','failed','cancelled') "
+                        "AND gpu_lease_id IS NOT NULL"
+                    ).fetchall()
+                ]
+        except Exception:
+            logger.exception("ComfyUI video lease keeper could not query jobs")
+            return counts
+        video_config = _video_config(state)
+        client = None
+        client_cm = comfy_client_for_state(state)
+        try:
+            client = client_cm.__enter__()
+        except Exception as exc:
+            logger.warning("ComfyUI video lease keeper has no ComfyUI client: %s", exc)
+            client = None
+        try:
+            for row in rows:
+                counts["checked"] += 1
+                job_id = str(row["id"])
+                prompt_id = str(row.get("comfy_prompt_id") or "")
+                if not prompt_id and client is not None:
+                    result_payload = loads(row.get("result_json"), {})
+                    if isinstance(result_payload, dict) and result_payload.get("submit_pending"):
+                        try:
+                            _reconcile_submit_unknown(state, row, client, video_config)
+                            with state.db.connect() as db:
+                                current = _fetch_job(db, job_id)
+                            if current is not None:
+                                row = current
+                                if row["status"] in TERMINAL_STATUSES:
+                                    counts["finished"] += 1
+                                    continue
+                                prompt_id = str(row.get("comfy_prompt_id") or "")
+                        except Exception as exc:  # pragma: no cover - defensive
+                            logger.warning(
+                                "ComfyUI video lease keeper reconcile failed for %s: %s",
+                                job_id,
+                                exc,
+                            )
+                if self._prompt_finished(client, prompt_id):
+                    # Upstream no longer uses the GPU: hand the lease back;
+                    # the next GET finalizes/downloads the output.
+                    _release_lease_for_job(
+                        state, job_id, actor=str(row.get("created_by") or "comfyui_video")
+                    )
+                    counts["finished"] += 1
+                    continue
+                if _heartbeat_lease(state, row):
+                    counts["heartbeat"] += 1
+                elif _reacquire_lease(state, row, video_config):
+                    counts["reacquired"] += 1
+                else:
+                    counts["missed"] += 1
+        finally:
+            if client is not None:
+                try:
+                    client_cm.__exit__(None, None, None)
+                except Exception:  # pragma: no cover - defensive
+                    pass
+        return counts
+
+
 def recover_interrupted_jobs(
     db,
     *,
@@ -2647,6 +2791,7 @@ def recover_interrupted_jobs(
 __all__ = [
     "JOB_STATUSES",
     "TERMINAL_STATUSES",
+    "ComfyVideoLeaseKeeper",
     "cancel_job",
     "comfyui_status",
     "create_job",
