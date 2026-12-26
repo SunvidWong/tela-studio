@@ -658,21 +658,50 @@ class VideoComfyClient(ComfyUIClient):
             "node": str(node) if node not in (None, "") else None,
         }
 
-    def queue_status(self, prompt_id: str, *, timeout: float | None = None) -> dict[str, Any]:
-        """Return whether *prompt_id* is pending/running in ``GET /queue``."""
+    def queue_status(
+        self,
+        prompt_id: str,
+        *,
+        timeout: float | None = None,
+        strict: bool = False,
+    ) -> dict[str, Any]:
+        """Return whether *prompt_id* is pending/running in ``GET /queue``.
 
-        try:
-            if timeout is not None:
-                response = self._request("GET", "/queue", timeout=timeout)
-                if response.status_code != 200:
-                    return {}
-                payload = response.json()
-            else:
-                payload = self.queue()
-        except (ComfyUIError, ValueError):
-            return {}
-        if not isinstance(payload, Mapping):
-            return {}
+        With ``strict=True`` transport/HTTP/JSON failures raise a structured
+        ``ComfyUIError`` instead of degrading to ``state=unknown`` so
+        reconciliation can tell "queue probe failed" from "prompt absent".
+        """
+
+        if strict:
+            response = self._request(
+                "GET",
+                "/queue",
+                timeout=timeout if timeout is not None else self.config.request_timeout,
+            )
+            if response.status_code != 200:
+                raise ComfyUIUpstreamError(
+                    f"ComfyUI /queue returned HTTP {response.status_code}",
+                    details={"path": "/queue", "status": response.status_code},
+                )
+            payload = self._json(response, path="/queue")
+            if not isinstance(payload, Mapping):
+                raise ComfyUIUpstreamError(
+                    "ComfyUI /queue returned an unexpected response",
+                    details={"path": "/queue"},
+                )
+        else:
+            try:
+                if timeout is not None:
+                    response = self._request("GET", "/queue", timeout=timeout)
+                    if response.status_code != 200:
+                        return {}
+                    payload = response.json()
+                else:
+                    payload = self.queue()
+            except (ComfyUIError, ValueError):
+                return {}
+            if not isinstance(payload, Mapping):
+                return {}
         running = _queue_ids(payload, "queue_running")
         pending = _queue_ids(payload, "queue_pending")
         if prompt_id in running:

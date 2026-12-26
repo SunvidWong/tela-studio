@@ -41,6 +41,8 @@ Tela Studio 的「ComfyUI 視頻」頁把本地 ComfyUI 的 SingularityV3 9 節�
 | `TELA_COMFYUI_VIDEO_MIN_FREE_VRAM_MB` | `66092` | 提交前以 `/system_stats` 檢查可用顯存門檻（`0` 關閉；伺服器未回報時不阻擋）；不足回 `409 gpu_busy`（`reason=insufficient_free_vram`） |
 | `TELA_COMFYUI_VIDEO_LEASE_TTL_SEC` | `3600` | GPU lease TTL（秒；每次進度輪詢 heartbeat 續約） |
 | `TELA_COMFYUI_VIDEO_KEEPER_INTERVAL_SEC` | `30` | 背景 lease keeper 掃描間隔（秒，最小 1）：無需前端輪詢都會 heartbeat／重新申請 active lease，ComfyUI `/history` 確認完成／失敗即釋放 GPU reservation |
+| `TELA_COMFYUI_VIDEO_LOST_GRACE_SEC` | `10` | 嚴格 `/queue` 成功、prompt 不在 queue 且 `/history/{id}` 亦空白持續此秒數 → 判定 `comfyui_prompt_lost`（ComfyUI 重啟／crash／清 history），terminalize 並釋放 lease |
+| `TELA_COMFYUI_VIDEO_UNREACHABLE_GRACE_SEC` | `300` | ComfyUI 完全不可達超過 `poll_timeout + grace`（history/queue probe 一直失敗）→ 標 `failed: comfyui_timeout`（`reason=..._unreachable_past_grace`）或已請求取消標 `cancelled`，並釋放 lease，避免 lease 永久佔用 |
 | `TELA_COMFYUI_VIDEO_GPU_INDEX` | 未設（GPU 0） | 申請 lease 的 GPU index（須在 `TELA_GPU_INDICES`／允許清單內） |
 | `TELA_VIDEO_WORKFLOW_DIR` | `config/video-workflows` | 額外／覆寫的視頻工作流模板目錄 |
 
@@ -49,27 +51,27 @@ Tela Studio 的「ComfyUI 視頻」頁把本地 ComfyUI 的 SingularityV3 9 節�
 1. **ComfyUI 由外部管理**：Tela **不自動起停** ComfyUI 進程；請在主機以 `main.py --listen 127.0.0.1 --port 8188` 啟動，完成後可停掉以釋放 idle 顯存（idle 約 0.5 GB）。Tela 的 `GET /status` 只讀 `/system_stats` 與 `/object_info`，**不佔 GPU、不提交 prompt**。
 2. **只在提交時申請 lease**：`POST /comfyui-video/jobs` 先做參數/輸入圖驗證（上傳參考圖到 ComfyUI `input/minimax_h3_timeline_director/` 不用 GPU），然後依序：
    - 以 `job_type=comfyui_video`、`vram_mb=66092`（可調）、`mode=shared` 向核心 `GpuLeaseManager` 申請 GPU lease；若 Tela 引擎 render／訓練／其他視頻 job 已持有 lease，直接回 `409 gpu_busy`，**不阻塞 Tela 引擎**；
-   - 以 `/system_stats` 檢查可用顯存 ≥ 門檻（避免搶佔每天英語／Strata／其他外部 GPU 任務），不足回 `409 gpu_busy`；
+   - 以 `/system_stats` 檢查可用顯存 ≥ 門檻（避免與其他外部 GPU 任務重疊），不足回 `409 gpu_busy`；
    - 檢查 ComfyUI `/queue` 必須為空（`comfyui_busy`），避免與外部 prompt 交錯；
    - `POST /prompt` 提交；失敗即釋放 lease 並刪除冪等鍵（可用同 key 重試）。
    - 送 `POST /prompt` **之前**先持久化 `result.submit_pending=true`＋`submit_client_id=tela-video-<job_id>`（`progress.stage=submitting`），所以即使 Tela 在 ComfyUI 接受後、回應處理前任一瞬間崩潰，重啟 recovery 仍可核對。
    - 若 `POST /prompt` 屬**不確定結果**（逾時、連線中斷、無效／缺 `prompt_id` 回應，ComfyUI 可能已接受），job 保持非終態（`progress.stage=submit_unknown`）並保留 lease，**不**刪冪等鍵；每次 `GET /jobs/{id}` 以每 job 唯一 `client_id`（`tela-video-<job_id>`）核對 `/queue`＋`/history`（`/queue` 用嚴格探測，非 200／無效 JSON 即當查詢失敗，唔會誤判不存在）：找到 → 持久化 `comfy_prompt_id` 回到 `submitted` 並繼續；兩個探測都成功但找不到 → 若屬已確定失敗（有例外）或已過提交寬限期（`max(30s, request_timeout+10s)`）→ `failed: comfyui_submit_unknown`（或已請求取消則 `cancelled`）＋釋放 lease＋清冪等鍵以便重試；仍在提交寬限期內或任何探測失敗 → 保持待核對＋heartbeat 保留 lease。
    - 若提交在途期間收到取消（`cancel_requested=1`，job 尚未有 prompt id），job 保持 `queued` 並保留 lease；`POST /prompt` 返回後先持久化 `comfy_prompt_id`，再嘗試取消：ComfyUI 確認才 `cancelled`＋釋放 lease，未確認則保持 `submitted`/`cancel_requested=1` 待下次輪詢重試。若取消在提交前已到達（尚未 `POST /prompt`），直接 `cancelled`（`details.method=before_submit`）並釋放 lease。
-3. **進度／釋放**：每次 `GET /comfyui-video/jobs/{job_id}` 先查 ComfyUI `/history`；若已有完成結果會先下載落庫（即使 lease TTL 在沒人輪詢期間過期，也不會誤判 `gpu_lease_lost`），尚未完成才 heartbeat lease；完成、失敗、上游確認取消、逾時或 `gpu_lease_lost` 時立即釋放 lease（`gpu_lease` 表記 `released` 並寫 audit event）。取消未獲上游確認時 job 保持非終態並保留 lease。lease token 不會出現在任何 API 回應或日誌。
-   - **背景續約**：app lifespan 啟動 `ComfyVideoLeaseKeeper` daemon thread（每 `TELA_COMFYUI_VIDEO_KEEPER_INTERVAL_SEC` 秒，預設 30s）掃描非終態 video job 並 heartbeat／必要時重新申請 lease，即使使用者關閉前端頁面，ComfyUI 仍在生成期間 GPU reservation 都唔會過期被引擎 render／訓練搶走；一確認 `/history` 有結果（完成或失敗）即釋放 lease，等下次 GET 下載落庫。
+3. **進度／釋放**：每次 `GET /comfyui-video/jobs/{job_id}` 以嚴格 `/queue` probe＋`/history` 檢查；若已有完成結果會先下載落庫（即使 lease TTL 在沒人輪詢期間過期，也不會誤判 `gpu_lease_lost`），尚未完成才 heartbeat lease；完成、失敗、上游確認取消、`prompt_lost`、`timeout+grace` 不可達、逾時或 `gpu_lease_lost` 時立即釋放 lease（`gpu_lease` 表記 `released` 並寫 audit event）。`/interrupt` 係異步：2xx 後仍要確認 prompt 已離開 `queue_running` 才當確認終止，未確認時 job 保持非終態並保留 lease。`/queue` 成功而同 `/history` 都空白加上 ComfyUI 可能已重啟／清除記憶體 history，超過 `LOST_GRACE` 即判 `prompt_lost` 並釋放 lease。lease token 不會出現在任何 API 回應或日誌。
+   - **背景續約**：app lifespan 啟動 `ComfyVideoLeaseKeeper` daemon thread（每 `TELA_COMFYUI_VIDEO_KEEPER_INTERVAL_SEC` 秒，預設 30s）掃描非終態 video job 並 heartbeat／必要時重新申請 lease，即使使用者關閉前端頁面，ComfyUI 仍在生成期間 GPU reservation 都唔會過期被引擎 render／訓練搶走；一確認 `/history` 有結果（完成或失敗）即釋放 lease，等下次 GET 下載落庫；若 queue/history 都空白且過 lost grace 會標 `prompt_lost` 釋放 lease，ComfyUI 不可達過 `timeout+grace` 亦會 fail/cancel 釋放 lease。
 4. **重啟回收**：ComfyUI 獨立於 Tela 運行，所以 Tela 啟動時 `recover_interrupted_jobs(db, state=app.state)` 會保留有上游追蹤（有 `comfy_prompt_id` 或 `submit_pending`）的非終態 job（`progress.stage=recovering`），並**即時在新 in-memory `GpuLeaseManager` 重新申請 lease**（`vram_mb=66092`，舊 lease 行標 released；若 GPU 已被其他恢復 job 佔用則記 warning），令任何 poll 之前 Tela 引擎 render／訓練都唔可以搶 GPU；等下次 `GET /jobs/{id}` 先查 `/history`：已完成即下載落庫；仍在跑（或 lease 再失效）而 GPU 空閒會自動重新申請 lease 繼續（否則 `gpu_lease_lost`）。只有從未提交到上游（無 prompt id／非 `submit_pending`）的殘留 job 才標 `failed: interrupted_by_restart` 並釋放 lease 行。
-5. **不干擾主機**：本模組不啟動／停止 ComfyUI、Tela 引擎、Strata 或每天英語；重活請安排在既有重活窗（例如使用主機既有 `gpu_lease.ps1 -Job heavy` 流程），並以 `TELA_COMFYUI_VIDEO_MIN_FREE_VRAM_MB` 作第二道顯存閘。
+5. **不干擾主機**：本模組不啟動／停止 ComfyUI、Tela 引擎或其他本機服務；重活請安排在既有重活窗或配合主機既有 GPU 租約流程，並以 `TELA_COMFYUI_VIDEO_MIN_FREE_VRAM_MB` 作第二道顯存閘。
 
 ## 4. API 端點（`/api/v1`）
 
 | Method | Path | Scope | 說明 |
 | --- | --- | --- | --- |
 | GET | `/comfyui-video/status` | read\|admin | ComfyUI 可用性、`/system_stats`（版本／GPU 顯存，bytes 會換算 MiB）、`/object_info`（8 類必要節點／9 節點、unets/clips/vaes/upscalers、預設模型檢查、缺失清單）、`lease_policy`、`resolutions`／`defaults`、`prerequisites`（ffmpeg/ffprobe）、`templates`；不可達仍回 200 `available=false`＋結構化 `error` |
-| GET | `/comfyui-video/templates` | read\|admin | 視頻工作流模板清單（id／name／defaults／resolutions／models／nodes 說明／node_count） |
+| GET | `/comfyui-video/templates` | read\|admin | 視頻工作流模板清單（id／name／defaults／resolutions／nodes 說明／node_count；`models` 為選填候選清單，預設空） |
 | POST | `/comfyui-video/jobs` | produce\|admin（`Idempotency-Key` 可帶） | 參數驗證（`extra=forbid`）→ 上傳參考圖 → 建 9 節點 workflow → 申請 GPU lease → 顯存／queue 檢查 → `POST /prompt`；**202** 回 job（`id`／`comfy_prompt_id`／params／`workflow_api`／`gpu_lease_id`）；重複 key 同內容重播同 job，不同內容 409 `idempotency_conflict` |
 | GET | `/comfyui-video/jobs/{job_id}` | read\|admin | 進度：先查 `/history/{prompt_id}`（已完成即下載落庫，即使 lease TTL 過期也不誤判），未完成才 heartbeat GPU lease＋best-effort `GET /progress?prompt_id=…`＋`GET /queue`；完成時下載 mp4 到 `<data_root>/library/videos/comfyui_video/`、ffprobe、ffmpeg 抽縮圖到 `<data_root>/library/images/comfyui_video/`，寫入 `library_asset` 並回 `output`（`asset_id`／`path`／`mp4_path`／`content_url`／`thumbnail_url`／`thumbnail_path`／寬高／fps／幀數／時長／音軌）；status `queued`\|`submitted`\|`running`\|`completed`\|`failed`\|`cancelled`；逾時後若上游未確認終止，保持非終態（`progress.stage=timeout_pending_cancel`）並保留 lease，下次輪詢重試取消，確認後才 failed＋釋放 lease |
 | GET | `/comfyui-video/jobs/{job_id}/progress` | read\|admin | 與 `GET /jobs/{job_id}` 相同（顯式進度輪詢別名） |
-| POST | `/comfyui-video/jobs/{job_id}/cancel` | produce\|admin | 只取消自己的 ComfyUI prompt：pending → `POST /queue {"delete":[prompt_id]}`；只在 `queue_running[0]` 是自己時 `POST /interrupt`；上游確認終止（`cancelled` 或 `finished`）→ 標 `cancelled` 並釋放 lease；若 ComfyUI 暫時不可達／`/interrupt` 被拒／别的 prompt 正在跑／提交仍在途（`method=awaiting_submit`）→ **不**標終態、**保留 GPU lease**，記 `cancel_requested=1`、`progress.stage=cancelling`，提交返回時持久化 `comfy_prompt_id` 並嘗試取消，下次輪詢重試取消（確認後才 `cancelled`＋釋放 lease）；已終態回 409 `job_not_cancellable`；重複取消回 200 |
+| POST | `/comfyui-video/jobs/{job_id}/cancel` | produce\|admin | 只取消自己的 ComfyUI prompt：pending → `POST /queue {"delete":[prompt_id]}`；只在 `queue_running[0]` 是自己時 `POST /interrupt`（**異步確認**：2xx 後再查嚴格 `/queue`，prompt 仍 running/pending 就保持 pending、lease 保留；離開 queue 或 `/history` finished 才確認終止；`not_found` 且 queue 空白＋history 空白視為 `prompt_lost` 並確認終止）→ 標 `cancelled` 並釋放 lease；若 ComfyUI 暫時不可達／`/interrupt` 被拒／别的 prompt 正在跑／提交仍在途（`method=awaiting_submit`）→ **不**標終態、**保留 GPU lease**，記 `cancel_requested=1`、`progress.stage=cancelling`，提交返回時持久化 `comfy_prompt_id` 並嘗試取消，下次輪詢重試取消（確認後才 `cancelled`＋釋放 lease）；已終態回 409 `job_not_cancellable`；重複取消回 200 |
 | GET | `/comfyui-video/history?limit=20&status=` | read\|admin | 最近 job（新到舊；limit 1–100；status 需在狀態清單內）；每筆含 `output`（mp4 相對路徑／縮圖 URL）、`params`（模型／seed／提示詞／段範圍／SelfLift 等）與 `progress`；不含 `workflow_api` |
 
 ### 4.1 `POST /comfyui-video/jobs` 欄位
@@ -104,7 +106,7 @@ Tela Studio 的「ComfyUI 視頻」頁把本地 ComfyUI 的 SingularityV3 9 節�
 | 422 | `invalid_input` | schema 驗證／段提示詞數不符／缺參考圖／非法前綴等 |
 | 503 | `comfyui_unavailable`／`comfyui_egress_blocked`／`comfyui_invalid_url` | ComfyUI 連不上／非 loopback URL 未開放 |
 | 502／504 | `comfyui_workflow_error`／`comfyui_upstream_error`／`comfyui_timeout` | `/prompt` 被拒／ComfyUI 非 200／單次 HTTP 逾時 |
-| 200 job `failed` | `comfyui_workflow_error`／`comfyui_out_of_memory`／`comfyui_no_output`／`comfyui_timeout`／`comfyui_submit_unknown`／`gpu_lease_lost`／`interrupted_by_restart` | 執行期失敗（job 狀態與 `error`） |
+| 200 job `failed` | `comfyui_workflow_error`／`comfyui_out_of_memory`／`comfyui_no_output`／`comfyui_timeout`／`comfyui_prompt_lost`／`comfyui_submit_unknown`／`gpu_lease_lost`／`interrupted_by_restart` | 執行期失敗（job 狀態與 `error`） |
 | 200 job `cancelled` | `cancelled` | 使用者取消（`error.details.method`＝`queue_delete`／`interrupt`／`running_not_current`） |
 
 ## 5. 前端（`#/comfyui-video`）

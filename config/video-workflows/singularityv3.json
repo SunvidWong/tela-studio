@@ -147,23 +147,7 @@
     "save_format": "mp4",
     "save_codec": "h264"
   },
-  "models": [
-    {
-      "name": "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors",
-      "role": "default",
-      "notes": "示例实跑使用（realism 合并版，约 21.1 GB，UNETLoader 直接载入，无需 LoRA）"
-    },
-    {
-      "name": "Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors",
-      "role": "alternative",
-      "notes": "SingularityV3 ref2va pruned int8（约 21.0 GB）"
-    },
-    {
-      "name": "Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_TurboFusion8s_pruned_int8_convrot.safetensors",
-      "role": "alternative",
-      "notes": "SingularityV3 x 10ErosMaxRaw TurboFusion8s（约 21.1 GB）"
-    }
-  ],
+  "models": [],
   "resolutions": [
     {
       "id": "landscape_16_9",

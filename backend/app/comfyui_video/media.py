@@ -18,7 +18,7 @@ from ..face_api.runner import CommandRunner, resolve_binary
 
 
 def media_prerequisites() -> dict[str, Any]:
-    """Report ffmpeg/ffprobe availability without spawning a subprocess."""
+    """Report ffmpeg/ffprobe availability without exposing host paths."""
 
     def _available(path: str) -> bool:
         if not path:
@@ -31,8 +31,8 @@ def media_prerequisites() -> dict[str, Any]:
     ffmpeg = resolve_binary("ffmpeg", "TELA_FFMPEG")
     ffprobe = resolve_binary("ffprobe", "TELA_FFPROBE")
     return {
-        "ffmpeg": {"available": _available(ffmpeg), "path": ffmpeg},
-        "ffprobe": {"available": _available(ffprobe), "path": ffprobe},
+        "ffmpeg": {"available": _available(ffmpeg)},
+        "ffprobe": {"available": _available(ffprobe)},
     }
 
 

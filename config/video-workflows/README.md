@@ -9,7 +9,7 @@
 ## `singularityv3.json` 重點
 
 - **9 個節點**：`1 UNETLoader`、`2 CLIPLoader`、`3 VAELoader`（video）、`8 VAELoader`（audio）、`9 BasicScheduler`、`11 MiniMaxH3TimelinePlanner`、`13 KSamplerSelect`、`29 SaveVideo`、`30 MiniMaxH3FiniteSegmentVideoSampler`（custom node：`Songssx/ComfyUI-MiniMaxH3-TimelineDirector`）。
-- **預設模型**：`unet_name=Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors`、`clip_name=qwen3vl_32b_minimax_h3_int8_convrot.safetensors`、`video_vae=minimax_h3_video_vae_fp16.safetensors`、`audio_vae=minimax_h3_audio_vae_fp32.safetensors`、SelfLift `second_pass_model=minimax_h3_latent_upscaler_3d_bf16.safetensors`（`second_pass_high_steps=2`）。`models[]` 另列 3 個 SingularityV3 候選模型名。
+- **預設模型**：`unet_name=Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors`、`clip_name=qwen3vl_32b_minimax_h3_int8_convrot.safetensors`、`video_vae=minimax_h3_video_vae_fp16.safetensors`、`audio_vae=minimax_h3_audio_vae_fp32.safetensors`、SelfLift `second_pass_model=minimax_h3_latent_upscaler_3d_bf16.safetensors`（`second_pass_high_steps=2`）。其他 SingularityV3 模型可用請求 `unet_name` 覆寫（模板 `models` 預設空）。
 - **TimelinePlanner 2 段**：`defaults.segments=[{start_frame:0,end_frame:192},{start_frame:187,end_frame:396}]`（重疊 5 幀；24fps → 396 幀 / 16.5s；`generation_seconds=(396-187)/24≈8.7083`、`selection.start=187/24`）。
 - **解析度檔**：`landscape_16_9`（1920×1088）、`portrait_9_16`（1088×1920）、`square_1_1`（1088×1088）、`landscape_16_9_720`（1280×720）；亦可用 `width`/`height` 自訂（對齊 16）。
 - **參考圖**：節點 `11` 的 `timeline_data.images[0].file` 用 ComfyUI `input/` 相對路徑（預設子目錄 `minimax_h3_timeline_director`）；API 上傳參考圖時自動放入該子目錄。

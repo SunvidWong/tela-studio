@@ -139,20 +139,7 @@ BUILTIN_TEMPLATE: dict[str, Any] = {
         "save_format": "mp4",
         "save_codec": "h264",
     },
-    "models": [
-        {
-            "name": "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors",
-            "role": "default",
-        },
-        {
-            "name": "Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors",
-            "role": "alternative",
-        },
-        {
-            "name": "Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_TurboFusion8s_pruned_int8_convrot.safetensors",
-            "role": "alternative",
-        },
-    ],
+    "models": [],
     "resolutions": [
         {"id": "landscape_16_9", "label": "1920×1088 (16:9)", "width": 1920, "height": 1088},
         {"id": "portrait_9_16", "label": "1088×1920 (9:16)", "width": 1088, "height": 1920},
@@ -309,6 +296,7 @@ def validate_input_image_name(value: str) -> str:
         not text
         or len(text) > 240
         or text.startswith("/")
+        or ":" in text
         or ".." in text.split("/")
         or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
     ):

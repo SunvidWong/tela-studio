@@ -26,7 +26,7 @@ from app.comfyui_video import (
 )
 from app.comfyui_video.comfyui import REQUIRED_NODES
 from app.comfyui_video.service import recover_interrupted_jobs
-from app.comfyui_video.template import split_segments
+from app.comfyui_video.template import split_segments, validate_input_image_name
 from app.core.auth import provision
 from app.core.config import Settings
 from app.core.errors import Error
@@ -120,6 +120,7 @@ class FakeVideoComfy:
         self.queue_error_status: int | None = None
         self.interrupts = 0
         self.interrupt_error_status: int | None = None
+        self.interrupt_keeps_running = False
         self.deleted: list[str] = []
         self.progress_payload: dict | None = None
         self.auto_complete = False
@@ -269,8 +270,9 @@ class FakeVideoComfy:
             if self.interrupt_error_status is not None:
                 return httpx.Response(self.interrupt_error_status, json={"error": "busy"})
             self.interrupts += 1
-            for pid in list(self.queue_running):
-                self.queue_running.remove(pid)
+            if not self.interrupt_keeps_running:
+                for pid in list(self.queue_running):
+                    self.queue_running.remove(pid)
             return httpx.Response(200, json={})
         if path == "/progress" and request.method == "GET":
             if self.progress_payload is None:
@@ -434,6 +436,8 @@ def test_status_resources_gpu_and_lease_policy(ctx):
     assert data["template"] == "singularityv3"
     assert data["defaults"]["second_pass_high_steps"] == 2
     assert "ffmpeg" in data["prerequisites"]
+    assert "path" not in data["prerequisites"]["ffmpeg"]
+    assert "path" not in data["prerequisites"]["ffprobe"]
     assert any(item["id"] == "singularityv3" for item in data["templates"])
 
     # unreachable ComfyUI still returns 200 with available=false + structured error
@@ -1372,6 +1376,142 @@ def test_cancel_failure_keeps_job_pending_and_retains_gpu_lease_until_confirmed(
     assert active_leases(ctx) == []
 
 
+def test_async_interrupt_keeps_cancel_pending_until_prompt_leaves_queue(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=43),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.fake.interrupt_keeps_running = True
+    pending = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert pending.status_code == 200, pending.text
+    body = pending.json()
+    assert body["status"] in ("submitted", "running")
+    assert body["cancel_requested"] is True
+    assert body["progress"]["stage"] == "cancelling"
+    assert body["progress"]["cancel"]["method"] == "interrupt_pending"
+    assert body["progress"]["cancel"]["confirmation"] == "still_queued"
+    assert len(active_leases(ctx)) == 1
+    assert len(ctx.app.state.generation.gpu_manager.active) == 1
+
+    # Once the prompt actually leaves queue_running, next poll confirms + releases.
+    ctx.fake.interrupt_keeps_running = False
+    done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert done.status_code == 200, done.text
+    cancelled = done.json()
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["error"]["code"] == "cancelled"
+    assert cancelled["error"]["details"]["confirmation"] in ("queue_absent", "queue_absent_and_history_empty")
+    assert active_leases(ctx) == []
+
+
+def test_prompt_lost_after_comfyui_restart_clears_queue_and_history(ctx):
+    asset_id = upload_image(ctx)
+    ctx.app.state.comfyui_video_lost_grace = 0.0
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=44),
+        headers=auth(ctx, "producer"),
+    ).json()
+    assert len(active_leases(ctx)) == 1
+    # Simulate ComfyUI restart: in-memory queue and history are empty.
+    ctx.fake.queue_running.clear()
+    ctx.fake.queue_pending.clear()
+    ctx.fake.history.clear()
+    poll = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert poll.status_code == 200, poll.text
+    failed = poll.json()
+    assert failed["status"] == "failed"
+    assert failed["error"]["code"] == "comfyui_prompt_lost"
+    assert failed["error"]["details"]["queue_state"] == "unknown"
+    assert active_leases(ctx) == []
+
+    # Cancel path on a lost prompt also terminalizes as cancelled and frees the lease.
+    job2 = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=45),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.fake.queue_running.clear()
+    ctx.fake.queue_pending.clear()
+    ctx.fake.history.clear()
+    cancelled = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job2['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["status"] == "cancelled"
+    assert cancelled.json()["error"]["details"]["method"] == "prompt_lost"
+    assert active_leases(ctx) == []
+
+    # Background keeper detects the lost prompt without any GET/poll.
+    job3 = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=46),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.fake.queue_running.clear()
+    ctx.fake.queue_pending.clear()
+    ctx.fake.history.clear()
+    counts = ctx.app.state.comfyui_video_lease_keeper.renew_once()
+    assert counts["lost"] == 1
+    with ctx.app.state.db.connect() as db:
+        row = db.execute(
+            "SELECT status,error_json FROM comfyui_video_job WHERE id=?", (job3["id"],)
+        ).fetchone()
+    assert row["status"] == "failed"
+    assert json.loads(row["error_json"])["code"] == "comfyui_prompt_lost"
+    assert active_leases(ctx) == []
+
+
+def test_comfyui_unreachable_past_timeout_and_grace_fails_and_releases_lease(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=47),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.app.state.comfyui_video_poll_timeout = 0.05
+    ctx.app.state.comfyui_video_unreachable_grace = 0.01
+    ctx.fake.fail_connect = True
+    time.sleep(0.08)
+    poll = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    # get_job cannot reach ComfyUI; the upstream history probe fails and elapsed > timeout+grace.
+    assert poll.status_code == 200, poll.text
+    failed = poll.json()
+    assert failed["status"] == "failed"
+    assert failed["error"]["code"] == "comfyui_timeout"
+    assert failed["error"]["details"]["reason"] == "history_unreachable_past_grace"
+    assert active_leases(ctx) == []
+
+    # Background keeper also fails/releases an unreachable job past timeout+grace.
+    ctx.fake.fail_connect = False
+    ctx.fake.queue_running.clear()
+    job2 = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=48),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.app.state.comfyui_video_poll_timeout = 0.05
+    ctx.app.state.comfyui_video_unreachable_grace = 0.01
+    ctx.fake.fail_connect = True
+    time.sleep(0.08)
+    counts = ctx.app.state.comfyui_video_lease_keeper.renew_once()
+    assert counts["lost"] == 1
+    with ctx.app.state.db.connect() as db:
+        row = db.execute(
+            "SELECT status,error_json FROM comfyui_video_job WHERE id=?", (job2["id"],)
+        ).fetchone()
+    assert row["status"] == "failed"
+    assert json.loads(row["error_json"])["code"] == "comfyui_timeout"
+    assert active_leases(ctx) == []
+    ctx.fake.fail_connect = False
+
+
 def test_cancel_during_inflight_submit_retains_lease_and_persists_prompt_id(ctx):
     asset_id = upload_image(ctx)
     started = threading.Event()
@@ -1668,3 +1808,14 @@ def test_template_file_has_no_internal_paths():
     assert re.search(r"[A-Za-z]:[\\/]", text) is None
     assert "/Users/" not in text
     assert "\\\\Users\\\\" not in text
+    docs = (
+        Path(__file__).resolve().parents[2] / "docs" / "COMFYUI_VIDEO_GENERATION.md"
+    ).read_text(encoding="utf-8")
+    for forbidden in ("Strata", "每天英語", "gpu_lease.ps1"):
+        assert forbidden not in docs
+    for image_path in ("C:/Windows/a.png", "C:\\Windows\\a.png", "//server/share/a.png", "../a.png"):
+        with pytest.raises(ValueError):
+            validate_input_image_name(image_path)
+    assert validate_input_image_name("minimax_h3_timeline_director/ref.png") == (
+        "minimax_h3_timeline_director/ref.png"
+    )
