@@ -1,0 +1,222 @@
+{
+  "id": "singularityv3",
+  "name": "SingularityV3 (MiniMax H3 TimelineDirector)",
+  "description": "SingularityV3 9 节点头像/参考图视频工作流：MiniMaxH3TimelinePlanner 2 段（[0-192]/[187-396] 重叠 5 帧）+ MiniMaxH3FiniteSegmentVideoSampler + SelfLift 高分辨率第二段（secondPassHighSteps=2）。",
+  "workflow": {
+    "1": {
+      "inputs": {
+        "unet_name": "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "class_type": "UNETLoader"
+    },
+    "2": {
+      "inputs": {
+        "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "type": "minimax",
+        "device": "default"
+      },
+      "class_type": "CLIPLoader"
+    },
+    "3": {
+      "inputs": {
+        "vae_name": "minimax_h3_video_vae_fp16.safetensors"
+      },
+      "class_type": "VAELoader"
+    },
+    "8": {
+      "inputs": {
+        "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+      },
+      "class_type": "VAELoader"
+    },
+    "9": {
+      "inputs": {
+        "scheduler": "simple",
+        "steps": 8,
+        "denoise": 1.0,
+        "model": [
+          "1",
+          0
+        ]
+      },
+      "class_type": "BasicScheduler"
+    },
+    "11": {
+      "inputs": {
+        "width": 1920,
+        "height": 1088,
+        "generation_seconds": 8.708,
+        "timeline_data": "{}"
+      },
+      "class_type": "MiniMaxH3TimelinePlanner"
+    },
+    "13": {
+      "inputs": {
+        "sampler_name": "euler"
+      },
+      "class_type": "KSamplerSelect"
+    },
+    "29": {
+      "inputs": {
+        "filename_prefix": "video/SingularityV3",
+        "format": "mp4",
+        "format.codec": "h264",
+        "format.codec.encoding": "auto",
+        "codec": "auto",
+        "video-preview": "",
+        "video": [
+          "30",
+          1
+        ]
+      },
+      "class_type": "SaveVideo"
+    },
+    "30": {
+      "inputs": {
+        "seed": 42,
+        "continue_audio_latent": true,
+        "ref_image_size": "match",
+        "model": [
+          "1",
+          0
+        ],
+        "clip": [
+          "2",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ],
+        "audio_vae": [
+          "8",
+          0
+        ],
+        "finite_plan": [
+          "11",
+          2
+        ],
+        "sampler": [
+          "13",
+          0
+        ],
+        "sigmas": [
+          "9",
+          0
+        ]
+      },
+      "class_type": "MiniMaxH3FiniteSegmentVideoSampler"
+    }
+  },
+  "defaults": {
+    "unet_name": "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors",
+    "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+    "video_vae": "minimax_h3_video_vae_fp16.safetensors",
+    "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+    "weight_dtype": "default",
+    "clip_type": "minimax",
+    "scheduler": "simple",
+    "steps": 8,
+    "denoise": 1.0,
+    "sampler": "euler",
+    "fps": 24,
+    "resolution": "landscape_16_9",
+    "width": 1920,
+    "height": 1088,
+    "segment_count": 2,
+    "segments": [
+      {
+        "start_frame": 0,
+        "end_frame": 192
+      },
+      {
+        "start_frame": 187,
+        "end_frame": 396
+      }
+    ],
+    "overlap_frames": 5,
+    "second_pass": true,
+    "second_pass_model": "minimax_h3_latent_upscaler_3d_bf16.safetensors",
+    "second_pass_high_steps": 2,
+    "video_audio_enabled": true,
+    "continue_audio_latent": true,
+    "ref_image_size": "match",
+    "filename_prefix": "video/SingularityV3",
+    "input_subfolder": "minimax_h3_timeline_director",
+    "save_format": "mp4",
+    "save_codec": "h264"
+  },
+  "models": [],
+  "resolutions": [
+    {
+      "id": "landscape_16_9",
+      "label": "1920×1088 (16:9 横屏，示例)",
+      "width": 1920,
+      "height": 1088
+    },
+    {
+      "id": "portrait_9_16",
+      "label": "1088×1920 (9:16 竖屏)",
+      "width": 1088,
+      "height": 1920
+    },
+    {
+      "id": "square_1_1",
+      "label": "1088×1088 (1:1 方形)",
+      "width": 1088,
+      "height": 1088
+    },
+    {
+      "id": "landscape_16_9_720",
+      "label": "1280×720 (16:9 720p)",
+      "width": 1280,
+      "height": 720
+    }
+  ],
+  "nodes": {
+    "1": {
+      "class_type": "UNETLoader",
+      "role": "扩散模型（SingularityV3）"
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "role": "Qwen3-VL 文本/多模态编码器（type=minimax）"
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "role": "视频 VAE"
+    },
+    "8": {
+      "class_type": "VAELoader",
+      "role": "音频 VAE"
+    },
+    "9": {
+      "class_type": "BasicScheduler",
+      "role": "采样调度（simple, steps=8, denoise=1.0）"
+    },
+    "11": {
+      "class_type": "MiniMaxH3TimelinePlanner",
+      "role": "时间线规划：width/height/generation_seconds/timeline_data（2 段、参考图、SelfLift）"
+    },
+    "13": {
+      "class_type": "KSamplerSelect",
+      "role": "采样器（euler）"
+    },
+    "29": {
+      "class_type": "SaveVideo",
+      "role": "输出 mp4（h264 + aac）"
+    },
+    "30": {
+      "class_type": "MiniMaxH3FiniteSegmentVideoSampler",
+      "role": "分段视频采样（seed/continue_audio_latent/ref_image_size）"
+    }
+  },
+  "notes": [
+    "工作流为 ComfyUI API 格式（POST /prompt 的 prompt 字段），9 个节点：1/2/3/8/9/11/13/29/30。",
+    "MiniMaxH3TimelinePlanner 的 timeline_data 为 JSON 字符串：fps=24、secondPass=true（SelfLift 二次高分辨率采样）、secondPassModel=minimax_h3_latent_upscaler_3d_bf16.safetensors、secondPassHighSteps=2、videoAudioEnabled=true；segmentConfig 默认 2 段 [0-192]/[187-396]（重叠 5 帧）。",
+    "selection.start=187/24、selection.duration=(396-187)/24、generation_seconds=(396-187)/24：对应最后一段的起始帧与时长。",
+    "参考图放入 ComfyUI input/minimax_h3_timeline_director/ 后，timeline_data.images[].file 使用相对 input 的路径；API 上传图片时自动使用该子目录。",
+    "sample 实跑（1920×1088、396 帧、16.5s）耗时约 19 分 50 秒，峰值显存约 66 GB；本模板不自动起停 ComfyUI，只在提交作业时申请 GPU lease。"
+  ]
+}

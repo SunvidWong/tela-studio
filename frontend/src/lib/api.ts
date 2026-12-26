@@ -233,6 +233,11 @@ import type {
   ImageJobOut,
   ImagePresetOut,
   ImagePresetsOut,
+  ComfyVideoHistoryOut,
+  ComfyVideoJobBody,
+  ComfyVideoJobOut,
+  ComfyVideoStatusOut,
+  ComfyVideoTemplatesOut,
   FaceSwapCompareOut,
   FaceSwapHistoryOut,
   FaceSwapJobBody,
@@ -1075,6 +1080,14 @@ export interface TelaApiClient {
   getFaceSwapJob(jobId: string): Promise<FaceSwapJobOut>;
   cancelFaceSwapJob(jobId: string, idempotencyKey?: string): Promise<FaceSwapJobOut>;
   listFaceSwapHistory(filters?: { limit?: number; status?: string }): Promise<FaceSwapHistoryOut>;
+
+  /* ComfyUI 視頻生成（SingularityV3） */
+  getComfyVideoStatus(): Promise<ComfyVideoStatusOut>;
+  listComfyVideoTemplates(): Promise<ComfyVideoTemplatesOut>;
+  createComfyVideoJob(body: ComfyVideoJobBody, idempotencyKey?: string): Promise<ComfyVideoJobOut>;
+  getComfyVideoJob(jobId: string): Promise<ComfyVideoJobOut>;
+  cancelComfyVideoJob(jobId: string, idempotencyKey?: string): Promise<ComfyVideoJobOut>;
+  listComfyVideoHistory(filters?: { limit?: number; status?: string }): Promise<ComfyVideoHistoryOut>;
   getDialogueStrategy(body: DialogueStrategyBody): Promise<DialogueStrategyOut>;
 
   /* 配音與聲音 / 審批 */
@@ -2078,6 +2091,45 @@ export class HttpTelaApi implements TelaApiClient {
     if (filters.status) params.set('status', filters.status);
     const qs = params.toString();
     return this.get<FaceSwapHistoryOut>(`/face-swap/history${qs ? `?${qs}` : ''}`);
+  }
+
+  /* ComfyUI 視頻生成（SingularityV3） */
+
+  getComfyVideoStatus(): Promise<ComfyVideoStatusOut> {
+    return this.get<ComfyVideoStatusOut>('/comfyui-video/status', { timeoutMs: 30000 });
+  }
+
+  listComfyVideoTemplates(): Promise<ComfyVideoTemplatesOut> {
+    return this.get<ComfyVideoTemplatesOut>('/comfyui-video/templates');
+  }
+
+  createComfyVideoJob(body: ComfyVideoJobBody, idempotencyKey?: string): Promise<ComfyVideoJobOut> {
+    return this.post<ComfyVideoJobOut>('/comfyui-video/jobs', body, {
+      ...this.idem({ idempotencyKey }),
+      timeoutMs: 120000,
+    });
+  }
+
+  getComfyVideoJob(jobId: string): Promise<ComfyVideoJobOut> {
+    return this.get<ComfyVideoJobOut>(`/comfyui-video/jobs/${encodeURIComponent(jobId)}`, {
+      timeoutMs: 120000,
+    });
+  }
+
+  cancelComfyVideoJob(jobId: string, idempotencyKey?: string): Promise<ComfyVideoJobOut> {
+    return this.post<ComfyVideoJobOut>(
+      `/comfyui-video/jobs/${encodeURIComponent(jobId)}/cancel`,
+      {},
+      this.idem({ idempotencyKey }),
+    );
+  }
+
+  listComfyVideoHistory(filters: { limit?: number; status?: string } = {}): Promise<ComfyVideoHistoryOut> {
+    const params = new URLSearchParams();
+    if (filters.limit) params.set('limit', String(filters.limit));
+    if (filters.status) params.set('status', filters.status);
+    const qs = params.toString();
+    return this.get<ComfyVideoHistoryOut>(`/comfyui-video/history${qs ? `?${qs}` : ''}`);
   }
 
   /* 配音與聲音 / 審批 */
@@ -4825,6 +4877,185 @@ function mockComfyImageAsset(assetId: string, job: ImageJobOut): LibraryAssetOut
   };
 }
 
+const MOCK_COMFY_VIDEO_UNET = 'Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors';
+const MOCK_COMFY_VIDEO_CLIP = 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors';
+const MOCK_COMFY_VIDEO_VEV = 'minimax_h3_video_vae_fp16.safetensors';
+const MOCK_COMFY_VIDEO_AVAE = 'minimax_h3_audio_vae_fp32.safetensors';
+const MOCK_COMFY_VIDEO_UPSCALER = 'minimax_h3_latent_upscaler_3d_bf16.safetensors';
+
+function mockComfyVideoStatus(): ComfyVideoStatusOut {
+  const defaults = {
+    unet_name: MOCK_COMFY_VIDEO_UNET,
+    clip_name: MOCK_COMFY_VIDEO_CLIP,
+    video_vae: MOCK_COMFY_VIDEO_VEV,
+    audio_vae: MOCK_COMFY_VIDEO_AVAE,
+    second_pass_model: MOCK_COMFY_VIDEO_UPSCALER,
+    steps: 8,
+    denoise: 1.0,
+    scheduler: 'simple',
+    sampler: 'euler',
+    fps: 24,
+    width: 1920,
+    height: 1088,
+    segment_count: 2,
+    segments: [
+      { start_frame: 0, end_frame: 192 },
+      { start_frame: 187, end_frame: 396 },
+    ],
+    overlap_frames: 5,
+    second_pass: true,
+    second_pass_high_steps: 2,
+    filename_prefix: 'video/SingularityV3',
+  };
+  const nodes = {
+    unet_loader: true,
+    clip_loader: true,
+    vae_loader: true,
+    basic_scheduler: true,
+    timeline_planner: true,
+    sampler_select: true,
+    finite_segment_sampler: true,
+    save_video: true,
+  };
+  return {
+    available: true,
+    ok: true,
+    base_url: 'http://127.0.0.1:8188（mock）',
+    checked_at: MOCK_TS,
+    latency_ms: 16.4,
+    server: { comfyui_version: '0.48.0-mock', python_version: '3.13', device_count: 1 },
+    system: { os: 'nt', comfyui_version: '0.48.0-mock', python_version: '3.13' },
+    gpu: {
+      devices: [{ name: 'RTX 6000D (mock)', type: 'cuda', index: 0, vram_total_mb: 85651, vram_free_mb: 85200 }],
+      device_count: 1,
+      name: 'RTX 6000D (mock)',
+      total_vram_mb: 85651,
+      free_vram_mb: 85200,
+    },
+    resources: {
+      nodes,
+      node_count: 9,
+      models: {
+        unets: [
+          MOCK_COMFY_VIDEO_UNET,
+          'Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors',
+          'Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_TurboFusion8s_pruned_int8_convrot.safetensors',
+        ],
+        clips: [MOCK_COMFY_VIDEO_CLIP],
+        vaes: [MOCK_COMFY_VIDEO_VEV, MOCK_COMFY_VIDEO_AVAE],
+        upscalers: [MOCK_COMFY_VIDEO_UPSCALER],
+        defaults: {
+          unet: { name: MOCK_COMFY_VIDEO_UNET, available: true },
+          clip: { name: MOCK_COMFY_VIDEO_CLIP, available: true },
+          video_vae: { name: MOCK_COMFY_VIDEO_VEV, available: true },
+          audio_vae: { name: MOCK_COMFY_VIDEO_AVAE, available: true },
+          second_pass_model: { name: MOCK_COMFY_VIDEO_UPSCALER, available: true },
+        },
+        missing_defaults: [],
+      },
+      missing_nodes: [],
+    },
+    template: 'singularityv3',
+    defaults,
+    resolutions: [
+      { id: 'landscape_16_9', label: '1920×1088 (16:9 横屏，示例)', width: 1920, height: 1088 },
+      { id: 'portrait_9_16', label: '1088×1920 (9:16 竖屏)', width: 1088, height: 1920 },
+      { id: 'square_1_1', label: '1088×1088 (1:1 方形)', width: 1088, height: 1088 },
+      { id: 'landscape_16_9_720', label: '1280×720 (16:9 720p)', width: 1280, height: 720 },
+    ],
+    models: [],
+    lease_policy: {
+      strategy: 'submit_only',
+      auto_start_comfyui: false,
+      auto_stop_comfyui: false,
+      job_type: 'comfyui_video',
+      vram_mb: 66092,
+      min_free_vram_mb: 66092,
+    },
+    prerequisites: {
+      ffmpeg: { available: true, path: 'ffmpeg' },
+      ffprobe: { available: true, path: 'ffprobe' },
+    },
+    templates: [{ id: 'singularityv3', name: 'SingularityV3 (MiniMax H3 TimelineDirector)' }],
+    warnings: [],
+    error: null,
+  };
+}
+
+function mockComfyVideoTemplates(): ComfyVideoTemplatesOut {
+  const status = mockComfyVideoStatus();
+  return {
+    count: 1,
+    templates: [
+      {
+        id: 'singularityv3',
+        name: 'SingularityV3 (MiniMax H3 TimelineDirector)',
+        description: 'SingularityV3 9-node video workflow (2-segment timeline + SelfLift second pass).',
+        defaults: status.defaults,
+        resolutions: status.resolutions ?? [],
+        models: [],
+        nodes: {
+          '1': { class_type: 'UNETLoader', role: 'diffusion model' },
+          '2': { class_type: 'CLIPLoader', role: 'Qwen3-VL encoder' },
+          '3': { class_type: 'VAELoader', role: 'video VAE' },
+          '8': { class_type: 'VAELoader', role: 'audio VAE' },
+          '9': { class_type: 'BasicScheduler', role: 'scheduler' },
+          '11': { class_type: 'MiniMaxH3TimelinePlanner', role: 'timeline planner' },
+          '13': { class_type: 'KSamplerSelect', role: 'sampler' },
+          '29': { class_type: 'SaveVideo', role: 'mp4 output' },
+          '30': { class_type: 'MiniMaxH3FiniteSegmentVideoSampler', role: 'segment sampler' },
+        },
+        node_count: 9,
+        nodes_present: ['1', '2', '3', '8', '9', '11', '13', '29', '30'],
+        notes: ['mock 模式：不連真 ComfyUI；切換 VITE_API_MODE=live 後改走 /api/v1/comfyui-video/*。'],
+      },
+    ],
+  };
+}
+
+function mockComfyVideoAsset(
+  assetId: string,
+  job: ComfyVideoJobOut,
+  kind: 'video' | 'thumb',
+): LibraryAssetOut {
+  const isVideo = kind === 'video';
+  const sha = (isVideo ? 'f' : '9').repeat(64);
+  return {
+    id: assetId,
+    kind: isVideo ? 'video' : 'image',
+    filename: isVideo ? `${job.id}.mp4` : `${assetId}.png`,
+    content_type: isVideo ? 'video/mp4' : 'image/png',
+    size_bytes: isVideo ? 25339625 : 20480,
+    sha256: sha,
+    path: isVideo ? `library/videos/comfyui_video/${assetId}.mp4` : `library/images/comfyui_video/${assetId}.png`,
+    content_url: `/api/v1/library/assets/${assetId}/content`,
+    thumb_url: `/api/v1/library/assets/${assetId}/thumb`,
+    source: isVideo ? 'comfyui_video' : 'comfyui_video_thumb',
+    license_status: 'unverified',
+    license: mockLicenseInfo('unverified'),
+    episode_id: null,
+    series_id: null,
+    tags: isVideo ? ['comfyui_video', 'singularityv3'] : ['comfyui_video', 'thumbnail'],
+    metadata: {
+      job_id: job.id,
+      comfy_prompt_id: job.comfy_prompt_id,
+      seed: job.seed,
+      model: job.model,
+      second_pass: job.second_pass,
+      second_pass_high_steps: job.second_pass_high_steps,
+      params: job.params,
+    },
+    notes: null,
+    status: 'active',
+    version: 1,
+    created_by: 'mock',
+    updated_by: 'mock',
+    created_at: MOCK_TS,
+    updated_at: MOCK_TS,
+    deleted_at: null,
+  };
+}
+
 function mockDiskUsage(): SystemDiskOut {
   const total = 2_000_000_000_000;
   const used = 1_480_000_000_000;
@@ -5196,6 +5427,8 @@ class MockTelaApi implements TelaApiClient {
   private blindCounter = 1;
   private imageJobs: ImageJobOut[] = [];
   private imageJobCounter = 0;
+  private comfyVideoJobs: ComfyVideoJobOut[] = [];
+  private comfyVideoJobCounter = 0;
   private faceSwapJobs: FaceSwapJobOut[] = [];
   private faceSwapJobCounter = 0;
 
@@ -6587,6 +6820,209 @@ class MockTelaApi implements TelaApiClient {
   async listImageHistory(filters: { limit?: number; status?: string } = {}): Promise<ImageHistoryOut> {
     await delay(20);
     let jobs = this.imageJobs.map((job) => ({ ...job }));
+    if (filters.status) jobs = jobs.filter((job) => job.status === filters.status);
+    if (filters.limit) jobs = jobs.slice(0, filters.limit);
+    return { count: jobs.length, jobs };
+  }
+
+  /* ComfyUI 視頻生成（SingularityV3；mock） */
+
+  async getComfyVideoStatus(): Promise<ComfyVideoStatusOut> {
+    await delay(30);
+    return mockComfyVideoStatus();
+  }
+
+  async listComfyVideoTemplates(): Promise<ComfyVideoTemplatesOut> {
+    await delay(20);
+    return mockComfyVideoTemplates();
+  }
+
+  async createComfyVideoJob(body: ComfyVideoJobBody): Promise<ComfyVideoJobOut> {
+    await delay(100);
+    const prompt = String(body.prompt ?? '').trim();
+    const segmentPrompts = Array.isArray(body.segment_prompts)
+      ? body.segment_prompts.map((item) => String(item ?? '').trim())
+      : null;
+    if (!prompt && !(segmentPrompts && segmentPrompts.length > 0)) {
+      throw new ApiError(422, 'invalid_input', 'prompt 或 segment_prompts 必填', {
+        details: { fields: ['prompt'] },
+      });
+    }
+    if (!body.input_image && !body.input_image_name) {
+      throw new ApiError(422, 'invalid_input', 'input_image 必填', {
+        details: { fields: ['input_image'], reason: 'input_image_required' },
+      });
+    }
+    const status = mockComfyVideoStatus();
+    const defaults = status.defaults;
+    const segmentCount = Number(body.segment_count ?? defaults.segment_count ?? 2);
+    const resolutions = status.resolutions ?? [];
+    const resolutionId = body.width && body.height ? 'custom' : String(body.resolution ?? defaults.resolution ?? 'landscape_16_9');
+    const resolution = resolutions.find((item) => item.id === resolutionId);
+    const width = Number(body.width ?? resolution?.width ?? defaults.width ?? 1920);
+    const height = Number(body.height ?? resolution?.height ?? defaults.height ?? 1088);
+    const prompts = segmentPrompts
+      ? segmentPrompts
+      : Array.from({ length: segmentCount }, () => prompt);
+    this.comfyVideoJobCounter += 1;
+    const id = `cvid_mock_${this.comfyVideoJobCounter}`;
+    const segmentRanges =
+      segmentCount === 2
+        ? [
+            { start_frame: 0, end_frame: 192 },
+            { start_frame: 187, end_frame: 396 },
+          ]
+        : [{ start_frame: 0, end_frame: Math.max(1, Math.round(396 / Math.max(1, segmentCount)) * segmentCount) }];
+    const params: Record<string, unknown> = {
+      template: body.template ?? 'singularityv3',
+      unet_name: body.unet_name ?? MOCK_COMFY_VIDEO_UNET,
+      clip_name: body.clip_name ?? MOCK_COMFY_VIDEO_CLIP,
+      video_vae: body.video_vae ?? MOCK_COMFY_VIDEO_VEV,
+      audio_vae: body.audio_vae ?? MOCK_COMFY_VIDEO_AVAE,
+      steps: Number(body.steps ?? defaults.steps ?? 8),
+      denoise: Number(body.denoise ?? defaults.denoise ?? 1),
+      scheduler: body.scheduler ?? defaults.scheduler ?? 'simple',
+      sampler: body.sampler ?? defaults.sampler ?? 'euler',
+      seed: body.seed == null ? 424242 : Number(body.seed),
+      fps: Number(body.fps ?? defaults.fps ?? 24),
+      width,
+      height,
+      resolution: resolutionId,
+      segment_count: segmentCount,
+      segments: segmentRanges,
+      prompts,
+      second_pass: body.second_pass ?? defaults.second_pass ?? true,
+      second_pass_model: body.second_pass_model ?? defaults.second_pass_model ?? MOCK_COMFY_VIDEO_UPSCALER,
+      second_pass_high_steps: Number(body.second_pass_high_steps ?? defaults.second_pass_high_steps ?? 2),
+      filename_prefix: body.filename_prefix ?? defaults.filename_prefix ?? 'video/SingularityV3',
+    };
+    const job: ComfyVideoJobOut = {
+      id,
+      kind: 'comfyui_video',
+      status: 'submitted',
+      template: body.template ?? 'singularityv3',
+      comfy_prompt_id: `mock-cvpid-${this.comfyVideoJobCounter}`,
+      model: String(params.unet_name),
+      unet_name: String(params.unet_name),
+      seed: Number(params.seed),
+      width,
+      height,
+      segments: segmentCount,
+      fps: Number(params.fps),
+      duration_seconds: 16.5,
+      prompt: prompt || prompts[0] || '',
+      prompts,
+      segment_ranges: segmentRanges,
+      steps: Number(params.steps),
+      denoise: Number(params.denoise),
+      scheduler: String(params.scheduler),
+      sampler: String(params.sampler),
+      second_pass: Boolean(params.second_pass),
+      second_pass_model: String(params.second_pass_model),
+      second_pass_high_steps: Number(params.second_pass_high_steps),
+      input_image_asset_id: body.input_image ?? null,
+      input_image_name: body.input_image_name ?? null,
+      params,
+      request: body as unknown as Record<string, unknown>,
+      progress: { stage: 'submitted', percent: 0, message: '已提交 ComfyUI，等待执行', updated_at: MOCK_TS },
+      output: null,
+      workflow_node_count: 9,
+      duration_ms: null,
+      submit_ms: 12,
+      gpu_lease_id: `gl_mock_${this.comfyVideoJobCounter}`,
+      cancel_requested: false,
+      created_by: 'mock',
+      created_at: MOCK_TS,
+      updated_at: MOCK_TS,
+      submitted_at: MOCK_TS,
+      finished_at: null,
+      error: null,
+      result: {},
+    };
+    this.comfyVideoJobs.unshift(job);
+    return { ...job };
+  }
+
+  async getComfyVideoJob(jobId: string): Promise<ComfyVideoJobOut> {
+    await delay(60);
+    const job = this.comfyVideoJobs.find((item) => item.id === jobId);
+    if (!job) {
+      throw new ApiError(404, 'not_found', `找不到 ComfyUI 視頻任務 ${jobId}`);
+    }
+    if (job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled') {
+      const videoId = `vid_mock_${job.id}`;
+      const thumbId = `vthumb_mock_${job.id}`;
+      const filename = `${job.id}_00001_.mp4`;
+      job.status = 'completed';
+      job.duration_ms = 1190000;
+      job.finished_at = MOCK_TS;
+      job.updated_at = MOCK_TS;
+      job.progress = { stage: 'completed', percent: 100, message: '完成', updated_at: MOCK_TS };
+      job.output = {
+        asset_id: videoId,
+        artifact_id: videoId,
+        filename,
+        content_url: `/api/v1/library/assets/${videoId}/content`,
+        thumb_url: `/api/v1/library/assets/${videoId}/thumb`,
+        content_type: 'video/mp4',
+        size_bytes: 25339625,
+        sha256: 'f'.repeat(64),
+        path: `library/videos/comfyui_video/${videoId}.mp4`,
+        mp4_path: `library/videos/comfyui_video/${videoId}.mp4`,
+        video_url: `/api/v1/library/assets/${videoId}/content`,
+        thumbnail_asset_id: thumbId,
+        thumbnail_url: `/api/v1/library/assets/${thumbId}/content`,
+        thumbnail_path: `library/images/comfyui_video/${thumbId}.png`,
+        width: job.width,
+        height: job.height,
+        fps: job.fps,
+        frame_count: 396,
+        duration_ms: 16500,
+        has_audio: true,
+        comfy_filename: filename,
+        subfolder: 'video',
+        type: 'output',
+        node_id: '29',
+      };
+      if (!this.libraryAssets.some((item) => item.id === videoId)) {
+        this.libraryAssets.unshift(mockComfyVideoAsset(videoId, job, 'video'));
+      }
+      if (!this.libraryAssets.some((item) => item.id === thumbId)) {
+        this.libraryAssets.unshift(mockComfyVideoAsset(thumbId, job, 'thumb'));
+      }
+    }
+    return { ...job };
+  }
+
+  async cancelComfyVideoJob(jobId: string): Promise<ComfyVideoJobOut> {
+    await delay(40);
+    const job = this.comfyVideoJobs.find((item) => item.id === jobId);
+    if (!job) {
+      throw new ApiError(404, 'not_found', `找不到 ComfyUI 視頻任務 ${jobId}`);
+    }
+    if (job.status === 'cancelled') return { ...job };
+    if (job.status === 'completed' || job.status === 'failed') {
+      throw new ApiError(409, 'job_not_cancellable', `視頻任務已結束（${job.status}）`, {
+        details: { job_id: jobId, job_status: job.status },
+      });
+    }
+    job.status = 'cancelled';
+    job.cancel_requested = true;
+    job.error = {
+      code: 'cancelled',
+      message: 'Cancelled by user',
+      details: { method: 'interrupt', prompt_id: job.comfy_prompt_id, cancelled_by: 'mock' },
+    };
+    job.progress = { ...job.progress, stage: 'cancelled', message: '已取消', updated_at: MOCK_TS };
+    job.finished_at = MOCK_TS;
+    job.updated_at = MOCK_TS;
+    job.duration_ms = 100;
+    return { ...job };
+  }
+
+  async listComfyVideoHistory(filters: { limit?: number; status?: string } = {}): Promise<ComfyVideoHistoryOut> {
+    await delay(20);
+    let jobs = this.comfyVideoJobs.map((job) => ({ ...job }));
     if (filters.status) jobs = jobs.filter((job) => job.status === filters.status);
     if (filters.limit) jobs = jobs.slice(0, filters.limit);
     return { count: jobs.length, jobs };

@@ -5,6 +5,7 @@ import { AgentApiPage } from './pages/AgentApiPage';
 import { AssetsPage } from './pages/AssetsPage';
 import { EpisodeDetailPage } from './pages/EpisodeDetailPage';
 import { FaceSwapPage } from './pages/FaceSwapPage';
+import { ComfyVideoPage } from './pages/ComfyVideoPage';
 import { ImagePage } from './pages/ImagePage';
 import { JobsPage } from './pages/JobsPage';
 import { ModelsRoutesPage } from './pages/ModelsRoutesPage';
@@ -102,6 +103,9 @@ export default function App() {
       break;
     case 'face-swap':
       page = <FaceSwapPage onNavigate={navigate} />;
+      break;
+    case 'comfyui-video':
+      page = <ComfyVideoPage onNavigate={navigate} />;
       break;
     case 'assets':
       page = <AssetsPage onNavigate={navigate} />;

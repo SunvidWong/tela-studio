@@ -175,6 +175,7 @@ docs/                  # API、功能、SDK、部署與限制文件
 | [`docs/SECRET_SCAN.md`](docs/SECRET_SCAN.md) | **憑據掃描**：`scripts/secret_scan.py` 規則、白名單、行內忽略、CI job |
 | [`docs/COMFYUI_IMAGE_GENERATION.md`](docs/COMFYUI_IMAGE_GENERATION.md) | **本地 ComfyUI 生圖（Krea2 白玉 AIO 文生圖）**：端點、參數、config 與限制 |
 | [`docs/VIDEO_FACE_SWAP.md`](docs/VIDEO_FACE_SWAP.md) | **影片換臉 / 換人（本地 ComfyUI H3 FaceRefine）**：功能、端點、參數、QA 與限制 |
+| [`docs/COMFYUI_VIDEO_GENERATION.md`](docs/COMFYUI_VIDEO_GENERATION.md) | **本地 ComfyUI 視頻生成（SingularityV3 / MiniMax H3 TimelineDirector）**：9 節點模板、TimelinePlanner 2 段＋SelfLift、GPU lease、提交時用 GPU、`#/comfyui-video` 前端與端點 |
 | [`docs/SDK_AND_CLI.md`](docs/SDK_AND_CLI.md) | **Python SDK + CLI**：`tela_studio.Client` 方法／端點對照、錯誤、重試／逾時、分頁、CLI 子命令 |
 | [`docs/EDITING_EFFECTS_AND_TEMPLATES.md`](docs/EDITING_EFFECTS_AND_TEMPLATES.md) | **剪輯效果與交付模板**：1080p／4K／9:16 模板、轉場／速度／畫中畫／水印、resolve-export 策略 |
 | [`docs/AUDIO_LOUDNESS_MASTERING.md`](docs/AUDIO_LOUDNESS_MASTERING.md) | **成片音訊響度**：根因、修復與驗證（-16 LUFS／true peak） |
