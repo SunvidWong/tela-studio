@@ -679,7 +679,9 @@ POST /api/v1/face-swap/jobs
 - 偵測率 ≥0.95，且至少 1 個可用臉 embedding。
 - 輸出 vs 源臉 aligned-face SSIM 平均 ≤ `TELA_FACE_SWAP_QA_SOURCE_SIMILARITY_MAX`（預設 0.65）。
 - pipeline `checks`：`identity_available`／`identity_match`／`source_changed`／`frame_count_expected`／
-  `frame_alignment_ok`；verdict：全過 → `pass`；identity／SSIM 不過 → `fail`；
+  `frame_alignment_ok`／`resolution_expected`（比對 `character_swap` 有效輸出尺寸，容許源片 snap 到 32 及
+  `width`／`height` 覆寫；FaceRefine 式的「臉框外不變」只記 `outside_diff_ok` 作參考、不參與 verdict，因為全角色替換
+  會正常改動衣著／身體／背景）；verdict：全過 → `pass`；identity／SSIM 不過 → `fail`；
   身份 helper 或模型權重缺失 → `warn`（記錄 `reason`，**唔會 pass**）。
 - `metrics.identity_similarity` 直接存 helper 報告（含 `cos_ref_vs_output`／`cos_source_vs_output`／
   `cos_source_vs_ref`／`source_face_ssim`／`strata`／`checks`／`per_frame`）；`metrics.character_swap` 記錄有效參數。

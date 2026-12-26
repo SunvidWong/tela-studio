@@ -874,6 +874,49 @@ def test_character_swap_qa_frame_alignment_mismatch(ctx):
     assert any("17n+5" in warning for warning in qa["warnings"])
 
 
+def test_character_swap_qa_snapped_and_overridden_resolution(ctx):
+    # source 1920x1080 -> builder snaps to 1920x1088; QA compares against the effective size
+    ctx.media.source_probe = {**ctx.media.source_probe, "width": 1920, "height": 1080}
+    ctx.media.output_probe = {**ctx.media.output_probe, "width": 1920, "height": 1088, "frame_count": 107}
+    job_id = create_job(ctx, _body(ctx)).json()["id"]
+    run_job(ctx.app.state, job_id)
+    job = ctx.client.get(BASE + f"/face-swap/jobs/{job_id}", headers=auth(ctx, "reader")).json()
+    assert job["status"] == "completed"
+    assert job["qa"]["checks"]["resolution_expected"] == [1920, 1088]
+    assert job["qa"]["checks"]["resolution_match"] is True
+    assert job["qa"]["verdict"] == "pass"
+    workflow = ctx.fake.prompts[-1]["workflow"]
+    assert workflow["11"]["inputs"] == {"width": 1920, "height": 1088, "length": 107}
+
+    # explicit width/height override is also accepted by QA geometry
+    ctx.media.source_probe = {**ctx.media.source_probe, "width": 1376, "height": 768}
+    ctx.media.output_probe = {**ctx.media.output_probe, "width": 640, "height": 384, "frame_count": 107}
+    job_id2 = create_job(ctx, _body(ctx, extra={"width": 640, "height": 384})).json()["id"]
+    run_job(ctx.app.state, job_id2)
+    job2 = ctx.client.get(BASE + f"/face-swap/jobs/{job_id2}", headers=auth(ctx, "reader")).json()
+    assert job2["status"] == "completed"
+    assert job2["params"]["width"] == 640 and job2["params"]["height"] == 384
+    assert job2["qa"]["checks"]["resolution_expected"] == [640, 384]
+    assert job2["qa"]["checks"]["resolution_match"] is True
+    assert job2["qa"]["verdict"] == "pass"
+
+
+def test_character_swap_outside_diff_is_informational_not_a_gate(ctx):
+    ctx.media.face_qa = {
+        **copy.deepcopy(ctx.media.face_qa),
+        "abs_diff_inside_facebox": 25.0,
+        "abs_diff_outside_facebox": 42.0,
+    }
+    job_id = create_job(ctx, _body(ctx)).json()["id"]
+    run_job(ctx.app.state, job_id)
+    job = ctx.client.get(BASE + f"/face-swap/jobs/{job_id}", headers=auth(ctx, "reader")).json()
+    assert job["status"] == "completed"
+    assert job["qa"]["checks"]["outside_diff_ok"] is False
+    assert job["qa"]["checks"]["identity_match"] is True
+    assert job["qa"]["verdict"] == "pass"
+    assert any("仅作参考" in warning for warning in job["qa"]["warnings"])
+
+
 def test_character_swap_cancel_and_error_paths(ctx):
     # submit rejection -> comfyui_workflow_error, shots failed, clean workdir
     ctx.fake.submit_error = {

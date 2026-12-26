@@ -468,31 +468,37 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
       pushNotice(`手動切點格式錯誤：${parsedCuts.invalid.join('、')}`);
       return;
     }
-    const body: FaceSwapJobBody = {
+    const baseBody: FaceSwapJobBody = {
       source_video: sourceAssetId,
       mode,
       reference_image: referenceAssetId || null,
       auto_shot_split: autoShotSplit,
       cuts: !autoShotSplit && parsedCuts.cuts.length > 0 ? parsedCuts.cuts : null,
-      denoise: mode === 'character_swap' ? null : num(denoise, mode === 'swap' ? 0.32 : 0.18),
       steps: Math.max(1, Math.min(50, Math.trunc(num(steps, mode === 'character_swap' ? 6 : 8)))),
       seed: Math.max(0, Math.min(4_294_967_295, Math.trunc(num(seed, 42)))),
-      canvas: mode === 'character_swap' ? null : num(canvas, 512),
-      crop_factor: mode === 'character_swap' ? null : num(cropFactor, 2.5),
-      feather: mode === 'character_swap' ? null : Math.max(0, Math.min(256, Math.trunc(num(feather, 24)))),
-      mask_dilation: mode === 'character_swap' ? null : Math.max(0, Math.min(256, Math.trunc(num(maskDilation, 24)))),
-      face_select: mode === 'character_swap' ? null : faceSelect,
-      face_select_index: mode === 'character_swap' ? null : Math.max(0, Math.min(15, Math.trunc(num(faceSelectIndex, 0)))),
       consent_confirmed: consent,
       prompt: prompt.trim() ? prompt.trim() : null,
-      ...(mode === 'character_swap'
+    };
+    // FaceRefine-only fields are non-nullable on the backend; omit them for
+    // character_swap so server defaults apply (sending null would 422).
+    const body: FaceSwapJobBody =
+      mode === 'character_swap'
         ? {
+            ...baseBody,
             details: details.trim() ? details.trim() : null,
             action: action.trim() ? action.trim() : null,
             auto_details: autoDetails,
           }
-        : {}),
-    };
+        : {
+            ...baseBody,
+            denoise: num(denoise, mode === 'swap' ? 0.32 : 0.18),
+            canvas: num(canvas, 512),
+            crop_factor: num(cropFactor, 2.5),
+            feather: Math.max(0, Math.min(256, Math.trunc(num(feather, 24)))),
+            mask_dilation: Math.max(0, Math.min(256, Math.trunc(num(maskDilation, 24)))),
+            face_select: faceSelect,
+            face_select_index: Math.max(0, Math.min(15, Math.trunc(num(faceSelectIndex, 0)))),
+          };
     pollCountRef.current = 0;
     setPollError(null);
     const result = await createAction.run(() => api.createFaceSwapJob(body));

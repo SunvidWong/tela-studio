@@ -24,6 +24,7 @@ test.describe('影片換臉 / 換人（Live；本地 ComfyUI H3 FaceRefine）', 
     await expect(statTile(page, '本地工具').locator('.stat-value')).toHaveText('ffmpeg / Python');
     await expect(page.getByText('修臉 可用')).toBeVisible();
     await expect(page.getByText('換臉 可用')).toBeVisible();
+    await expect(page.getByText('角色替換 可用')).toBeVisible();
     await expect(page.getByText('換人 即將上線（501）')).toBeVisible();
 
     await expect(page.getByLabel('模式')).toHaveValue('refine');
@@ -269,5 +270,43 @@ test.describe('影片換臉 / 換人（Live；本地 ComfyUI H3 FaceRefine）', 
     await page.getByRole('button', { name: '提交換臉任務' }).click();
     await expect(errorBlock).toContainText('comfyui_unavailable');
     await expect(errorBlock).toContainText('ComfyUI unreachable');
+  });
+
+  test('character_swap mode submits details and omits FaceRefine-only fields', async ({ page, api }) => {
+    api.holdFaceSwapJobs = true;
+    await gotoRoute(page, 'face-swap');
+    await uploadSource(page);
+    await page.getByLabel('模式').selectOption('character_swap');
+    await expect(page.locator('#face-swap-steps')).toHaveValue('6');
+    await expect(page.getByText(/角色替換模式需要參考臉圖/)).toBeVisible();
+    await uploadReference(page);
+    await page.locator('#face-swap-details').fill('young east asian man, short black hair');
+    await page.locator('#face-swap-action').fill('two static shots; looks down then smiles');
+    await page.locator('#face-swap-consent').check();
+    await expect(page.getByRole('button', { name: '提交換臉任務' })).toBeEnabled();
+    await page.getByRole('button', { name: '提交換臉任務' }).click();
+    await expect(page.getByText(/已提交換臉任務：fswap_e2e_1/)).toBeVisible();
+
+    const post = api.requests.find((r) => r.method === 'POST' && r.path === '/face-swap/jobs');
+    expect(post).toBeTruthy();
+    const body = post!.body as Record<string, unknown>;
+    expect(body.mode).toBe('character_swap');
+    expect(body.source_video).toBe('asset_upload_1');
+    expect(body.reference_image).toBe('asset_upload_2');
+    expect(body.details).toBe('young east asian man, short black hair');
+    expect(body.action).toBe('two static shots; looks down then smiles');
+    expect(body.auto_details).toBe(false);
+    expect(body.steps).toBe(6);
+    for (const key of [
+      'denoise',
+      'canvas',
+      'crop_factor',
+      'feather',
+      'mask_dilation',
+      'face_select',
+      'face_select_index',
+    ]) {
+      expect(key in body).toBe(false);
+    }
   });
 });

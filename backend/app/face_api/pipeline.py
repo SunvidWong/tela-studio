@@ -1522,11 +1522,16 @@ def _build_qa(
     out_frame_count = int(out.get("frame_count") or 0)
     frame_delta = out_frame_count - src_frame_count
     expected_frame_count = src_frame_count
+    expected_width = src.get("width")
+    expected_height = src.get("height")
     if mode == "character_swap":
         expected_frame_count = int(
             ctx.character_swap_effective.get("aligned_frame_count")
             or (align_frame_count_17n5(src_frame_count) if src_frame_count > 0 else 0)
         )
+        if ctx.character_swap_effective:
+            expected_width = ctx.character_swap_effective.get("width") or expected_width
+            expected_height = ctx.character_swap_effective.get("height") or expected_height
     frame_count_match = (
         out_frame_count == expected_frame_count if mode == "character_swap" else frame_delta == 0
     )
@@ -1539,7 +1544,7 @@ def _build_qa(
     ):
         audio_duration_delta_ms = round(float(out["audio_duration_ms"]) - float(src["audio_duration_ms"]), 1)
     checks: dict[str, Any] = {
-        "resolution_match": (out.get("width"), out.get("height")) == (src.get("width"), src.get("height")),
+        "resolution_match": (out.get("width"), out.get("height")) == (expected_width, expected_height),
         "fps_match": abs(float(out.get("fps") or 0.0) - float(src.get("fps") or 0.0)) <= 0.05,
         "frame_count_match": frame_count_match,
         "frame_count_delta": frame_delta,
@@ -1556,6 +1561,7 @@ def _build_qa(
     if mode == "character_swap":
         checks["frame_count_expected"] = expected_frame_count
         checks["frame_alignment_ok"] = frame_count_match
+        checks["resolution_expected"] = [expected_width, expected_height]
     if inside_diff is not None:
         checks["inside_changed"] = float(inside_diff) >= 0.2
     if outside_diff is not None:
@@ -1567,7 +1573,9 @@ def _build_qa(
         )
     if not checks["resolution_match"]:
         warnings.append(
-            f"输出分辨率与源片不一致：{out.get('width')}x{out.get('height')} vs {src.get('width')}x{src.get('height')}"
+            f"输出分辨率与预期不一致：{out.get('width')}x{out.get('height')} vs "
+            f"{expected_width}x{expected_height}"
+            + (f"（源片 {src.get('width')}x{src.get('height')}）" if mode == "character_swap" else "")
         )
     if not checks["fps_match"]:
         warnings.append(f"输出帧率与源片不一致：{out.get('fps')} vs {src.get('fps')}")
@@ -1586,9 +1594,14 @@ def _build_qa(
             f"输出音轨比源片短 {-audio_duration_delta_ms:.1f} ms（音频尾部可能被截断）"
         )
     if checks["outside_diff_ok"] is False:
-        warnings.append(
-            f"脸框外像素变化 {outside_diff} 超过阈值 {outside_limit}（可能被重新编码或遮罩外溢）"
-        )
+        if mode == "character_swap":
+            warnings.append(
+                f"脸框外像素变化 {outside_diff} 超过阈值 {outside_limit}（character_swap 全角色替换仅作参考，不参与 verdict）"
+            )
+        else:
+            warnings.append(
+                f"脸框外像素变化 {outside_diff} 超过阈值 {outside_limit}（可能被重新编码或遮罩外溢）"
+            )
     if checks["inside_changed"] is False:
         warnings.append("脸框内几乎无变化（可能主体丢失或参考脸无效）")
     if checks["faces_detected_in_output"] is False:
@@ -1620,11 +1633,16 @@ def _build_qa(
             "identity_score": None,
             "reason": identity_reason or "identity scoring skipped",
         }
-    base_ok = (
-        geometry_ok
-        and checks["outside_diff_ok"] is not False
-        and checks["inside_changed"] is not False
-    )
+    if mode == "character_swap":
+        # Full character replacement intentionally changes hair/clothing/body, so the
+        # FaceRefine-style "outside the face box unchanged" gate does not apply.
+        base_ok = geometry_ok and checks["inside_changed"] is not False
+    else:
+        base_ok = (
+            geometry_ok
+            and checks["outside_diff_ok"] is not False
+            and checks["inside_changed"] is not False
+        )
     if mode == "character_swap":
         identity_available = bool(identity_similarity.get("available"))
         checks["identity_available"] = identity_available
