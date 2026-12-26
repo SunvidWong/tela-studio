@@ -20,6 +20,7 @@ from app.comfyui_video import (
     VideoComfyClient,
     VideoRuntimeConfig,
     build_workflow,
+    list_templates,
     load_template,
     resolve_params,
 )
@@ -109,6 +110,7 @@ class FakeVideoComfy:
         }
         self.object_info = object_info_payload()
         self.prompts: list[dict] = []
+        self.client_ids: dict[str, str] = {}
         self.uploads: list[dict] = []
         self.prompt_counter = 0
         self.history: dict[str, dict] = {}
@@ -124,6 +126,8 @@ class FakeVideoComfy:
         self.fail_connect = False
         self.submit_error: dict | None = None
         self.submit_hook = None
+        self.submit_timeout_before_accept = False
+        self.submit_timeout_after_accept = False
         self.history_error: dict | None = None
         self.view_error: int | None = None
 
@@ -184,15 +188,20 @@ class FakeVideoComfy:
                 return httpx.Response(
                     self.submit_error["status"], json=self.submit_error["body"]
                 )
+            if self.submit_timeout_before_accept:
+                raise httpx.ReadTimeout("prompt submit timeout", request=request)
             self.prompt_counter += 1
             prompt_id = f"vpid-{self.prompt_counter}"
             self.prompts.append(payload)
+            self.client_ids[prompt_id] = str(payload.get("client_id") or "")
             if self.auto_complete:
                 self.complete(prompt_id)
             elif self.auto_queue_state == "running":
                 self.queue_running.append(prompt_id)
             elif self.auto_queue_state == "pending":
                 self.queue_pending.append(prompt_id)
+            if self.submit_timeout_after_accept:
+                raise httpx.ReadTimeout("prompt response lost", request=request)
             if self.submit_hook is not None:
                 self.submit_hook(prompt_id)
             return httpx.Response(
@@ -203,6 +212,19 @@ class FakeVideoComfy:
                     "node_errors": {},
                 },
             )
+        if path == "/history" and request.method == "GET":
+            entries = {}
+            for prompt_id, entry in self.history.items():
+                entries[prompt_id] = {
+                    **entry,
+                    "prompt": [
+                        0,
+                        prompt_id,
+                        {},
+                        {"client_id": self.client_ids.get(prompt_id)},
+                    ],
+                }
+            return httpx.Response(200, json=entries)
         if path.startswith("/history/"):
             if self.history_error is not None:
                 return httpx.Response(
@@ -223,8 +245,14 @@ class FakeVideoComfy:
             return httpx.Response(
                 200,
                 json={
-                    "queue_running": [[0, pid] for pid in self.queue_running],
-                    "queue_pending": [[1, pid] for pid in self.queue_pending],
+                    "queue_running": [
+                        [0, pid, {}, {"client_id": self.client_ids.get(pid)}]
+                        for pid in self.queue_running
+                    ],
+                    "queue_pending": [
+                        [1, pid, {}, {"client_id": self.client_ids.get(pid)}]
+                        for pid in self.queue_pending
+                    ],
                 },
             )
         if path == "/queue" and request.method == "POST":
@@ -427,7 +455,7 @@ def test_status_resources_gpu_and_lease_policy(ctx):
     assert item["nodes"]["11"]["class_type"] == "MiniMaxH3TimelinePlanner"
 
 
-def test_workflow_template_and_builder():
+def test_workflow_template_and_builder(tmp_path):
     template = load_template("singularityv3")
     assert sorted(template["workflow"]) == ["1", "11", "13", "2", "29", "3", "30", "8", "9"]
     assert template["defaults"]["second_pass_high_steps"] == 2
@@ -575,6 +603,18 @@ def test_workflow_template_and_builder():
     with pytest.raises(Error) as excinfo:
         resolve_params(template, bad_body)
     assert excinfo.value.code == "invalid_input"
+
+    # data-root override must win for both listing and loading (same precedence)
+    base_file = Path(__file__).resolve().parents[2] / "config" / "video-workflows" / "singularityv3.json"
+    override = json.loads(base_file.read_text(encoding="utf-8"))
+    override["defaults"]["unet_name"] = "DataRootOverride.safetensors"
+    target_dir = tmp_path / "config" / "video-workflows"
+    target_dir.mkdir(parents=True)
+    (target_dir / "singularityv3.json").write_text(json.dumps(override), encoding="utf-8")
+    loaded = load_template("singularityv3", tmp_path)
+    assert loaded["defaults"]["unet_name"] == "DataRootOverride.safetensors"
+    listed = next(item for item in list_templates(tmp_path) if item["id"] == "singularityv3")
+    assert listed["defaults"]["unet_name"] == "DataRootOverride.safetensors"
 
 
 def test_submit_progress_complete_assets_and_history(ctx):
@@ -1002,6 +1042,94 @@ def test_submit_failure_and_workflow_failure_release_lease(ctx):
     assert failed_job["error"]["code"] == "comfyui_out_of_memory"
     assert failed_job["error"]["details"]["prompt_id"] == "vpid-1"
     assert active_leases(ctx) == []
+
+
+def test_unknown_submit_outcome_retains_lease_and_reconciles_accepted_prompt(ctx):
+    asset_id = upload_image(ctx)
+    ctx.fake.submit_timeout_after_accept = True
+    response = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=71),
+        headers=headers(ctx, "producer", "unknown-accepted"),
+    )
+    assert response.status_code == 202, response.text
+    pending = response.json()
+    job_id = pending["id"]
+    assert pending["status"] == "queued"
+    assert pending["comfy_prompt_id"] is None
+    assert pending["progress"]["stage"] == "submit_unknown"
+    assert pending["error"] is None
+    assert len(ctx.fake.prompts) == 1
+    submitted_client_id = ctx.fake.prompts[0]["client_id"]
+    assert submitted_client_id == f"tela-video-{job_id}"
+    assert len(active_leases(ctx)) == 1
+
+    # same idempotency key replay must not submit a second prompt
+    replay = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=71),
+        headers=headers(ctx, "producer", "unknown-accepted"),
+    )
+    assert replay.status_code == 202 and replay.json()["id"] == job_id
+    assert len(ctx.fake.prompts) == 1
+
+    ctx.fake.submit_timeout_after_accept = False
+    # reconciliation finds our client_id in /queue: prompt id persisted, lease still held
+    recovered = ctx.client.get(BASE + f"/comfyui-video/jobs/{job_id}", headers=auth(ctx, "reader"))
+    assert recovered.status_code == 200, recovered.text
+    body = recovered.json()
+    assert body["status"] == "submitted"
+    assert body["comfy_prompt_id"] == "vpid-1"
+    assert body["result"]["submit_recovered"] is True
+    assert body["result"]["prompt_location"] == "queue_running"
+    assert len(active_leases(ctx)) == 1
+
+    ctx.fake.complete("vpid-1")
+    done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job_id}", headers=auth(ctx, "reader"))
+    assert done.status_code == 200, done.text
+    assert done.json()["status"] == "completed"
+    assert done.json()["output"] is not None
+    assert active_leases(ctx) == []
+
+
+def test_unknown_submit_outcome_not_found_fails_frees_lease_and_idempotency(ctx):
+    asset_id = upload_image(ctx)
+    ctx.fake.submit_timeout_before_accept = True
+    response = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=72),
+        headers=headers(ctx, "producer", "unknown-dropped"),
+    )
+    assert response.status_code == 202, response.text
+    pending = response.json()
+    job_id = pending["id"]
+    assert pending["progress"]["stage"] == "submit_unknown"
+    assert len(active_leases(ctx)) == 1
+    assert ctx.fake.prompts == []
+
+    ctx.fake.submit_timeout_before_accept = False
+    reconciled = ctx.client.get(BASE + f"/comfyui-video/jobs/{job_id}", headers=auth(ctx, "reader"))
+    assert reconciled.status_code == 200, reconciled.text
+    failed = reconciled.json()
+    assert failed["status"] == "failed"
+    assert failed["error"]["code"] == "comfyui_submit_unknown"
+    assert failed["error"]["details"]["reconciled"] == "not_found"
+    assert active_leases(ctx) == []
+
+    # idempotency key was released so the same request can be retried safely
+    retry = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=72),
+        headers=headers(ctx, "producer", "unknown-dropped"),
+    )
+    assert retry.status_code == 202, retry.text
+    assert retry.json()["id"] != job_id
+    assert retry.json()["status"] == "submitted"
+    assert len(ctx.fake.prompts) == 1
+    ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{retry.json()['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
 
 
 def test_timeout_marks_failed_cancels_prompt_and_releases_lease(ctx):

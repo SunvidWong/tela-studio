@@ -248,18 +248,21 @@ def load_template(
 
     if not template_id or not _TEMPLATE_ID_RE.match(template_id):
         raise TemplateNotFound(str(template_id), [item["id"] for item in list_templates(data_root)])
+    found: dict[str, Any] | None = None
     for directory in _template_dirs(data_root):
         candidate = directory / f"{template_id}.json"
         if candidate.is_file():
             template = _load_template_file(candidate)
             if template is not None and template["id"] == template_id:
-                return template
+                found = template
         if not directory.is_dir():
             continue
         for path in sorted(directory.glob("*.json")):
             template = _load_template_file(path)
             if template is not None and template["id"] == template_id:
-                return template
+                found = template
+    if found is not None:
+        return found
     if template_id == BUILTIN_TEMPLATE["id"]:
         return copy.deepcopy(BUILTIN_TEMPLATE)
     raise TemplateNotFound(template_id, [item["id"] for item in list_templates(data_root)])

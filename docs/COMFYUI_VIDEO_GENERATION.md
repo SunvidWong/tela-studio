@@ -12,7 +12,7 @@ Tela Studio 的「ComfyUI 視頻」頁把本地 ComfyUI 的 SingularityV3 9 節�
 
 ## 1. 工作流模板（9 節點）
 
-模板檔：`config/video-workflows/singularityv3.json`（可用 `TELA_VIDEO_WORKFLOW_DIR` 指向覆寫目錄；`<data_root>/config/video-workflows/` 亦可覆寫）。`template.py` 以模板的 `workflow` 為骨架，將請求參數寫入 9 個節點：
+模板檔：`config/video-workflows/singularityv3.json`（可用 `TELA_VIDEO_WORKFLOW_DIR` 指向覆寫目錄；`<data_root>/config/video-workflows/` 亦可覆寫，`list_templates` 與 `load_template` 使用同一個後目錄覆寫前目錄的優先順序）。`template.py` 以模板的 `workflow` 為骨架，將請求參數寫入 9 個節點：
 
 | 節點 | class_type | 參數（預設） |
 | --- | --- | --- |
@@ -51,6 +51,7 @@ Tela Studio 的「ComfyUI 視頻」頁把本地 ComfyUI 的 SingularityV3 9 節�
    - 以 `/system_stats` 檢查可用顯存 ≥ 門檻（避免搶佔每天英語／Strata／其他外部 GPU 任務），不足回 `409 gpu_busy`；
    - 檢查 ComfyUI `/queue` 必須為空（`comfyui_busy`），避免與外部 prompt 交錯；
    - `POST /prompt` 提交；失敗即釋放 lease 並刪除冪等鍵（可用同 key 重試）。
+   - 若 `POST /prompt` 屬**不確定結果**（逾時、連線中斷、無效／缺 `prompt_id` 回應，ComfyUI 可能已接受），job 保持非終態（`progress.stage=submit_unknown`）並保留 lease，**不**刪冪等鍵；每次 `GET /jobs/{id}` 以每 job 唯一 `client_id`（`tela-video-<job_id>`）核對 `/queue`＋`/history`：找到 → 持久化 `comfy_prompt_id` 回到 `submitted` 並繼續；ComfyUI 可達但找不到 → `failed: comfyui_submit_unknown`（或已請求取消則 `cancelled`）＋釋放 lease＋清冪等鍵以便重試；ComfyUI 仍不可達 → 保持待核對＋heartbeat 保留 lease。
    - 若提交在途期間收到取消（`cancel_requested=1`，job 尚未有 prompt id），job 保持 `queued` 並保留 lease；`POST /prompt` 返回後先持久化 `comfy_prompt_id`，再嘗試取消：ComfyUI 確認才 `cancelled`＋釋放 lease，未確認則保持 `submitted`/`cancel_requested=1` 待下次輪詢重試。若取消在提交前已到達（尚未 `POST /prompt`），直接 `cancelled`（`details.method=before_submit`）並釋放 lease。
 3. **進度／釋放**：每次 `GET /comfyui-video/jobs/{job_id}` 先查 ComfyUI `/history`；若已有完成結果會先下載落庫（即使 lease TTL 在沒人輪詢期間過期，也不會誤判 `gpu_lease_lost`），尚未完成才 heartbeat lease；完成、失敗、上游確認取消、逾時或 `gpu_lease_lost` 時立即釋放 lease（`gpu_lease` 表記 `released` 並寫 audit event）。取消未獲上游確認時 job 保持非終態並保留 lease。lease token 不會出現在任何 API 回應或日誌。
 4. **重啟回收**：Tela 啟動時 `recover_interrupted_jobs` 會把上次進程殘留的非終態 `comfyui_video_job` 標 `failed`（`interrupted_by_restart`），並把其 active lease 標 `released`。
@@ -100,7 +101,7 @@ Tela Studio 的「ComfyUI 視頻」頁把本地 ComfyUI 的 SingularityV3 9 節�
 | 422 | `invalid_input` | schema 驗證／段提示詞數不符／缺參考圖／非法前綴等 |
 | 503 | `comfyui_unavailable`／`comfyui_egress_blocked`／`comfyui_invalid_url` | ComfyUI 連不上／非 loopback URL 未開放 |
 | 502／504 | `comfyui_workflow_error`／`comfyui_upstream_error`／`comfyui_timeout` | `/prompt` 被拒／ComfyUI 非 200／單次 HTTP 逾時 |
-| 200 job `failed` | `comfyui_workflow_error`／`comfyui_out_of_memory`／`comfyui_no_output`／`comfyui_timeout`／`gpu_lease_lost`／`interrupted_by_restart` | 執行期失敗（job 狀態與 `error`） |
+| 200 job `failed` | `comfyui_workflow_error`／`comfyui_out_of_memory`／`comfyui_no_output`／`comfyui_timeout`／`comfyui_submit_unknown`／`gpu_lease_lost`／`interrupted_by_restart` | 執行期失敗（job 狀態與 `error`） |
 | 200 job `cancelled` | `cancelled` | 使用者取消（`error.details.method`＝`queue_delete`／`interrupt`／`running_not_current`） |
 
 ## 5. 前端（`#/comfyui-video`）

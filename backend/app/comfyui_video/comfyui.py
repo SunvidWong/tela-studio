@@ -30,6 +30,7 @@ from ..image_api.comfyui import (
     ComfyUITimeout,
     ComfyUIUnavailable,
     ComfyUIUpstreamError,
+    ComfyUIWorkflowError,
 )
 from .template import BUILTIN_TEMPLATE, DEFAULT_TEMPLATE_ID
 
@@ -388,6 +389,123 @@ def status_payload(
 
 class VideoComfyClient(ComfyUIClient):
     """ComfyUI client with reference-image upload and progress helpers."""
+
+    def submit_for_job(self, workflow: Mapping[str, Any], *, client_id: str) -> dict[str, Any]:
+        """Submit with a per-job ``client_id`` so an ambiguous transport outcome
+        (timeout/connection drop after the server accepted ``POST /prompt``) can
+        be reconciled against ``/queue`` and ``/history`` later."""
+
+        response = self._request(
+            "POST",
+            "/prompt",
+            json_body={"prompt": workflow, "client_id": client_id},
+            timeout=self.config.request_timeout,
+        )
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        if response.status_code >= 400:
+            message = (
+                str(payload.get("error"))
+                if isinstance(payload, Mapping) and payload.get("error")
+                else f"ComfyUI /prompt rejected the workflow (HTTP {response.status_code})"
+            )
+            details: dict[str, Any] = {"path": "/prompt", "status": response.status_code}
+            if isinstance(payload, Mapping):
+                if payload.get("node_errors"):
+                    details["node_errors"] = payload.get("node_errors")
+                if payload.get("error"):
+                    details["error"] = payload.get("error")
+            raise ComfyUIWorkflowError(message, details=details)
+        if not isinstance(payload, dict):
+            raise ComfyUIUpstreamError(
+                "ComfyUI /prompt returned an unexpected response",
+                details={"path": "/prompt", "status": response.status_code},
+            )
+        node_errors = payload.get("node_errors")
+        if node_errors:
+            error = payload.get("error")
+            message = (
+                str(error.get("message") or error.get("type"))
+                if isinstance(error, Mapping)
+                else str(error or "ComfyUI reported workflow node errors")
+            )
+            raise ComfyUIWorkflowError(message, details={"node_errors": node_errors})
+        prompt_id = payload.get("prompt_id")
+        if not prompt_id:
+            raise ComfyUIWorkflowError(
+                "ComfyUI /prompt did not return prompt_id",
+                details={"response": payload},
+            )
+        return payload
+
+    def find_prompt_by_client_id(
+        self,
+        client_id: str,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Find a prompt submitted with *client_id* in ``/queue`` or ``/history``."""
+
+        def _matches(extra: Any, prompt_obj: Any) -> bool:
+            if isinstance(extra, Mapping) and str(extra.get("client_id") or "") == client_id:
+                return True
+            return (
+                isinstance(prompt_obj, Mapping)
+                and str(prompt_obj.get("client_id") or "") == client_id
+            )
+
+        queue = self.queue()
+        for key in ("queue_running", "queue_pending"):
+            items = queue.get(key) if isinstance(queue, Mapping) else None
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                prompt_id = None
+                extra = None
+                prompt_obj = None
+                if isinstance(item, (list, tuple)) and len(item) > 1:
+                    prompt_id = str(item[1])
+                    prompt_obj = item[2] if len(item) > 2 else None
+                    extra = item[3] if len(item) > 3 else None
+                elif isinstance(item, Mapping):
+                    prompt_id = item.get("prompt_id") or item.get("id")
+                    extra = item.get("extra_data") or item
+                    prompt_obj = item.get("prompt")
+                if prompt_id and _matches(extra, prompt_obj):
+                    return {"prompt_id": str(prompt_id), "location": key}
+
+        response = self._request(
+            "GET",
+            "/history",
+            params={"max_items": 500},
+            timeout=timeout if timeout is not None else self.config.request_timeout,
+        )
+        if response.status_code != 200:
+            raise ComfyUIUpstreamError(
+                f"ComfyUI /history returned HTTP {response.status_code}",
+                details={"path": "/history", "status": response.status_code},
+            )
+        payload = self._json(response, path="/history")
+        if not isinstance(payload, Mapping):
+            return None
+        for prompt_id, entry in payload.items():
+            if not isinstance(entry, Mapping):
+                continue
+            prompt_info = entry.get("prompt")
+            prompt_obj = None
+            extra = None
+            if isinstance(prompt_info, (list, tuple)):
+                prompt_obj = prompt_info[2] if len(prompt_info) > 2 else None
+                extra = prompt_info[3] if len(prompt_info) > 3 else None
+            elif isinstance(prompt_info, Mapping):
+                prompt_obj = prompt_info
+            if extra is None:
+                extra = entry.get("extra_data") or entry
+            if _matches(extra, prompt_obj):
+                return {"prompt_id": str(prompt_id), "location": "history"}
+        return None
 
     def upload_image(
         self,

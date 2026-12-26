@@ -691,6 +691,8 @@ def _reserve_job(
             "submit_ms": None,
             "comfy_prompt_id": None,
             "comfy_number": None,
+            "idempotency_scope": user.id if key is not None else None,
+            "idempotency_key": key,
         }
         db.execute(
             f"INSERT INTO comfyui_video_job({_job_columns()}) VALUES({','.join('?' * 30)})",
@@ -1071,7 +1073,24 @@ def create_job(
                 return cancelled_before_submit, 202
 
             submit_started = time.perf_counter()
-            submit = client.submit(workflow)
+            submit_client_id = f"tela-video-{job_id}"
+            try:
+                submit_for_job = getattr(client, "submit_for_job", None)
+                if callable(submit_for_job):
+                    submit = submit_for_job(workflow, client_id=submit_client_id)
+                else:
+                    submit = client.submit(workflow)
+            except ComfyUIError as exc:
+                if _unknown_submit_error(exc):
+                    # The server may have accepted POST /prompt even though the
+                    # response was lost.  Keep the job non-terminal and retain
+                    # the GPU lease until /queue + /history reconciliation.
+                    unknown = _record_submit_unknown(
+                        state, job_id, submit_client_id, exc
+                    )
+                    if unknown is not None:
+                        return serialize_job(unknown), 202
+                raise
             submit_ms = round((time.perf_counter() - submit_started) * 1000, 1)
             prompt_id = str(submit["prompt_id"])
             payload, status = _complete_submit(
@@ -1316,6 +1335,98 @@ def _apply_cancel_attempt(
             {**cancel_result, "cancelled_by": cancelled_by},
         )
     return _record_cancel_pending(state, job_id, cancel_result)
+
+
+def _unknown_submit_error(exc: ComfyUIError) -> bool:
+    if exc.code in ("comfyui_timeout", "comfyui_unavailable", "comfyui_upstream_error"):
+        return True
+    message = str(exc.message or "").lower()
+    return "did not return prompt_id" in message or "unexpected response" in message
+
+
+def _record_submit_unknown(
+    state: Any,
+    job_id: str,
+    client_id: str,
+    exc: ComfyUIError,
+) -> dict[str, Any] | None:
+    """Record an ambiguous submit outcome without failing or freeing the lease."""
+
+    stamp = now_iso()
+    with state.db.write() as db:
+        current = _fetch_job(db, job_id)
+        if current is None:
+            return None
+        if current["status"] in TERMINAL_STATUSES:
+            return current
+        result_payload = loads(current.get("result_json"), {})
+        if not isinstance(result_payload, dict):
+            result_payload = {}
+        result_payload.update(
+            {
+                "submit_pending": True,
+                "submit_client_id": client_id,
+                "submit_error": {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "details": dict(exc.details),
+                },
+            }
+        )
+        progress = loads(current.get("progress_json"), {})
+        if not isinstance(progress, dict):
+            progress = {}
+        progress.update(
+            {
+                "stage": "submit_unknown",
+                "percent": 0,
+                "message": "提交結果未知，等待向 ComfyUI 核對（保留 GPU lease）",
+                "elapsed_ms": _elapsed_ms(current),
+                "updated_at": stamp,
+            }
+        )
+        db.execute(
+            "UPDATE comfyui_video_job SET result_json=?, progress_json=?, updated_at=? "
+            "WHERE id=? AND status NOT IN ('completed','failed','cancelled')",
+            (dumps(result_payload), dumps(progress), stamp, job_id),
+        )
+        return _fetch_job(db, job_id)
+
+
+def _idempotency_from_result(state: Any, job_id: str) -> tuple[str, str] | None:
+    with state.db.connect() as db:
+        row = _fetch_job(db, job_id)
+    if row is None:
+        return None
+    result_payload = loads(row.get("result_json"), {})
+    if not isinstance(result_payload, dict):
+        return None
+    scope = result_payload.get("idempotency_scope")
+    key = result_payload.get("idempotency_key")
+    if isinstance(scope, str) and scope and isinstance(key, str) and key:
+        return scope, key
+    return None
+
+
+def _clear_idempotency_for_result(state: Any, job_id: str) -> None:
+    scope_key = _idempotency_from_result(state, job_id)
+    if scope_key is None:
+        return
+    with state.db.write() as db:
+        db.execute(
+            "DELETE FROM idempotency WHERE scope=? AND key=?", scope_key
+        )
+
+
+def _update_idempotency_for_result(state: Any, job_id: str, payload: dict[str, Any]) -> None:
+    scope_key = _idempotency_from_result(state, job_id)
+    if scope_key is None:
+        return
+    with state.db.write() as db:
+        db.execute(
+            "UPDATE idempotency SET response_json=?, status=? WHERE scope=? AND key=?",
+            (json.dumps(payload, ensure_ascii=False), 202, *scope_key),
+        )
 
 
 def _write_under_root(data_root: Path, relative: str, data: bytes) -> Path:
@@ -1672,6 +1783,188 @@ def _update_progress(
         return _fetch_job(db, job_id)
 
 
+def _reconcile_submit_unknown(
+    state: Any,
+    row: Mapping[str, Any],
+    client: VideoComfyClient,
+    video_config: VideoRuntimeConfig,
+) -> dict[str, Any]:
+    """Reconcile a POST /prompt whose transport outcome was unknown."""
+
+    job_id = str(row["id"])
+    elapsed_ms = _elapsed_ms(row)
+    result_payload = loads(row.get("result_json"), {})
+    if not isinstance(result_payload, dict):
+        result_payload = {}
+    client_id = str(result_payload.get("submit_client_id") or "")
+    if not client_id:
+        error = _error_dict(
+            "comfyui_submit_unknown",
+            "ComfyUI POST /prompt outcome was unknown and no client id was recorded",
+            {"job_id": job_id, "reconciled": "missing_client_id"},
+        )
+        updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        assert updated is not None
+        return serialize_job(updated)
+
+    finder = getattr(client, "find_prompt_by_client_id", None)
+    found: dict[str, Any] | None = None
+    lookup_error: ComfyUIError | None = None
+    try:
+        if callable(finder):
+            found = finder(client_id)
+    except ComfyUIError as exc:
+        lookup_error = exc
+
+    if lookup_error is not None:
+        if not _heartbeat_lease(state, row):
+            error = _error_dict(
+                "gpu_lease_lost",
+                "GPU lease expired while reconciling the submission outcome",
+                {"job_id": job_id, "client_id": client_id},
+            )
+            updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+            assert updated is not None
+            return serialize_job(updated)
+        stamp = now_iso()
+        progress = loads(row.get("progress_json"), {})
+        if not isinstance(progress, dict):
+            progress = {}
+        progress.update(
+            {
+                "stage": "submit_unknown",
+                "message": "ComfyUI 暫不可達，繼續核對提交結果（保留 GPU lease）",
+                "elapsed_ms": elapsed_ms,
+                "updated_at": stamp,
+            }
+        )
+        with state.db.write() as db:
+            current = _fetch_job(db, job_id)
+            if current is None:
+                raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
+            if current["status"] in TERMINAL_STATUSES:
+                return serialize_job(current)
+            db.execute(
+                "UPDATE comfyui_video_job SET progress_json=?, updated_at=? WHERE id=? "
+                "AND status NOT IN ('completed','failed','cancelled')",
+                (dumps(progress), stamp, job_id),
+            )
+            current = _fetch_job(db, job_id)
+        assert current is not None
+        payload = serialize_job(current)
+        payload["elapsed_ms"] = elapsed_ms
+        return payload
+
+    if found is None:
+        # ComfyUI is reachable and the prompt is neither queued nor in history:
+        # the submission was not accepted, so fail/cancel and free the lease.
+        _clear_idempotency_for_result(state, job_id)
+        if row.get("cancel_requested"):
+            updated = _mark_cancelled(
+                state,
+                job_id,
+                {
+                    "cancelled": True,
+                    "method": "submit_unknown_not_found",
+                    "prompt_id": None,
+                    "cancelled_by": row.get("created_by") or "system",
+                },
+            )
+        else:
+            error = _error_dict(
+                "comfyui_submit_unknown",
+                "ComfyUI POST /prompt outcome was unknown and the prompt was not found upstream",
+                {"job_id": job_id, "client_id": client_id, "reconciled": "not_found"},
+            )
+            updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        assert updated is not None
+        return serialize_job(updated)
+
+    prompt_id = str(found.get("prompt_id") or "")
+    if not prompt_id:
+        error = _error_dict(
+            "comfyui_submit_unknown",
+            "ComfyUI reconciliation returned an empty prompt id",
+            {"job_id": job_id, "client_id": client_id},
+        )
+        updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        assert updated is not None
+        return serialize_job(updated)
+    if not _heartbeat_lease(state, row):
+        try:
+            client.cancel_prompt(prompt_id)
+        except ComfyUIError:
+            pass
+        error = _error_dict(
+            "gpu_lease_lost",
+            "GPU lease expired while reconciling the submission outcome",
+            {"job_id": job_id, "comfy_prompt_id": prompt_id, "client_id": client_id},
+        )
+        updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        assert updated is not None
+        return serialize_job(updated)
+
+    stamp = now_iso()
+    with state.db.write() as db:
+        current = _fetch_job(db, job_id)
+        if current is None:
+            raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
+        if current["status"] in TERMINAL_STATUSES:
+            return serialize_job(current)
+        current_result = loads(current.get("result_json"), {})
+        if not isinstance(current_result, dict):
+            current_result = {}
+        current_result.update(
+            {
+                "params": loads(current.get("params_json"), {}),
+                "submit_pending": False,
+                "submit_recovered": True,
+                "submit_client_id": client_id,
+                "prompt_location": found.get("location"),
+                "comfy_prompt_id": prompt_id,
+            }
+        )
+        current_result.pop("submit_error", None)
+        progress = {
+            "stage": "submitted",
+            "percent": 0,
+            "message": "已核對提交結果，等待执行",
+            "elapsed_ms": elapsed_ms,
+            "updated_at": stamp,
+        }
+        db.execute(
+            "UPDATE comfyui_video_job SET status='submitted', comfy_prompt_id=?, result_json=?, "
+            "progress_json=?, submitted_at=COALESCE(submitted_at, ?), updated_at=? "
+            "WHERE id=? AND status='queued'",
+            (prompt_id, dumps(current_result), dumps(progress), stamp, stamp, job_id),
+        )
+        current = _fetch_job(db, job_id)
+    assert current is not None
+    if current.get("cancel_requested"):
+        try:
+            cancel_result = client.cancel_prompt(prompt_id)
+        except ComfyUIError as exc:
+            cancel_result = {
+                "cancelled": False,
+                "method": "error",
+                "prompt_id": prompt_id,
+                "error": exc.to_dict(),
+            }
+        updated = _apply_cancel_attempt(
+            state,
+            job_id,
+            cancel_result,
+            cancelled_by=current.get("created_by") or "system",
+        )
+        assert updated is not None
+        payload = serialize_job(updated)
+        _update_idempotency_for_result(state, job_id, payload)
+        return payload
+    payload = serialize_job(current)
+    _update_idempotency_for_result(state, job_id, payload)
+    return payload
+
+
 def _advance_job(
     request: Request,
     row: Mapping[str, Any],
@@ -1687,6 +1980,9 @@ def _advance_job(
     prompt_id = str(row.get("comfy_prompt_id") or "")
 
     if not prompt_id:
+        result_payload = loads(row.get("result_json"), {})
+        if isinstance(result_payload, dict) and result_payload.get("submit_pending"):
+            return _reconcile_submit_unknown(state, row, client, video_config)
         if elapsed_ms / 1000.0 > timeout:
             error = _error_dict(
                 "comfyui_timeout",
