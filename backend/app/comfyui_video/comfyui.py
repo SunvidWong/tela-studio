@@ -1,0 +1,574 @@
+"""ComfyUI client extensions and status probing for SingularityV3 video.
+
+Builds on ``app.image_api.comfyui.ComfyUIClient`` (loopback URL policy, error
+mapping, ``/prompt``, ``/history/{id}``, ``/view``, safe cancel) and adds:
+
+* ``GET /progress`` (best-effort; some ComfyUI builds expose it, others do not)
+  plus ``GET /queue`` position parsing;
+* multipart ``POST /upload/image`` for the TimelineDirector reference image;
+* MiniMaxH3 TimelineDirector / SingularityV3 node and model discovery;
+* a status payload with GPU VRAM (from ``/system_stats``) and the submit-only
+  GPU lease policy.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+import urllib.parse
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+
+from ..image_api.comfyui import (
+    ComfyUIClient,
+    ComfyUIConfig,
+    ComfyUIError,
+    ComfyUITimeout,
+    ComfyUIUnavailable,
+    ComfyUIUpstreamError,
+)
+from .template import BUILTIN_TEMPLATE, DEFAULT_TEMPLATE_ID
+
+REQUIRED_NODES: dict[str, str] = {
+    "unet_loader": "UNETLoader",
+    "clip_loader": "CLIPLoader",
+    "vae_loader": "VAELoader",
+    "basic_scheduler": "BasicScheduler",
+    "timeline_planner": "MiniMaxH3TimelinePlanner",
+    "sampler_select": "KSamplerSelect",
+    "finite_segment_sampler": "MiniMaxH3FiniteSegmentVideoSampler",
+    "save_video": "SaveVideo",
+}
+WORKFLOW_NODE_COUNT = 9  # 2 VAELoader nodes + 7 other class types
+
+DEFAULT_POLL_TIMEOUT = 7200.0
+DEFAULT_VRAM_MB = 66092
+DEFAULT_LEASE_TTL_SEC = 3600
+DEFAULT_MIN_FREE_VRAM_MB = 66092
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.1) -> float:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if value != value or value in (float("inf"), float("-inf")) or value < minimum:
+        return default
+    return value
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+@dataclass(frozen=True)
+class VideoRuntimeConfig:
+    poll_timeout: float = DEFAULT_POLL_TIMEOUT
+    vram_mb: int = DEFAULT_VRAM_MB
+    gpu_index: int | None = None
+    lease_ttl_sec: int = DEFAULT_LEASE_TTL_SEC
+    min_free_vram_mb: int = DEFAULT_MIN_FREE_VRAM_MB
+
+
+def load_video_config() -> VideoRuntimeConfig:
+    """Build video generation tuning from ``TELA_COMFYUI_VIDEO_*`` env vars."""
+
+    poll_timeout = _env_float(
+        "TELA_COMFYUI_VIDEO_POLL_TIMEOUT",
+        _env_float("TELA_COMFYUI_POLL_TIMEOUT", DEFAULT_POLL_TIMEOUT, minimum=1.0),
+        minimum=1.0,
+    )
+    gpu_index_raw = (os.getenv("TELA_COMFYUI_VIDEO_GPU_INDEX") or "").strip()
+    gpu_index: int | None = None
+    if gpu_index_raw:
+        try:
+            parsed = int(gpu_index_raw)
+        except ValueError:
+            parsed = -1
+        if parsed >= 0:
+            gpu_index = parsed
+    return VideoRuntimeConfig(
+        poll_timeout=poll_timeout,
+        vram_mb=_env_int("TELA_COMFYUI_VIDEO_VRAM_MB", DEFAULT_VRAM_MB, minimum=1),
+        gpu_index=gpu_index,
+        lease_ttl_sec=_env_int(
+            "TELA_COMFYUI_VIDEO_LEASE_TTL_SEC", DEFAULT_LEASE_TTL_SEC, minimum=1
+        ),
+        min_free_vram_mb=_env_int(
+            "TELA_COMFYUI_VIDEO_MIN_FREE_VRAM_MB", DEFAULT_MIN_FREE_VRAM_MB, minimum=0
+        ),
+    )
+
+
+def _iso_now(now: float | None = None) -> str:
+    stamp = time.time() if now is None else now
+    return datetime.fromtimestamp(stamp, UTC).isoformat()
+
+
+def _norm_name(value: str | None) -> str:
+    return str(value or "").strip().replace("\\", "/").lower()
+
+
+def _combo_values(object_info: Mapping[str, Any], node_type: str, field: str) -> list[str]:
+    node = object_info.get(node_type)
+    if not isinstance(node, Mapping):
+        return []
+    inputs = node.get("input")
+    if not isinstance(inputs, Mapping):
+        return []
+    spec = None
+    for section in ("required", "optional"):
+        group = inputs.get(section)
+        if isinstance(group, Mapping) and field in group:
+            spec = group.get(field)
+            break
+    if spec is None:
+        return []
+    if isinstance(spec, (list, tuple)) and spec:
+        first = spec[0]
+        if (
+            isinstance(first, str)
+            and first == "COMBO"
+            and len(spec) > 1
+            and isinstance(spec[1], Mapping)
+        ):
+            options = spec[1].get("options")
+            if isinstance(options, (list, tuple)):
+                return [str(item) for item in options if isinstance(item, (str, int, float))]
+        if isinstance(first, (list, tuple)):
+            return [str(item) for item in first if isinstance(item, (str, int, float))]
+        if isinstance(first, str):
+            return [first]
+    if isinstance(spec, str):
+        return [spec]
+    return []
+
+
+def _contains_model(values: list[str], wanted: str | None) -> bool:
+    if not wanted:
+        return False
+    target = _norm_name(wanted)
+    return any(_norm_name(item) == target for item in values)
+
+
+def parse_video_resources(
+    object_info: Mapping[str, Any] | None,
+    defaults: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract node availability + model lists needed by the video workflow."""
+
+    info: Mapping[str, Any] = object_info if isinstance(object_info, Mapping) else {}
+    default_values = dict(BUILTIN_TEMPLATE["defaults"])
+    if isinstance(defaults, Mapping):
+        default_values.update(defaults)
+    nodes = {key: (node_type in info) for key, node_type in REQUIRED_NODES.items()}
+    unets = sorted(set(_combo_values(info, "UNETLoader", "unet_name")))
+    clips = sorted(set(_combo_values(info, "CLIPLoader", "clip_name")))
+    vaes = sorted(set(_combo_values(info, "VAELoader", "vae_name")))
+    upscalers = sorted(
+        set(
+            _combo_values(info, "UpscaleModelLoader", "model_name")
+            + _combo_values(info, "LatentUpscaleModelLoader", "model_name")
+            + _combo_values(info, "LatentUpscaleLoader", "model_name")
+        )
+    )
+    model_lists = {
+        "unets": unets,
+        "clips": clips,
+        "vaes": vaes,
+        "upscalers": upscalers,
+    }
+    model_checks = {
+        "unet": {
+            "name": default_values.get("unet_name"),
+            "available": _contains_model(unets, default_values.get("unet_name")),
+        },
+        "clip": {
+            "name": default_values.get("clip_name"),
+            "available": _contains_model(clips, default_values.get("clip_name")),
+        },
+        "video_vae": {
+            "name": default_values.get("video_vae"),
+            "available": _contains_model(vaes, default_values.get("video_vae")),
+        },
+        "audio_vae": {
+            "name": default_values.get("audio_vae"),
+            "available": _contains_model(vaes, default_values.get("audio_vae")),
+        },
+        "second_pass_model": {
+            "name": default_values.get("second_pass_model"),
+            # Latent upscale nodes are optional in discovery: only flag missing
+            # when the install exposes a list that does not include the model.
+            "available": True
+            if not upscalers
+            else _contains_model(upscalers, default_values.get("second_pass_model")),
+        },
+    }
+    missing_models = [
+        {"key": key, "name": entry["name"]}
+        for key, entry in model_checks.items()
+        if not entry["available"]
+    ]
+    missing_nodes = [key for key, present in nodes.items() if not present]
+    return {
+        "nodes": nodes,
+        "node_count": WORKFLOW_NODE_COUNT,
+        "models": {**model_lists, "defaults": model_checks, "missing_defaults": missing_models},
+        "missing_nodes": missing_nodes,
+    }
+
+
+def _to_mb(value: Any) -> int | None:
+    """Normalize a ComfyUI VRAM number to MiB (accepts bytes or MiB)."""
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    # Real ComfyUI /system_stats reports VRAM in bytes; fixtures/MiB totals are
+    # below ~200k.  Anything above 1e6 is bytes.
+    if number > 1_000_000:
+        number = number / (1024 * 1024)
+    return round(number)
+
+
+def _gpu_payload(system: Mapping[str, Any]) -> dict[str, Any]:
+    devices = system.get("devices") if isinstance(system.get("devices"), list) else []
+    normalized: list[dict[str, Any]] = []
+    for raw in devices:
+        if not isinstance(raw, Mapping):
+            continue
+        normalized.append(
+            {
+                "name": raw.get("name"),
+                "type": raw.get("type"),
+                "index": raw.get("index"),
+                "vram_total_mb": _to_mb(raw.get("vram_total"))
+                or _to_mb(raw.get("torch_vram_total")),
+                "vram_free_mb": _to_mb(raw.get("vram_free"))
+                or _to_mb(raw.get("torch_vram_free")),
+            }
+        )
+    first = normalized[0] if normalized else {}
+    return {
+        "devices": normalized,
+        "device_count": len(normalized),
+        "name": first.get("name"),
+        "total_vram_mb": first.get("vram_total_mb"),
+        "free_vram_mb": first.get("vram_free_mb"),
+    }
+
+
+def _system_payload(system: Mapping[str, Any]) -> dict[str, Any]:
+    system_info = system.get("system") if isinstance(system.get("system"), Mapping) else {}
+    return {
+        "os": system_info.get("os"),
+        "comfyui_version": system_info.get("comfyui_version"),
+        "python_version": system_info.get("python_version"),
+        "ram_free": system_info.get("ram_free"),
+    }
+
+
+def status_payload(
+    client: ComfyUIClient,
+    config: ComfyUIConfig,
+    *,
+    template: Mapping[str, Any] | None = None,
+    video_config: VideoRuntimeConfig | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Build the ``GET /api/v1/comfyui-video/status`` payload without raising."""
+
+    started = time.monotonic()
+    checked_at = _iso_now(now)
+    runtime = video_config or load_video_config()
+    templates_source = template or BUILTIN_TEMPLATE
+    defaults = (
+        templates_source.get("defaults")
+        if isinstance(templates_source.get("defaults"), Mapping)
+        else BUILTIN_TEMPLATE["defaults"]
+    )
+    result: dict[str, Any] = {
+        "available": False,
+        "ok": False,
+        "base_url": config.base_url,
+        "checked_at": checked_at,
+        "latency_ms": None,
+        "server": None,
+        "system": None,
+        "gpu": {
+            "devices": [],
+            "device_count": 0,
+            "name": None,
+            "total_vram_mb": None,
+            "free_vram_mb": None,
+        },
+        "resources": parse_video_resources({}, defaults),
+        "template": templates_source.get("id") or DEFAULT_TEMPLATE_ID,
+        "defaults": dict(defaults),
+        "resolutions": templates_source.get("resolutions") or [],
+        "models": templates_source.get("models") or [],
+        "lease_policy": {
+            "strategy": "submit_only",
+            "auto_start_comfyui": False,
+            "auto_stop_comfyui": False,
+            "job_type": "comfyui_video",
+            "vram_mb": runtime.vram_mb,
+            "gpu_index": runtime.gpu_index,
+            "lease_ttl_sec": runtime.lease_ttl_sec,
+            "min_free_vram_mb": runtime.min_free_vram_mb,
+            "notes": [
+                "GPU lease is acquired only when a job is submitted and released on completion/failure/cancel.",
+                "ComfyUI is never started or stopped by Tela; run it on 127.0.0.1:8188 separately and stop it when idle.",
+                "Status polling never touches the GPU.",
+            ],
+        },
+        "warnings": [],
+        "error": None,
+    }
+    try:
+        system = client.system_stats(timeout=config.status_timeout)
+        result["system"] = _system_payload(system)
+        result["gpu"] = _gpu_payload(system)
+        result["server"] = {
+            "comfyui_version": result["system"]["comfyui_version"],
+            "python_version": result["system"]["python_version"],
+            "device_count": result["gpu"]["device_count"],
+        }
+        result["available"] = True
+        result["ok"] = True
+    except ComfyUIError as exc:
+        result["error"] = exc.to_dict()
+        result["latency_ms"] = round((time.monotonic() - started) * 1000, 1)
+        return result
+
+    try:
+        info = client.object_info(timeout=config.status_timeout)
+        resources = parse_video_resources(info, defaults)
+        result["resources"] = resources
+        if resources["missing_nodes"]:
+            result["warnings"].append(
+                {
+                    "code": "missing_nodes",
+                    "message": "missing ComfyUI nodes: " + ", ".join(resources["missing_nodes"]),
+                }
+            )
+        missing_models = resources["models"]["missing_defaults"]
+        if missing_models:
+            result["warnings"].append(
+                {
+                    "code": "missing_models",
+                    "message": "missing default models: "
+                    + ", ".join(str(item.get("key")) for item in missing_models),
+                }
+            )
+    except ComfyUIError as exc:
+        result["warnings"].append(
+            {"code": exc.code, "message": f"object_info failed: {exc.message}"}
+        )
+    result["latency_ms"] = round((time.monotonic() - started) * 1000, 1)
+    return result
+
+
+class VideoComfyClient(ComfyUIClient):
+    """ComfyUI client with reference-image upload and progress helpers."""
+
+    def upload_image(
+        self,
+        filename: str,
+        data: bytes,
+        *,
+        subfolder: str = "minimax_h3_timeline_director",
+        content_type: str = "application/octet-stream",
+        overwrite: bool = True,
+    ) -> dict[str, Any]:
+        """Upload a file into ComfyUI's input dir and return its relative name."""
+
+        safe_name = urllib.parse.unquote(str(filename).split("/")[-1].split("\\")[-1])
+        try:
+            response = self._client.post(
+                "/upload/image",
+                data={
+                    "subfolder": subfolder,
+                    "overwrite": "true" if overwrite else "false",
+                    "type": "input",
+                },
+                files={"image": (safe_name, data, content_type)},
+                timeout=self.config.download_timeout,
+            )
+        except httpx.TimeoutException as exc:
+            raise ComfyUITimeout(f"ComfyUI /upload/image timed out: {exc}") from exc
+        except (httpx.HTTPError, OSError) as exc:
+            raise ComfyUIUnavailable(
+                f"ComfyUI unreachable at {self.config.base_url}: {exc}"
+            ) from exc
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        if response.status_code >= 400:
+            raise ComfyUIUpstreamError(
+                f"ComfyUI /upload/image failed (HTTP {response.status_code})",
+                details={"path": "/upload/image", "status": response.status_code},
+            )
+        if not isinstance(payload, dict) or not payload.get("name"):
+            raise ComfyUIUpstreamError(
+                "ComfyUI /upload/image returned an unexpected response",
+                details={"path": "/upload/image"},
+            )
+        name = str(payload["name"])
+        sub = str(payload.get("subfolder") or subfolder or "").strip("/\\")
+        load_name = f"{sub}/{name}" if sub else name
+        return {
+            "name": name,
+            "subfolder": sub,
+            "type": payload.get("type") or "input",
+            "load_name": load_name,
+        }
+
+    def progress(self, prompt_id: str, *, timeout: float | None = None) -> dict[str, Any]:
+        """Best-effort ``GET /progress`` read (returns ``{}`` when unsupported)."""
+
+        try:
+            response = self._request(
+                "GET",
+                "/progress",
+                params={"prompt_id": prompt_id},
+                timeout=timeout if timeout is not None else 5.0,
+            )
+        except ComfyUIError:
+            return {}
+        if response.status_code != 200:
+            return {}
+        try:
+            payload = response.json()
+        except ValueError:
+            return {}
+        if not isinstance(payload, Mapping):
+            return {}
+        data = payload.get("progress") if isinstance(payload.get("progress"), Mapping) else payload
+        if not isinstance(data, Mapping):
+            return {}
+        reported_prompt = data.get("prompt_id") or payload.get("prompt_id")
+        if reported_prompt and str(reported_prompt) != str(prompt_id):
+            return {}
+
+        value: float | None = None
+        maximum: float | None = None
+        for key in ("value", "step", "current"):
+            raw = data.get(key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                value = float(raw)
+                break
+        for key in ("max", "total", "steps"):
+            raw = data.get(key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                maximum = float(raw)
+                break
+        percent: float | None = None
+        if value is not None and maximum is not None and maximum > 0:
+            percent = round(max(0.0, min(100.0, value / maximum * 100.0)), 1)
+        else:
+            raw_percent = data.get("percent")
+            if isinstance(raw_percent, (int, float)) and not isinstance(raw_percent, bool):
+                percent = round(max(0.0, min(100.0, float(raw_percent))), 1)
+        node = data.get("node") or data.get("node_id")
+        return {
+            "available": True,
+            "prompt_id": prompt_id,
+            "value": value,
+            "max": maximum,
+            "percent": percent,
+            "node": str(node) if node not in (None, "") else None,
+        }
+
+    def queue_status(self, prompt_id: str, *, timeout: float | None = None) -> dict[str, Any]:
+        """Return whether *prompt_id* is pending/running in ``GET /queue``."""
+
+        try:
+            if timeout is not None:
+                response = self._request("GET", "/queue", timeout=timeout)
+                if response.status_code != 200:
+                    return {}
+                payload = response.json()
+            else:
+                payload = self.queue()
+        except (ComfyUIError, ValueError):
+            return {}
+        if not isinstance(payload, Mapping):
+            return {}
+        running = _queue_ids(payload, "queue_running")
+        pending = _queue_ids(payload, "queue_pending")
+        if prompt_id in running:
+            return {
+                "state": "running",
+                "position": running.index(prompt_id),
+                "queue_length": len(running) + len(pending),
+            }
+        if prompt_id in pending:
+            return {
+                "state": "pending",
+                "position": len(running) + pending.index(prompt_id),
+                "queue_length": len(running) + len(pending),
+            }
+        return {"state": "unknown", "position": None, "queue_length": len(running) + len(pending)}
+
+
+def _queue_ids(queue_payload: Mapping[str, Any], key: str) -> list[str]:
+    items = queue_payload.get(key) if isinstance(queue_payload, Mapping) else None
+    if not isinstance(items, list):
+        return []
+    ids: list[str] = []
+    for item in items:
+        if isinstance(item, (list, tuple)) and len(item) > 1:
+            ids.append(str(item[1]))
+        elif isinstance(item, Mapping):
+            prompt_id = item.get("prompt_id") or item.get("id")
+            if prompt_id:
+                ids.append(str(prompt_id))
+    return ids
+
+
+def check_free_vram(system: Mapping[str, Any], required_mb: int) -> tuple[bool, dict[str, Any]]:
+    """Check ``/system_stats`` free VRAM when the server reports it."""
+
+    gpu = _gpu_payload(system)
+    if required_mb <= 0:
+        return True, gpu
+    free_mb = gpu.get("free_vram_mb")
+    if free_mb is None:
+        # Older builds may omit VRAM counters; do not block submits on that.
+        return True, gpu
+    return int(free_mb) >= int(required_mb), gpu
+
+
+__all__ = [
+    "DEFAULT_LEASE_TTL_SEC",
+    "DEFAULT_MIN_FREE_VRAM_MB",
+    "DEFAULT_POLL_TIMEOUT",
+    "DEFAULT_VRAM_MB",
+    "REQUIRED_NODES",
+    "WORKFLOW_NODE_COUNT",
+    "VideoComfyClient",
+    "VideoRuntimeConfig",
+    "check_free_vram",
+    "load_video_config",
+    "parse_video_resources",
+    "status_payload",
+]

@@ -33,6 +33,7 @@ import { TimelinePage } from './pages/TimelinePage';
 import { MusicSfxPage } from './pages/MusicSfxPage';
 import { ImagePage } from './pages/ImagePage';
 import { FaceSwapPage } from './pages/FaceSwapPage';
+import { ComfyVideoPage } from './pages/ComfyVideoPage';
 import { VoicePage } from './pages/VoicePage';
 import { AssetsPage } from './pages/AssetsPage';
 import { ModelsRoutesPage } from './pages/ModelsRoutesPage';
@@ -51,6 +52,7 @@ import { LiveTimelinePage } from './pages/live/LiveTimelinePage';
 import { LiveMusicSfxPage } from './pages/live/LiveMusicSfxPage';
 import { LiveImagePage } from './pages/live/LiveImagePage';
 import { LiveFaceSwapPage } from './pages/live/LiveFaceSwapPage';
+import { LiveComfyVideoPage } from './pages/live/LiveComfyVideoPage';
 import { LiveVoicePage } from './pages/live/LiveVoicePage';
 import { LiveTrainingSkillPage } from './pages/live/LiveTrainingSkillPage';
 import { LiveAssetsPage } from './pages/live/LiveAssetsPage';
@@ -73,6 +75,7 @@ const MOCK_PAGES: SmokePage[] = [
   { name: 'MusicSfxPage(mock)', Component: MusicSfxPage },
   { name: 'ImagePage(mock)', Component: ImagePage },
   { name: 'FaceSwapPage(mock)', Component: FaceSwapPage },
+  { name: 'ComfyVideoPage(mock)', Component: ComfyVideoPage },
   { name: 'VoicePage(mock)', Component: VoicePage },
   { name: 'AssetsPage(mock)', Component: AssetsPage },
   { name: 'ModelsRoutesPage(mock)', Component: ModelsRoutesPage },
@@ -94,6 +97,7 @@ const LIVE_PAGES: SmokePage[] = [
   { name: 'LiveMusicSfxPage', Component: LiveMusicSfxPage },
   { name: 'LiveImagePage', Component: LiveImagePage },
   { name: 'LiveFaceSwapPage', Component: LiveFaceSwapPage },
+  { name: 'LiveComfyVideoPage', Component: LiveComfyVideoPage },
   { name: 'LiveVoicePage', Component: LiveVoicePage },
   { name: 'LiveTrainingSkillPage', Component: LiveTrainingSkillPage },
   { name: 'LiveAssetsPage', Component: LiveAssetsPage },
@@ -338,6 +342,24 @@ export async function runSmoke(): Promise<{
     check(faceJobDone.status === 'completed' && faceJobDone.shots.length === 1 && faceJobDone.output !== null, 'mock face swap completes');
     const faceHistory = await api.listFaceSwapHistory();
     check(faceHistory.count >= 1, 'mock face swap history');
+    const comfyVideoStatus = await api.getComfyVideoStatus();
+    check(comfyVideoStatus.available === true && comfyVideoStatus.resources.node_count === 9, 'mock comfy video status');
+    const comfyVideoTemplates = await api.listComfyVideoTemplates();
+    check(comfyVideoTemplates.count >= 1 && comfyVideoTemplates.templates[0].id === 'singularityv3', 'mock comfy video templates');
+    const comfyVideoJob = await api.createComfyVideoJob({ prompt: 'mock comfy video', input_image: 'asset_e2e_ref' });
+    check(comfyVideoJob.id.startsWith('cvid_') && comfyVideoJob.status === 'submitted', 'mock comfy video create');
+    const comfyVideoDone = await api.getComfyVideoJob(comfyVideoJob.id);
+    check(
+      comfyVideoDone.status === 'completed' &&
+        comfyVideoDone.output !== null &&
+        Boolean(comfyVideoDone.output.thumbnail_url),
+      'mock comfy video completes with mp4 + thumbnail',
+    );
+    const comfyVideoHistory = await api.listComfyVideoHistory();
+    check(comfyVideoHistory.count >= 1 && comfyVideoHistory.jobs[0].output !== null, 'mock comfy video history');
+    const comfyVideoCancelJob = await api.createComfyVideoJob({ prompt: 'mock cancel', input_image: 'asset_e2e_ref' });
+    const comfyVideoCancelled = await api.cancelComfyVideoJob(comfyVideoCancelJob.id);
+    check(comfyVideoCancelled.status === 'cancelled', 'mock comfy video cancel');
 
     // 配音與聲音 / 審批
     const voices = await api.listVoices();

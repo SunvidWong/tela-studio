@@ -1,0 +1,1015 @@
+"""Endpoint + workflow-builder tests for ComfyUI video generation (mocked HTTP, no GPU)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import struct
+import time
+import zlib
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.comfyui_video import (
+    VideoComfyClient,
+    VideoRuntimeConfig,
+    build_workflow,
+    load_template,
+    resolve_params,
+)
+from app.comfyui_video.comfyui import REQUIRED_NODES
+from app.comfyui_video.service import recover_interrupted_jobs
+from app.comfyui_video.template import split_segments
+from app.core.auth import provision
+from app.core.config import Settings
+from app.core.errors import Error
+from app.image_api.comfyui import ComfyUIConfig
+from app.main import create_app
+
+BASE = "/api/v1"
+TOKEN_SCOPES = {
+    "reader": ["read"],
+    "producer": ["produce", "read"],
+    "admin": ["admin", "read"],
+}
+TEMPLATE_DEFAULTS = load_template("singularityv3")["defaults"]
+DEFAULT_UNET = TEMPLATE_DEFAULTS["unet_name"]
+DEFAULT_CLIP = TEMPLATE_DEFAULTS["clip_name"]
+DEFAULT_VIDEO_VAE = TEMPLATE_DEFAULTS["video_vae"]
+DEFAULT_AUDIO_VAE = TEMPLATE_DEFAULTS["audio_vae"]
+DEFAULT_UPSCALER = TEMPLATE_DEFAULTS["second_pass_model"]
+
+
+def png_bytes(width: int = 640, height: int = 360) -> bytes:
+    """Build a tiny valid RGB PNG with the requested dimensions."""
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + tag
+            + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+        )
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + b"\x80\x40\x20" * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+def object_info_payload() -> dict:
+    info: dict = {}
+    for node_type in REQUIRED_NODES.values():
+        info[node_type] = {"input": {"required": {}}}
+    info["UNETLoader"]["input"]["required"]["unet_name"] = [
+        [
+            DEFAULT_UNET,
+            "Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors",
+            "Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_TurboFusion8s_pruned_int8_convrot.safetensors",
+        ]
+    ]
+    info["CLIPLoader"]["input"]["required"]["clip_name"] = [[DEFAULT_CLIP]]
+    info["VAELoader"]["input"]["required"]["vae_name"] = [[DEFAULT_VIDEO_VAE, DEFAULT_AUDIO_VAE]]
+    info["UpscaleModelLoader"] = {
+        "input": {"required": {"model_name": [[DEFAULT_UPSCALER]]}}
+    }
+    return info
+
+
+class FakeVideoComfy:
+    """In-memory ComfyUI double for the SingularityV3 video workflow."""
+
+    def __init__(self):
+        self.system_stats = {
+            "system": {
+                "os": "nt",
+                "comfyui_version": "0.48.0",
+                "python_version": "3.13.12",
+                "ram_free": 123456789,
+            },
+            "devices": [
+                {
+                    "name": "cuda:0 NVIDIA RTX 6000D",
+                    "type": "cuda",
+                    "index": 0,
+                    "vram_total": 85651,
+                    "vram_free": 85000,
+                }
+            ],
+        }
+        self.object_info = object_info_payload()
+        self.prompts: list[dict] = []
+        self.uploads: list[dict] = []
+        self.prompt_counter = 0
+        self.history: dict[str, dict] = {}
+        self.files: dict[str, bytes] = {}
+        self.queue_running: list[str] = []
+        self.queue_pending: list[str] = []
+        self.interrupts = 0
+        self.deleted: list[str] = []
+        self.progress_payload: dict | None = None
+        self.auto_complete = False
+        self.auto_queue_state = "running"
+        self.fail_connect = False
+        self.submit_error: dict | None = None
+        self.history_error: dict | None = None
+        self.view_error: int | None = None
+
+    def complete(self, prompt_id: str, *, filename: str | None = None) -> None:
+        name = filename or f"SingularityV3_{prompt_id}_00001_.mp4"
+        self.files[name] = b"fake-mp4-" + prompt_id.encode()
+        self.history[prompt_id] = {
+            "status": {"status_str": "success", "completed": True, "messages": []},
+            "outputs": {
+                "29": {
+                    "images": [
+                        {"filename": name, "subfolder": "video", "type": "output"}
+                    ]
+                }
+            },
+        }
+        if prompt_id in self.queue_running:
+            self.queue_running.remove(prompt_id)
+        if prompt_id in self.queue_pending:
+            self.queue_pending.remove(prompt_id)
+
+    def fail_history(self, prompt_id: str, message: str = "CUDA out of memory") -> None:
+        self.history[prompt_id] = {
+            "status": {
+                "status_str": "error",
+                "completed": False,
+                "messages": [
+                    ["execution_error", {"exception_message": message, "node_id": "30"}]
+                ],
+            },
+            "outputs": {},
+        }
+        if prompt_id in self.queue_running:
+            self.queue_running.remove(prompt_id)
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if self.fail_connect:
+            raise httpx.ConnectError("connection refused", request=request)
+        if path == "/system_stats":
+            return httpx.Response(200, json=self.system_stats)
+        if path == "/object_info":
+            return httpx.Response(200, json=self.object_info)
+        if path == "/upload/image" and request.method == "POST":
+            self.uploads.append({"len": len(request.content), "content": request.content})
+            index = len(self.uploads)
+            return httpx.Response(
+                200,
+                json={
+                    "name": f"uploaded_{index}.png",
+                    "subfolder": "minimax_h3_timeline_director",
+                    "type": "input",
+                },
+            )
+        if path == "/prompt" and request.method == "POST":
+            payload = json.loads(request.content.decode("utf-8"))
+            if self.submit_error is not None:
+                return httpx.Response(
+                    self.submit_error["status"], json=self.submit_error["body"]
+                )
+            self.prompt_counter += 1
+            prompt_id = f"vpid-{self.prompt_counter}"
+            self.prompts.append(payload)
+            if self.auto_complete:
+                self.complete(prompt_id)
+            elif self.auto_queue_state == "running":
+                self.queue_running.append(prompt_id)
+            elif self.auto_queue_state == "pending":
+                self.queue_pending.append(prompt_id)
+            return httpx.Response(
+                200,
+                json={
+                    "prompt_id": prompt_id,
+                    "number": self.prompt_counter,
+                    "node_errors": {},
+                },
+            )
+        if path.startswith("/history/"):
+            if self.history_error is not None:
+                return httpx.Response(
+                    self.history_error["status"], json=self.history_error["body"]
+                )
+            prompt_id = path.rsplit("/", 1)[-1]
+            entry = self.history.get(prompt_id)
+            return httpx.Response(200, json={prompt_id: entry} if entry else {})
+        if path == "/view":
+            if self.view_error is not None:
+                return httpx.Response(self.view_error, text="missing")
+            filename = request.url.params.get("filename", "")
+            data = self.files.get(filename)
+            if data is None:
+                return httpx.Response(404, text="not found")
+            return httpx.Response(200, content=data, headers={"Content-Type": "video/mp4"})
+        if path == "/queue" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "queue_running": [[0, pid] for pid in self.queue_running],
+                    "queue_pending": [[1, pid] for pid in self.queue_pending],
+                },
+            )
+        if path == "/queue" and request.method == "POST":
+            payload = json.loads(request.content.decode("utf-8") or "{}")
+            deleted = [str(item) for item in payload.get("delete", [])]
+            self.deleted.extend(deleted)
+            self.queue_pending = [pid for pid in self.queue_pending if pid not in deleted]
+            self.queue_running = [pid for pid in self.queue_running if pid not in deleted]
+            return httpx.Response(200, json={})
+        if path == "/interrupt":
+            self.interrupts += 1
+            for pid in list(self.queue_running):
+                self.queue_running.remove(pid)
+            return httpx.Response(200, json={})
+        if path == "/progress" and request.method == "GET":
+            if self.progress_payload is None:
+                return httpx.Response(404, json={"error": "not found"})
+            return httpx.Response(200, json=self.progress_payload)
+        return httpx.Response(404, json={"error": f"unhandled {path}"})
+
+
+class FakeVideoMedia:
+    """Media double: no ffmpeg; writes a tiny placeholder thumbnail."""
+
+    def __init__(self):
+        self.probe_result = {
+            "width": 1920,
+            "height": 1088,
+            "fps": 24.0,
+            "frame_count": 396,
+            "duration_ms": 16500.0,
+            "video_duration_ms": 16500.0,
+            "audio_duration_ms": 16500.0,
+            "has_audio": True,
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "audio_channels": 2,
+            "audio_sample_rate": "32000",
+        }
+        self.probe_calls: list[str] = []
+        self.thumbnail_calls: list[dict] = []
+        self.fail_probe = False
+        self.fail_thumbnail = False
+
+    def probe(self, path):
+        self.probe_calls.append(str(path))
+        if self.fail_probe:
+            raise RuntimeError("ffprobe failed")
+        return dict(self.probe_result)
+
+    def thumbnail(self, path, out_path: Path, *, t_seconds: float = 0.5, height: int = 360):
+        self.thumbnail_calls.append(
+            {"path": str(path), "out": str(out_path), "t_seconds": t_seconds, "height": height}
+        )
+        if self.fail_thumbnail:
+            raise RuntimeError("ffmpeg failed")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(png_bytes(320, 180))
+        return out_path
+
+
+@pytest.fixture
+def ctx(tmp_path):
+    app = create_app(Settings(data_root=tmp_path))
+    tokens: dict[str, str] = {}
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        with app.state.db.write() as db:
+            for name, scopes in TOKEN_SCOPES.items():
+                provision(
+                    db,
+                    name,
+                    scopes,
+                    lambda token, name=name: tokens.__setitem__(name, token),
+                    rate_limit=100_000,
+                    daily_write_limit=100_000,
+                )
+        fake = FakeVideoComfy()
+        media = FakeVideoMedia()
+        app.state.comfyui_video_comfy_client = VideoComfyClient(
+            ComfyUIConfig(base_url="http://127.0.0.1:8188", poll_timeout=60.0),
+            transport=httpx.MockTransport(fake.handler),
+        )
+        app.state.comfyui_video_media = media
+        app.state.comfyui_video_config = VideoRuntimeConfig(
+            poll_timeout=60.0,
+            vram_mb=66092,
+            gpu_index=None,
+            lease_ttl_sec=3600,
+            min_free_vram_mb=66092,
+        )
+        yield SimpleNamespace(
+            client=client,
+            app=app,
+            tokens=tokens,
+            tmp_path=tmp_path,
+            fake=fake,
+            media=media,
+        )
+
+
+def auth(ctx, name: str) -> dict[str, str]:
+    return {"Authorization": "Bearer " + ctx.tokens[name]}
+
+
+def headers(ctx, name: str, key: str | None = None) -> dict[str, str]:
+    result = auth(ctx, name)
+    if key:
+        result["Idempotency-Key"] = key
+    return result
+
+
+def upload_image(ctx, *, name: str = "ref.png", data: bytes | None = None) -> str:
+    payload = data if data is not None else png_bytes(640, 360)
+    response = ctx.client.post(
+        BASE + "/library/uploads",
+        json={
+            "filename": name,
+            "content_type": "image/png",
+            "data_base64": base64.b64encode(payload).decode(),
+            "tags": ["comfyui-video-ref"],
+        },
+        headers=auth(ctx, "producer"),
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+def submit_body(ctx, asset_id: str, **overrides) -> dict:
+    body = {
+        "prompt": "A photorealistic lakeside transformation, cinematic, no text.",
+        "seed": 424242,
+        "input_image": asset_id,
+        "resolution": "landscape_16_9",
+        "segment_count": 2,
+    }
+    body.update(overrides)
+    return body
+
+
+def active_leases(ctx) -> list[dict]:
+    with ctx.app.state.db.connect() as db:
+        rows = db.execute(
+            "SELECT * FROM gpu_lease WHERE state='active' ORDER BY created_at"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def test_status_resources_gpu_and_lease_policy(ctx):
+    assert ctx.client.get(BASE + "/comfyui-video/status").status_code == 401
+    response = ctx.client.get(BASE + "/comfyui-video/status", headers=auth(ctx, "reader"))
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["available"] is True and data["ok"] is True
+    assert data["base_url"] == "http://127.0.0.1:8188"
+    assert data["server"]["comfyui_version"] == "0.48.0"
+    assert data["gpu"]["total_vram_mb"] == 85651
+    assert data["gpu"]["free_vram_mb"] == 85000
+    assert data["gpu"]["device_count"] == 1
+    resources = data["resources"]
+    assert resources["node_count"] == 9
+    assert all(resources["nodes"].values())
+    assert resources["missing_nodes"] == []
+    assert DEFAULT_UNET in resources["models"]["unets"]
+    assert resources["models"]["defaults"]["unet"]["available"] is True
+    assert resources["models"]["defaults"]["clip"]["available"] is True
+    assert resources["models"]["defaults"]["video_vae"]["available"] is True
+    assert resources["models"]["defaults"]["audio_vae"]["available"] is True
+    assert resources["models"]["defaults"]["second_pass_model"]["available"] is True
+    policy = data["lease_policy"]
+    assert policy["strategy"] == "submit_only"
+    assert policy["auto_start_comfyui"] is False
+    assert policy["auto_stop_comfyui"] is False
+    assert policy["vram_mb"] == 66092
+    assert data["template"] == "singularityv3"
+    assert data["defaults"]["second_pass_high_steps"] == 2
+    assert "ffmpeg" in data["prerequisites"]
+    assert any(item["id"] == "singularityv3" for item in data["templates"])
+
+    # unreachable ComfyUI still returns 200 with available=false + structured error
+    ctx.fake.fail_connect = True
+    down = ctx.client.get(BASE + "/comfyui-video/status", headers=auth(ctx, "reader"))
+    assert down.status_code == 200
+    body = down.json()
+    assert body["available"] is False and body["ok"] is False
+    assert body["error"]["code"] == "comfyui_unavailable"
+    ctx.fake.fail_connect = False
+
+    templates = ctx.client.get(BASE + "/comfyui-video/templates", headers=auth(ctx, "reader"))
+    assert templates.status_code == 200
+    payload = templates.json()
+    assert payload["count"] >= 1
+    item = next(entry for entry in payload["templates"] if entry["id"] == "singularityv3")
+    assert item["node_count"] == 9
+    assert item["defaults"]["segments"] == [
+        {"start_frame": 0, "end_frame": 192},
+        {"start_frame": 187, "end_frame": 396},
+    ]
+    assert item["nodes"]["11"]["class_type"] == "MiniMaxH3TimelinePlanner"
+
+
+def test_workflow_template_and_builder():
+    template = load_template("singularityv3")
+    assert sorted(template["workflow"]) == ["1", "11", "13", "2", "29", "3", "30", "8", "9"]
+    assert template["defaults"]["second_pass_high_steps"] == 2
+    assert template["defaults"]["second_pass_model"] == "minimax_h3_latent_upscaler_3d_bf16.safetensors"
+    assert template["defaults"]["segments"] == [
+        {"start_frame": 0, "end_frame": 192},
+        {"start_frame": 187, "end_frame": 396},
+    ]
+
+    from app.comfyui_video.schemas import VideoGenerateRequest
+
+    body = VideoGenerateRequest(
+        prompt="first prompt",
+        segment_prompts=["segment one prompt", "segment two prompt"],
+        seed=42,
+        input_image_name="minimax_h3_timeline_director/ref.png",
+        input_image_width=1672,
+        input_image_height=941,
+    )
+    params = resolve_params(template, body)
+    assert params["width"] == 1920 and params["height"] == 1088
+    assert params["segments"] == [
+        {"start_frame": 0, "end_frame": 192},
+        {"start_frame": 187, "end_frame": 396},
+    ]
+    assert params["duration_seconds"] == 16.5
+    assert params["generation_seconds"] == pytest.approx(8.7083333333)
+    workflow = build_workflow(
+        template,
+        params,
+        input_image={
+            "id": "img_ref_1",
+            "file": "minimax_h3_timeline_director/ref.png",
+            "name": "ref.png",
+            "width": 1672,
+            "height": 941,
+        },
+    )
+    assert len(workflow) == 9
+    assert workflow["1"]["class_type"] == "UNETLoader"
+    assert workflow["1"]["inputs"]["unet_name"] == DEFAULT_UNET
+    assert workflow["2"]["inputs"]["clip_name"] == DEFAULT_CLIP
+    assert workflow["3"]["inputs"]["vae_name"] == DEFAULT_VIDEO_VAE
+    assert workflow["8"]["inputs"]["vae_name"] == DEFAULT_AUDIO_VAE
+    assert workflow["9"]["inputs"]["steps"] == 8
+    assert workflow["9"]["inputs"]["denoise"] == 1.0
+    assert workflow["13"]["inputs"]["sampler_name"] == "euler"
+    assert workflow["30"]["inputs"]["seed"] == 42
+    assert workflow["30"]["inputs"]["finite_plan"] == ["11", 2]
+    assert workflow["30"]["inputs"]["continue_audio_latent"] is True
+    assert workflow["30"]["inputs"]["ref_image_size"] == "match"
+    assert workflow["29"]["class_type"] == "SaveVideo"
+    assert workflow["29"]["inputs"]["format"] == "mp4"
+    assert workflow["11"]["inputs"]["width"] == 1920
+    assert workflow["11"]["inputs"]["height"] == 1088
+    assert workflow["11"]["inputs"]["generation_seconds"] == pytest.approx(8.7083333333)
+
+    timeline = json.loads(workflow["11"]["inputs"]["timeline_data"])
+    assert timeline["version"] == 10
+    assert timeline["fps"] == 24
+    assert timeline["secondPass"] is True
+    assert timeline["secondPassHighSteps"] == 2
+    assert timeline["secondPassModel"] == "minimax_h3_latent_upscaler_3d_bf16.safetensors"
+    assert timeline["videoAudioEnabled"] is True
+    assert timeline["selection"]["start"] == pytest.approx(187 / 24)
+    assert timeline["selection"]["duration"] == pytest.approx(209 / 24)
+    assert timeline["images"][0]["file"] == "minimax_h3_timeline_director/ref.png"
+    assert timeline["images"][0]["width"] == 1672
+    segments = timeline["segmentConfig"]["segments"]
+    assert timeline["segmentConfig"]["count"] == 2
+    assert [(seg["startFrame"], seg["endFrame"]) for seg in segments] == [(0, 192), (187, 396)]
+    assert [seg["prompt"] for seg in segments] == ["segment one prompt", "segment two prompt"]
+    assert segments[0]["images"] == ["img_ref_1"]
+
+    # explicit custom resolution + single/3-segment layouts
+    assert split_segments(396, 1, 5) == [{"start_frame": 0, "end_frame": 396}]
+    three = split_segments(396, 3, 5)
+    assert len(three) == 3
+    assert three[0]["start_frame"] == 0 and three[-1]["end_frame"] == 396
+    assert three[1]["start_frame"] < three[0]["end_frame"]
+    one_body = VideoGenerateRequest(
+        prompt="one segment",
+        segment_count=1,
+        width=1080,
+        height=1919,
+        input_image_name="ref.png",
+        input_image_width=64,
+        input_image_height=64,
+        second_pass=False,
+    )
+    one_params = resolve_params(template, one_body)
+    assert one_params["width"] == 1088 and one_params["height"] == 1920
+    assert one_params["segments"] == [{"start_frame": 0, "end_frame": 396}]
+    one_wf = build_workflow(
+        template,
+        one_params,
+        input_image={"file": "ref.png", "name": "ref.png", "width": 64, "height": 64},
+    )
+    one_timeline = json.loads(one_wf["11"]["inputs"]["timeline_data"])
+    assert one_timeline["segmentConfig"]["count"] == 1
+    assert one_timeline["secondPass"] is False
+
+    with pytest.raises(Exception):
+        VideoGenerateRequest(prompt="x", width=1920)
+    bad_body = VideoGenerateRequest(
+        prompt="x", segment_prompts=["only one", "too many", "nope"], segment_count=2
+    )
+    with pytest.raises(Error) as excinfo:
+        resolve_params(template, bad_body)
+    assert excinfo.value.code == "invalid_input"
+
+
+def test_submit_progress_complete_assets_and_history(ctx):
+    asset_id = upload_image(ctx)
+    response = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id),
+        headers=headers(ctx, "producer", "video-1"),
+    )
+    assert response.status_code == 202, response.text
+    job = response.json()
+    job_id = job["id"]
+    assert job_id.startswith("cvid_")
+    assert job["status"] == "submitted"
+    assert job["comfy_prompt_id"] == "vpid-1"
+    assert job["seed"] == 424242
+    assert job["width"] == 1920 and job["height"] == 1088
+    assert job["segments"] == 2 and job["duration_seconds"] == 16.5
+    assert job["model"] == DEFAULT_UNET
+    assert job["second_pass_high_steps"] == 2
+    assert job["workflow_node_count"] == 9
+    assert job["output"] is None
+    assert job["gpu_lease_id"].startswith("gl_")
+
+    # reference image uploaded into TimelineDirector input subfolder, prompt uses returned load_name
+    assert len(ctx.fake.uploads) == 1
+    posted = ctx.fake.prompts[0]["prompt"]
+    timeline = json.loads(posted["11"]["inputs"]["timeline_data"])
+    assert timeline["images"][0]["file"] == "minimax_h3_timeline_director/uploaded_1.png"
+    assert timeline["images"][0]["width"] == 640
+    assert timeline["images"][0]["height"] == 360
+    assert posted["30"]["inputs"]["seed"] == 424242
+    assert posted["29"]["inputs"]["filename_prefix"] == "video/SingularityV3"
+
+    leases = active_leases(ctx)
+    assert len(leases) == 1
+    token = leases[0]["lease_token"]
+    assert token and token != job["gpu_lease_id"]
+    assert token not in response.text
+
+    # poll before completion: /progress + /queue info drives progress payload
+    ctx.fake.progress_payload = {
+        "prompt_id": "vpid-1",
+        "value": 2,
+        "max": 8,
+        "node": "30",
+    }
+    poll = ctx.client.get(BASE + f"/comfyui-video/jobs/{job_id}", headers=auth(ctx, "reader"))
+    assert poll.status_code == 200, poll.text
+    running = poll.json()
+    assert running["status"] == "running"
+    assert running["progress"]["percent"] == 25.0
+    assert running["progress"]["value"] == 2 and running["progress"]["max"] == 8
+    assert running["progress"]["queue_state"] == "running"
+    assert running["progress"]["node"] == "30"
+    assert running["output"] is None
+
+    # /progress alias endpoint returns the same shape
+    alias = ctx.client.get(
+        BASE + f"/comfyui-video/jobs/{job_id}/progress", headers=auth(ctx, "reader")
+    )
+    assert alias.status_code == 200 and alias.json()["id"] == job_id
+
+    # complete in ComfyUI -> job downloads mp4, probes, stores video + thumbnail assets
+    ctx.fake.complete("vpid-1")
+    done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job_id}", headers=auth(ctx, "reader"))
+    assert done.status_code == 200, done.text
+    finished = done.json()
+    assert finished["status"] == "completed", finished
+    assert finished["duration_ms"] is not None and finished["duration_ms"] >= 0
+    output = finished["output"]
+    assert output["asset_id"].startswith("vid_")
+    assert output["content_type"] == "video/mp4"
+    assert output["path"] == output["mp4_path"]
+    assert output["path"].startswith("library/videos/comfyui_video/")
+    assert output["content_url"] == f"/api/v1/library/assets/{output['asset_id']}/content"
+    assert output["thumbnail_asset_id"].startswith("vthumb_")
+    assert output["thumbnail_url"].endswith("/content")
+    assert output["thumbnail_path"].startswith("library/images/comfyui_video/")
+    assert output["width"] == 1920 and output["height"] == 1088
+    assert output["fps"] == 24.0 and output["frame_count"] == 396
+    assert output["has_audio"] is True
+    assert output["comfy_filename"] == "SingularityV3_vpid-1_00001_.mp4"
+    assert finished["params"]["prompts"] == [submit_body(ctx, asset_id)["prompt"]] * 2
+    assert finished["params"]["segments"] == [
+        {"start_frame": 0, "end_frame": 192},
+        {"start_frame": 187, "end_frame": 396},
+    ]
+    assert token not in done.text
+    assert finished["gpu_lease_id"] == job["gpu_lease_id"]
+    assert len(ctx.media.probe_calls) == 1
+    assert len(ctx.media.thumbnail_calls) == 1
+
+    # lease released on completion
+    assert active_leases(ctx) == []
+
+    # video content + thumbnail content served through library endpoints
+    video_resp = ctx.client.get(output["content_url"], headers=auth(ctx, "reader"))
+    assert video_resp.status_code == 200
+    assert video_resp.headers["content-type"].startswith("video/mp4")
+    assert video_resp.content == b"fake-mp4-vpid-1"
+    thumb_resp = ctx.client.get(output["thumbnail_url"], headers=auth(ctx, "reader"))
+    assert thumb_resp.status_code == 200
+    assert thumb_resp.headers["content-type"].startswith("image/png")
+    assert thumb_resp.content.startswith(b"\x89PNG")
+
+    asset = ctx.client.get(
+        BASE + f"/library/assets/{output['asset_id']}", headers=auth(ctx, "reader")
+    )
+    assert asset.status_code == 200, asset.text
+    asset_data = asset.json()
+    assert asset_data["kind"] == "video"
+    assert asset_data["source"] == "comfyui_video"
+    assert asset_data["license_status"] == "unverified"
+    meta = asset_data["metadata"]
+    assert meta["job_id"] == job_id
+    assert meta["comfy_prompt_id"] == "vpid-1"
+    assert meta["seed"] == 424242
+    assert meta["unet_name"] == DEFAULT_UNET
+    assert meta["second_pass"] is True
+    assert meta["second_pass_high_steps"] == 2
+    assert meta["params"]["segment_count"] == 2
+    thumb_asset = ctx.client.get(
+        BASE + f"/library/assets/{output['thumbnail_asset_id']}", headers=auth(ctx, "reader")
+    )
+    assert thumb_asset.status_code == 200
+    assert thumb_asset.json()["kind"] == "image"
+    assert thumb_asset.json()["source"] == "comfyui_video_thumb"
+
+    # history: includes mp4 path, thumbnail URL and params; omits workflow graph
+    hist = ctx.client.get(BASE + "/comfyui-video/history", headers=auth(ctx, "reader"))
+    assert hist.status_code == 200, hist.text
+    history = hist.json()
+    assert history["count"] == 1
+    item = history["jobs"][0]
+    assert item["id"] == job_id and item["status"] == "completed"
+    assert item["output"]["mp4_path"] == output["path"]
+    assert item["output"]["thumbnail_url"] == output["thumbnail_url"]
+    assert item["params"]["seed"] == 424242
+    assert "workflow_api" not in item
+    assert "workflow_api" in done.json()
+    filtered = ctx.client.get(
+        BASE + "/comfyui-video/history",
+        params={"status": "failed"},
+        headers=auth(ctx, "reader"),
+    )
+    assert filtered.json()["count"] == 0
+    assert (
+        ctx.client.get(
+            BASE + "/comfyui-video/history",
+            params={"status": "bogus"},
+            headers=auth(ctx, "reader"),
+        ).status_code
+        == 422
+    )
+    assert ctx.client.get(BASE + "/comfyui-video/history").status_code == 401
+
+
+def test_progress_falls_back_to_queue_when_progress_endpoint_missing(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=7),
+        headers=auth(ctx, "producer"),
+    ).json()
+    assert ctx.fake.progress_payload is None
+    poll = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert poll.status_code == 200, poll.text
+    data = poll.json()
+    assert data["status"] == "running"
+    assert data["progress"]["queue_state"] == "running"
+    assert data["progress"]["percent"] is None
+
+    # pending prompt keeps submitted status but reports queue position
+    ctx.fake.queue_running.clear()
+    ctx.fake.queue_pending[:] = ["vpid-1"]
+    poll2 = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    # already running -> stays running, progress still reports pending queue state
+    assert poll2.status_code == 200
+    assert poll2.json()["progress"]["queue_state"] == "pending"
+    assert poll2.json()["progress"]["position"] == 0
+    ctx.client.post(BASE + f"/comfyui-video/jobs/{job['id']}/cancel", headers=auth(ctx, "producer"))
+
+
+def test_cancel_running_interrupts_and_pending_deletes_queue(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=11),
+        headers=auth(ctx, "producer"),
+    ).json()
+    cancelled = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    body = cancelled.json()
+    assert body["status"] == "cancelled"
+    assert body["error"]["code"] == "cancelled"
+    assert body["error"]["details"]["method"] == "interrupt"
+    assert body["error"]["details"]["prompt_id"] == "vpid-1"
+    assert body["error"]["details"]["cancelled_by"] == "producer"
+    assert ctx.fake.interrupts == 1
+    assert active_leases(ctx) == []
+
+    # repeated cancel is idempotent
+    again = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert again.status_code == 200 and again.json()["status"] == "cancelled"
+
+    # pending prompt is deleted from queue, not interrupted
+    ctx.fake.auto_queue_state = "pending"
+    pending_job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=12),
+        headers=auth(ctx, "producer"),
+    ).json()
+    pending_cancel = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{pending_job['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert pending_cancel.status_code == 200
+    details = pending_cancel.json()["error"]["details"]
+    assert details["method"] == "queue_delete"
+    assert details["prompt_id"] == "vpid-2"
+    assert "vpid-2" in ctx.fake.deleted
+    assert ctx.fake.interrupts == 1
+    assert active_leases(ctx) == []
+
+    # completed job cannot be cancelled
+    ctx.fake.auto_queue_state = "running"
+    complete_job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=13),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.fake.complete(complete_job["comfy_prompt_id"])
+    ctx.client.get(BASE + f"/comfyui-video/jobs/{complete_job['id']}", headers=auth(ctx, "reader"))
+    blocked = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{complete_job['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert blocked.status_code == 409 and blocked.json()["code"] == "job_not_cancellable"
+
+
+def test_auth_idempotency_validation_and_gpu_lease_gate(ctx):
+    asset_id = upload_image(ctx)
+    body = submit_body(ctx, asset_id)
+    assert ctx.client.post(BASE + "/comfyui-video/jobs", json=body).status_code == 401
+    assert (
+        ctx.client.post(
+            BASE + "/comfyui-video/jobs", json=body, headers=auth(ctx, "reader")
+        ).status_code
+        == 403
+    )
+    first = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=body,
+        headers=headers(ctx, "producer", "same-video-key"),
+    )
+    assert first.status_code == 202, first.text
+    replay = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=body,
+        headers=headers(ctx, "producer", "same-video-key"),
+    )
+    assert replay.status_code == 202 and replay.json()["id"] == first.json()["id"]
+    assert len(ctx.fake.prompts) == 1
+    conflict = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json={**body, "seed": 99},
+        headers=headers(ctx, "producer", "same-video-key"),
+    )
+    assert conflict.status_code == 409 and conflict.json()["code"] == "idempotency_conflict"
+
+    # active video job holds the ~66 GB lease -> a second job is gpu_busy (409)
+    second = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=2),
+        headers=headers(ctx, "producer", "second-job"),
+    )
+    assert second.status_code == 409, second.text
+    assert second.json()["code"] == "gpu_busy"
+    assert len(ctx.fake.prompts) == 1
+    assert len(active_leases(ctx)) == 1
+
+    # release the active job lease and verify a Tela render lease blocks submission
+    ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{first.json()['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert active_leases(ctx) == []
+    render_lease = ctx.client.post(
+        BASE + "/gpu/leases",
+        json={
+            "job_type": "render",
+            "target": "EP01",
+            "vram_mb": 14336,
+            "mode": "shared",
+            "preemptible": True,
+            "ttl_sec": 120,
+        },
+        headers=auth(ctx, "producer"),
+    )
+    assert render_lease.status_code == 201, render_lease.text
+    blocked = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=3),
+        headers=auth(ctx, "producer"),
+    )
+    assert blocked.status_code == 409 and blocked.json()["code"] == "gpu_busy"
+    ctx.client.delete(
+        BASE + f"/gpu/leases/{render_lease.json()['id']}", headers=auth(ctx, "producer")
+    )
+
+    # free-VRAM guard rejects when another process (e.g. daily routine) uses the GPU
+    ctx.fake.system_stats["devices"][0]["vram_free"] = 12000
+    low_vram = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=4),
+        headers=auth(ctx, "producer"),
+    )
+    assert low_vram.status_code == 409
+    assert low_vram.json()["details"]["reason"] == "insufficient_free_vram"
+    assert len(ctx.fake.prompts) == 1
+    assert active_leases(ctx) == []
+    ctx.fake.system_stats["devices"][0]["vram_free"] = 85000
+
+    # ComfyUI queue not empty -> comfyui_busy without submitting
+    ctx.fake.queue_pending[:] = ["someone-else"]
+    busy = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=5),
+        headers=auth(ctx, "producer"),
+    )
+    assert busy.status_code == 409 and busy.json()["code"] == "comfyui_busy"
+    ctx.fake.queue_pending.clear()
+
+    # validation errors
+    missing_prompt = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json={"input_image": asset_id},
+        headers=auth(ctx, "producer"),
+    )
+    assert missing_prompt.status_code == 422
+    mismatch = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(
+            ctx, asset_id, segment_prompts=["one", "two", "three"], segment_count=2
+        ),
+        headers=auth(ctx, "producer"),
+    )
+    assert mismatch.status_code == 422
+    assert mismatch.json()["details"]["reason"] == "segment_prompt_count_mismatch"
+    no_image = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json={"prompt": "no input image"},
+        headers=auth(ctx, "producer"),
+    )
+    assert no_image.status_code == 422
+    bad_prefix = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, filename_prefix="../escape"),
+        headers=auth(ctx, "producer"),
+    )
+    assert bad_prefix.status_code == 422
+    missing_asset = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, "asset_missing"),
+        headers=auth(ctx, "producer"),
+    )
+    assert missing_asset.status_code == 404
+    extra_field = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json={**submit_body(ctx, asset_id), "unknown": True},
+        headers=auth(ctx, "producer"),
+    )
+    assert extra_field.status_code == 422
+    unknown_template = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, template="nope"),
+        headers=auth(ctx, "producer"),
+    )
+    assert unknown_template.status_code == 404
+
+
+def test_submit_failure_and_workflow_failure_release_lease(ctx):
+    asset_id = upload_image(ctx)
+    ctx.fake.submit_error = {
+        "status": 400,
+        "body": {
+            "error": {"message": "Prompt outputs failed validation"},
+            "node_errors": {"30": {"errors": ["bad seed"]}},
+        },
+    }
+    failed = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id),
+        headers=headers(ctx, "producer", "retry-key"),
+    )
+    assert failed.status_code == 502, failed.text
+    payload = failed.json()
+    assert payload["code"] == "comfyui_workflow_error"
+    assert payload["details"]["job_id"].startswith("cvid_")
+    assert active_leases(ctx) == []
+    # submit failure is not cached by idempotency: same key can retry
+    ctx.fake.submit_error = None
+    retry = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id),
+        headers=headers(ctx, "producer", "retry-key"),
+    )
+    assert retry.status_code == 202, retry.text
+    job_id = retry.json()["id"]
+    assert len(active_leases(ctx)) == 1
+
+    # ComfyUI execution OOM -> job failed with a dedicated code + lease released
+    ctx.fake.fail_history("vpid-1", "CUDA out of memory. Tried to allocate 4.00 GiB")
+    poll = ctx.client.get(BASE + f"/comfyui-video/jobs/{job_id}", headers=auth(ctx, "reader"))
+    assert poll.status_code == 200, poll.text
+    failed_job = poll.json()
+    assert failed_job["status"] == "failed"
+    assert failed_job["error"]["code"] == "comfyui_out_of_memory"
+    assert failed_job["error"]["details"]["prompt_id"] == "vpid-1"
+    assert active_leases(ctx) == []
+
+
+def test_timeout_marks_failed_cancels_prompt_and_releases_lease(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=21),
+        headers=auth(ctx, "producer"),
+    ).json()
+    assert len(active_leases(ctx)) == 1
+    ctx.app.state.comfyui_video_poll_timeout = 0.05
+    time.sleep(0.08)
+    poll = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert poll.status_code == 200, poll.text
+    body = poll.json()
+    assert body["status"] == "failed"
+    assert body["error"]["code"] == "comfyui_timeout"
+    assert ctx.fake.interrupts == 1
+    assert active_leases(ctx) == []
+
+
+def test_recover_interrupted_jobs_marks_failed_and_releases_lease(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=31),
+        headers=auth(ctx, "producer"),
+    ).json()
+    assert len(active_leases(ctx)) == 1
+    # simulate a crashed process: job still running + lease row still active
+    with ctx.app.state.db.write() as db:
+        db.execute(
+            "UPDATE comfyui_video_job SET status='running', finished_at=NULL WHERE id=?",
+            (job["id"],),
+        )
+        recovered = recover_interrupted_jobs(db)
+    assert recovered == 1
+    with ctx.app.state.db.connect() as db:
+        row = db.execute(
+            "SELECT status,error_json FROM comfyui_video_job WHERE id=?", (job["id"],)
+        ).fetchone()
+        lease = db.execute(
+            "SELECT state,lease_token FROM gpu_lease WHERE id=?", (job["gpu_lease_id"],)
+        ).fetchone()
+    assert row["status"] == "failed"
+    assert json.loads(row["error_json"])["code"] == "interrupted_by_restart"
+    assert lease["state"] == "released"
+
+
+def test_template_file_has_no_internal_paths():
+    path = Path(__file__).resolve().parents[2] / "config" / "video-workflows" / "singularityv3.json"
+    text = path.read_text(encoding="utf-8")
+    assert re.search(r"[A-Za-z]:[\\/]", text) is None
+    assert "/Users/" not in text
+    assert "\\\\Users\\\\" not in text

@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .admin_api import cors_origins, include_admin_router
 from .api.routes import router
 from .audio_api import include_audio_router
+from .comfyui_video import include_comfyui_video_router
 from .core import events as core_events
 from .core.config import Settings, load_settings
 from .core.db import Database
@@ -171,6 +172,20 @@ def create_app(settings: Settings | None = None):
         except Exception:
             logger.exception("face swap orphan recovery failed")
         try:
+            from .comfyui_video.service import (
+                recover_interrupted_jobs as recover_comfyui_video_jobs,
+            )
+
+            with app.state.db.write() as db:
+                recovered_video = recover_comfyui_video_jobs(db, data_root=settings.data_root)
+            if recovered_video:
+                logger.info(
+                    "marked %s interrupted ComfyUI video job(s) from a previous process",
+                    recovered_video,
+                )
+        except Exception:
+            logger.exception("ComfyUI video orphan recovery failed")
+        try:
             recovered = library_ops.recover_interrupted_runs(settings.data_root)
             if recovered:
                 logger.info(
@@ -287,6 +302,7 @@ def create_app(settings: Settings | None = None):
     include_audio_router(app)
     include_image_router(app)
     include_face_router(app)
+    include_comfyui_video_router(app)
     include_training_router(app)
     include_library_router(app)
     include_admin_router(app)

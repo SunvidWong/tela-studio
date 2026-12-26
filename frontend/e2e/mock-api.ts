@@ -960,6 +960,238 @@ function faceSwapStatusFixture(): Json {
   };
 }
 
+const COMFY_VIDEO_UNET =
+  'Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors';
+const COMFY_VIDEO_CLIP = 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors';
+const COMFY_VIDEO_VEV = 'minimax_h3_video_vae_fp16.safetensors';
+const COMFY_VIDEO_AVAE = 'minimax_h3_audio_vae_fp32.safetensors';
+const COMFY_VIDEO_UPSCALER = 'minimax_h3_latent_upscaler_3d_bf16.safetensors';
+
+function comfyVideoStatusFixture(): Json {
+  return {
+    available: true,
+    ok: true,
+    base_url: 'http://127.0.0.1:8188',
+    checked_at: T,
+    latency_ms: 14.2,
+    server: { comfyui_version: '0.48.0', python_version: '3.13.12', device_count: 1 },
+    system: { os: 'nt', comfyui_version: '0.48.0', python_version: '3.13.12', ram_free: 64 * 1024 ** 3 },
+    gpu: {
+      devices: [{ name: 'RTX 6000D', type: 'cuda', index: 0, vram_total_mb: 85651, vram_free_mb: 85000 }],
+      device_count: 1,
+      name: 'RTX 6000D',
+      total_vram_mb: 85651,
+      free_vram_mb: 85000,
+    },
+    resources: {
+      nodes: {
+        unet_loader: true,
+        clip_loader: true,
+        vae_loader: true,
+        basic_scheduler: true,
+        timeline_planner: true,
+        sampler_select: true,
+        finite_segment_sampler: true,
+        save_video: true,
+      },
+      node_count: 9,
+      models: {
+        unets: [
+          COMFY_VIDEO_UNET,
+          'Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors',
+          'Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_TurboFusion8s_pruned_int8_convrot.safetensors',
+        ],
+        clips: [COMFY_VIDEO_CLIP],
+        vaes: [COMFY_VIDEO_VEV, COMFY_VIDEO_AVAE],
+        upscalers: [COMFY_VIDEO_UPSCALER],
+        defaults: {
+          unet: { name: COMFY_VIDEO_UNET, available: true },
+          clip: { name: COMFY_VIDEO_CLIP, available: true },
+          video_vae: { name: COMFY_VIDEO_VEV, available: true },
+          audio_vae: { name: COMFY_VIDEO_AVAE, available: true },
+          second_pass_model: { name: COMFY_VIDEO_UPSCALER, available: true },
+        },
+        missing_defaults: [],
+      },
+      missing_nodes: [],
+    },
+    template: 'singularityv3',
+    defaults: {
+      unet_name: COMFY_VIDEO_UNET,
+      clip_name: COMFY_VIDEO_CLIP,
+      video_vae: COMFY_VIDEO_VEV,
+      audio_vae: COMFY_VIDEO_AVAE,
+      second_pass_model: COMFY_VIDEO_UPSCALER,
+      steps: 8,
+      denoise: 1.0,
+      scheduler: 'simple',
+      sampler: 'euler',
+      fps: 24,
+      width: 1920,
+      height: 1088,
+      segment_count: 2,
+      segments: [
+        { start_frame: 0, end_frame: 192 },
+        { start_frame: 187, end_frame: 396 },
+      ],
+      overlap_frames: 5,
+      second_pass: true,
+      second_pass_high_steps: 2,
+      filename_prefix: 'video/SingularityV3',
+    },
+    resolutions: [
+      { id: 'landscape_16_9', label: '1920×1088 (16:9 横屏，示例)', width: 1920, height: 1088 },
+      { id: 'portrait_9_16', label: '1088×1920 (9:16 竖屏)', width: 1088, height: 1920 },
+      { id: 'square_1_1', label: '1088×1088 (1:1 方形)', width: 1088, height: 1088 },
+      { id: 'landscape_16_9_720', label: '1280×720 (16:9 720p)', width: 1280, height: 720 },
+    ],
+    models: [],
+    lease_policy: {
+      strategy: 'submit_only',
+      auto_start_comfyui: false,
+      auto_stop_comfyui: false,
+      job_type: 'comfyui_video',
+      vram_mb: 66092,
+      lease_ttl_sec: 3600,
+      min_free_vram_mb: 66092,
+    },
+    prerequisites: {
+      ffmpeg: { available: true, path: 'ffmpeg' },
+      ffprobe: { available: true, path: 'ffprobe' },
+    },
+    templates: [{ id: 'singularityv3', name: 'SingularityV3 (MiniMax H3 TimelineDirector)' }],
+    warnings: [],
+    error: null,
+  };
+}
+
+function comfyVideoTemplatesFixture(): Json {
+  const status = comfyVideoStatusFixture();
+  return {
+    count: 1,
+    templates: [
+      {
+        id: 'singularityv3',
+        name: 'SingularityV3 (MiniMax H3 TimelineDirector)',
+        description:
+          'SingularityV3 9 节点头像/参考图视频工作流：MiniMaxH3TimelinePlanner 2 段（[0-192]/[187-396] 重叠 5 帧）+ SelfLift 2 步。',
+        defaults: status.defaults,
+        resolutions: status.resolutions,
+        models: [],
+        nodes: {
+          '1': { class_type: 'UNETLoader', role: 'diffusion model' },
+          '2': { class_type: 'CLIPLoader', role: 'Qwen3-VL encoder' },
+          '3': { class_type: 'VAELoader', role: 'video VAE' },
+          '8': { class_type: 'VAELoader', role: 'audio VAE' },
+          '9': { class_type: 'BasicScheduler', role: 'scheduler' },
+          '11': { class_type: 'MiniMaxH3TimelinePlanner', role: 'timeline planner' },
+          '13': { class_type: 'KSamplerSelect', role: 'sampler' },
+          '29': { class_type: 'SaveVideo', role: 'mp4 output' },
+          '30': { class_type: 'MiniMaxH3FiniteSegmentVideoSampler', role: 'segment sampler' },
+        },
+        node_count: 9,
+        nodes_present: ['1', '2', '3', '8', '9', '11', '13', '29', '30'],
+        notes: [
+          '工作流为 ComfyUI API 格式（POST /prompt 的 prompt 字段），9 个节点。',
+          'MiniMaxH3TimelinePlanner 默认 2 段 [0-192]/[187-396]（重叠 5 帧）；SelfLift secondPassHighSteps=2。',
+        ],
+      },
+    ],
+  };
+}
+
+function completeComfyVideoJobFixture(job: Json, libraryAssets: Json[]): void {
+  const videoId = `vid_e2e_${job.id}`;
+  const thumbId = `vthumb_e2e_${job.id}`;
+  const filename = `SingularityV3_${job.id}_00001_.mp4`;
+  const mp4Path = `library/videos/comfyui_video/${videoId}.mp4`;
+  const thumbPath = `library/images/comfyui_video/${thumbId}.png`;
+  if (!libraryAssets.some((item) => item.id === videoId)) {
+    libraryAssets.unshift(
+      libraryAsset(videoId, {
+        kind: 'video',
+        filename,
+        content_type: 'video/mp4',
+        size_bytes: 25339625,
+        sha256: 'f'.repeat(64),
+        path: mp4Path,
+        source: 'comfyui_video',
+        episode_id: null,
+        series_id: null,
+        tags: ['comfyui_video', 'singularityv3'],
+        metadata: {
+          job_id: job.id,
+          comfy_prompt_id: job.comfy_prompt_id,
+          seed: job.seed,
+          model: job.model,
+          params: job.params,
+        },
+        created_at: T,
+        updated_at: T,
+      }),
+    );
+  }
+  if (!libraryAssets.some((item) => item.id === thumbId)) {
+    libraryAssets.unshift(
+      libraryAsset(thumbId, {
+        kind: 'image',
+        filename: `${videoId}_thumb.png`,
+        content_type: 'image/png',
+        size_bytes: 20480,
+        sha256: '9'.repeat(64),
+        path: thumbPath,
+        source: 'comfyui_video_thumb',
+        episode_id: null,
+        series_id: null,
+        tags: ['comfyui_video', 'thumbnail'],
+        metadata: { job_id: job.id, video_asset_id: videoId, role: 'thumbnail' },
+        created_at: T,
+        updated_at: T,
+      }),
+    );
+  }
+  job.status = 'completed';
+  job.duration_ms = 1190000;
+  job.finished_at = T;
+  job.updated_at = T;
+  job.progress = { stage: 'completed', percent: 100, message: '完成', updated_at: T };
+  job.output = {
+    asset_id: videoId,
+    artifact_id: videoId,
+    filename,
+    content_url: `/api/v1/library/assets/${videoId}/content`,
+    thumb_url: `/api/v1/library/assets/${videoId}/thumb`,
+    content_type: 'video/mp4',
+    size_bytes: 25339625,
+    sha256: 'f'.repeat(64),
+    path: mp4Path,
+    mp4_path: mp4Path,
+    video_url: `/api/v1/library/assets/${videoId}/content`,
+    thumbnail_asset_id: thumbId,
+    thumbnail_url: `/api/v1/library/assets/${thumbId}/content`,
+    thumbnail_path: thumbPath,
+    width: job.width,
+    height: job.height,
+    fps: job.fps,
+    frame_count: 396,
+    duration_ms: 16500,
+    has_audio: true,
+    video_codec: 'h264',
+    audio_codec: 'aac',
+    comfy_filename: filename,
+    subfolder: 'video',
+    type: 'output',
+    node_id: '29',
+  };
+  job.result = {
+    params: job.params,
+    outputs: [{ filename, subfolder: 'video', type: 'output', node_id: '29' }],
+    video_count: 1,
+    duration_ms: 1190000,
+    warnings: [],
+  };
+}
+
 function faceSwapBounds(job: Json): number[] {
   const cuts = Array.isArray(job.cuts) ? (job.cuts as number[]).filter((n) => n > 0).sort((a, b) => a - b) : [];
   if (cuts.length > 0) return [0, ...cuts, 105];
@@ -2245,6 +2477,9 @@ export class MockTelaApi {
   faceSwapJobs: Json[] = [];
   holdFaceSwapJobs = false;
   private faceSwapJobCounter = 0;
+  comfyVideoJobs: Json[] = [];
+  holdComfyVideoJobs = false;
+  private comfyVideoJobCounter = 0;
 
   opsRuns: Json[] = [];
   private opsRunCounter = 0;
@@ -3489,6 +3724,183 @@ export class MockTelaApi {
               return json(job);
             }
             completeFaceSwapJobFixture(job, this.libraryAssets);
+          }
+          return json(job);
+        }
+        return null;
+      }
+      case 'comfyui-video': {
+        if (seg[1] === 'status' && method === 'GET') {
+          return json(comfyVideoStatusFixture());
+        }
+        if (seg[1] === 'templates' && method === 'GET') {
+          return json(comfyVideoTemplatesFixture());
+        }
+        if (seg[1] === 'history' && method === 'GET') {
+          let rows = [...this.comfyVideoJobs];
+          if (query.status) rows = rows.filter((item) => item.status === query.status);
+          const limit = Math.max(1, Math.min(100, Number(query.limit ?? 20) || 20));
+          rows = rows.slice(0, limit);
+          return json({ count: rows.length, jobs: rows });
+        }
+        if (seg[1] === 'jobs' && seg.length === 2 && method === 'POST') {
+          const prompt = String(body?.prompt ?? '').trim();
+          const segmentPrompts = Array.isArray(body?.segment_prompts)
+            ? (body.segment_prompts as unknown[]).map((item) => String(item ?? '').trim())
+            : null;
+          if (!prompt && !(segmentPrompts && segmentPrompts.length > 0)) {
+            return apiError(422, 'invalid_input', 'prompt 或 segment_prompts 必填', {
+              fields: [['body', 'prompt']],
+            });
+          }
+          if (!body?.input_image && !body?.input_image_name) {
+            return apiError(422, 'invalid_input', 'input_image 必填', {
+              fields: [['body', 'input_image']],
+              reason: 'input_image_required',
+            });
+          }
+          const status = comfyVideoStatusFixture();
+          const defaults = status.defaults as Json;
+          const segmentCount = Number(body?.segment_count ?? defaults.segment_count ?? 2);
+          const resolutionId =
+            body?.width && body?.height ? 'custom' : String(body?.resolution ?? defaults.resolution ?? 'landscape_16_9');
+          const resolution = (status.resolutions as Json[]).find((item) => item.id === resolutionId);
+          const width = Number(body?.width ?? resolution?.width ?? defaults.width ?? 1920);
+          const height = Number(body?.height ?? resolution?.height ?? defaults.height ?? 1088);
+          const prompts = segmentPrompts
+            ? segmentPrompts
+            : Array.from({ length: segmentCount }, () => prompt);
+          const ranges =
+            segmentCount === 2
+              ? [
+                  { start_frame: 0, end_frame: 192 },
+                  { start_frame: 187, end_frame: 396 },
+                ]
+              : [{ start_frame: 0, end_frame: 396 }];
+          this.comfyVideoJobCounter += 1;
+          const id = `cvid_e2e_${this.comfyVideoJobCounter}`;
+          const params: Json = {
+            template: body?.template ?? 'singularityv3',
+            unet_name: body?.unet_name ?? defaults.unet_name,
+            clip_name: body?.clip_name ?? defaults.clip_name,
+            video_vae: body?.video_vae ?? defaults.video_vae,
+            audio_vae: body?.audio_vae ?? defaults.audio_vae,
+            steps: Number(body?.steps ?? defaults.steps ?? 8),
+            denoise: Number(body?.denoise ?? defaults.denoise ?? 1),
+            scheduler: body?.scheduler ?? defaults.scheduler ?? 'simple',
+            sampler: body?.sampler ?? defaults.sampler ?? 'euler',
+            seed: body?.seed == null ? 424242 : Number(body.seed),
+            fps: Number(body?.fps ?? defaults.fps ?? 24),
+            width,
+            height,
+            resolution: resolutionId,
+            segment_count: segmentCount,
+            segments: ranges,
+            prompts,
+            second_pass: body?.second_pass ?? defaults.second_pass ?? true,
+            second_pass_model: body?.second_pass_model ?? defaults.second_pass_model,
+            second_pass_high_steps: Number(body?.second_pass_high_steps ?? defaults.second_pass_high_steps ?? 2),
+            filename_prefix: body?.filename_prefix ?? defaults.filename_prefix,
+          };
+          const job: Json = {
+            id,
+            kind: 'comfyui_video',
+            status: 'submitted',
+            template: params.template,
+            comfy_prompt_id: `e2e-cvpid-${this.comfyVideoJobCounter}`,
+            model: params.unet_name,
+            unet_name: params.unet_name,
+            seed: params.seed,
+            width,
+            height,
+            segments: segmentCount,
+            fps: params.fps,
+            duration_seconds: 16.5,
+            prompt: prompt || (prompts[0] ?? ''),
+            prompts,
+            global_prompt: '',
+            segment_ranges: ranges,
+            steps: params.steps,
+            denoise: params.denoise,
+            scheduler: params.scheduler,
+            sampler: params.sampler,
+            second_pass: params.second_pass,
+            second_pass_model: params.second_pass_model,
+            second_pass_high_steps: params.second_pass_high_steps,
+            input_image_asset_id: body?.input_image ?? null,
+            input_image_name: body?.input_image_name ?? null,
+            params,
+            request: body ?? {},
+            progress: { stage: 'submitted', percent: 0, message: '已提交 ComfyUI，等待执行', updated_at: T },
+            output: null,
+            workflow_api: { '1': { class_type: 'UNETLoader' } },
+            workflow_node_count: 9,
+            duration_ms: null,
+            submit_ms: 12,
+            gpu_lease_id: `gl_e2e_${this.comfyVideoJobCounter}`,
+            cancel_requested: false,
+            created_by: 'e2e',
+            created_at: T,
+            updated_at: T,
+            submitted_at: T,
+            finished_at: null,
+            error: null,
+            result: {},
+          };
+          this.comfyVideoJobs.unshift(job);
+          return json(job, 202);
+        }
+        if (seg[1] === 'jobs' && seg[2] && seg[3] === 'cancel' && method === 'POST') {
+          const job = this.comfyVideoJobs.find((item) => item.id === seg[2]);
+          if (!job) return apiError(404, 'not_found', `找不到 ComfyUI 視頻任務 ${seg[2]}`);
+          if (job.status === 'cancelled') return json(job);
+          if (job.status === 'completed' || job.status === 'failed') {
+            return apiError(409, 'job_not_cancellable', `視頻任務已結束（${job.status}）`, {
+              job_id: job.id,
+              job_status: job.status,
+            });
+          }
+          job.status = 'cancelled';
+          job.cancel_requested = true;
+          job.error = {
+            code: 'cancelled',
+            message: 'Cancelled by user',
+            details: { method: 'interrupt', prompt_id: job.comfy_prompt_id, cancelled_by: 'e2e' },
+          };
+          job.progress = { ...(job.progress ?? {}), stage: 'cancelled', message: '已取消', updated_at: T };
+          job.finished_at = T;
+          job.updated_at = T;
+          job.duration_ms = 100;
+          return json(job);
+        }
+        if (
+          seg[1] === 'jobs' &&
+          seg[2] &&
+          (seg[3] === 'progress' || seg.length === 3) &&
+          method === 'GET'
+        ) {
+          const job = this.comfyVideoJobs.find((item) => item.id === seg[2]);
+          if (!job) return apiError(404, 'not_found', `找不到 ComfyUI 視頻任務 ${seg[2]}`);
+          if (job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled') {
+            if (this.holdComfyVideoJobs) {
+              job.status = 'running';
+              job.updated_at = T;
+              job.progress = {
+                stage: 'running',
+                percent: 25,
+                value: 2,
+                max: 8,
+                node: '30',
+                queue_state: 'running',
+                position: 0,
+                queue_length: 1,
+                message: 'ComfyUI 运行中',
+                elapsed_ms: 1234,
+                updated_at: T,
+              };
+              return json(job);
+            }
+            completeComfyVideoJobFixture(job, this.libraryAssets);
           }
           return json(job);
         }

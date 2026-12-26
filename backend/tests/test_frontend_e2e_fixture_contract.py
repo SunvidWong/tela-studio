@@ -75,6 +75,14 @@ def test_frontend_e2e_fixture_routes_exist_in_backend_openapi(tmp_path):
         ("GET", "/api/v1/face-swap/jobs/{job_id}"),
         ("POST", "/api/v1/face-swap/jobs/{job_id}/cancel"),
         ("GET", "/api/v1/face-swap/history"),
+        # ComfyUI 視頻生成（SingularityV3）
+        ("GET", "/api/v1/comfyui-video/status"),
+        ("GET", "/api/v1/comfyui-video/templates"),
+        ("POST", "/api/v1/comfyui-video/jobs"),
+        ("GET", "/api/v1/comfyui-video/jobs/{job_id}"),
+        ("GET", "/api/v1/comfyui-video/jobs/{job_id}/progress"),
+        ("POST", "/api/v1/comfyui-video/jobs/{job_id}/cancel"),
+        ("GET", "/api/v1/comfyui-video/history"),
         # Webhook 訂閱管理
         ("GET", "/api/v1/webhooks"),
         ("POST", "/api/v1/webhooks"),

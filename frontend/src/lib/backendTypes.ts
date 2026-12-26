@@ -3833,6 +3833,222 @@ export interface FaceSwapStatusOut {
   error: FaceSwapErrorOut | null;
 }
 
+/* ---------- ComfyUI 視頻生成（SingularityV3） ---------- */
+
+export interface ComfyVideoErrorOut {
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+export interface ComfyVideoProgressOut {
+  stage: string;
+  percent?: number | null;
+  value?: number | null;
+  max?: number | null;
+  node?: string | null;
+  queue_state?: string | null;
+  position?: number | null;
+  queue_length?: number | null;
+  message?: string | null;
+  elapsed_ms?: number | null;
+  updated_at?: string | null;
+}
+
+export interface ComfyVideoOutputOut {
+  asset_id: string;
+  artifact_id?: string;
+  filename: string;
+  content_type: string;
+  content_url: string;
+  thumb_url?: string | null;
+  size_bytes: number;
+  sha256: string;
+  path: string;
+  mp4_path?: string;
+  video_url?: string;
+  thumbnail_asset_id?: string | null;
+  thumbnail_url?: string | null;
+  thumbnail_path?: string | null;
+  width?: number;
+  height?: number;
+  fps?: number | null;
+  frame_count?: number | null;
+  duration_ms?: number | null;
+  has_audio?: boolean | null;
+  video_codec?: string | null;
+  audio_codec?: string | null;
+  comfy_filename?: string | null;
+  subfolder?: string | null;
+  type?: string | null;
+  node_id?: string | null;
+}
+
+export interface ComfyVideoSegmentOut {
+  start_frame: number;
+  end_frame: number;
+}
+
+export interface ComfyVideoJobOut {
+  id: string;
+  kind?: string;
+  status: 'queued' | 'submitted' | 'running' | 'completed' | 'failed' | 'cancelled' | string;
+  template: string;
+  comfy_prompt_id: string | null;
+  model: string | null;
+  unet_name?: string | null;
+  seed: number | null;
+  width: number;
+  height: number;
+  segments: number;
+  fps: number;
+  duration_seconds: number | null;
+  prompt: string | null;
+  prompts: string[];
+  global_prompt?: string;
+  segment_ranges?: ComfyVideoSegmentOut[];
+  steps?: number | null;
+  denoise?: number | null;
+  scheduler?: string | null;
+  sampler?: string | null;
+  second_pass?: boolean | null;
+  second_pass_model?: string | null;
+  second_pass_high_steps?: number | null;
+  input_image_asset_id?: string | null;
+  input_image_name?: string | null;
+  params: Record<string, unknown>;
+  request?: Record<string, unknown>;
+  progress: ComfyVideoProgressOut;
+  output: ComfyVideoOutputOut | null;
+  workflow_api?: Record<string, unknown>;
+  workflow_node_count?: number;
+  duration_ms: number | null;
+  submit_ms?: number | null;
+  elapsed_ms?: number | null;
+  gpu_lease_id?: string | null;
+  cancel_requested?: boolean;
+  created_by?: string | null;
+  created_at: string | null;
+  updated_at?: string | null;
+  submitted_at?: string | null;
+  finished_at?: string | null;
+  error: ComfyVideoErrorOut | null;
+  result?: Record<string, unknown>;
+}
+
+export interface ComfyVideoHistoryOut {
+  count: number;
+  jobs: ComfyVideoJobOut[];
+}
+
+export interface ComfyVideoJobBody {
+  template?: string;
+  prompt?: string | null;
+  segment_prompts?: string[] | null;
+  global_prompt?: string;
+  seed?: number | null;
+  input_image?: string | null;
+  input_image_name?: string | null;
+  input_image_width?: number | null;
+  input_image_height?: number | null;
+  resolution?: string | null;
+  width?: number | null;
+  height?: number | null;
+  segment_count?: number | null;
+  overlap_frames?: number | null;
+  fps?: number | null;
+  unet_name?: string | null;
+  clip_name?: string | null;
+  video_vae?: string | null;
+  audio_vae?: string | null;
+  steps?: number | null;
+  denoise?: number | null;
+  scheduler?: string | null;
+  sampler?: string | null;
+  second_pass?: boolean | null;
+  second_pass_model?: string | null;
+  second_pass_high_steps?: number | null;
+  video_audio_enabled?: boolean | null;
+  continue_audio_latent?: boolean | null;
+  ref_image_size?: string | null;
+  filename_prefix?: string | null;
+}
+
+export interface ComfyVideoModelCheckOut {
+  name: string | null;
+  available: boolean;
+}
+
+export interface ComfyVideoResolutionOut {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+}
+
+export interface ComfyVideoStatusOut {
+  available: boolean;
+  ok: boolean;
+  base_url: string;
+  checked_at?: string | null;
+  latency_ms?: number | null;
+  server?: { comfyui_version?: string | null; python_version?: string | null; device_count?: number } | null;
+  system?: Record<string, unknown> | null;
+  gpu?: {
+    devices: Array<{
+      name?: string | null;
+      type?: string | null;
+      index?: number | null;
+      vram_total_mb?: number | null;
+      vram_free_mb?: number | null;
+    }>;
+    device_count: number;
+    name?: string | null;
+    total_vram_mb?: number | null;
+    free_vram_mb?: number | null;
+  };
+  resources: {
+    nodes: Record<string, boolean>;
+    node_count: number;
+    models: {
+      unets: string[];
+      clips: string[];
+      vaes: string[];
+      upscalers: string[];
+      defaults: Record<string, ComfyVideoModelCheckOut>;
+      missing_defaults: Array<{ key: string; name: string | null }>;
+    };
+    missing_nodes: string[];
+  };
+  template?: string;
+  defaults: Record<string, unknown>;
+  resolutions?: ComfyVideoResolutionOut[];
+  models?: Array<Record<string, unknown>>;
+  lease_policy?: Record<string, unknown>;
+  prerequisites?: Record<string, Record<string, unknown>>;
+  templates?: Array<{ id: string; name?: string | null }>;
+  warnings: Array<{ code: string; message: string }>;
+  error: ComfyVideoErrorOut | null;
+}
+
+export interface ComfyVideoTemplateOut {
+  id: string;
+  name?: string | null;
+  description?: string | null;
+  defaults: Record<string, unknown>;
+  resolutions: ComfyVideoResolutionOut[];
+  models: Array<Record<string, unknown>>;
+  nodes: Record<string, { class_type?: string; role?: string }>;
+  node_count: number;
+  nodes_present: string[];
+  notes: string[];
+}
+
+export interface ComfyVideoTemplatesOut {
+  count: number;
+  templates: ComfyVideoTemplateOut[];
+}
+
 /* ---------- 專案體檢（GET /health/project） ---------- */
 
 export interface ProjectHealthItemOut {
