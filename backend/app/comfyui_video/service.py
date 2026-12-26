@@ -71,6 +71,7 @@ TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 JOB_STATUSES = ("queued", "submitted", "running", "completed", "failed", "cancelled")
 DEFAULT_KEEPER_INTERVAL_SEC = 30.0
 _LEASE_LOCK = threading.RLock()
+_ADVANCE_LOCK = threading.RLock()
 
 
 def now_iso() -> str:
@@ -873,6 +874,10 @@ def _reacquire_lease(
             current = _fetch_job(db, job_id)
         if current is None or current["status"] in TERMINAL_STATUSES:
             return False
+        if current.get("cancel_requested"):
+            return False
+        if _elapsed_ms(current) / 1000.0 > _poll_timeout(state, video_config):
+            return False
         manager = getattr(getattr(state, "generation", None), "gpu_manager", None)
         token = current.get("gpu_lease_token")
         if manager is not None and token:
@@ -1010,6 +1015,33 @@ def _unreachable_grace(state: Any) -> float:
     )
 
 
+def _free_on_release_enabled(state: Any) -> bool:
+    raw = getattr(state, "comfyui_video_free_on_release", None)
+    if raw is None:
+        raw = os.getenv("TELA_COMFYUI_VIDEO_FREE_ON_RELEASE", "1")
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in ("0", "false", "no", "off", "disabled")
+
+
+def _free_upstream_memory(state: Any, client: Any, *, reason: str = "") -> bool:
+    """Best-effort ``POST /free`` so ComfyUI releases resident VRAM."""
+
+    if client is None or not _free_on_release_enabled(state):
+        return False
+    method = getattr(client, "free_memory", None)
+    if not callable(method):
+        return False
+    try:
+        ok = bool(method(unload_models=True, free_memory=True))
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("ComfyUI /free failed (%s): %s", reason, exc)
+        return False
+    if not ok:
+        logger.warning("ComfyUI /free returned a non-success response (%s)", reason)
+    return ok
+
+
 def _safe_cancel_prompt(client: Any, prompt_id: str) -> dict[str, Any]:
     try:
         return client.cancel_prompt(str(prompt_id))
@@ -1070,6 +1102,16 @@ def _cancel_confirmed(
         if state in ("running", "pending"):
             result["confirmation"] = "still_queued"
             return False, result
+        try:
+            history = client.history(str(prompt_id), timeout=5.0)
+        except ComfyUIError as exc:
+            result["confirmation"] = "history_probe_failed"
+            result["confirmation_error"] = exc.code
+            return False, result
+        if isinstance(history, Mapping) and history.get(str(prompt_id)):
+            result["finished"] = True
+            result["confirmation"] = "history_present"
+            return True, result
         # Not queued and not in history: the prompt was lost (ComfyUI restart /
         # crash / cleared history); it is no longer using the GPU.
         result["cancelled"] = True
@@ -1086,6 +1128,7 @@ def _mark_prompt_lost(
     row: Mapping[str, Any],
     *,
     queue_state: str,
+    client: Any = None,
 ) -> dict[str, Any]:
     job_id = str(row["id"])
     elapsed_ms = _elapsed_ms(row)
@@ -1106,6 +1149,7 @@ def _mark_prompt_lost(
                 "queue_state": queue_state,
                 "cancelled_by": row.get("created_by") or "system",
             },
+            client=client,
         )
     else:
         error = _error_dict(
@@ -1114,7 +1158,9 @@ def _mark_prompt_lost(
             "(ComfyUI may have restarted, crashed or cleared history)",
             details,
         )
-        updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        updated = _mark_failed(
+            state, job_id, error, elapsed_ms=elapsed_ms, client=client
+        )
     assert updated is not None
     return updated
 
@@ -1128,6 +1174,8 @@ def _mark_unreachable_timeout(
     timeout: float,
     grace: float,
     extra: Mapping[str, Any] | None = None,
+    client: Any = None,
+    error_code: str = "comfyui_unreachable",
 ) -> dict[str, Any]:
     job_id = str(row["id"])
     elapsed_ms = _elapsed_ms(row)
@@ -1155,14 +1203,17 @@ def _mark_unreachable_timeout(
                 "cancelled_by": row.get("created_by") or "system",
                 **({k: v for k, v in details.items() if k not in ("job_id", "comfy_prompt_id")}),
             },
+            client=client,
         )
     else:
         error = _error_dict(
-            "comfyui_timeout",
+            error_code,
             "ComfyUI video job exceeded poll timeout and upstream stayed unreachable",
             details,
         )
-        updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        updated = _mark_failed(
+            state, job_id, error, elapsed_ms=elapsed_ms, client=client
+        )
     assert updated is not None
     return updated
 
@@ -1360,7 +1411,21 @@ def create_job(
             _acquire_lease(state, job_id, user.agent, video_config)
 
             system = client.system_stats()
-            allowed, gpu = check_free_vram(system, video_config.min_free_vram_mb)
+            allowed, gpu = check_free_vram(
+                system,
+                video_config.min_free_vram_mb,
+                gpu_index=video_config.gpu_index,
+            )
+            if not allowed and _free_on_release_enabled(state):
+                # ComfyUI often keeps models resident after a previous job;
+                # unload/cache-free once and re-measure before rejecting.
+                if _free_upstream_memory(state, client, reason="pre_submit_low_vram"):
+                    system = client.system_stats()
+                    allowed, gpu = check_free_vram(
+                        system,
+                        video_config.min_free_vram_mb,
+                        gpu_index=video_config.gpu_index,
+                    )
             if not allowed:
                 raise Error(
                     "gpu_busy",
@@ -1426,6 +1491,7 @@ def create_job(
                     job_id,
                     post_submit_cancel,
                     cancelled_by=user.agent,
+                    client=client,
                 )
                 if updated is not None:
                     return serialize_job(updated), 202
@@ -1513,6 +1579,7 @@ def _mark_failed(
     *,
     elapsed_ms: float | None = None,
     release_lease: bool = True,
+    client: Any = None,
 ) -> dict[str, Any] | None:
     stamp = now_iso()
     with state.db.write() as db:
@@ -1540,6 +1607,8 @@ def _mark_failed(
         )
         updated = _fetch_job(db, job_id)
     if release_lease:
+        if client is not None:
+            _free_upstream_memory(state, client, reason=str(error.get("code") or "failed"))
         _release_lease_for_job(state, job_id)
     return updated
 
@@ -1550,6 +1619,7 @@ def _mark_cancelled(
     details: Mapping[str, Any],
     *,
     release_lease: bool = True,
+    client: Any = None,
 ) -> dict[str, Any] | None:
     stamp = now_iso()
     error = {
@@ -1583,6 +1653,8 @@ def _mark_cancelled(
         )
         updated = _fetch_job(db, job_id)
     if release_lease:
+        if client is not None:
+            _free_upstream_memory(state, client, reason="cancelled")
         _release_lease_for_job(state, job_id)
     return updated
 
@@ -1630,6 +1702,7 @@ def _apply_cancel_attempt(
     cancel_result: Mapping[str, Any],
     *,
     cancelled_by: str,
+    client: Any = None,
 ) -> dict[str, Any] | None:
     confirmed = bool(cancel_result.get("cancelled")) or bool(cancel_result.get("finished"))
     if confirmed:
@@ -1637,6 +1710,7 @@ def _apply_cancel_attempt(
             state,
             job_id,
             {**cancel_result, "cancelled_by": cancelled_by},
+            client=client,
         )
     return _record_cancel_pending(state, job_id, cancel_result)
 
@@ -1823,15 +1897,15 @@ def _fallback_probe(row: Mapping[str, Any], params: Mapping[str, Any], elapsed_m
 
 
 def _finalize_completed(
-    request: Request,
+    state: Any,
     row: Mapping[str, Any],
     *,
     downloaded: bytes,
     video_item: dict[str, Any],
     elapsed_ms: float,
     warn: list[str],
+    client: Any = None,
 ) -> dict[str, Any]:
-    state = request.app.state
     data_root = Path(state.settings.data_root).resolve()
     job_id = str(row["id"])
     params = loads(row.get("params_json"), {})
@@ -2049,6 +2123,8 @@ def _finalize_completed(
                 ),
             )
             updated = _fetch_job(db, job_id)
+        if client is not None:
+            _free_upstream_memory(state, client, reason="completed")
         _release_lease_for_job(state, job_id)
         assert updated is not None
         return serialize_job(updated)
@@ -2094,18 +2170,36 @@ def _hold_submit_unknown(
     *,
     message: str,
     video_config: VideoRuntimeConfig,
+    client: Any = None,
 ) -> dict[str, Any]:
     job_id = str(row["id"])
     elapsed_ms = _elapsed_ms(row)
     result_payload = loads(row.get("result_json"), {})
     client_id = str(result_payload.get("submit_client_id") or "") if isinstance(result_payload, dict) else ""
+    elapsed_sec = elapsed_ms / 1000.0
+    timeout = _poll_timeout(state, video_config)
+    unreachable_grace = _unreachable_grace(state)
+    if elapsed_sec > timeout + unreachable_grace:
+        updated = _mark_unreachable_timeout(
+            state,
+            row,
+            reason="submit_unknown_unreachable_past_grace",
+            upstream=None,
+            timeout=timeout,
+            grace=unreachable_grace,
+            extra={"client_id": client_id},
+            client=client,
+        )
+        return serialize_job(updated)
     if not _retain_lease(state, row, video_config):
         error = _error_dict(
             "gpu_lease_lost",
             "GPU lease expired while reconciling the submission outcome",
             {"job_id": job_id, "client_id": client_id},
         )
-        updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        updated = _mark_failed(
+            state, job_id, error, elapsed_ms=elapsed_ms, client=client
+        )
         assert updated is not None
         return serialize_job(updated)
     stamp = now_iso()
@@ -2158,7 +2252,9 @@ def _reconcile_submit_unknown(
             "ComfyUI POST /prompt outcome was unknown and no client id was recorded",
             {"job_id": job_id, "reconciled": "missing_client_id"},
         )
-        updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        updated = _mark_failed(
+            state, job_id, error, elapsed_ms=elapsed_ms, client=client
+        )
         assert updated is not None
         return serialize_job(updated)
 
@@ -2177,6 +2273,7 @@ def _reconcile_submit_unknown(
             row,
             message="ComfyUI 暫不可達，繼續核對提交結果（保留 GPU lease）",
             video_config=video_config,
+            client=client,
         )
 
     if found is None:
@@ -2189,7 +2286,7 @@ def _reconcile_submit_unknown(
             pending_age = None
         config_timeout = getattr(getattr(client, "config", None), "request_timeout", 20.0)
         try:
-            grace = max(30.0, float(config_timeout) + 10.0)
+            grace = max(30.0, float(config_timeout) * 2.0)
         except (TypeError, ValueError):
             grace = 30.0
         if (
@@ -2205,6 +2302,7 @@ def _reconcile_submit_unknown(
                 row,
                 message="提交進行中，等待 ComfyUI 回應（保留 GPU lease）",
                 video_config=video_config,
+                client=client,
             )
         # ComfyUI is reachable and the prompt is neither queued nor in history:
         # the submission was not accepted, so fail/cancel and free the lease.
@@ -2219,6 +2317,7 @@ def _reconcile_submit_unknown(
                     "prompt_id": None,
                     "cancelled_by": row.get("created_by") or "system",
                 },
+                client=client,
             )
         else:
             error = _error_dict(
@@ -2226,7 +2325,9 @@ def _reconcile_submit_unknown(
                 "ComfyUI POST /prompt outcome was unknown and the prompt was not found upstream",
                 {"job_id": job_id, "client_id": client_id, "reconciled": "not_found"},
             )
-            updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+            updated = _mark_failed(
+                state, job_id, error, elapsed_ms=elapsed_ms, client=client
+            )
         assert updated is not None
         return serialize_job(updated)
 
@@ -2237,7 +2338,9 @@ def _reconcile_submit_unknown(
             "ComfyUI reconciliation returned an empty prompt id",
             {"job_id": job_id, "client_id": client_id},
         )
-        updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        updated = _mark_failed(
+            state, job_id, error, elapsed_ms=elapsed_ms, client=client
+        )
         assert updated is not None
         return serialize_job(updated)
     if not _retain_lease(state, row, video_config):
@@ -2250,7 +2353,9 @@ def _reconcile_submit_unknown(
             "GPU lease expired while reconciling the submission outcome",
             {"job_id": job_id, "comfy_prompt_id": prompt_id, "client_id": client_id},
         )
-        updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        updated = _mark_failed(
+            state, job_id, error, elapsed_ms=elapsed_ms, client=client
+        )
         assert updated is not None
         return serialize_job(updated)
 
@@ -2298,6 +2403,7 @@ def _reconcile_submit_unknown(
             job_id,
             cancel_result,
             cancelled_by=current.get("created_by") or "system",
+            client=client,
         )
         assert updated is not None
         payload = serialize_job(updated)
@@ -2309,12 +2415,11 @@ def _reconcile_submit_unknown(
 
 
 def _advance_job(
-    request: Request,
+    state: Any,
     row: Mapping[str, Any],
     client: VideoComfyClient,
     video_config: VideoRuntimeConfig,
 ) -> dict[str, Any]:
-    state = request.app.state
     job_id = str(row["id"])
     if row["status"] in TERMINAL_STATUSES:
         return serialize_job(row)
@@ -2332,7 +2437,9 @@ def _advance_job(
                 f"ComfyUI video job was not submitted within {timeout:g}s",
                 {"job_id": job_id, "poll_timeout": timeout, "elapsed_ms": elapsed_ms},
             )
-            updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+            updated = _mark_failed(
+                state, job_id, error, elapsed_ms=elapsed_ms, client=client
+            )
             assert updated is not None
             return serialize_job(updated)
         payload = serialize_job(row)
@@ -2362,6 +2469,7 @@ def _advance_job(
                 upstream=exc,
                 timeout=timeout,
                 grace=unreachable_grace,
+                client=client,
             )
             return serialize_job(updated)
         if not _retain_lease(state, row, video_config):
@@ -2371,7 +2479,9 @@ def _advance_job(
                 "GPU lease expired before the video job finished",
                 {"job_id": job_id, "comfy_prompt_id": prompt_id},
             )
-            updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+            updated = _mark_failed(
+                state, job_id, error, elapsed_ms=elapsed_ms, client=client
+            )
             assert updated is not None
             return serialize_job(updated)
         raise _raise_comfy(exc, job_id=job_id) from exc
@@ -2387,7 +2497,10 @@ def _advance_job(
             and elapsed_sec >= lost_grace
         ):
             updated = _mark_prompt_lost(
-                state, row, queue_state=queue_state or "unknown"
+                state,
+                row,
+                queue_state=queue_state or "unknown",
+                client=client,
             )
             return serialize_job(updated)
         if row.get("cancel_requested"):
@@ -2402,6 +2515,7 @@ def _advance_job(
                     state,
                     job_id,
                     {**cancel_result, "cancelled_by": row.get("created_by") or "system"},
+                    client=client,
                 )
                 assert updated is not None
                 return serialize_job(updated)
@@ -2422,18 +2536,29 @@ def _advance_job(
                         "cancel": timeout_cancel,
                     },
                 )
-                updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+                updated = _mark_failed(
+                    state, job_id, error, elapsed_ms=elapsed_ms, client=client
+                )
                 assert updated is not None
                 return serialize_job(updated)
             if elapsed_sec > timeout + unreachable_grace:
+                probe_failed = queue_error is not None or timeout_cancel.get(
+                    "confirmation"
+                ) in ("queue_probe_failed", "history_probe_failed")
                 updated = _mark_unreachable_timeout(
                     state,
                     row,
-                    reason="timeout_cancel_unreachable_past_grace",
+                    reason=(
+                        "timeout_cancel_unreachable_past_grace"
+                        if probe_failed
+                        else "timeout_cancel_unconfirmed_past_grace"
+                    ),
                     upstream=queue_error,
                     timeout=timeout,
                     grace=unreachable_grace,
                     extra={"cancel": timeout_cancel},
+                    client=client,
+                    error_code="comfyui_unreachable" if probe_failed else "comfyui_timeout",
                 )
                 return serialize_job(updated)
             # Timeout reached but upstream termination is NOT confirmed:
@@ -2448,7 +2573,9 @@ def _advance_job(
                         "timeout_cancel": timeout_cancel,
                     },
                 )
-                updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+                updated = _mark_failed(
+                    state, job_id, error, elapsed_ms=elapsed_ms, client=client
+                )
                 assert updated is not None
                 return serialize_job(updated)
             stamp = now_iso()
@@ -2488,6 +2615,7 @@ def _advance_job(
                 upstream=queue_error,
                 timeout=timeout,
                 grace=unreachable_grace,
+                client=client,
             )
             return serialize_job(updated)
         # History has no completion yet: only now is an expired lease a
@@ -2500,7 +2628,9 @@ def _advance_job(
                 "GPU lease expired before the video job finished",
                 {"job_id": job_id, "comfy_prompt_id": prompt_id},
             )
-            updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+            updated = _mark_failed(
+                state, job_id, error, elapsed_ms=elapsed_ms, client=client
+            )
             assert updated is not None
             return serialize_job(updated)
         progress_info = client.progress(prompt_id)
@@ -2556,6 +2686,7 @@ def _advance_job(
                     "cancelled_by": row.get("created_by") or "system",
                     "upstream_error": {"message": message, **details},
                 },
+                client=client,
             )
             assert updated is not None
             return serialize_job(updated)
@@ -2573,7 +2704,9 @@ def _advance_job(
                 **details,
             },
         )
-        updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        updated = _mark_failed(
+            state, job_id, error, elapsed_ms=elapsed_ms, client=client
+        )
         assert updated is not None
         return serialize_job(updated)
 
@@ -2590,12 +2723,13 @@ def _advance_job(
             raise _raise_comfy(exc, job_id=job_id, prompt_id=prompt_id) from exc
         warnings: list[str] = []
         return _finalize_completed(
-            request,
+            state,
             row,
             downloaded=downloaded,
             video_item=video_item,
             elapsed_ms=elapsed_ms,
             warn=warnings,
+            client=client,
         )
 
     status_info = entry.get("status")
@@ -2615,7 +2749,9 @@ def _advance_job(
                 "outputs": outputs_summary,
             },
         )
-        updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        updated = _mark_failed(
+            state, job_id, error, elapsed_ms=elapsed_ms, client=client
+        )
         assert updated is not None
         return serialize_job(updated)
     payload = serialize_job(row)
@@ -2635,38 +2771,102 @@ def get_job(request: Request, job_id: str) -> dict[str, Any]:
         return serialize_job(row)
     video_config = _video_config(state)
     with comfy_client_for_state(state) as client:
-        return _advance_job(request, row, client, video_config)
+        with _ADVANCE_LOCK:
+            with state.db.connect() as db:
+                row = _fetch_job(db, job_id)
+            if row is None:
+                raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
+            if row["status"] in TERMINAL_STATUSES:
+                return serialize_job(row)
+            return _advance_job(state, row, client, video_config)
 
 
-def cancel_job(request: Request, job_id: str, user: Principal) -> dict[str, Any]:
-    """Cancel a non-terminal job; only targets this job's own ComfyUI prompt."""
+def cancel_job(
+    request: Request,
+    job_id: str,
+    user: Principal,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Cancel a non-terminal job; only targets this job's own ComfyUI prompt.
+
+    ``force=True`` (admin only) skips waiting for upstream confirmation: it
+    best-effort requests cancellation, then terminalizes the job and releases
+    the GPU lease so an operator can recover from a dead/hung ComfyUI.
+    """
 
     state = request.app.state
-    with state.db.connect() as db:
-        row = _fetch_job(db, job_id)
-    if row is None:
-        raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
-    if row["status"] == "cancelled":
-        return serialize_job(row)
-    if row["status"] in TERMINAL_STATUSES:
-        raise Error(
-            "job_not_cancellable",
-            409,
-            job_id=job_id,
-            job_status=row["status"],
-        )
-    prompt_id = row.get("comfy_prompt_id")
-    if not prompt_id:
-        # Submission is still in flight (or never started): record the
-        # cancellation intent without releasing the lease.  create_job()
-        # resolves it before submit, or after POST /prompt returns it calls
-        # _apply_cancel_attempt with the persisted prompt id; polling retries
-        # until ComfyUI confirms.
-        updated = _record_cancel_pending(
-            state,
-            job_id,
-            {"cancelled": False, "method": "awaiting_submit", "prompt_id": None},
-        )
+    if force and not user.has_scope("admin"):
+        raise Error("forbidden", 403, reason="force_requires_admin")
+    with _ADVANCE_LOCK:
+        with state.db.connect() as db:
+            row = _fetch_job(db, job_id)
+        if row is None:
+            raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
+        if row["status"] == "cancelled":
+            return serialize_job(row)
+        if row["status"] in TERMINAL_STATUSES:
+            raise Error(
+                "job_not_cancellable",
+                409,
+                job_id=job_id,
+                job_status=row["status"],
+            )
+        prompt_id = row.get("comfy_prompt_id")
+        if force:
+            with comfy_client_for_state(state) as client:
+                if prompt_id:
+                    _safe_cancel_prompt(client, str(prompt_id))
+                updated = _mark_cancelled(
+                    state,
+                    job_id,
+                    {
+                        "cancelled": True,
+                        "method": "admin_force",
+                        "prompt_id": prompt_id,
+                        "forced": True,
+                        "cancelled_by": user.agent,
+                    },
+                    client=client,
+                )
+            if updated is None:
+                raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
+            if updated["status"] in TERMINAL_STATUSES and updated["status"] != "cancelled":
+                raise Error(
+                    "job_not_cancellable",
+                    409,
+                    job_id=job_id,
+                    job_status=updated["status"],
+                )
+            return serialize_job(updated)
+        if not prompt_id:
+            # Submission is still in flight (or never started): record the
+            # cancellation intent without releasing the lease.
+            updated = _record_cancel_pending(
+                state,
+                job_id,
+                {"cancelled": False, "method": "awaiting_submit", "prompt_id": None},
+            )
+            if updated is None:
+                raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
+            if updated["status"] in TERMINAL_STATUSES and updated["status"] != "cancelled":
+                raise Error(
+                    "job_not_cancellable",
+                    409,
+                    job_id=job_id,
+                    job_status=updated["status"],
+                )
+            return serialize_job(updated)
+        with comfy_client_for_state(state) as client:
+            cancel_raw = _safe_cancel_prompt(client, str(prompt_id))
+            _, cancel_result = _cancel_confirmed(client, str(prompt_id), cancel_raw)
+            updated = _apply_cancel_attempt(
+                state,
+                job_id,
+                cancel_result,
+                cancelled_by=user.agent,
+                client=client,
+            )
         if updated is None:
             raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
         if updated["status"] in TERMINAL_STATUSES and updated["status"] != "cancelled":
@@ -2677,25 +2877,6 @@ def cancel_job(request: Request, job_id: str, user: Principal) -> dict[str, Any]
                 job_status=updated["status"],
             )
         return serialize_job(updated)
-    with comfy_client_for_state(state) as client:
-        cancel_raw = _safe_cancel_prompt(client, str(prompt_id))
-        _, cancel_result = _cancel_confirmed(client, str(prompt_id), cancel_raw)
-    updated = _apply_cancel_attempt(
-        state,
-        job_id,
-        cancel_result,
-        cancelled_by=user.agent,
-    )
-    if updated is None:
-        raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
-    if updated["status"] in TERMINAL_STATUSES and updated["status"] != "cancelled":
-        raise Error(
-            "job_not_cancellable",
-            409,
-            job_id=job_id,
-            job_status=updated["status"],
-        )
-    return serialize_job(updated)
 
 
 def list_history(
@@ -2847,6 +3028,7 @@ class ComfyVideoLeaseKeeper:
                 counts["checked"] += 1
                 job_id = str(row["id"])
                 prompt_id = str(row.get("comfy_prompt_id") or "")
+                elapsed_sec = _elapsed_ms(row) / 1000.0
                 if not prompt_id and client is not None:
                     result_payload = loads(row.get("result_json"), {})
                     if isinstance(result_payload, dict) and result_payload.get("submit_pending"):
@@ -2867,7 +3049,16 @@ class ComfyVideoLeaseKeeper:
                                 exc,
                             )
                 if prompt_id:
-                    elapsed_sec = _elapsed_ms(row) / 1000.0
+                    queue_error: ComfyUIError | None = None
+                    queue_state: str | None = None
+                    if client is not None:
+                        try:
+                            queue = client.queue_status(
+                                prompt_id, timeout=5.0, strict=True
+                            )
+                            queue_state = str(queue.get("state") or "unknown")
+                        except ComfyUIError as exc:
+                            queue_error = exc
                     history_error: ComfyUIError | None = None
                     history_entry = None
                     if client is not None:
@@ -2881,63 +3072,137 @@ class ComfyVideoLeaseKeeper:
                                 if isinstance(entry, Mapping):
                                     history_entry = entry
                     else:
-                        history_error = ComfyUIUnavailable(
+                        no_client_error = ComfyUIUnavailable(
                             "ComfyUI video lease keeper has no client"
                         )
+                        queue_error = queue_error or no_client_error
+                        history_error = history_error or no_client_error
                     if history_entry is not None:
-                        # Upstream no longer uses the GPU: hand the lease back;
-                        # the next GET finalizes/downloads the output.
-                        _release_lease_for_job(
-                            state,
-                            job_id,
-                            actor=str(row.get("created_by") or "comfyui_video"),
-                        )
+                        # Upstream finished/failed: finalize/download now so the
+                        # job does not sit in "running" until a browser polls.
+                        try:
+                            with _ADVANCE_LOCK:
+                                _advance_job(state, row, client, video_config)
+                        except Exception as exc:
+                            logger.warning(
+                                "ComfyUI video lease keeper finalize failed for %s: %s",
+                                job_id,
+                                exc,
+                            )
+                            _free_upstream_memory(
+                                state, client, reason="keeper_finished"
+                            )
+                            _release_lease_for_job(
+                                state,
+                                job_id,
+                                actor=str(row.get("created_by") or "comfyui_video"),
+                            )
                         counts["finished"] += 1
                         continue
-                    queue_error: ComfyUIError | None = None
-                    queue_state: str | None = None
-                    if history_error is None and client is not None:
-                        try:
-                            queue = client.queue_status(
-                                prompt_id, timeout=5.0, strict=True
+                    if (
+                        queue_error is None
+                        and history_error is None
+                        and queue_state not in ("running", "pending")
+                        and elapsed_sec >= lost_grace
+                    ):
+                        _mark_prompt_lost(
+                            state,
+                            row,
+                            queue_state=queue_state or "unknown",
+                            client=client,
+                        )
+                        counts["lost"] += 1
+                        continue
+                    if elapsed_sec > poll_timeout + unreachable_grace:
+                        if client is not None:
+                            cancel_raw = _safe_cancel_prompt(client, prompt_id)
+                            confirmed, cancel_info = _cancel_confirmed(
+                                client, prompt_id, cancel_raw
                             )
-                            queue_state = str(queue.get("state") or "unknown")
-                        except ComfyUIError as exc:
-                            queue_error = exc
-                        if (
-                            queue_error is None
-                            and queue_state not in ("running", "pending")
-                            and elapsed_sec >= lost_grace
-                        ):
-                            _mark_prompt_lost(
-                                state, row, queue_state=queue_state or "unknown"
-                            )
+                        else:
+                            confirmed = False
+                            cancel_info = {
+                                "cancelled": False,
+                                "method": "error",
+                                "prompt_id": prompt_id,
+                            }
+                        if confirmed:
+                            row_elapsed = _elapsed_ms(row)
+                            if row.get("cancel_requested"):
+                                _mark_cancelled(
+                                    state,
+                                    job_id,
+                                    {
+                                        **cancel_info,
+                                        "cancelled_by": row.get("created_by")
+                                        or "system",
+                                    },
+                                    client=client,
+                                )
+                            else:
+                                error = _error_dict(
+                                    "comfyui_timeout",
+                                    f"ComfyUI video job did not finish within {poll_timeout:g}s",
+                                    {
+                                        "job_id": job_id,
+                                        "comfy_prompt_id": prompt_id,
+                                        "poll_timeout": poll_timeout,
+                                        "grace_sec": unreachable_grace,
+                                        "elapsed_ms": row_elapsed,
+                                        "cancel": cancel_info,
+                                    },
+                                )
+                                _mark_failed(
+                                    state,
+                                    job_id,
+                                    error,
+                                    elapsed_ms=row_elapsed,
+                                    client=client,
+                                )
                             counts["lost"] += 1
                             continue
-                    upstream_probe_error = history_error or queue_error
-                    if (
-                        upstream_probe_error is not None
-                        and elapsed_sec > poll_timeout + unreachable_grace
-                    ):
+                        probe_failed = (
+                            queue_error is not None
+                            or history_error is not None
+                            or cancel_info.get("confirmation")
+                            in ("queue_probe_failed", "history_probe_failed")
+                        )
                         _mark_unreachable_timeout(
                             state,
                             row,
                             reason=(
-                                "history_unreachable_past_grace"
-                                if history_error is not None
-                                else "queue_unreachable_past_grace"
+                                "timeout_cancel_unreachable_past_grace"
+                                if probe_failed
+                                else "timeout_cancel_unconfirmed_past_grace"
                             ),
-                            upstream=upstream_probe_error,
+                            upstream=history_error or queue_error,
                             timeout=poll_timeout,
                             grace=unreachable_grace,
+                            extra={"cancel": cancel_info},
+                            client=client,
+                            error_code=(
+                                "comfyui_unreachable"
+                                if probe_failed
+                                else "comfyui_timeout"
+                            ),
                         )
                         counts["lost"] += 1
                         continue
                 if _heartbeat_lease(state, row):
                     counts["heartbeat"] += 1
-                elif _reacquire_lease(state, row, video_config):
+                elif (
+                    not row.get("cancel_requested")
+                    and elapsed_sec <= poll_timeout
+                    and _reacquire_lease(state, row, video_config)
+                ):
                     counts["reacquired"] += 1
                 else:
+                    if row.get("cancel_requested") or elapsed_sec > poll_timeout:
+                        _release_lease_for_job(
+                            state,
+                            job_id,
+                            actor=str(row.get("created_by") or "comfyui_video"),
+                        )
                     counts["missed"] += 1
         finally:
             if client is not None:

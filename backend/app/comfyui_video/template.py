@@ -174,13 +174,15 @@ class TemplateNotFound(LookupError):
 
 
 def _template_dirs(data_root: str | os.PathLike[str] | None = None) -> list[Path]:
+    """Search order: repo -> data_root -> TELA_VIDEO_WORKFLOW_DIR (last wins)."""
+
     dirs: list[Path] = []
-    env_dir = (os.getenv("TELA_VIDEO_WORKFLOW_DIR") or "").strip()
-    if env_dir:
-        dirs.append(Path(env_dir).expanduser())
     dirs.append(_REPO_ROOT.joinpath(*_TEMPLATE_DIR_NAME))
     if data_root is not None:
         dirs.append(Path(data_root).expanduser() / Path(*_TEMPLATE_DIR_NAME))
+    env_dir = (os.getenv("TELA_VIDEO_WORKFLOW_DIR") or "").strip()
+    if env_dir:
+        dirs.append(Path(env_dir).expanduser())
     unique: list[Path] = []
     seen: set[str] = set()
     for directory in dirs:

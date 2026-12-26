@@ -25,7 +25,7 @@
 
 ## 覆寫模板
 
-- 搜尋順序：`TELA_VIDEO_WORKFLOW_DIR` → repo `config/video-workflows/` → `<data_root>/config/video-workflows/`；`list_templates()` 與 `load_template()` 一致以後面目錄覆寫前面同名 `id`（`<data_root>` 覆寫 repo）。
+- 搜尋順序：repo `config/video-workflows/` → `<data_root>/config/video-workflows/` → `TELA_VIDEO_WORKFLOW_DIR`；`list_templates()` 與 `load_template()` 一致以最後目錄覆寫前面同名 `id`（env 目錄最高優先，其次 `<data_root>`，最後 repo）。
 - 新增模板：複製 `singularityv3.json`，改 `id`（`^[a-z0-9][a-z0-9._-]{0,63}$`）、`name`、`defaults`、`resolutions`、`workflow`、`notes`，請求時帶 `template`。
 
 > 模板與文件只使用環境變數／相對路徑；不要把主機內部絕對路徑或帳密寫進 repo。完整 API／GPU lease／ComfyUI 起停策略見 [`docs/COMFYUI_VIDEO_GENERATION.md`](../../docs/COMFYUI_VIDEO_GENERATION.md)。

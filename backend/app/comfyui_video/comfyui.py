@@ -273,7 +273,7 @@ def _vram_to_mb(value: Any, *, bytes_unit: bool) -> int | None:
     return round(number)
 
 
-def _gpu_payload(system: Mapping[str, Any]) -> dict[str, Any]:
+def _gpu_payload(system: Mapping[str, Any], gpu_index: int | None = None) -> dict[str, Any]:
     devices = system.get("devices") if isinstance(system.get("devices"), list) else []
     normalized: list[dict[str, Any]] = []
     for raw in devices:
@@ -295,13 +295,24 @@ def _gpu_payload(system: Mapping[str, Any]) -> dict[str, Any]:
                 "vram_free_mb": free,
             }
         )
-    first = normalized[0] if normalized else {}
+    selected: dict[str, Any] = {}
+    if normalized:
+        if gpu_index is not None:
+            for item in normalized:
+                if item.get("index") == gpu_index:
+                    selected = item
+                    break
+            if not selected and 0 <= gpu_index < len(normalized):
+                selected = normalized[gpu_index]
+        if not selected:
+            selected = normalized[0]
     return {
         "devices": normalized,
         "device_count": len(normalized),
-        "name": first.get("name"),
-        "total_vram_mb": first.get("vram_total_mb"),
-        "free_vram_mb": first.get("vram_free_mb"),
+        "index": selected.get("index"),
+        "name": selected.get("name"),
+        "total_vram_mb": selected.get("vram_total_mb"),
+        "free_vram_mb": selected.get("vram_free_mb"),
     }
 
 
@@ -375,7 +386,7 @@ def status_payload(
     try:
         system = client.system_stats(timeout=config.status_timeout)
         result["system"] = _system_payload(system)
-        result["gpu"] = _gpu_payload(system)
+        result["gpu"] = _gpu_payload(system, runtime.gpu_index)
         result["server"] = {
             "comfyui_version": result["system"]["comfyui_version"],
             "python_version": result["system"]["python_version"],
@@ -418,6 +429,29 @@ def status_payload(
 
 class VideoComfyClient(ComfyUIClient):
     """ComfyUI client with reference-image upload and progress helpers."""
+
+    def free_memory(
+        self,
+        *,
+        unload_models: bool = True,
+        free_memory: bool = True,
+        timeout: float | None = None,
+    ) -> bool:
+        """Ask ComfyUI to unload models / free cached VRAM (``POST /free``)."""
+
+        try:
+            response = self._request(
+                "POST",
+                "/free",
+                json_body={
+                    "unload_models": bool(unload_models),
+                    "free_memory": bool(free_memory),
+                },
+                timeout=timeout if timeout is not None else self.config.request_timeout,
+            )
+        except ComfyUIError:
+            return False
+        return 200 <= response.status_code < 300
 
     def submit_for_job(self, workflow: Mapping[str, Any], *, client_id: str) -> dict[str, Any]:
         """Submit with a per-job ``client_id`` so an ambiguous transport outcome
@@ -734,10 +768,15 @@ def _queue_ids(queue_payload: Mapping[str, Any], key: str) -> list[str]:
     return ids
 
 
-def check_free_vram(system: Mapping[str, Any], required_mb: int) -> tuple[bool, dict[str, Any]]:
+def check_free_vram(
+    system: Mapping[str, Any],
+    required_mb: int,
+    *,
+    gpu_index: int | None = None,
+) -> tuple[bool, dict[str, Any]]:
     """Check ``/system_stats`` free VRAM when the server reports it."""
 
-    gpu = _gpu_payload(system)
+    gpu = _gpu_payload(system, gpu_index)
     if required_mb <= 0:
         return True, gpu
     free_mb = gpu.get("free_vram_mb")

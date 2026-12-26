@@ -86,10 +86,15 @@ def comfyui_video_job_progress(request: Request, job_id: str, user: Reader):
 
 
 @router.post("/comfyui-video/jobs/{job_id}/cancel")
-def cancel_comfyui_video_job(request: Request, job_id: str, user: Producer):
-    """Cancel a non-terminal job (queue delete pending / interrupt own running prompt)."""
+def cancel_comfyui_video_job(
+    request: Request,
+    job_id: str,
+    user: Producer,
+    force: bool = Query(default=False),
+):
+    """Cancel a non-terminal job (force=true is admin-only, skips upstream confirmation)."""
 
-    return service.cancel_job(request, job_id, user)
+    return service.cancel_job(request, job_id, user, force=force)
 
 
 @router.get("/comfyui-video/history")

@@ -121,6 +121,9 @@ class FakeVideoComfy:
         self.interrupts = 0
         self.interrupt_error_status: int | None = None
         self.interrupt_keeps_running = False
+        self.free_calls = 0
+        self.free_requests: list[dict] = []
+        self.free_sets_free_vram_mb: int | None = None
         self.deleted: list[str] = []
         self.progress_payload: dict | None = None
         self.auto_complete = False
@@ -273,6 +276,18 @@ class FakeVideoComfy:
             if not self.interrupt_keeps_running:
                 for pid in list(self.queue_running):
                     self.queue_running.remove(pid)
+            return httpx.Response(200, json={})
+        if path == "/free" and request.method == "POST":
+            self.free_calls += 1
+            try:
+                payload = json.loads(request.content.decode("utf-8") or "{}")
+            except ValueError:
+                payload = {}
+            self.free_requests.append(payload if isinstance(payload, dict) else {})
+            if self.free_sets_free_vram_mb is not None:
+                devices = self.system_stats.get("devices") or []
+                if devices:
+                    devices[0]["vram_free"] = self.free_sets_free_vram_mb
             return httpx.Response(200, json={})
         if path == "/progress" and request.method == "GET":
             if self.progress_payload is None:
@@ -479,6 +494,54 @@ def test_zero_free_vram_is_preserved_and_blocks_submission(ctx):
     assert blocked.json()["details"]["free_vram_mb"] == 0
     assert active_leases(ctx) == []
     assert ctx.fake.prompts == []
+    assert ctx.fake.free_calls == 1  # tried /free once before rejecting
+
+
+def test_low_vram_triggers_free_and_retries_before_submit(ctx):
+    asset_id = upload_image(ctx)
+    ctx.fake.system_stats["devices"][0]["vram_free"] = 12000
+    ctx.fake.free_sets_free_vram_mb = 85000
+    response = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=10),
+        headers=auth(ctx, "producer"),
+    )
+    assert response.status_code == 202, response.text
+    assert response.json()["status"] == "submitted"
+    assert ctx.fake.free_calls == 1
+    assert ctx.fake.free_requests[0] == {"unload_models": True, "free_memory": True}
+    ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{response.json()['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+
+
+def test_free_vram_guard_uses_configured_gpu_index(ctx, monkeypatch):
+    monkeypatch.setenv("TELA_GPU_INDICES", "0,1")
+    asset_id = upload_image(ctx)
+    ctx.fake.system_stats["devices"] = [
+        {"name": "RTX 6000D", "type": "cuda", "index": 0, "vram_total": 85651, "vram_free": 85000},
+        {"name": "RTX 4090", "type": "cuda", "index": 1, "vram_total": 24576, "vram_free": 10000},
+    ]
+    ctx.app.state.comfyui_video_config = VideoRuntimeConfig(
+        poll_timeout=60.0,
+        vram_mb=66092,
+        gpu_index=1,
+        lease_ttl_sec=3600,
+        min_free_vram_mb=66092,
+    )
+    status = ctx.client.get(BASE + "/comfyui-video/status", headers=auth(ctx, "reader"))
+    assert status.status_code == 200
+    assert status.json()["gpu"]["index"] == 1
+    assert status.json()["gpu"]["free_vram_mb"] == 10000
+    blocked = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=11),
+        headers=auth(ctx, "producer"),
+    )
+    assert blocked.status_code == 409, blocked.text
+    assert blocked.json()["details"]["free_vram_mb"] == 10000
+    assert active_leases(ctx) == []
 
 
 def test_device_vram_units_inferred_from_total_for_small_byte_free(ctx):
@@ -507,7 +570,7 @@ def test_device_vram_units_inferred_from_total_for_small_byte_free(ctx):
     assert ctx.fake.prompts == []
 
 
-def test_workflow_template_and_builder(tmp_path):
+def test_workflow_template_and_builder(tmp_path, monkeypatch):
     template = load_template("singularityv3")
     assert sorted(template["workflow"]) == ["1", "11", "13", "2", "29", "3", "30", "8", "9"]
     assert template["defaults"]["second_pass_high_steps"] == 2
@@ -668,6 +731,19 @@ def test_workflow_template_and_builder(tmp_path):
     listed = next(item for item in list_templates(tmp_path) if item["id"] == "singularityv3")
     assert listed["defaults"]["unet_name"] == "DataRootOverride.safetensors"
 
+    # TELA_VIDEO_WORKFLOW_DIR has the highest precedence (overrides data_root).
+    env_dir = tmp_path / "env-workflows"
+    env_dir.mkdir()
+    env_override = json.loads(base_file.read_text(encoding="utf-8"))
+    env_override["defaults"]["unet_name"] = "EnvOverride.safetensors"
+    (env_dir / "singularityv3.json").write_text(json.dumps(env_override), encoding="utf-8")
+    monkeypatch.setenv("TELA_VIDEO_WORKFLOW_DIR", str(env_dir))
+    assert load_template("singularityv3", tmp_path)["defaults"]["unet_name"] == "EnvOverride.safetensors"
+    listed_env = next(
+        item for item in list_templates(tmp_path) if item["id"] == "singularityv3"
+    )
+    assert listed_env["defaults"]["unet_name"] == "EnvOverride.safetensors"
+
 
 def test_submit_progress_complete_assets_and_history(ctx):
     asset_id = upload_image(ctx)
@@ -823,6 +899,49 @@ def test_submit_progress_complete_assets_and_history(ctx):
         == 422
     )
     assert ctx.client.get(BASE + "/comfyui-video/history").status_code == 401
+
+
+def test_free_memory_called_before_lease_release_on_complete_and_cancel(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=14),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.fake.complete(job["comfy_prompt_id"])
+    done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert done.status_code == 200 and done.json()["status"] == "completed"
+    assert ctx.fake.free_calls >= 1
+    assert ctx.fake.free_requests[-1] == {"unload_models": True, "free_memory": True}
+    assert active_leases(ctx) == []
+
+    cancel_job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=15),
+        headers=auth(ctx, "producer"),
+    ).json()
+    before_cancel = ctx.fake.free_calls
+    cancelled = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{cancel_job['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert cancelled.status_code == 200 and cancelled.json()["status"] == "cancelled"
+    assert ctx.fake.free_calls == before_cancel + 1
+    assert active_leases(ctx) == []
+
+    # The /free hook can be disabled by env/state override.
+    ctx.app.state.comfyui_video_free_on_release = False
+    disabled_job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=16),
+        headers=auth(ctx, "producer"),
+    ).json()
+    before_disabled = ctx.fake.free_calls
+    ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{disabled_job['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert ctx.fake.free_calls == before_disabled
 
 
 def test_progress_falls_back_to_queue_when_progress_endpoint_missing(ctx):
@@ -1409,6 +1528,64 @@ def test_async_interrupt_keeps_cancel_pending_until_prompt_leaves_queue(ctx):
     assert active_leases(ctx) == []
 
 
+def test_cancel_not_found_with_history_probe_error_stays_pending(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=50),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.fake.queue_running.clear()
+    ctx.fake.queue_pending.clear()
+    ctx.fake.history_error = {"status": 500, "body": {"error": "history unavailable"}}
+    pending = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert pending.status_code == 200, pending.text
+    body = pending.json()
+    assert body["status"] != "cancelled"
+    assert body["cancel_requested"] is True
+    assert body["progress"]["cancel"]["confirmation"] == "history_probe_failed"
+    assert len(active_leases(ctx)) == 1
+
+    ctx.fake.history_error = None
+    done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert done.status_code == 200, done.text
+    assert done.json()["status"] == "cancelled"
+    assert active_leases(ctx) == []
+
+
+def test_admin_force_cancel_skips_upstream_confirmation_and_releases_lease(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=49),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.fake.interrupt_error_status = 500
+    non_admin = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job['id']}/cancel",
+        params={"force": "true"},
+        headers=auth(ctx, "producer"),
+    )
+    assert non_admin.status_code == 403
+    assert len(active_leases(ctx)) == 1
+    forced = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job['id']}/cancel",
+        params={"force": "true"},
+        headers=auth(ctx, "admin"),
+    )
+    assert forced.status_code == 200, forced.text
+    body = forced.json()
+    assert body["status"] == "cancelled"
+    assert body["error"]["code"] == "cancelled"
+    assert body["error"]["details"]["method"] == "admin_force"
+    assert body["error"]["details"]["forced"] is True
+    assert active_leases(ctx) == []
+    assert ctx.app.state.generation.gpu_manager.active == {}
+
+
 def test_prompt_lost_after_comfyui_restart_clears_queue_and_history(ctx):
     asset_id = upload_image(ctx)
     ctx.app.state.comfyui_video_lost_grace = 0.0
@@ -1484,7 +1661,7 @@ def test_comfyui_unreachable_past_timeout_and_grace_fails_and_releases_lease(ctx
     assert poll.status_code == 200, poll.text
     failed = poll.json()
     assert failed["status"] == "failed"
-    assert failed["error"]["code"] == "comfyui_timeout"
+    assert failed["error"]["code"] == "comfyui_unreachable"
     assert failed["error"]["details"]["reason"] == "history_unreachable_past_grace"
     assert active_leases(ctx) == []
 
@@ -1507,9 +1684,56 @@ def test_comfyui_unreachable_past_timeout_and_grace_fails_and_releases_lease(ctx
             "SELECT status,error_json FROM comfyui_video_job WHERE id=?", (job2["id"],)
         ).fetchone()
     assert row["status"] == "failed"
-    assert json.loads(row["error_json"])["code"] == "comfyui_timeout"
+    assert json.loads(row["error_json"])["code"] == "comfyui_unreachable"
     assert active_leases(ctx) == []
     ctx.fake.fail_connect = False
+
+
+def test_submit_unknown_unreachable_past_grace_fails_and_releases_lease(ctx):
+    asset_id = upload_image(ctx)
+    ctx.fake.submit_timeout_before_accept = True
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=57),
+        headers=auth(ctx, "producer"),
+    ).json()
+    assert job["progress"]["stage"] == "submit_unknown"
+    ctx.fake.submit_timeout_before_accept = False
+    ctx.app.state.comfyui_video_poll_timeout = 0.05
+    ctx.app.state.comfyui_video_unreachable_grace = 0.01
+    ctx.fake.fail_connect = True
+    time.sleep(0.08)
+    failed = ctx.client.get(
+        BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader")
+    )
+    assert failed.status_code == 200, failed.text
+    body = failed.json()
+    assert body["status"] == "failed"
+    assert body["error"]["code"] == "comfyui_unreachable"
+    assert body["error"]["details"]["reason"] == "submit_unknown_unreachable_past_grace"
+    assert active_leases(ctx) == []
+    ctx.fake.fail_connect = False
+
+
+def test_timeout_with_reachable_queue_but_unconfirmed_cancel_hits_hard_grace(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=58),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.fake.interrupt_keeps_running = True
+    ctx.app.state.comfyui_video_poll_timeout = 0.05
+    ctx.app.state.comfyui_video_unreachable_grace = 0.01
+    time.sleep(0.08)
+    poll = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
+    assert poll.status_code == 200, poll.text
+    body = poll.json()
+    assert body["status"] == "failed"
+    assert body["error"]["code"] == "comfyui_timeout"
+    assert body["error"]["details"]["reason"] == "timeout_cancel_unconfirmed_past_grace"
+    assert body["error"]["details"]["cancel"]["confirmation"] == "still_queued"
+    assert active_leases(ctx) == []
 
 
 def test_cancel_during_inflight_submit_retains_lease_and_persists_prompt_id(ctx):
@@ -1650,17 +1874,64 @@ def test_background_lease_keeper_renews_and_releases_without_polling(ctx):
     assert len(active_leases(ctx)) == 1
     assert len(ctx.app.state.generation.gpu_manager.active) == 1
 
-    # Once ComfyUI finishes, keeper releases the GPU reservation without waiting for a poll;
-    # the next GET still finalizes the completed output.
+    # Once ComfyUI finishes, keeper finalizes/downloads and releases the reservation
+    # without waiting for any frontend GET/poll.
     ctx.fake.complete(job["comfy_prompt_id"])
+    free_before = ctx.fake.free_calls
     counts = keeper.renew_once()
     assert counts["finished"] == 1
     assert active_leases(ctx) == []
     assert ctx.app.state.generation.gpu_manager.active == {}
+    assert ctx.fake.free_calls > free_before
+    with ctx.app.state.db.connect() as db:
+        keeper_row = db.execute(
+            "SELECT status,output_json FROM comfyui_video_job WHERE id=?", (job["id"],)
+        ).fetchone()
+    assert keeper_row["status"] == "completed"
+    assert json.loads(keeper_row["output_json"])["asset_id"].startswith("vid_")
     done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job['id']}", headers=auth(ctx, "reader"))
     assert done.status_code == 200, done.text
     assert done.json()["status"] == "completed"
     assert done.json()["output"] is not None
+
+
+def test_keeper_does_not_reacquire_cancel_requested_or_expired_jobs(ctx):
+    asset_id = upload_image(ctx)
+    job = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=55),
+        headers=auth(ctx, "producer"),
+    ).json()
+    ctx.fake.interrupt_error_status = 500
+    pending = ctx.client.post(
+        BASE + f"/comfyui-video/jobs/{job['id']}/cancel",
+        headers=auth(ctx, "producer"),
+    )
+    assert pending.status_code == 200
+    assert pending.json()["cancel_requested"] is True
+    ctx.app.state.generation.gpu_manager.active.clear()
+    counts = ctx.app.state.comfyui_video_lease_keeper.renew_once()
+    assert counts["reacquired"] == 0
+    assert counts["missed"] >= 1
+    assert ctx.app.state.generation.gpu_manager.active == {}
+
+    # Expired job also must not re-acquire a lease in the background keeper.
+    ctx.fake.interrupt_error_status = None
+    ctx.fake.queue_running.clear()
+    ctx.fake.queue_pending.clear()
+    job2_resp = ctx.client.post(
+        BASE + "/comfyui-video/jobs",
+        json=submit_body(ctx, asset_id, seed=56),
+        headers=auth(ctx, "producer"),
+    )
+    assert job2_resp.status_code == 202, job2_resp.text
+    ctx.app.state.comfyui_video_poll_timeout = 0.05
+    time.sleep(0.08)
+    ctx.app.state.generation.gpu_manager.active.clear()
+    counts = ctx.app.state.comfyui_video_lease_keeper.renew_once()
+    assert counts["reacquired"] == 0
+    assert ctx.app.state.generation.gpu_manager.active == {}
+    assert active_leases(ctx) == []
 
 
 def test_reacquire_lease_serializes_and_reuses_restored_token(ctx):
