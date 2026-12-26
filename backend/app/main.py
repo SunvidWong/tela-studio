@@ -177,7 +177,9 @@ def create_app(settings: Settings | None = None):
             )
 
             with app.state.db.write() as db:
-                recovered_video = recover_comfyui_video_jobs(db, data_root=settings.data_root)
+                recovered_video = recover_comfyui_video_jobs(
+                    db, data_root=settings.data_root, state=app.state
+                )
             if recovered_video:
                 logger.info(
                     "marked %s interrupted ComfyUI video job(s) from a previous process",

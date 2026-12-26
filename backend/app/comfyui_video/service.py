@@ -755,6 +755,44 @@ def _store_workflow(state: Any, job_id: str, workflow: dict[str, Any]) -> None:
         )
 
 
+def _mark_submit_intent(state: Any, job_id: str, client_id: str) -> None:
+    """Persist the per-job client_id + in-flight marker before POST /prompt."""
+
+    stamp = now_iso()
+    with state.db.write() as db:
+        current = _fetch_job(db, job_id)
+        if current is None or current["status"] in TERMINAL_STATUSES:
+            return
+        result_payload = loads(current.get("result_json"), {})
+        if not isinstance(result_payload, dict):
+            result_payload = {}
+        result_payload.update(
+            {
+                "submit_pending": True,
+                "submit_client_id": client_id,
+                "submit_pending_at": time.time(),
+                "submit_outcome_unknown": False,
+            }
+        )
+        progress = loads(current.get("progress_json"), {})
+        if not isinstance(progress, dict):
+            progress = {}
+        progress.update(
+            {
+                "stage": "submitting",
+                "percent": 0,
+                "message": "提交 ComfyUI 中",
+                "elapsed_ms": _elapsed_ms(current),
+                "updated_at": stamp,
+            }
+        )
+        db.execute(
+            "UPDATE comfyui_video_job SET result_json=?, progress_json=?, updated_at=? "
+            "WHERE id=? AND status='queued'",
+            (dumps(result_payload), dumps(progress), stamp, job_id),
+        )
+
+
 def _pre_submit_cancel_payload(
     state: Any,
     job_id: str,
@@ -919,6 +957,12 @@ def _fail_submit(
         current = _fetch_job(db, job_id)
         stamp = now_iso()
         if current is not None and current["status"] not in TERMINAL_STATUSES:
+            result_payload = loads(current.get("result_json"), {})
+            if not isinstance(result_payload, dict):
+                result_payload = {}
+            result_payload.pop("submit_pending", None)
+            result_payload.pop("submit_client_id", None)
+            result_payload.pop("submit_error", None)
             progress = loads(current.get("progress_json"), {})
             if not isinstance(progress, dict):
                 progress = {}
@@ -931,9 +975,18 @@ def _fail_submit(
                 }
             )
             db.execute(
-                "UPDATE comfyui_video_job SET status='failed', error_json=?, progress_json=?, "
-                "finished_at=?, updated_at=?, duration_ms=? WHERE id=? AND status='queued'",
-                (dumps(error), dumps(progress), stamp, stamp, elapsed_ms, job_id),
+                "UPDATE comfyui_video_job SET status='failed', error_json=?, result_json=?, "
+                "progress_json=?, finished_at=?, updated_at=?, duration_ms=? "
+                "WHERE id=? AND status='queued'",
+                (
+                    dumps(error),
+                    dumps(result_payload),
+                    dumps(progress),
+                    stamp,
+                    stamp,
+                    elapsed_ms,
+                    job_id,
+                ),
             )
         if key is not None:
             db.execute(
@@ -990,6 +1043,8 @@ def _complete_submit(
                 "comfy_number": submit.get("number"),
             }
         )
+        result_payload.pop("submit_pending", None)
+        result_payload.pop("submit_error", None)
         stamp = now_iso()
         progress = {
             "stage": "submitted",
@@ -1104,6 +1159,7 @@ def create_job(
 
             submit_started = time.perf_counter()
             submit_client_id = f"tela-video-{job_id}"
+            _mark_submit_intent(state, job_id, submit_client_id)
             try:
                 submit_for_job = getattr(client, "submit_for_job", None)
                 if callable(submit_for_job):
@@ -1396,6 +1452,7 @@ def _record_submit_unknown(
             {
                 "submit_pending": True,
                 "submit_client_id": client_id,
+                "submit_outcome_unknown": True,
                 "submit_error": {
                     "code": exc.code,
                     "message": exc.message,
@@ -1813,6 +1870,56 @@ def _update_progress(
         return _fetch_job(db, job_id)
 
 
+def _hold_submit_unknown(
+    state: Any,
+    row: Mapping[str, Any],
+    *,
+    message: str,
+    video_config: VideoRuntimeConfig,
+) -> dict[str, Any]:
+    job_id = str(row["id"])
+    elapsed_ms = _elapsed_ms(row)
+    result_payload = loads(row.get("result_json"), {})
+    client_id = str(result_payload.get("submit_client_id") or "") if isinstance(result_payload, dict) else ""
+    if not _retain_lease(state, row, video_config):
+        error = _error_dict(
+            "gpu_lease_lost",
+            "GPU lease expired while reconciling the submission outcome",
+            {"job_id": job_id, "client_id": client_id},
+        )
+        updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
+        assert updated is not None
+        return serialize_job(updated)
+    stamp = now_iso()
+    progress = loads(row.get("progress_json"), {})
+    if not isinstance(progress, dict):
+        progress = {}
+    progress.update(
+        {
+            "stage": "submit_unknown",
+            "message": message,
+            "elapsed_ms": elapsed_ms,
+            "updated_at": stamp,
+        }
+    )
+    with state.db.write() as db:
+        current = _fetch_job(db, job_id)
+        if current is None:
+            raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
+        if current["status"] in TERMINAL_STATUSES:
+            return serialize_job(current)
+        db.execute(
+            "UPDATE comfyui_video_job SET progress_json=?, updated_at=? WHERE id=? "
+            "AND status NOT IN ('completed','failed','cancelled')",
+            (dumps(progress), stamp, job_id),
+        )
+        current = _fetch_job(db, job_id)
+    assert current is not None
+    payload = serialize_job(current)
+    payload["elapsed_ms"] = elapsed_ms
+    return payload
+
+
 def _reconcile_submit_unknown(
     state: Any,
     row: Mapping[str, Any],
@@ -1847,45 +1954,40 @@ def _reconcile_submit_unknown(
         lookup_error = exc
 
     if lookup_error is not None:
-        if not _retain_lease(state, row, video_config):
-            error = _error_dict(
-                "gpu_lease_lost",
-                "GPU lease expired while reconciling the submission outcome",
-                {"job_id": job_id, "client_id": client_id},
-            )
-            updated = _mark_failed(state, job_id, error, elapsed_ms=elapsed_ms)
-            assert updated is not None
-            return serialize_job(updated)
-        stamp = now_iso()
-        progress = loads(row.get("progress_json"), {})
-        if not isinstance(progress, dict):
-            progress = {}
-        progress.update(
-            {
-                "stage": "submit_unknown",
-                "message": "ComfyUI 暫不可達，繼續核對提交結果（保留 GPU lease）",
-                "elapsed_ms": elapsed_ms,
-                "updated_at": stamp,
-            }
+        return _hold_submit_unknown(
+            state,
+            row,
+            message="ComfyUI 暫不可達，繼續核對提交結果（保留 GPU lease）",
+            video_config=video_config,
         )
-        with state.db.write() as db:
-            current = _fetch_job(db, job_id)
-            if current is None:
-                raise Error("not_found", 404, resource="comfyui_video_job", id=job_id)
-            if current["status"] in TERMINAL_STATUSES:
-                return serialize_job(current)
-            db.execute(
-                "UPDATE comfyui_video_job SET progress_json=?, updated_at=? WHERE id=? "
-                "AND status NOT IN ('completed','failed','cancelled')",
-                (dumps(progress), stamp, job_id),
-            )
-            current = _fetch_job(db, job_id)
-        assert current is not None
-        payload = serialize_job(current)
-        payload["elapsed_ms"] = elapsed_ms
-        return payload
 
     if found is None:
+        pending_at = result_payload.get("submit_pending_at")
+        try:
+            pending_age = (
+                time.time() - float(pending_at) if pending_at is not None else None
+            )
+        except (TypeError, ValueError):
+            pending_age = None
+        config_timeout = getattr(getattr(client, "config", None), "request_timeout", 20.0)
+        try:
+            grace = max(30.0, float(config_timeout) + 10.0)
+        except (TypeError, ValueError):
+            grace = 30.0
+        if (
+            not result_payload.get("submit_outcome_unknown")
+            and pending_age is not None
+            and pending_age < grace
+        ):
+            # POST /prompt may still be in flight (e.g. a concurrent GET or a
+            # crash right after persisting intent): wait before declaring the
+            # prompt absent and freeing the GPU lease.
+            return _hold_submit_unknown(
+                state,
+                row,
+                message="提交進行中，等待 ComfyUI 回應（保留 GPU lease）",
+                video_config=video_config,
+            )
         # ComfyUI is reachable and the prompt is neither queued nor in history:
         # the submission was not accepted, so fail/cancel and free the lease.
         _clear_idempotency_for_result(state, job_id)
@@ -2392,7 +2494,12 @@ def templates_payload(request: Request) -> dict[str, Any]:
     return {"count": len(items), "templates": items}
 
 
-def recover_interrupted_jobs(db, *, data_root: Path | str | None = None) -> int:
+def recover_interrupted_jobs(
+    db,
+    *,
+    data_root: Path | str | None = None,
+    state: Any | None = None,
+) -> int:
     """Recover non-terminal video jobs left by a previous Tela process.
 
     ComfyUI runs independently of Tela, so a job with an upstream prompt id
@@ -2420,6 +2527,14 @@ def recover_interrupted_jobs(db, *, data_root: Path | str | None = None) -> int:
     stamp = now_iso()
     failed = 0
     preserved = 0
+    lease_table_exists = (
+        db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='gpu_lease'"
+        ).fetchone()
+        is not None
+    )
+    manager = getattr(getattr(state, "generation", None), "gpu_manager", None)
+    video_config = _video_config(state) if state is not None else None
     for item in rows:
         result_payload = loads(item.get("result_json"), {})
         has_external = bool(item.get("comfy_prompt_id")) or (
@@ -2441,6 +2556,55 @@ def recover_interrupted_jobs(db, *, data_root: Path | str | None = None) -> int:
                 "status NOT IN ('completed','failed','cancelled')",
                 (dumps(progress), stamp, item.get("id")),
             )
+            # The in-memory GpuLeaseManager is empty after a restart.  Reserve
+            # the GPU again right now (before the first poll) so an engine
+            # render / training job cannot start while ComfyUI may still be
+            # generating this recovered job.
+            if manager is not None and lease_table_exists and video_config is not None:
+                old_lease_id = item.get("gpu_lease_id")
+                if old_lease_id:
+                    db.execute(
+                        "UPDATE gpu_lease SET state='released', heartbeat_at=? "
+                        "WHERE id=? AND state='active'",
+                        (stamp, old_lease_id),
+                    )
+                actor = str(item.get("created_by") or "comfyui_video")
+                try:
+                    entry = library_ops.acquire_gpu_lease(
+                        state,
+                        db,
+                        job_type="comfyui_video",
+                        target=str(item.get("id")),
+                        vram_mb=video_config.vram_mb,
+                        mode="shared",
+                        preemptible=False,
+                        ttl_sec=video_config.lease_ttl_sec,
+                        gpu_index=video_config.gpu_index,
+                        actor=actor,
+                    )
+                    new_lease_id = entry.get("id")
+                    token_row = (
+                        db.execute(
+                            "SELECT lease_token FROM gpu_lease WHERE id=?",
+                            (new_lease_id,),
+                        ).fetchone()
+                        if new_lease_id
+                        else None
+                    )
+                    db.execute(
+                        "UPDATE comfyui_video_job SET gpu_lease_id=?, gpu_lease_token=? WHERE id=?",
+                        (
+                            new_lease_id,
+                            token_row["lease_token"] if token_row is not None else None,
+                            item.get("id"),
+                        ),
+                    )
+                except Error as exc:
+                    logger.warning(
+                        "could not reserve GPU lease for recovered video job %s: %s",
+                        item.get("id"),
+                        exc.code,
+                    )
             preserved += 1
             continue
         progress.update(
@@ -2466,15 +2630,11 @@ def recover_interrupted_jobs(db, *, data_root: Path | str | None = None) -> int:
             (dumps(error), dumps(progress), stamp, stamp, item.get("id")),
         )
         lease_id = item.get("gpu_lease_id")
-        if lease_id:
-            lease_table = db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='gpu_lease'"
-            ).fetchone()
-            if lease_table is not None:
-                db.execute(
-                    "UPDATE gpu_lease SET state='released', heartbeat_at=? WHERE id=? AND state='active'",
-                    (stamp, lease_id),
-                )
+        if lease_id and lease_table_exists:
+            db.execute(
+                "UPDATE gpu_lease SET state='released', heartbeat_at=? WHERE id=? AND state='active'",
+                (stamp, lease_id),
+            )
         failed += 1
     if preserved:
         logger.info(

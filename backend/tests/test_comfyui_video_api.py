@@ -1080,6 +1080,22 @@ def test_unknown_submit_outcome_retains_lease_and_reconciles_accepted_prompt(ctx
     assert len(active_leases(ctx)) == 1
     ctx.fake.queue_error_status = None
 
+    # A restart while the submit outcome is still unknown preserves the job for reconciliation
+    # and restores the in-memory GPU reservation before any poll.
+    ctx.app.state.generation.gpu_manager.active.clear()
+    with ctx.app.state.db.write() as db:
+        assert recover_interrupted_jobs(db, state=ctx.app.state) == 0
+    with ctx.app.state.db.connect() as db:
+        preserved = db.execute(
+            "SELECT status,result_json,progress_json FROM comfyui_video_job WHERE id=?",
+            (job_id,),
+        ).fetchone()
+    assert preserved["status"] == "queued"
+    assert json.loads(preserved["progress_json"])["stage"] == "recovering"
+    assert json.loads(preserved["result_json"])["submit_pending"] is True
+    assert len(active_leases(ctx)) == 1
+    assert len(ctx.app.state.generation.gpu_manager.active) == 1
+
     # same idempotency key replay must not submit a second prompt
     replay = ctx.client.post(
         BASE + "/comfyui-video/jobs",
@@ -1146,6 +1162,56 @@ def test_unknown_submit_outcome_not_found_fails_frees_lease_and_idempotency(ctx)
         BASE + f"/comfyui-video/jobs/{retry.json()['id']}/cancel",
         headers=auth(ctx, "producer"),
     )
+
+
+def test_submit_intent_is_persisted_before_post_prompt(ctx):
+    asset_id = upload_image(ctx)
+    started = threading.Event()
+    release = threading.Event()
+
+    def hook(_prompt_id: str) -> None:
+        started.set()
+        release.wait(5)
+
+    ctx.fake.submit_hook = hook
+    result: dict = {}
+
+    def do_submit() -> None:
+        response = ctx.client.post(
+            BASE + "/comfyui-video/jobs",
+            json=submit_body(ctx, asset_id, seed=73),
+            headers=auth(ctx, "producer"),
+        )
+        result["status"] = response.status_code
+        result["body"] = response.json()
+
+    thread = threading.Thread(target=do_submit)
+    thread.start()
+    assert started.wait(5), "submit hook was not reached"
+    with ctx.app.state.db.connect() as db:
+        row = db.execute(
+            "SELECT id,status,comfy_prompt_id,result_json,progress_json "
+            "FROM comfyui_video_job ORDER BY created_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+    job_id = row["id"]
+    assert row["status"] == "queued"
+    assert row["comfy_prompt_id"] is None
+    intent = json.loads(row["result_json"])
+    assert intent["submit_pending"] is True
+    assert intent["submit_client_id"] == f"tela-video-{job_id}"
+    assert json.loads(row["progress_json"])["stage"] == "submitting"
+
+    release.set()
+    thread.join(5)
+    assert result["status"] == 202, result
+    submitted = result["body"]
+    assert submitted["status"] == "submitted"
+    assert submitted["comfy_prompt_id"] == "vpid-1"
+    assert submitted["result"].get("submit_pending") is False or "submit_pending" not in submitted["result"]
+    ctx.fake.submit_hook = None
+    ctx.fake.complete("vpid-1")
+    done = ctx.client.get(BASE + f"/comfyui-video/jobs/{job_id}", headers=auth(ctx, "reader"))
+    assert done.status_code == 200 and done.json()["status"] == "completed"
 
 
 def test_timeout_marks_failed_cancels_prompt_and_releases_lease(ctx):
@@ -1420,7 +1486,10 @@ def test_recover_interrupted_jobs_marks_failed_and_releases_lease(ctx):
     ).json()
     ctx.app.state.generation.gpu_manager.active.clear()
     with ctx.app.state.db.write() as db:
-        assert recover_interrupted_jobs(db) == 0
+        assert recover_interrupted_jobs(db, state=ctx.app.state) == 0
+    # reservation is restored in the fresh manager before any poll
+    assert len(ctx.app.state.generation.gpu_manager.active) == 1
+    assert len(active_leases(ctx)) == 1
     still_running = ctx.client.get(
         BASE + f"/comfyui-video/jobs/{job2['id']}", headers=auth(ctx, "reader")
     )
