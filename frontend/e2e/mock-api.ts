@@ -930,6 +930,7 @@ function faceSwapStatusFixture(): Json {
     modes: {
       refine: { available: true, reasons: [] },
       swap: { available: true, reasons: [] },
+      character_swap: { available: true, reasons: [] },
       replace: { available: false, reserved: true, reason: '換人（person_replace）預留接口：本版回 501 mode_not_implemented' },
     },
     prerequisites: {

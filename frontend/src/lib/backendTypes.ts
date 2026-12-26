@@ -3759,7 +3759,7 @@ export interface FaceSwapHistoryOut {
 
 export interface FaceSwapJobBody {
   source_video: string;
-  mode: 'refine' | 'swap' | 'replace';
+  mode: 'refine' | 'swap' | 'character_swap' | 'replace';
   reference_image?: string | null;
   auto_shot_split?: boolean;
   cuts?: number[] | null;
@@ -3776,6 +3776,17 @@ export interface FaceSwapJobBody {
   shot_options?: Array<Record<string, unknown>>;
   consent_confirmed?: boolean;
   prompt?: string | null;
+  details?: string | null;
+  action?: string | null;
+  auto_details?: boolean;
+  width?: number | null;
+  height?: number | null;
+  prompt_clip_name?: string | null;
+  turbo_lora?: string | null;
+  turbo_lora_strength?: number | null;
+  swap_lora?: string | null;
+  swap_lora_strength?: number | null;
+  guide_frame_idx?: number | null;
 }
 
 export interface FaceSwapModeStatusOut {
@@ -3809,12 +3820,15 @@ export interface FaceSwapStatusOut {
       detectors: string[];
       defaults: Record<string, FaceSwapModelCheckOut>;
       missing_defaults: Array<{ key: string; name: string }>;
+      character_swap_defaults?: Record<string, FaceSwapModelCheckOut>;
+      missing_character_swap_defaults?: Array<{ key: string; name: string }>;
     };
     missing_nodes: string[];
   };
   modes: {
     refine: FaceSwapModeStatusOut;
     swap: FaceSwapModeStatusOut;
+    character_swap?: FaceSwapModeStatusOut;
     replace: FaceSwapModeStatusOut;
   };
   prerequisites: Record<string, Record<string, unknown>>;

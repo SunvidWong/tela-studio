@@ -10,6 +10,7 @@ import random
 import shutil
 import threading
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,22 @@ from ..image_api.comfyui import load_comfy_config
 from ..library import migrations as library_migrations
 from ..library import paths as library_paths
 from . import migrations
+from .character_swap import (
+    DEFAULT_MAX_FRAMES,
+    DEFAULT_MAX_PIXELS,
+    ENV_MAX_FRAMES,
+    ENV_MAX_PIXELS,
+    align_frame_count_17n5,
+    snap_dimension,
+)
+from .character_swap import (
+    DEFAULT_MODELS as CHARACTER_SWAP_MODELS,
+)
+from .character_swap import (
+    DEFAULT_STEPS as CHARACTER_SWAP_STEPS,
+)
 from .comfyui import ComfyUIError, status_payload
+from .media import MediaCommandError, MediaTools
 from .pipeline import (
     JOB_STATUSES,
     TERMINAL_STATUSES,
@@ -234,16 +250,50 @@ def resolve_params(body: FaceSwapJobRequest) -> dict[str, Any]:
     """Resolve request defaults into the stored parameter snapshot."""
 
     mode = body.mode
-    denoise = float(body.denoise) if body.denoise is not None else DEFAULT_DENOISE.get(mode, 0.18)
+    if body.denoise is not None:
+        denoise = float(body.denoise)
+    elif mode == "character_swap":
+        denoise = 1.0
+    else:
+        denoise = DEFAULT_DENOISE.get(mode, 0.18)
     seed = int(body.seed) if body.seed is not None else random.SystemRandom().randint(0, FaceSwapMaxSeed)
-    prompt = (body.prompt or "").strip() or DEFAULT_PROMPT
+    explicit_prompt = (body.prompt or "").strip()
+    if mode == "character_swap":
+        prompt = explicit_prompt
+        if not explicit_prompt and not body.details and not body.auto_details:
+            raise Error(
+                "invalid_input",
+                422,
+                fields=["details"],
+                reason="details_required_for_character_swap",
+            )
+    else:
+        prompt = explicit_prompt or DEFAULT_PROMPT
+    steps = (
+        int(body.steps)
+        if body.steps is not None
+        else (CHARACTER_SWAP_STEPS if mode == "character_swap" else 8)
+    )
     unet = normalize_optional_name(body.unet, DEFAULT_MODELS["unet"])
     if not unet:
         raise Error("invalid_input", 422, fields=["unet"])
     lora = normalize_optional_name(body.lora, DEFAULT_MODELS["lora"])
-    clip_name = normalize_optional_name(body.clip_name, DEFAULT_MODELS["clip_name"])
+    turbo_default = CHARACTER_SWAP_MODELS["turbo_lora"] if mode == "character_swap" else None
+    turbo_lora = normalize_optional_name(body.turbo_lora, turbo_default)
+    swap_default = CHARACTER_SWAP_MODELS["swap_lora"] if mode == "character_swap" else None
+    swap_lora = normalize_optional_name(body.swap_lora, swap_default)
+    if mode == "character_swap" and not swap_lora:
+        raise Error("invalid_input", 422, fields=["swap_lora"], reason="character_swap_lora_required")
+    clip_default = (
+        CHARACTER_SWAP_MODELS["clip_name"] if mode == "character_swap" else DEFAULT_MODELS["clip_name"]
+    )
+    clip_name = normalize_optional_name(body.clip_name, clip_default)
     video_vae = normalize_optional_name(body.video_vae, DEFAULT_MODELS["video_vae"])
     audio_vae = normalize_optional_name(body.audio_vae, DEFAULT_MODELS["audio_vae"])
+    prompt_clip_name = normalize_optional_name(
+        body.prompt_clip_name,
+        CHARACTER_SWAP_MODELS["prompt_clip_name"] if mode == "character_swap" else None,
+    )
     for field, value in (
         ("clip_name", clip_name),
         ("video_vae", video_vae),
@@ -254,7 +304,7 @@ def resolve_params(body: FaceSwapJobRequest) -> dict[str, Any]:
     return {
         "mode": mode,
         "denoise": denoise,
-        "steps": int(body.steps),
+        "steps": steps,
         "seed": seed,
         "canvas": int(body.canvas),
         "canvas_mode": body.canvas_mode,
@@ -272,11 +322,23 @@ def resolve_params(body: FaceSwapJobRequest) -> dict[str, Any]:
         "identity_model": body.identity_model,
         "detector": body.detector,
         "prompt": prompt,
+        "prompt_override": bool(explicit_prompt),
+        "details": body.details or None,
+        "action": body.action or None,
+        "auto_details": bool(body.auto_details),
         "unet": unet,
         "lora": lora,
+        "turbo_lora": turbo_lora,
+        "turbo_lora_strength": float(body.turbo_lora_strength),
+        "swap_lora": swap_lora,
+        "swap_lora_strength": float(body.swap_lora_strength),
         "clip_name": clip_name,
+        "prompt_clip_name": prompt_clip_name,
         "video_vae": video_vae,
         "audio_vae": audio_vae,
+        "width": body.width,
+        "height": body.height,
+        "guide_frame_idx": int(body.guide_frame_idx),
         "auto_shot_split": bool(body.auto_shot_split),
         "cuts": list(body.cuts or []) or None,
         "cut_threshold": float(body.cut_threshold),
@@ -310,6 +372,100 @@ def _asset_for_source(data_root: Path, db, asset_id: str, field: str, kind: str)
     return asset
 
 
+def _env_positive_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _character_swap_preflight(
+    request: Request,
+    data_root: Path,
+    source_asset: Mapping[str, Any],
+    params: Mapping[str, Any],
+) -> None:
+    """Reject whole-clip character-swap requests that exceed safe GPU limits.
+
+    The official workflow renders the entire clip in one prompt (no context
+    windows), so cap the aligned 17n+5 frame count and effective output pixels
+    before queueing a job.  Probe failures are left for the pipeline analyze
+    stage to report (invalid_video / media_error).
+    """
+
+    source_path = library_paths.existing_file(data_root, source_asset.get("path"), field="path")
+    if source_path is None:
+        return
+    state = request.app.state
+    media = getattr(state, "face_swap_media", None) or MediaTools(
+        runner=getattr(state, "face_swap_command_runner", None)
+    )
+    try:
+        probe = media.probe(source_path)
+    except MediaCommandError:
+        return
+    frames = int(probe.get("frame_count") or 0)
+    if frames <= 0:
+        return
+    aligned = align_frame_count_17n5(frames)
+    max_frames = _env_positive_int(ENV_MAX_FRAMES, DEFAULT_MAX_FRAMES)
+    if aligned > max_frames:
+        raise Error(
+            "clip_too_long_for_character_swap",
+            422,
+            fields=["source_video"],
+            reason="clip_too_long_for_character_swap",
+            source_frames=frames,
+            aligned_frames=aligned,
+            max_frames=max_frames,
+            env=ENV_MAX_FRAMES,
+            hint=(
+                f"character_swap 一次渲染整段片：對齊後 {aligned} 幀超過上限 {max_frames} 幀"
+                f"（約 {max_frames / 24:.1f}s @24fps）；請先切段，或調高 {ENV_MAX_FRAMES}"
+            ),
+        )
+    raw_width = params.get("width") if params.get("width") is not None else probe.get("width")
+    raw_height = params.get("height") if params.get("height") is not None else probe.get("height")
+    try:
+        width, height = snap_dimension(int(raw_width or 0), int(raw_height or 0))
+    except ValueError:
+        return
+    max_pixels = _env_positive_int(ENV_MAX_PIXELS, DEFAULT_MAX_PIXELS)
+    if width * height > max_pixels:
+        overridden = params.get("width") is not None or params.get("height") is not None
+        raise Error(
+            "resolution_too_large_for_character_swap",
+            422,
+            fields=["width", "height"] if overridden else ["source_video"],
+            reason="resolution_too_large_for_character_swap",
+            width=width,
+            height=height,
+            pixels=width * height,
+            max_pixels=max_pixels,
+            env=ENV_MAX_PIXELS,
+            hint=(
+                f"character_swap 輸出解析度 {width}x{height}（{width * height} pixels）超過上限 "
+                f"{max_pixels} pixels；請調低 width/height 或先縮小源片／調高 {ENV_MAX_PIXELS}"
+            ),
+        )
+    guide_idx = int(params.get("guide_frame_idx") or 0)
+    max_guide_idx = max(0, aligned - 5)
+    if guide_idx > max_guide_idx:
+        raise Error(
+            "invalid_input",
+            422,
+            fields=["guide_frame_idx"],
+            reason="guide_frame_idx_out_of_range",
+            guide_frame_idx=guide_idx,
+            aligned_frames=aligned,
+            max_guide_frame_idx=max_guide_idx,
+        )
+
+
 def create_job(
     request: Request,
     user: Principal,
@@ -321,18 +477,22 @@ def create_job(
             "mode_not_implemented",
             501,
             mode="replace",
-            available_modes=["refine", "swap"],
-            hint="换人（person_replace）预留接口：计划接 Director rv2v / SwapStudio，本版请用 refine 或 swap",
+            available_modes=["refine", "swap", "character_swap"],
+            hint="mode=replace 仍为预留接口；换人请用 mode=character_swap（官方 H3 character-swap v1.1）",
         )
     settings = request.app.state.settings
     data_root = Path(settings.data_root).resolve()
     params = resolve_params(body)
-    if body.mode == "swap" and not body.reference_image:
+    if body.mode in ("swap", "character_swap") and not body.reference_image:
         raise Error(
             "invalid_input",
             422,
             fields=["reference_image"],
-            reason="reference_required_for_swap",
+            reason=(
+                "reference_required_for_character_swap"
+                if body.mode == "character_swap"
+                else "reference_required_for_swap"
+            ),
         )
     with request.app.state.db.connect() as db:
         source_asset = _asset_for_source(data_root, db, body.source_video, "source_video", "video")
@@ -341,6 +501,8 @@ def create_job(
             if body.reference_image
             else None
         )
+    if body.mode == "character_swap":
+        _character_swap_preflight(request, data_root, source_asset, params)
     content = ["POST", "/api/v1/face-swap/jobs", body.model_dump(mode="json")]
     job_id = "fswap_" + uuid.uuid4().hex
     stamp = now_iso()

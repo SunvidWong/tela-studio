@@ -321,7 +321,7 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
 
   /* ── 表單狀態 ─────────────────────────────────────── */
   const [sourceAssetId, setSourceAssetId] = useState('');
-  const [mode, setMode] = useState<'refine' | 'swap' | 'replace'>('refine');
+  const [mode, setMode] = useState<'refine' | 'swap' | 'character_swap' | 'replace'>('refine');
   const [referenceAssetId, setReferenceAssetId] = useState('');
   const [autoShotSplit, setAutoShotSplit] = useState(true);
   const [cutsText, setCutsText] = useState('');
@@ -335,14 +335,20 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
   const [faceSelect, setFaceSelect] = useState('largest_face');
   const [faceSelectIndex, setFaceSelectIndex] = useState('0');
   const [prompt, setPrompt] = useState('');
+  const [details, setDetails] = useState('');
+  const [action, setAction] = useState('');
+  const [autoDetails, setAutoDetails] = useState(false);
   const [consent, setConsent] = useState(false);
 
   const parsedCuts = useMemo(() => parseCutsInput(cutsText), [cutsText]);
 
-  const changeMode = (next: 'refine' | 'swap' | 'replace') => {
+  const changeMode = (next: 'refine' | 'swap' | 'character_swap' | 'replace') => {
     setMode(next);
     if (next === 'refine' || next === 'swap') {
       setDenoise(DEFAULT_DENOISE[next]);
+      setSteps('8');
+    } else if (next === 'character_swap') {
+      setSteps('6');
     }
   };
 
@@ -441,7 +447,8 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
     !createAction.pending &&
     consent &&
     parsedCuts.invalid.length === 0 &&
-    (mode !== 'swap' || Boolean(referenceAssetId)) &&
+    ((mode !== 'swap' && mode !== 'character_swap') || Boolean(referenceAssetId)) &&
+    (mode !== 'character_swap' || Boolean(details.trim() || prompt.trim() || autoDetails)) &&
     mode !== 'replace';
 
   const submit = async () => {
@@ -449,32 +456,49 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
       pushNotice('請先選擇或上傳源視頻');
       return;
     }
-    if (mode === 'swap' && !referenceAssetId) {
-      pushNotice('換臉模式需要上傳或選擇參考臉圖');
+    if ((mode === 'swap' || mode === 'character_swap') && !referenceAssetId) {
+      pushNotice(mode === 'character_swap' ? '角色替換模式需要上傳或選擇參考臉圖' : '換臉模式需要上傳或選擇參考臉圖');
+      return;
+    }
+    if (mode === 'character_swap' && !details.trim() && !prompt.trim() && !autoDetails) {
+      pushNotice('角色替換需要填目標外觀描述（details），或填 prompt／勾選 auto_details');
       return;
     }
     if (parsedCuts.invalid.length > 0) {
       pushNotice(`手動切點格式錯誤：${parsedCuts.invalid.join('、')}`);
       return;
     }
-    const body: FaceSwapJobBody = {
+    const baseBody: FaceSwapJobBody = {
       source_video: sourceAssetId,
       mode,
       reference_image: referenceAssetId || null,
       auto_shot_split: autoShotSplit,
       cuts: !autoShotSplit && parsedCuts.cuts.length > 0 ? parsedCuts.cuts : null,
-      denoise: num(denoise, mode === 'swap' ? 0.32 : 0.18),
-      steps: Math.max(1, Math.min(50, Math.trunc(num(steps, 8)))),
+      steps: Math.max(1, Math.min(50, Math.trunc(num(steps, mode === 'character_swap' ? 6 : 8)))),
       seed: Math.max(0, Math.min(4_294_967_295, Math.trunc(num(seed, 42)))),
-      canvas: num(canvas, 512),
-      crop_factor: num(cropFactor, 2.5),
-      feather: Math.max(0, Math.min(256, Math.trunc(num(feather, 24)))),
-      mask_dilation: Math.max(0, Math.min(256, Math.trunc(num(maskDilation, 24)))),
-      face_select: faceSelect,
-      face_select_index: Math.max(0, Math.min(15, Math.trunc(num(faceSelectIndex, 0)))),
       consent_confirmed: consent,
       prompt: prompt.trim() ? prompt.trim() : null,
     };
+    // FaceRefine-only fields are non-nullable on the backend; omit them for
+    // character_swap so server defaults apply (sending null would 422).
+    const body: FaceSwapJobBody =
+      mode === 'character_swap'
+        ? {
+            ...baseBody,
+            details: details.trim() ? details.trim() : null,
+            action: action.trim() ? action.trim() : null,
+            auto_details: autoDetails,
+          }
+        : {
+            ...baseBody,
+            denoise: num(denoise, mode === 'swap' ? 0.32 : 0.18),
+            canvas: num(canvas, 512),
+            crop_factor: num(cropFactor, 2.5),
+            feather: Math.max(0, Math.min(256, Math.trunc(num(feather, 24)))),
+            mask_dilation: Math.max(0, Math.min(256, Math.trunc(num(maskDilation, 24)))),
+            face_select: faceSelect,
+            face_select_index: Math.max(0, Math.min(15, Math.trunc(num(faceSelectIndex, 0)))),
+          };
     pollCountRef.current = 0;
     setPollError(null);
     const result = await createAction.run(() => api.createFaceSwapJob(body));
@@ -699,6 +723,11 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
               <Badge tone={status.modes?.swap?.available ? 'ok' : 'warn'}>
                 換臉 {status.modes?.swap?.available ? '可用' : '不可用'}
               </Badge>
+              {status.modes?.character_swap && (
+                <Badge tone={status.modes.character_swap.available ? 'ok' : 'warn'}>
+                  角色替換 {status.modes.character_swap.available ? '可用' : '不可用'}
+                </Badge>
+              )}
               <Badge tone="neutral">換人 即將上線（501）</Badge>
             </div>
             {status.error && (
@@ -716,6 +745,9 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
             )}
             {!status.modes?.swap?.available && (status.modes.swap?.reasons ?? []).length > 0 && (
               <InfoNote tone="warn">換臉不可用：{(status.modes.swap.reasons ?? []).join('；')}</InfoNote>
+            )}
+            {status.modes?.character_swap && !status.modes.character_swap.available && (status.modes.character_swap.reasons ?? []).length > 0 && (
+              <InfoNote tone="warn">角色替換不可用：{(status.modes.character_swap.reasons ?? []).join('；')}</InfoNote>
             )}
             <div className="stat-grid stat-grid-4">
               <StatTile
@@ -826,10 +858,11 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
                 id="face-swap-mode"
                 className="input"
                 value={mode}
-                onChange={(event) => changeMode(event.target.value as 'refine' | 'swap' | 'replace')}
+                onChange={(event) => changeMode(event.target.value as 'refine' | 'swap' | 'character_swap' | 'replace')}
               >
                 <option value="refine">修臉（refine：保留本人身份，denoise 0.15–0.20）</option>
                 <option value="swap">換臉（swap：換成參考臉身份，denoise 0.30–0.36）</option>
+                <option value="character_swap">角色替換（character_swap：官方 H3 character-swap v1.1 guide-latent，17n+5 幀）</option>
                 <option value="replace" disabled>
                   換人（replace：即將上線，預留 501）
                 </option>
@@ -837,7 +870,7 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
             </label>
             <label className="live-form-field" htmlFor="face-swap-reference">
               <span>
-                參考臉圖{ mode === 'swap' ? '（換臉必填）' : '（修臉選填；留空＝本人臉 crop）'}
+                參考臉圖{ mode === 'swap' || mode === 'character_swap' ? '（必填）' : '（修臉選填；留空＝本人臉 crop）'}
               </span>
               <select
                 id="face-swap-reference"
@@ -847,7 +880,7 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
                 disabled={imagesRes.loading && imageAssets.length === 0}
               >
                 <option value="">
-                  {mode === 'swap' ? '請選擇參考臉圖…' : '（不使用，取本人臉 crop）'}
+                  {mode === 'swap' || mode === 'character_swap' ? '請選擇參考臉圖…' : '（不使用，取本人臉 crop）'}
                 </option>
                 {referenceAssetId && !imageAssets.some((item) => item.id === referenceAssetId) && (
                   <option value={referenceAssetId}>{referenceAssetId}</option>
@@ -878,8 +911,49 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
           {imagesRes.error && <ErrorBlock error={imagesRes.error} title="圖片資產清單讀取失敗" onRetry={imagesRes.reload} />}
           {uploadRefAction.pending && <LoadingBlock label="上傳參考臉圖中…" />}
           {uploadRefAction.error && <ErrorBlock error={uploadRefAction.error} title="參考臉圖上傳失敗" />}
-          {mode === 'swap' && !referenceAssetId && (
-            <InfoNote tone="warn">換臉模式需要參考臉圖（可選現有 image 資產或上傳本地圖片）。</InfoNote>
+          {(mode === 'swap' || mode === 'character_swap') && !referenceAssetId && (
+            <InfoNote tone="warn">
+              {mode === 'character_swap' ? '角色替換模式需要參考臉圖' : '換臉模式需要參考臉圖'}（可選現有 image 資產或上傳本地圖片）。
+            </InfoNote>
+          )}
+          {mode === 'character_swap' && (
+            <div className="result-box">
+              <label className="live-form-field live-form-wide" htmlFor="face-swap-details">
+                <span>目標外觀描述 details（官方 body_swap `{'{details}'}`：頭到腳、以性別／主體類型開頭的英文逗號列）</span>
+                <textarea
+                  id="face-swap-details"
+                  className="input"
+                  rows={3}
+                  value={details}
+                  onChange={(event) => setDetails(event.target.value)}
+                  placeholder="young east asian man, short tousled black hair, fair skin, beige jacket over white t-shirt"
+                />
+              </label>
+              <div className="live-form-grid live-form-single">
+                <label className="live-form-field live-form-wide" htmlFor="face-swap-action">
+                  <span>動作／時間線描述 action（`{'{action}'}`；留空時按 cuts／shots 自動生成 2 鏡時間線句）</span>
+                  <input
+                    id="face-swap-action"
+                    className="input"
+                    value={action}
+                    onChange={(event) => setAction(event.target.value)}
+                    placeholder="例：two static shots; <Subject 1> looks down, then smiles at the camera"
+                  />
+                </label>
+              </div>
+              <label className="field-check image-check" htmlFor="face-swap-auto-details">
+                <input
+                  id="face-swap-auto-details"
+                  type="checkbox"
+                  checked={autoDetails}
+                  onChange={(event) => setAutoDetails(event.target.checked)}
+                />
+                <strong>auto_details</strong>（用官方 TextGenerateV2 由參考圖自動寫 details；需 prompt CLIP 模型與 TextGenerateV2 節點）
+              </label>
+              <InfoNote tone="info">
+                character_swap 用 17n+5 幀對齊、預設保留源片解析度、6 步 Pika Turbo sigmas；FaceRefine 的 denoise／canvas／crop_factor 等欄位不適用（提交時忽略）。
+              </InfoNote>
+            </div>
           )}
 
           <div className="result-box">
@@ -1040,7 +1114,7 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
             </label>
           </div>
 
-          <Details summary="進階：自訂提示詞（留空＝內建 FaceRefine 提示詞）">
+          <Details summary={mode === 'character_swap' ? '進階：自訂 body_swap 提示詞（留空＝由 details 生成）' : '進階：自訂提示詞（留空＝內建 FaceRefine 提示詞）'}>
             <label className="live-form-field live-form-wide" htmlFor="face-swap-prompt">
               <span>H3 提示詞（prompt）</span>
               <textarea
@@ -1049,7 +1123,11 @@ export function LiveFaceSwapPage({ onNavigate }: PageProps) {
                 rows={4}
                 value={prompt}
                 onChange={(event) => setPrompt(event.target.value)}
-                placeholder="留空使用內建 prompt（subject_definitions / detailed_description…）"
+                placeholder={
+                  mode === 'character_swap'
+                    ? '留空由 details 套用官方 body_swap 模板（subject_definitions / summary / detailed_description…）'
+                    : '留空使用內建 prompt（subject_definitions / detailed_description…）'
+                }
               />
             </label>
           </Details>
