@@ -4522,6 +4522,7 @@ function mockFaceSwapStatus(): FaceSwapStatusOut {
     modes: {
       refine: { available: true, reasons: [] },
       swap: { available: true, reasons: [] },
+      character_swap: { available: true, reasons: [] },
       replace: { available: false, reserved: true, reason: '換人（person_replace）預留接口：本版回 501 mode_not_implemented' },
     },
     prerequisites: {
@@ -4529,6 +4530,7 @@ function mockFaceSwapStatus(): FaceSwapStatusOut {
       ffprobe: { available: true, path: 'ffprobe' },
       helper_python: { configured: true, path: 'python', exists: true, env: 'TELA_FACE_SWAP_PYTHON' },
       face_qa_script: { available: true, path: 'worker/qa_video.py' },
+      qa_identity_script: { available: true, path: 'worker/qa_identity.py' },
     },
     defaults: {
       denoise: { refine: 0.18, swap: 0.32 },
@@ -4545,7 +4547,15 @@ function mockFaceSwapStatus(): FaceSwapStatusOut {
         audio_vae: defaults.audio_vae.name,
         detector: defaults.detector.name,
       },
-      modes: ['refine', 'swap', 'replace'],
+      character_swap: {
+        denoise: 1.0,
+        steps: 6,
+        seed: 42,
+        sampler: 'euler',
+        turbo_lora_strength: 1.0,
+        swap_lora_strength: 1.0,
+      },
+      modes: ['refine', 'swap', 'character_swap', 'replace'],
     },
     warnings: [],
     error: null,
@@ -7043,13 +7053,16 @@ class MockTelaApi implements TelaApiClient {
     if (!body.source_video) {
       throw new ApiError(422, 'invalid_input', 'source_video 必填', { details: { fields: ['source_video'] } });
     }
-    if (body.mode === 'swap' && !body.reference_image) {
+    if ((body.mode === 'swap' || body.mode === 'character_swap') && !body.reference_image) {
       throw new ApiError(422, 'invalid_input', '換臉需要上傳參考臉圖', { details: { fields: ['reference_image'] } });
+    }
+    if (body.mode === 'character_swap' && !body.details?.trim() && !body.prompt?.trim() && !body.auto_details) {
+      throw new ApiError(422, 'invalid_input', '角色替換需要 details（目標外觀描述）', { details: { fields: ['details'] } });
     }
     this.faceSwapJobCounter += 1;
     const source = this.libraryAssets.find((item) => item.id === body.source_video);
     const mode = body.mode;
-    const denoise = body.denoise ?? (mode === 'swap' ? 0.32 : 0.18);
+    const denoise = body.denoise ?? (mode === 'character_swap' ? 1.0 : mode === 'swap' ? 0.32 : 0.18);
     const cuts = Array.isArray(body.cuts) ? body.cuts.filter((item) => Number.isFinite(item) && item > 0).sort((a, b) => a - b) : [];
     const job: FaceSwapJobOut = {
       id: `fswap_mock_${this.faceSwapJobCounter}`,
@@ -7065,7 +7078,7 @@ class MockTelaApi implements TelaApiClient {
       params: {
         mode,
         denoise,
-        steps: body.steps ?? 8,
+        steps: body.steps ?? (mode === 'character_swap' ? 6 : 8),
         seed: body.seed ?? 42,
         canvas: body.canvas ?? 512,
         crop_factor: body.crop_factor ?? 2.5,

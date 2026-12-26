@@ -40,6 +40,7 @@ from typing import Any
 
 from ..image_api.comfyui import load_comfy_config
 from ..library import paths as library_paths
+from .character_swap import align_frame_count_17n5, build_character_swap_workflow
 from .comfyui import (
     ComfyUIError,
     FaceComfyClient,
@@ -114,6 +115,8 @@ class JobContext:
     comparisons: list[dict[str, Any]] = field(default_factory=list)
     qa: dict[str, Any] | None = None
     output_probe: dict[str, Any] = field(default_factory=dict)
+    character_swap_effective: dict[str, Any] = field(default_factory=dict)
+    character_swap_output: Path | None = None
     cleanup_workdir: bool = True
     created_assets: list[dict[str, Any]] = field(default_factory=list)
 
@@ -762,27 +765,193 @@ def _wait_for_prompt(ctx: JobContext, client: Any, prompt_id: str, shot: dict[st
             )
         ctx.cancel_event.wait(interval)
 
+def _prepare_reference_for_render(ctx: JobContext, client: Any) -> None:
+    if ctx.reference_path is not None:
+        _set_progress(ctx, stage="rendering", status="rendering", percent=11, message="上传参考脸图到 ComfyUI…")
+        upload = client.upload_image(
+            ctx.reference_path.name,
+            ctx.reference_path.read_bytes(),
+            subfolder=f"tela_faceswap/{ctx.job_id}",
+            content_type=str((ctx.reference_asset or {}).get("content_type") or "application/octet-stream"),
+        )
+        ctx.uploaded_reference_name = upload["load_name"]
+        ctx.reference_source = "uploaded"
+        _update_job(ctx.app_state, ctx.job_id, {"reference_source": "uploaded"})
+    elif ctx.params.get("mode") == "refine":
+        ctx.uploaded_reference_name = None
+        ctx.reference_source = "self"
+        _update_job(ctx.app_state, ctx.job_id, {"reference_source": "self"})
+    else:
+        raise JobFailure("invalid_input", "swap / character_swap mode requires a reference image")
+
+
+def _render_character_swap(ctx: JobContext, client: Any) -> None:
+    """Render the whole clip with the official H3 character-swap v1.1 workflow."""
+
+    _set_progress(
+        ctx,
+        stage="rendering",
+        status="rendering",
+        percent=14,
+        shot_index=1,
+        shot_total=1,
+        current_shot="character_swap",
+        current_shot_range=f"0-{int(ctx.probe.get('frame_count') or 0)}",
+        current_shot_frames=int(ctx.probe.get("frame_count") or 0),
+        message="提交 character-swap native workflow…",
+    )
+    for shot in ctx.shots:
+        shot["status"] = "running"
+        shot["started_at"] = now_iso()
+    _save_shots(ctx)
+    t0 = time.monotonic()
+    workflow, effective = build_character_swap_workflow(
+        ctx.params,
+        source_video_path=str(ctx.render_source_path),
+        reference_image_name=ctx.uploaded_reference_name,
+        filename_prefix=f"Tela/character_swap/{ctx.job_id}/final",
+        fps=float(ctx.probe.get("fps") or 24.0),
+        width=int(ctx.probe.get("width") or 0),
+        height=int(ctx.probe.get("height") or 0),
+        frame_count=int(ctx.probe.get("frame_count") or 0),
+        shots=ctx.shots,
+    )
+    ctx.character_swap_effective = effective
+    shared_params = {
+        key: effective.get(key)
+        for key in (
+            "details",
+            "action",
+            "auto_details",
+            "prompt_source",
+            "steps",
+            "seed",
+            "width",
+            "height",
+            "aligned_frame_count",
+            "source_frame_count",
+            "turbo_lora",
+            "turbo_lora_strength",
+            "swap_lora",
+            "swap_lora_strength",
+            "guide_frame_idx",
+            "prompt",
+        )
+    }
+    for shot in ctx.shots:
+        shot["ref_source"] = "uploaded"
+        shot["params"] = {**shared_params, "timeline_start_frame": shot.get("start_frame"), "timeline_end_frame": shot.get("end_frame")}
+        shot["workflow_node_count"] = len(workflow)
+    _save_shots(ctx)
+    _set_progress(
+        ctx,
+        percent=16,
+        current_shot="character_swap",
+        message=(
+            f"character_swap 渲染中（{effective['width']}x{effective['height']} / "
+            f"{effective['aligned_frame_count']} 帧 17n+5 / {effective['steps']} 步）"
+        ),
+    )
+    prompt_id: str | None = None
+    try:
+        submit = client.submit(workflow)
+        prompt_id = str(submit["prompt_id"])
+        for shot in ctx.shots:
+            shot["comfy_prompt_id"] = prompt_id
+        _update_job(ctx.app_state, ctx.job_id, {"comfy_prompt_id": prompt_id}, only_active=False)
+        _save_shots(ctx)
+        entry = _wait_for_prompt(ctx, client, prompt_id, {"index": 0, "name": "character_swap"})
+        files = extract_output_files(entry)
+        video_file = pick_video_output(files)
+        if video_file is None:
+            raise ComfyUIError(
+                "ComfyUI character_swap prompt completed without a video output",
+                code="comfyui_no_output",
+                status=502,
+                details={
+                    "job_id": ctx.job_id,
+                    "prompt_id": prompt_id,
+                    "files": files[:10],
+                },
+            )
+        data = client.view_image(
+            video_file["filename"],
+            subfolder=video_file.get("subfolder") or "",
+            folder_type=video_file.get("type") or "output",
+        )
+        output_path = ctx.workdir / "character_swap.mp4"
+        output_path.write_bytes(data)
+        ctx.character_swap_output = output_path
+        elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
+        for shot in ctx.shots:
+            shot.update(
+                {
+                    "status": "completed",
+                    "duration_ms": elapsed_ms,
+                    "comfy_prompt_id": prompt_id,
+                    "output_filename": video_file["filename"],
+                    "output_size_bytes": len(data),
+                    "report": None,
+                    "report_parsed": None,
+                    "face_count": None,
+                    "faces_found_frames": None,
+                    "lost_frames": None,
+                    "redrawn": True,
+                    "error": None,
+                    "finished_at": now_iso(),
+                }
+            )
+        _save_shots(ctx)
+        _set_progress(
+            ctx,
+            percent=88,
+            shot_index=1,
+            shot_total=1,
+            current_shot="character_swap",
+            message=f"character_swap 渲染完成（{elapsed_ms / 1000:.1f}s）",
+        )
+    except JobCancelled:
+        _cancel_prompt_quiet(client, prompt_id)
+        for shot in ctx.shots:
+            shot["status"] = "cancelled"
+            shot["finished_at"] = now_iso()
+        try:
+            _save_shots(ctx, allow_cancelled=True)
+        except JobCancelled:
+            pass
+        raise
+    except JobFailure:
+        _cancel_prompt_quiet(client, prompt_id)
+        raise
+    except ComfyUIError as exc:
+        _cancel_prompt_quiet(client, prompt_id)
+        mapped = _comfy_error_dict(exc, job_id=ctx.job_id)
+        for shot in ctx.shots:
+            shot.update(
+                {
+                    "status": "failed",
+                    "duration_ms": round((time.monotonic() - t0) * 1000, 1),
+                    "finished_at": now_iso(),
+                    "error": mapped,
+                }
+            )
+        try:
+            _save_shots(ctx, allow_cancelled=True)
+        except JobCancelled:
+            pass
+        raise
+    except Exception:
+        _cancel_prompt_quiet(client, prompt_id)
+        raise
+
+
 def _render_shots(ctx: JobContext) -> None:
     total = len(ctx.shots)
     with comfy_client_for_state(ctx.app_state) as client:
-        if ctx.reference_path is not None:
-            _set_progress(ctx, stage="rendering", status="rendering", percent=11, message="上传参考脸图到 ComfyUI…")
-            upload = client.upload_image(
-                ctx.reference_path.name,
-                ctx.reference_path.read_bytes(),
-                subfolder=f"tela_faceswap/{ctx.job_id}",
-                content_type=str((ctx.reference_asset or {}).get("content_type") or "application/octet-stream"),
-            )
-            ctx.uploaded_reference_name = upload["load_name"]
-            ctx.reference_source = "uploaded"
-            _update_job(ctx.app_state, ctx.job_id, {"reference_source": "uploaded"})
-        elif ctx.params.get("mode") == "refine":
-            ctx.uploaded_reference_name = None
-            ctx.reference_source = "self"
-            _update_job(ctx.app_state, ctx.job_id, {"reference_source": "self"})
-        else:
-            raise JobFailure("invalid_input", "swap mode requires a reference image")
-
+        _prepare_reference_for_render(ctx, client)
+        if ctx.params.get("mode") == "character_swap":
+            _render_character_swap(ctx, client)
+            return
         _set_progress(ctx, stage="rendering", status="rendering", percent=12, message="开始逐镜提交 ComfyUI…")
         for position, shot in enumerate(ctx.shots):
             _check_cancelled(ctx)
@@ -930,6 +1099,29 @@ def _render_shots(ctx: JobContext) -> None:
 
 def _compose(ctx: JobContext) -> None:
     _set_progress(ctx, stage="composing", status="composing", percent=90, message="拼接镜头并保留原声…")
+    if ctx.params.get("mode") == "character_swap":
+        # The native workflow renders the whole clip (all shots) in one prompt; remux
+        # only to normalise the audio track with the original source audio.
+        if (
+            ctx.character_swap_output is None
+            or not ctx.character_swap_output.is_file()
+            or ctx.character_swap_output.stat().st_size <= 0
+        ):
+            raise JobFailure("shot_missing", "character_swap produced no rendered output")
+        final_path = ctx.workdir / "final.mp4"
+        ctx.media.assemble(
+            [ctx.character_swap_output],
+            ctx.source_path,
+            final_path,
+            ctx.workdir,
+            has_audio=bool(ctx.probe.get("has_audio")),
+            source_audio_codec=ctx.probe.get("audio_codec"),
+        )
+        if not final_path.is_file() or final_path.stat().st_size <= 0:
+            raise MediaCommandError("assembled output video is missing or empty")
+        ctx.final_path = final_path
+        _set_progress(ctx, stage="qa", percent=94, message="质检（几何/原声/身份门禁）…")
+        return
     shot_paths = []
     for shot in ctx.shots:
         path_text = shot.get("_output_file")
@@ -1081,8 +1273,19 @@ def _store_output_video(ctx: JobContext, out_probe: dict[str, Any]) -> dict[str,
                 "unet",
                 "lora",
                 "clip_name",
+                "prompt_clip_name",
                 "video_vae",
                 "audio_vae",
+                "turbo_lora",
+                "turbo_lora_strength",
+                "swap_lora",
+                "swap_lora_strength",
+                "details",
+                "action",
+                "auto_details",
+                "width",
+                "height",
+                "guide_frame_idx",
             )
         },
         "cuts": ctx.cuts,
@@ -1109,6 +1312,30 @@ def _store_output_video(ctx: JobContext, out_probe: dict[str, Any]) -> dict[str,
         "video": out_probe,
         "duration_ms": None,
     }
+    if mode == "character_swap" and ctx.character_swap_effective:
+        metadata["character_swap"] = {
+            key: ctx.character_swap_effective.get(key)
+            for key in (
+                "details",
+                "action",
+                "auto_details",
+                "prompt_source",
+                "steps",
+                "seed",
+                "sigmas",
+                "width",
+                "height",
+                "source_frame_count",
+                "aligned_frame_count",
+                "turbo_lora",
+                "turbo_lora_strength",
+                "swap_lora",
+                "swap_lora_strength",
+                "guide_frame_idx",
+                "timeline",
+                "prompt",
+            )
+        }
     try:
         with ctx.app_state.db.write() as db:
             stored = _store_library_asset(
@@ -1228,6 +1455,44 @@ def _score_identity(
     return dict(payload), model, None
 
 
+def _score_identity_character_swap(
+    ctx: JobContext,
+) -> tuple[dict[str, Any] | None, str, str | None]:
+    """Fail-closed ArcFace / contrast / source-SSIM gate for character_swap jobs."""
+
+    model = "arcface"
+    if ctx.reference_path is None:
+        return None, model, "character_swap requires a reference image for identity QA"
+    scorer = getattr(ctx.media, "score_identity_arcface", None)
+    if not callable(scorer):
+        return None, model, "identity QA skipped: media adapter does not implement score_identity_arcface"
+    try:
+        payload, reason = scorer(ctx.reference_path, ctx.source_path, ctx.final_path)
+    except MediaCommandError as exc:
+        return None, model, f"identity QA skipped: {exc}"
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("character_swap identity QA failed for job %s: %s", ctx.job_id, exc)
+        return None, model, f"identity QA skipped: {type(exc).__name__}: {exc}"
+    if not isinstance(payload, Mapping):
+        return None, model, reason or "identity QA skipped"
+    if payload.get("available") is False:
+        return None, model, str(payload.get("reason") or "identity QA unavailable")
+    return (
+        dict(payload),
+        str(payload.get("identity_model") or payload.get("model") or model),
+        None,
+    )
+
+
+def _source_face_ssim_mean(payload: Mapping[str, Any]) -> float | None:
+    metrics = payload.get("source_face_ssim")
+    if isinstance(metrics, Mapping):
+        value = metrics.get("mean")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
 def _build_qa(
     ctx: JobContext,
     out_probe: dict[str, Any],
@@ -1242,6 +1507,7 @@ def _build_qa(
     src = ctx.probe
     out = out_probe
     warnings: list[str] = list(ctx.warnings)
+    mode = str(ctx.params.get("mode") or ctx.row.get("mode") or "refine")
     inside_diff = None
     outside_diff = None
     faces_in_output = None
@@ -1252,7 +1518,18 @@ def _build_qa(
     outside_limit = _env_float(
         "TELA_FACE_SWAP_QA_OUTSIDE_MAX", OUTSIDE_DIFF_MAX_DEFAULT, minimum=0.0
     )
-    frame_delta = int(out.get("frame_count") or 0) - int(src.get("frame_count") or 0)
+    src_frame_count = int(src.get("frame_count") or 0)
+    out_frame_count = int(out.get("frame_count") or 0)
+    frame_delta = out_frame_count - src_frame_count
+    expected_frame_count = src_frame_count
+    if mode == "character_swap":
+        expected_frame_count = int(
+            ctx.character_swap_effective.get("aligned_frame_count")
+            or (align_frame_count_17n5(src_frame_count) if src_frame_count > 0 else 0)
+        )
+    frame_count_match = (
+        out_frame_count == expected_frame_count if mode == "character_swap" else frame_delta == 0
+    )
     audio_duration_delta_ms = None
     if (
         src.get("has_audio")
@@ -1264,7 +1541,7 @@ def _build_qa(
     checks: dict[str, Any] = {
         "resolution_match": (out.get("width"), out.get("height")) == (src.get("width"), src.get("height")),
         "fps_match": abs(float(out.get("fps") or 0.0) - float(src.get("fps") or 0.0)) <= 0.05,
-        "frame_count_match": frame_delta == 0,
+        "frame_count_match": frame_count_match,
         "frame_count_delta": frame_delta,
         "audio_preserved": bool(out.get("has_audio")) if src.get("has_audio") else not bool(out.get("has_audio")),
         "audio_duration_ok": None if audio_duration_delta_ms is None else audio_duration_delta_ms >= -20.0,
@@ -1272,7 +1549,13 @@ def _build_qa(
         "inside_changed": None,
         "outside_diff_ok": None,
         "faces_detected_in_output": None,
+        "identity_available": None,
+        "identity_match": None,
+        "source_changed": None,
     }
+    if mode == "character_swap":
+        checks["frame_count_expected"] = expected_frame_count
+        checks["frame_alignment_ok"] = frame_count_match
     if inside_diff is not None:
         checks["inside_changed"] = float(inside_diff) >= 0.2
     if outside_diff is not None:
@@ -1289,7 +1572,13 @@ def _build_qa(
     if not checks["fps_match"]:
         warnings.append(f"输出帧率与源片不一致：{out.get('fps')} vs {src.get('fps')}")
     if not checks["frame_count_match"]:
-        warnings.append(f"输出帧数与源片不一致（差 {frame_delta} 帧）")
+        if mode == "character_swap":
+            warnings.append(
+                f"输出帧数与 17n+5 对齐帧数不一致：{out_frame_count} vs {expected_frame_count}"
+                f"（源片 {src_frame_count} 帧）"
+            )
+        else:
+            warnings.append(f"输出帧数与源片不一致（差 {frame_delta} 帧）")
     if not checks["audio_preserved"]:
         warnings.append("输出音轨与源片不一致")
     if checks["audio_duration_ok"] is False:
@@ -1313,7 +1602,6 @@ def _build_qa(
         and checks["audio_preserved"]
         and checks["audio_duration_ok"] is not False
     )
-    verdict = "pass" if geometry_ok and checks["outside_diff_ok"] is not False and checks["inside_changed"] is not False else "warn"
     identity_score = None
     if isinstance(identity_payload, Mapping):
         raw_score = identity_payload.get("identity_score", identity_payload.get("score"))
@@ -1332,6 +1620,47 @@ def _build_qa(
             "identity_score": None,
             "reason": identity_reason or "identity scoring skipped",
         }
+    base_ok = (
+        geometry_ok
+        and checks["outside_diff_ok"] is not False
+        and checks["inside_changed"] is not False
+    )
+    if mode == "character_swap":
+        identity_available = bool(identity_similarity.get("available"))
+        checks["identity_available"] = identity_available
+        if identity_available:
+            identity_pass = identity_similarity.get("identity_pass")
+            if identity_pass is None:
+                identity_pass = identity_similarity.get("pass")
+            checks["identity_match"] = bool(identity_pass)
+            ssim_mean = _source_face_ssim_mean(identity_similarity)
+            ssim_max = _env_float("TELA_FACE_SWAP_QA_SOURCE_SIMILARITY_MAX", 0.65, minimum=0.0)
+            if ssim_mean is not None:
+                checks["source_changed"] = bool(ssim_mean <= ssim_max)
+            elif isinstance(identity_similarity.get("source_changed"), bool):
+                checks["source_changed"] = bool(identity_similarity.get("source_changed"))
+            else:
+                checks["source_changed"] = False
+            if checks["identity_match"] is False:
+                warnings.append(
+                    "character_swap 身份相似度未过门禁：ArcFace 分层面板或 contrast 检查失败（见 metrics.identity_similarity）"
+                )
+            if checks["source_changed"] is False:
+                warnings.append(
+                    f"输出脸与源脸仍过像（aligned-face SSIM {ssim_mean if ssim_mean is not None else 'n/a'} > {ssim_max}）；swap 可能未生效"
+                )
+            if base_ok and checks["identity_match"] and checks["source_changed"]:
+                verdict = "pass"
+            else:
+                verdict = "fail"
+        else:
+            warnings.append(
+                "character_swap 身份 QA 不可用（fail-closed，verdict 不会 pass）："
+                + str(identity_similarity.get("reason") or "identity QA unavailable")
+            )
+            verdict = "warn"
+    else:
+        verdict = "pass" if base_ok else "warn"
     return {
         "status": "ok" if face_qa is not None else "partial",
         "verdict": verdict,
@@ -1360,6 +1689,34 @@ def _build_qa(
             "psnr_samples": psnr_samples,
             "outside_diff_limit": outside_limit,
             "identity_similarity": identity_similarity,
+            **(
+                {
+                    "character_swap": {
+                        key: ctx.character_swap_effective.get(key)
+                        for key in (
+                            "details",
+                            "action",
+                            "auto_details",
+                            "prompt_source",
+                            "steps",
+                            "seed",
+                            "sigmas",
+                            "width",
+                            "height",
+                            "source_frame_count",
+                            "aligned_frame_count",
+                            "turbo_lora",
+                            "turbo_lora_strength",
+                            "swap_lora",
+                            "swap_lora_strength",
+                            "guide_frame_idx",
+                            "timeline",
+                        )
+                    }
+                }
+                if mode == "character_swap" and ctx.character_swap_effective
+                else {}
+            ),
         },
         "face_check": {
             "available": face_qa is not None,
@@ -1396,7 +1753,10 @@ def _qa(ctx: JobContext) -> None:
         )
     except MediaCommandError as exc:
         face_qa_reason = str(exc)
-    identity_payload, identity_model, identity_reason = _score_identity(ctx, frames)
+    if str(ctx.params.get("mode") or ctx.row.get("mode") or "refine") == "character_swap":
+        identity_payload, identity_model, identity_reason = _score_identity_character_swap(ctx)
+    else:
+        identity_payload, identity_model, identity_reason = _score_identity(ctx, frames)
 
     compare_dir = ctx.workdir / "compare"
     compare_dir.mkdir(parents=True, exist_ok=True)

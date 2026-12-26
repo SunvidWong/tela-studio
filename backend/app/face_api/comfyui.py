@@ -31,6 +31,9 @@ from ..image_api.comfyui import (
     ComfyUIWorkflowError,
     validate_base_url,
 )
+from .character_swap import DEFAULT_MODELS as CHARACTER_SWAP_MODELS
+from .character_swap import DEFAULT_STEPS as CHARACTER_SWAP_STEPS
+from .character_swap import PIKA_TURBO_SIGMAS_6
 from .media import local_prerequisites
 from .workflow import DEFAULT_DENOISE, DEFAULT_MODELS, REPORT_NODE_ID
 
@@ -54,6 +57,15 @@ REQUIRED_NODES: dict[str, str] = {
     "sampler_custom_advanced": "SamplerCustomAdvanced",
     "vae_decode": "VAEDecode",
     "preview_any": "PreviewAny",
+    "vhs_load_video_ffmpeg": "VHS_LoadVideoFFmpeg",
+    "minimax_h3_add_guide": "MiniMaxH3AddGuide",
+    "minimax_h3_sigma_shift": "MiniMaxH3SigmaShift",
+    "model_attention_backend": "ModelAttentionBackend",
+    "cfg_guider": "CFGGuider",
+    "manual_sigmas": "ManualSigmas",
+    "ltxv_separate_av_latent": "LTXVSeparateAVLatent",
+    "vaedecode_audio": "VAEDecodeAudio",
+    "empty_minimax_h3_latent_av": "EmptyMiniMaxH3LatentAV",
 }
 
 OPTIONAL_NODES: dict[str, str] = {
@@ -61,6 +73,8 @@ OPTIONAL_NODES: dict[str, str] = {
     "director": "MiniMaxH3Director",
     "swap_studio_analyze_people": "SwapStudioAnalyzePeople",
     "swap_studio_composite_person": "SwapStudioCompositePerson",
+    "text_generate_v2": "TextGenerateV2",
+    "string_concatenate": "StringConcatenate",
 }
 
 _COMMON_MODE_NODES = (
@@ -84,6 +98,29 @@ _COMMON_MODE_NODES = (
 MODE_REQUIRED_NODES: dict[str, tuple[str, ...]] = {
     "refine": (*_COMMON_MODE_NODES, "image_from_batch", "preview_any"),
     "swap": (*_COMMON_MODE_NODES, "load_image", "preview_any"),
+    "character_swap": (
+        "vhs_load_video_ffmpeg",
+        "vhs_video_combine",
+        "minimax_h3_reference_to_video",
+        "minimax_h3_add_guide",
+        "minimax_h3_sigma_shift",
+        "model_attention_backend",
+        "cfg_guider",
+        "sampler_custom_advanced",
+        "sampler_select",
+        "random_noise",
+        "manual_sigmas",
+        "basic_scheduler",
+        "ltxv_separate_av_latent",
+        "vae_decode",
+        "vaedecode_audio",
+        "empty_minimax_h3_latent_av",
+        "vae_loader",
+        "clip_loader",
+        "unet_loader",
+        "lora_loader",
+        "load_image",
+    ),
 }
 
 
@@ -176,30 +213,80 @@ def parse_face_resources(object_info: Mapping[str, Any] | None) -> dict[str, Any
             ),
         },
     }
+    character_swap_checks = {
+        "unet": {"name": CHARACTER_SWAP_MODELS["unet"], "available": _contains_model(unets, CHARACTER_SWAP_MODELS["unet"])},
+        "turbo_lora": {
+            "name": CHARACTER_SWAP_MODELS["turbo_lora"],
+            "available": _contains_model(loras, CHARACTER_SWAP_MODELS["turbo_lora"]),
+        },
+        "swap_lora": {
+            "name": CHARACTER_SWAP_MODELS["swap_lora"],
+            "available": _contains_model(loras, CHARACTER_SWAP_MODELS["swap_lora"]),
+        },
+        "clip": {
+            "name": CHARACTER_SWAP_MODELS["clip_name"],
+            "available": _contains_model(clips, CHARACTER_SWAP_MODELS["clip_name"]),
+        },
+        "prompt_clip": {
+            "name": CHARACTER_SWAP_MODELS["prompt_clip_name"],
+            "available": _contains_model(clips, CHARACTER_SWAP_MODELS["prompt_clip_name"]),
+        },
+        "video_vae": {
+            "name": CHARACTER_SWAP_MODELS["video_vae"],
+            "available": _contains_model(vaes, CHARACTER_SWAP_MODELS["video_vae"]),
+        },
+        "audio_vae": {
+            "name": CHARACTER_SWAP_MODELS["audio_vae"],
+            "available": _contains_model(vaes, CHARACTER_SWAP_MODELS["audio_vae"]),
+        },
+    }
     missing_models = [
         {"key": key, "name": entry["name"]}
         for key, entry in model_checks.items()
+        if not entry["available"]
+    ]
+    missing_character_swap_models = [
+        {"key": key, "name": entry["name"]}
+        for key, entry in character_swap_checks.items()
         if not entry["available"]
     ]
     missing_nodes = [key for key, present in nodes.items() if not present]
     return {
         "nodes": nodes,
         "optional_nodes": optional_nodes,
-        "models": {**model_lists, "defaults": model_checks, "missing_defaults": missing_models},
+        "models": {
+            **model_lists,
+            "defaults": model_checks,
+            "missing_defaults": missing_models,
+            "character_swap_defaults": character_swap_checks,
+            "missing_character_swap_defaults": missing_character_swap_models,
+        },
         "missing_nodes": missing_nodes,
     }
 
 
 def _mode_availability(resources: Mapping[str, Any]) -> dict[str, Any]:
     nodes = resources.get("nodes") if isinstance(resources.get("nodes"), Mapping) else {}
-    missing_models = resources.get("models", {}).get("missing_defaults", [])
+    models = resources.get("models") if isinstance(resources.get("models"), Mapping) else {}
+    missing_models = models.get("missing_defaults", [])
     model_names = {item.get("key") for item in missing_models if isinstance(item, Mapping)}
+    missing_character_swap = models.get("missing_character_swap_defaults", [])
+    character_swap_missing = {
+        item.get("key") for item in missing_character_swap if isinstance(item, Mapping)
+    }
     modes: dict[str, Any] = {}
     for mode, required in MODE_REQUIRED_NODES.items():
         reasons: list[str] = []
         missing = [key for key in required if not nodes.get(key)]
         if missing:
             reasons.append("missing nodes: " + ", ".join(missing))
+        if mode == "character_swap":
+            needed = ["unet", "turbo_lora", "swap_lora", "clip", "video_vae", "audio_vae"]
+            missing_models_for_mode = [name for name in needed if name in character_swap_missing]
+            if missing_models_for_mode:
+                reasons.append("missing models: " + ", ".join(missing_models_for_mode))
+            modes[mode] = {"available": not reasons, "reasons": reasons}
+            continue
         needed = ["unet", "lora", "clip", "video_vae", "audio_vae", "detector"]
         if mode == "refine":
             needed = [*needed, "image_from_batch"]
@@ -242,6 +329,7 @@ def status_payload(
         "modes": {
             "refine": {"available": False, "reasons": ["ComfyUI unavailable"]},
             "swap": {"available": False, "reasons": ["ComfyUI unavailable"]},
+            "character_swap": {"available": False, "reasons": ["ComfyUI unavailable"]},
             "replace": {
                 "available": False,
                 "reserved": True,
@@ -257,7 +345,17 @@ def status_payload(
             "feather": 24,
             "mask_dilation": 24,
             "models": DEFAULT_MODELS,
-            "modes": ["refine", "swap", "replace"],
+            "modes": ["refine", "swap", "character_swap", "replace"],
+            "character_swap": {
+                "denoise": 1.0,
+                "steps": CHARACTER_SWAP_STEPS,
+                "seed": 42,
+                "sampler": "euler",
+                "sigmas_6": PIKA_TURBO_SIGMAS_6,
+                "turbo_lora_strength": 1.0,
+                "swap_lora_strength": 1.0,
+                "models": CHARACTER_SWAP_MODELS,
+            },
         },
         "warnings": [],
         "error": None,
@@ -317,7 +415,7 @@ def status_payload(
         result["modes"] = _mode_availability(resources)
     except ComfyUIError as exc:
         result["warnings"].append({"code": exc.code, "message": f"object_info failed: {exc.message}"})
-        for mode in ("refine", "swap"):
+        for mode in ("refine", "swap", "character_swap"):
             result["modes"][mode] = {"available": False, "reasons": ["object_info unavailable"]}
     result["latency_ms"] = round((time.monotonic() - started) * 1000, 1)
     return result

@@ -23,6 +23,12 @@ from ..image_api.comfyui import load_comfy_config
 from ..library import migrations as library_migrations
 from ..library import paths as library_paths
 from . import migrations
+from .character_swap import (
+    DEFAULT_MODELS as CHARACTER_SWAP_MODELS,
+)
+from .character_swap import (
+    DEFAULT_STEPS as CHARACTER_SWAP_STEPS,
+)
 from .comfyui import ComfyUIError, status_payload
 from .pipeline import (
     JOB_STATUSES,
@@ -234,16 +240,50 @@ def resolve_params(body: FaceSwapJobRequest) -> dict[str, Any]:
     """Resolve request defaults into the stored parameter snapshot."""
 
     mode = body.mode
-    denoise = float(body.denoise) if body.denoise is not None else DEFAULT_DENOISE.get(mode, 0.18)
+    if body.denoise is not None:
+        denoise = float(body.denoise)
+    elif mode == "character_swap":
+        denoise = 1.0
+    else:
+        denoise = DEFAULT_DENOISE.get(mode, 0.18)
     seed = int(body.seed) if body.seed is not None else random.SystemRandom().randint(0, FaceSwapMaxSeed)
-    prompt = (body.prompt or "").strip() or DEFAULT_PROMPT
+    explicit_prompt = (body.prompt or "").strip()
+    if mode == "character_swap":
+        prompt = explicit_prompt
+        if not explicit_prompt and not body.details and not body.auto_details:
+            raise Error(
+                "invalid_input",
+                422,
+                fields=["details"],
+                reason="details_required_for_character_swap",
+            )
+    else:
+        prompt = explicit_prompt or DEFAULT_PROMPT
+    steps = (
+        int(body.steps)
+        if body.steps is not None
+        else (CHARACTER_SWAP_STEPS if mode == "character_swap" else 8)
+    )
     unet = normalize_optional_name(body.unet, DEFAULT_MODELS["unet"])
     if not unet:
         raise Error("invalid_input", 422, fields=["unet"])
     lora = normalize_optional_name(body.lora, DEFAULT_MODELS["lora"])
-    clip_name = normalize_optional_name(body.clip_name, DEFAULT_MODELS["clip_name"])
+    turbo_default = CHARACTER_SWAP_MODELS["turbo_lora"] if mode == "character_swap" else None
+    turbo_lora = normalize_optional_name(body.turbo_lora, turbo_default)
+    swap_default = CHARACTER_SWAP_MODELS["swap_lora"] if mode == "character_swap" else None
+    swap_lora = normalize_optional_name(body.swap_lora, swap_default)
+    if mode == "character_swap" and not swap_lora:
+        raise Error("invalid_input", 422, fields=["swap_lora"], reason="character_swap_lora_required")
+    clip_default = (
+        CHARACTER_SWAP_MODELS["clip_name"] if mode == "character_swap" else DEFAULT_MODELS["clip_name"]
+    )
+    clip_name = normalize_optional_name(body.clip_name, clip_default)
     video_vae = normalize_optional_name(body.video_vae, DEFAULT_MODELS["video_vae"])
     audio_vae = normalize_optional_name(body.audio_vae, DEFAULT_MODELS["audio_vae"])
+    prompt_clip_name = normalize_optional_name(
+        body.prompt_clip_name,
+        CHARACTER_SWAP_MODELS["prompt_clip_name"] if mode == "character_swap" else None,
+    )
     for field, value in (
         ("clip_name", clip_name),
         ("video_vae", video_vae),
@@ -254,7 +294,7 @@ def resolve_params(body: FaceSwapJobRequest) -> dict[str, Any]:
     return {
         "mode": mode,
         "denoise": denoise,
-        "steps": int(body.steps),
+        "steps": steps,
         "seed": seed,
         "canvas": int(body.canvas),
         "canvas_mode": body.canvas_mode,
@@ -272,11 +312,23 @@ def resolve_params(body: FaceSwapJobRequest) -> dict[str, Any]:
         "identity_model": body.identity_model,
         "detector": body.detector,
         "prompt": prompt,
+        "prompt_override": bool(explicit_prompt),
+        "details": body.details or None,
+        "action": body.action or None,
+        "auto_details": bool(body.auto_details),
         "unet": unet,
         "lora": lora,
+        "turbo_lora": turbo_lora,
+        "turbo_lora_strength": float(body.turbo_lora_strength),
+        "swap_lora": swap_lora,
+        "swap_lora_strength": float(body.swap_lora_strength),
         "clip_name": clip_name,
+        "prompt_clip_name": prompt_clip_name,
         "video_vae": video_vae,
         "audio_vae": audio_vae,
+        "width": body.width,
+        "height": body.height,
+        "guide_frame_idx": int(body.guide_frame_idx),
         "auto_shot_split": bool(body.auto_shot_split),
         "cuts": list(body.cuts or []) or None,
         "cut_threshold": float(body.cut_threshold),
@@ -321,18 +373,22 @@ def create_job(
             "mode_not_implemented",
             501,
             mode="replace",
-            available_modes=["refine", "swap"],
-            hint="换人（person_replace）预留接口：计划接 Director rv2v / SwapStudio，本版请用 refine 或 swap",
+            available_modes=["refine", "swap", "character_swap"],
+            hint="mode=replace 仍为预留接口；换人请用 mode=character_swap（官方 H3 character-swap v1.1）",
         )
     settings = request.app.state.settings
     data_root = Path(settings.data_root).resolve()
     params = resolve_params(body)
-    if body.mode == "swap" and not body.reference_image:
+    if body.mode in ("swap", "character_swap") and not body.reference_image:
         raise Error(
             "invalid_input",
             422,
             fields=["reference_image"],
-            reason="reference_required_for_swap",
+            reason=(
+                "reference_required_for_character_swap"
+                if body.mode == "character_swap"
+                else "reference_required_for_swap"
+            ),
         )
     with request.app.state.db.connect() as db:
         source_asset = _asset_for_source(data_root, db, body.source_video, "source_video", "video")

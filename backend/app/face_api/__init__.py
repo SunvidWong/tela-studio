@@ -13,6 +13,14 @@ and ``app.state.face_swap_runtime``.
 
 from __future__ import annotations
 
+from .character_swap import (
+    DEFAULT_MODELS as CHARACTER_SWAP_MODELS,
+)
+from .character_swap import (
+    align_frame_count_17n5,
+    build_body_swap_prompt,
+    build_character_swap_workflow,
+)
 from .comfyui import (
     FaceComfyClient,
     extract_output_files,
@@ -46,12 +54,16 @@ def include_face_router(app):
 
 
 __all__ = [
+    "CHARACTER_SWAP_MODELS",
     "DEFAULT_MODELS",
     "FaceComfyClient",
     "FaceSwapJobRequest",
     "FaceSwapRuntime",
     "FaceSwapShotOption",
     "MediaTools",
+    "align_frame_count_17n5",
+    "build_body_swap_prompt",
+    "build_character_swap_workflow",
     "build_face_refine_workflow",
     "detect_cuts",
     "extract_output_files",

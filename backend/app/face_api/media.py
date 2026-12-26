@@ -18,6 +18,7 @@ from .runner import CommandResult, CommandRunner, MediaCommandError, SubprocessR
 _PSNR_AVERAGE = re.compile(r"average:([0-9.]+|inf)")
 _QA_SCRIPT = Path(__file__).resolve().parent / "worker" / "qa_video.py"
 _IDENTITY_SCRIPT = Path(__file__).resolve().parent / "worker" / "identity_score.py"
+_QA_IDENTITY_SCRIPT = Path(__file__).resolve().parent / "worker" / "qa_identity.py"
 
 
 def _fraction_to_float(raw: Any) -> float:
@@ -137,6 +138,15 @@ def local_prerequisites() -> dict[str, Any]:
         },
         "face_qa_script": {"available": _QA_SCRIPT.is_file(), "path": str(_QA_SCRIPT)},
         "identity_score_script": {"available": _IDENTITY_SCRIPT.is_file(), "path": str(_IDENTITY_SCRIPT)},
+        "qa_identity_script": {"available": _QA_IDENTITY_SCRIPT.is_file(), "path": str(_QA_IDENTITY_SCRIPT)},
+        "identity_models": {
+            "arcface_env": "TELA_FACE_SWAP_IDENTITY_ARCFACE_PATH",
+            "arcface_configured": bool((os.getenv("TELA_FACE_SWAP_IDENTITY_ARCFACE_PATH") or "").strip()),
+            "yunet_env": "TELA_FACE_SWAP_IDENTITY_YUNET_PATH",
+            "yunet_configured": bool((os.getenv("TELA_FACE_SWAP_IDENTITY_YUNET_PATH") or "").strip()),
+            "model_dir_env": "TELA_FACE_SWAP_QA_MODEL_DIR",
+            "model_dir_configured": bool((os.getenv("TELA_FACE_SWAP_QA_MODEL_DIR") or "").strip()),
+        },
     }
 
 
@@ -507,6 +517,88 @@ class MediaTools:
         score = payload.get("identity_score")
         if not isinstance(score, (int, float)) or isinstance(score, bool):
             return None, "identity score helper returned no numeric identity_score"
+        return payload, None
+
+    def score_identity_arcface(
+        self,
+        reference_path: str | Path,
+        source_path: str | Path,
+        output_path: str | Path,
+        *,
+        timeout: float | None = None,
+        python_exe: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Run the ArcFace identity / contrast / source-SSIM helper (character_swap QA).
+
+        Returns ``(payload, None)`` when the helper produced a JSON object
+        (``available`` true or false) and ``(None, reason)`` when the helper is
+        missing, not configured, crashed or printed invalid JSON.  Model weights
+        are never bundled with the repo: point the helper at them via
+        ``TELA_FACE_SWAP_QA_MODEL_DIR`` or the per-file env vars.
+        """
+
+        if not _QA_IDENTITY_SCRIPT.is_file():
+            return None, "identity QA helper script missing"
+        interpreter = python_exe or helper_python()
+        if not interpreter:
+            return None, (
+                "identity QA helper not configured (set TELA_FACE_SWAP_PYTHON to a Python with "
+                "cv2+numpy+onnxruntime)"
+            )
+        ref = Path(reference_path)
+        if not ref.is_file():
+            return None, f"reference face image missing: {ref.name}"
+        out = Path(output_path)
+        if not out.is_file():
+            return None, f"output video missing: {out.name}"
+        argv = [
+            interpreter,
+            str(_QA_IDENTITY_SCRIPT),
+            "--reference",
+            str(ref),
+            "--output",
+            str(out),
+        ]
+        if source_path:
+            argv += ["--source", str(source_path)]
+        arcface = (os.getenv("TELA_FACE_SWAP_IDENTITY_ARCFACE_PATH") or "").strip()
+        if arcface:
+            argv += ["--arcface-model", arcface]
+        yunet = (os.getenv("TELA_FACE_SWAP_IDENTITY_YUNET_PATH") or "").strip()
+        if yunet:
+            argv += ["--yunet-model", yunet]
+        model_dir = (os.getenv("TELA_FACE_SWAP_QA_MODEL_DIR") or "").strip()
+        if model_dir:
+            argv += ["--model-dir", model_dir]
+        source_ssim_max = (os.getenv("TELA_FACE_SWAP_QA_SOURCE_SIMILARITY_MAX") or "").strip()
+        if source_ssim_max:
+            argv += ["--source-ssim-max", source_ssim_max]
+        budget = timeout
+        if budget is None:
+            raw_timeout = (
+                os.getenv("TELA_FACE_SWAP_IDENTITY_TIMEOUT")
+                or os.getenv("TELA_FACE_SWAP_QA_TIMEOUT")
+                or "600"
+            )
+            try:
+                budget = float(raw_timeout)
+            except ValueError:
+                budget = 600.0
+        try:
+            result = self.runner.run(argv, timeout=budget)
+        except MediaCommandError as exc:
+            return None, f"identity QA helper failed: {exc}"
+        if result.returncode != 0:
+            return None, f"identity QA helper exit {result.returncode}: {_tail(result.stderr)}"
+        lines = [line for line in (result.stdout or "").strip().splitlines() if line.strip()]
+        if not lines:
+            return None, "identity QA helper produced no output"
+        try:
+            payload = json.loads(lines[-1])
+        except ValueError as exc:
+            return None, f"identity QA helper returned invalid JSON: {exc}"
+        if not isinstance(payload, dict):
+            return None, "identity QA helper returned a non-object payload"
         return payload, None
 
 

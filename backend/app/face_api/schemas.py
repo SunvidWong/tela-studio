@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
-FaceSwapMode = Literal["refine", "swap", "replace"]
+FaceSwapMode = Literal["refine", "swap", "character_swap", "replace"]
 FaceSelectMode = Literal[
     "largest_face",
     "smallest_face",
@@ -45,7 +45,13 @@ class FaceSwapJobRequest(BaseModel):
         validation_alias=AliasChoices("source_video", "source_artifact_id", "video"),
         description="源视频的 library_asset id（可先经 /library/uploads 上传）",
     )
-    mode: FaceSwapMode = Field(default="refine", description="refine=修脸 / swap=换脸 / replace=换人（暂 501）")
+    mode: FaceSwapMode = Field(
+        default="refine",
+        description=(
+            "refine=修脸 / swap=换脸（FaceRefine 重绘）/ character_swap=官方 H3 character-swap v1.1 "
+            "guide-latent 换人 / replace=换人（暂 501）"
+        ),
+    )
     reference_image: Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)] | None = Field(
         default=None,
         validation_alias=AliasChoices("reference_image", "reference_artifact_id"),
@@ -56,7 +62,8 @@ class FaceSwapJobRequest(BaseModel):
     cut_threshold: float = Field(default=27.0, ge=1.0, le=100.0)
 
     denoise: float | None = Field(default=None, ge=0.05, le=0.95)
-    steps: int = Field(default=8, ge=1, le=50)
+    # refine/swap default to 8 (turbo 8-step); character_swap defaults to 6 (Pika turbo sigmas).
+    steps: int | None = Field(default=None, ge=1, le=50)
     seed: int | None = Field(default=42, ge=0, le=FaceSwapMaxSeed)
     canvas: int = Field(default=512, ge=128, le=1344)
     canvas_mode: CanvasMode = "manual"
@@ -75,11 +82,32 @@ class FaceSwapJobRequest(BaseModel):
     detector: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] = "face_yolov8m.pt"
 
     prompt: Annotated[str, StringConstraints(max_length=8000)] | None = None
+    details: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("details", "target_description"),
+        description="character_swap 目标外观描述（头到脚、以性别/主体类型开头的逗号列表）；填入官方 body_swap 的 {details}",
+    )
+    action: Annotated[str, StringConstraints(strip_whitespace=True, max_length=4000)] | None = Field(
+        default=None,
+        description="character_swap 动作/镜头时间线描述（{action}）；留空时按 shots/cuts 自动生成时间线句",
+    )
+    auto_details: bool = Field(
+        default=False,
+        description="character_swap：用官方 TextGenerateV2（prompt_clip_name）从参考图自动写 {details}（details 为空时用）",
+    )
     unet: Annotated[str, StringConstraints(strip_whitespace=True, max_length=256)] | None = None
     lora: Annotated[str, StringConstraints(strip_whitespace=True, max_length=256)] | None = None
     clip_name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=256)] | None = None
     video_vae: Annotated[str, StringConstraints(strip_whitespace=True, max_length=256)] | None = None
     audio_vae: Annotated[str, StringConstraints(strip_whitespace=True, max_length=256)] | None = None
+    prompt_clip_name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=256)] | None = None
+    turbo_lora: Annotated[str, StringConstraints(strip_whitespace=True, max_length=256)] | None = None
+    turbo_lora_strength: float = Field(default=1.0, ge=0.0, le=2.0)
+    swap_lora: Annotated[str, StringConstraints(strip_whitespace=True, max_length=256)] | None = None
+    swap_lora_strength: float = Field(default=1.0, ge=0.0, le=2.0)
+    width: int | None = Field(default=None, ge=64, le=4096, description="character_swap 输出宽度（默认源片，32 倍数）")
+    height: int | None = Field(default=None, ge=64, le=4096, description="character_swap 输出高度（默认源片，32 倍数）")
+    guide_frame_idx: int = Field(default=0, ge=0, le=9999, description="MiniMaxH3AddGuide guide-latent 起始帧")
 
     shot_options: list[FaceSwapShotOption] = Field(default_factory=list, max_length=MAX_SHOT_OPTIONS)
     consent_confirmed: bool = False
@@ -99,6 +127,13 @@ class FaceSwapJobRequest(BaseModel):
     def _canvas_multiple_of_32(cls, value: int) -> int:
         if value % 32 != 0:
             raise ValueError("canvas must be a multiple of 32 (H3FaceTrackCrop canvas step)")
+        return value
+
+    @field_validator("width", "height")
+    @classmethod
+    def _dimension_multiple_of_32(cls, value: int | None) -> int | None:
+        if value is not None and value % 32 != 0:
+            raise ValueError("width/height must be a multiple of 32 (MiniMax H3 latent grid)")
         return value
 
     @field_validator("cuts")
